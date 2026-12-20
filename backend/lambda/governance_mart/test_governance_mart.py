@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -515,3 +515,204 @@ def test_publish_failure_does_not_fail_the_run(monkeypatch):
     monkeypatch.setattr(lambda_function.boto3, "client", lambda service: _Broken())
     result = lambda_function.lambda_handler({}, _Ctx())
     assert result["statusCode"] == 200
+
+
+# ---------------------------------------------------------------------------
+# ENC-TSK-T38 -- io.refresh-router source path (BRD DOC-103CEC1106EE R-Q3, D-15).
+#
+# A router event is an on-demand refresh. It must rebuild exactly the grain the
+# most recent 06:00 UTC schedule slot built (never the wall-clock day -- the
+# ENC-TSK-O80 class) and must never publish MartLastSuccess (the ENC-ISS-665
+# class). The scheduled path is asserted unchanged alongside.
+# ---------------------------------------------------------------------------
+
+ROUTER = "io.refresh-router"
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        # just before / at / just after the 06:00 UTC slot
+        (_utc(2026, 12, 20, 5, 59, 59), date(2026, 12, 19)),
+        (_utc(2026, 12, 20, 5, 59, 59, 999999), date(2026, 12, 19)),
+        (_utc(2026, 12, 20, 6, 0, 0), date(2026, 12, 20)),
+        (_utc(2026, 12, 20, 6, 0, 1), date(2026, 12, 20)),
+        # just after midnight UTC: wall clock is a day AHEAD of the last slot
+        (_utc(2026, 12, 20, 0, 0, 0), date(2026, 12, 19)),
+        (_utc(2026, 12, 20, 0, 0, 1), date(2026, 12, 19)),
+        (_utc(2026, 12, 20, 0, 12, 0), date(2026, 12, 19)),
+        # the rest of the day after the slot, up to the last second
+        (_utc(2026, 12, 20, 12, 0, 0), date(2026, 12, 20)),
+        (_utc(2026, 12, 20, 23, 59, 59), date(2026, 12, 20)),
+        # month, year and leap-day boundaries
+        (_utc(2026, 1, 1, 0, 30, 0), date(2025, 12, 31)),
+        (_utc(2026, 3, 1, 3, 0, 0), date(2026, 2, 28)),
+        (_utc(2028, 3, 1, 3, 0, 0), date(2028, 2, 29)),
+    ],
+)
+def test_last_scheduled_slot_day(now, expected):
+    assert lambda_function._last_scheduled_slot_day(now) == expected
+
+
+def test_last_scheduled_slot_day_normalises_non_utc_input():
+    # 23:30 on the 19th in UTC-8 is 07:30 UTC on the 20th: slot date is the 20th.
+    pacific = timezone(timedelta(hours=-8))
+    assert lambda_function._last_scheduled_slot_day(
+        datetime(2026, 12, 19, 23, 30, tzinfo=pacific)
+    ) == date(2026, 12, 20)
+    # 22:00 on the 19th in UTC-8 is 06:00 UTC on the 20th exactly: the 20th.
+    assert lambda_function._last_scheduled_slot_day(
+        datetime(2026, 12, 19, 22, 0, tzinfo=pacific)
+    ) == date(2026, 12, 20)
+    # 21:59:59 on the 19th in UTC-8 is 05:59:59 UTC on the 20th: the 19th.
+    assert lambda_function._last_scheduled_slot_day(
+        datetime(2026, 12, 19, 21, 59, 59, tzinfo=pacific)
+    ) == date(2026, 12, 19)
+
+
+def test_last_scheduled_slot_day_rejects_naive_datetimes():
+    with pytest.raises(ValueError):
+        lambda_function._last_scheduled_slot_day(datetime(2026, 12, 20, 12, 0, 0))
+
+
+def test_slot_day_matches_what_the_scheduled_path_builds():
+    """The router default must equal the last_day a scheduled firing used.
+
+    Gamma: Scheduler input pins the intended fire time. Production: a bare Rule
+    event falls through to write_timestamp.date() at the fire time. Both are the
+    date of the 06:00 UTC slot, and a router rerun at any later moment before
+    the next slot must name that same date.
+    """
+    fire = _utc(2026, 12, 20, 6, 0, 0)
+    gamma_last_day = lambda_function._parse_last_day("2026-12-20T06:00:00Z")
+    prod_last_day = fire.date()
+    assert gamma_last_day == prod_last_day == date(2026, 12, 20)
+    # any instant from this slot up to (not including) the next one
+    for offset in (timedelta(0), timedelta(seconds=1), timedelta(hours=17, minutes=59), timedelta(hours=23, minutes=59, seconds=59)):
+        assert lambda_function._last_scheduled_slot_day(fire + offset) == gamma_last_day
+
+
+@pytest.fixture
+def refresh_spy(monkeypatch):
+    """Stub refresh_mart; record the kwargs the handler passed it."""
+    calls = []
+
+    class _Result:
+        def as_dict(self):
+            return _summary()
+
+    def _refresh(**kwargs):
+        calls.append(kwargs)
+        return _Result()
+
+    monkeypatch.setattr(lambda_function, "refresh_mart", _refresh)
+    return calls
+
+
+def _freeze(monkeypatch, now):
+    monkeypatch.setattr(lambda_function, "_utc_now", lambda: now)
+
+
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        (_utc(2026, 12, 20, 5, 59, 59), date(2026, 12, 19)),
+        (_utc(2026, 12, 20, 6, 0, 1), date(2026, 12, 20)),
+        (_utc(2026, 12, 20, 0, 0, 1), date(2026, 12, 19)),
+    ],
+)
+def test_router_event_without_last_day_pins_to_the_last_slot(monkeypatch, refresh_spy, heartbeat_spy, now, expected):
+    _freeze(monkeypatch, now)
+    lambda_function.lambda_handler({"source": ROUTER}, _Ctx())
+
+    assert len(refresh_spy) == 1
+    assert refresh_spy[0]["last_day"] == expected
+    # and never the wall-clock day when that differs (the O80 class)
+    if expected != now.date():
+        assert refresh_spy[0]["last_day"] != now.date()
+
+
+def test_router_event_with_explicit_last_day_keeps_it(monkeypatch, refresh_spy, heartbeat_spy):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 12, 0, 0))
+    lambda_function.lambda_handler({"source": ROUTER, "last_day": "2026-12-01"}, _Ctx())
+    assert refresh_spy[0]["last_day"] == date(2026, 12, 1)
+
+
+def test_router_event_passes_tables_and_dry_run_through(monkeypatch, refresh_spy, heartbeat_spy):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 12, 0, 0))
+    lambda_function.lambda_handler(
+        {"source": ROUTER, "tables": ["dim_record"], "dry_run": True}, _Ctx()
+    )
+    assert refresh_spy[0]["tables"] == ["dim_record"]
+    assert refresh_spy[0]["dry_run"] is True
+
+
+def test_router_run_writes_its_tables_but_publishes_no_heartbeat(monkeypatch, refresh_spy, heartbeat_spy):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 12, 0, 0))
+    result = lambda_function.lambda_handler({"source": ROUTER}, _Ctx())
+
+    assert len(refresh_spy) == 1  # refresh ran (writes its tables)
+    assert refresh_spy[0]["dry_run"] is False
+    assert result["statusCode"] == 200
+    assert result["body"]["full_refresh_violations"] == []
+    assert heartbeat_spy.calls == []  # no put_metric_data at all
+
+
+def test_router_run_logs_why_the_heartbeat_was_skipped(monkeypatch, refresh_spy, heartbeat_spy, caplog):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 12, 0, 0))
+    with caplog.at_level("INFO"):
+        lambda_function.lambda_handler({"source": ROUTER}, _Ctx())
+    assert any("heartbeat skipped" in r.getMessage() and ROUTER in r.getMessage() for r in caplog.records)
+
+
+def test_scheduled_run_still_publishes_the_heartbeat(monkeypatch, refresh_spy, heartbeat_spy):
+    """Control: same stubs, no router source -> exactly one MartLastSuccess."""
+    lambda_function.lambda_handler({}, _Ctx())
+    assert len(heartbeat_spy.calls) == 1
+    assert heartbeat_spy.calls[0]["MetricData"][0]["MetricName"] == "MartLastSuccess"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"source": "aws.events"},  # bare EventBridge Rule (production schedule)
+        {"source": "aws.scheduler", "last_day": "2026-12-20T06:00:00Z"},
+        {"last_day": "2026-12-20T06:00:00Z"},  # gamma Scheduler Target.Input
+        {"source": "io.refresh-router.lookalike"},
+        {"source": "IO.REFRESH-ROUTER"},
+        {"source": ["io.refresh-router"]},
+        {"detail": {"source": "io.refresh-router"}},
+    ],
+)
+def test_only_the_exact_router_source_gets_router_behaviour(monkeypatch, refresh_spy, heartbeat_spy, event):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 0, 12, 0))
+    lambda_function.lambda_handler(event, _Ctx())
+
+    assert len(heartbeat_spy.calls) == 1  # scheduled behaviour: heartbeat published
+    expected = lambda_function._parse_last_day(event.get("last_day"))
+    # scheduled path is untouched: no slot resolution, last_day is only what the event pinned
+    assert refresh_spy[0]["last_day"] == expected
+
+
+def test_scheduled_events_are_passed_through_exactly_as_before(monkeypatch, refresh_spy, heartbeat_spy):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 0, 12, 0))  # would resolve to the 19th if (wrongly) applied
+    lambda_function.lambda_handler({"last_day": "2026-12-20T06:00:00Z"}, _Ctx())
+    assert refresh_spy[0] == {"tables": None, "last_day": date(2026, 12, 20), "dry_run": False}
+    lambda_function.lambda_handler({}, _Ctx())
+    assert refresh_spy[1] == {"tables": None, "last_day": None, "dry_run": False}
+
+
+def test_router_event_that_raises_still_fails_loudly(monkeypatch, heartbeat_spy):
+    _freeze(monkeypatch, _utc(2026, 12, 20, 12, 0, 0))
+
+    def _boom(**kwargs):
+        raise RuntimeError("StorageWriteError")
+
+    monkeypatch.setattr(lambda_function, "refresh_mart", _boom)
+    with pytest.raises(RuntimeError):
+        lambda_function.lambda_handler({"source": ROUTER}, _Ctx())
+    assert heartbeat_spy.calls == []

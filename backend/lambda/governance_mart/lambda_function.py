@@ -11,10 +11,17 @@ Event shape (all fields optional -- a bare EventBridge scheduled event is the
 normal case and needs none of them)::
 
     {
+      "source":   "io.refresh-router",   # ENC-TSK-T38: on-demand refresh (see below)
       "tables":   ["dim_record", ...],   # subset, for targeted re-registration
       "last_day": "2026-08-07",          # pin the daily-grain upper bound
       "dry_run":  false                  # project and count, write nothing
     }
+
+ENC-TSK-T38: an event with ``source == "io.refresh-router"`` is an on-demand
+refresh. It writes the same tables, but (a) when it carries no ``last_day`` it
+resolves to the date of the most recent 06:00 UTC schedule slot rather than the
+wall clock, and (b) it publishes no ``MartLastSuccess`` heartbeat. Every other
+event takes the scheduled path unchanged.
 
 Returns the ``RefreshResult`` summary: per-table row, byte, and file counts
 plus the shared write timestamp. A non-zero ``file_count`` above 1 on any
@@ -42,7 +49,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -59,6 +66,52 @@ def _parse_last_day(value):
     if isinstance(value, date) and not isinstance(value, datetime):
         return value
     return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
+
+
+# ENC-TSK-T38 (BRD DOC-103CEC1106EE R-Q3, D-15): the io-devops refresh router
+# may rerun the mart on demand. Its events carry this ``source``; nothing else
+# does. A router event is a REFRESH, not a scheduled firing, so it differs from
+# the scheduled path in exactly two ways and no others:
+#
+#   1. ``last_day`` defaults to the date of the most recent 06:00 UTC schedule
+#      slot, never the wall clock (the ENC-TSK-O80 wrong-day class).
+#   2. It publishes no ``MartLastSuccess`` heartbeat (the ENC-ISS-665
+#      self-fulfilling-signal class).
+ROUTER_SOURCE = "io.refresh-router"
+
+#: The daily schedule's fire time, ``cron(0 6 * * ? *)`` UTC in 02-compute.yaml
+#: for both the production Rule and the gamma Scheduler schedule.
+SCHEDULE_SLOT_UTC = time(6, 0)
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _is_router_event(event):
+    return isinstance(event, dict) and event.get("source") == ROUTER_SOURCE
+
+
+def _last_scheduled_slot_day(now):
+    """Date the most recent 06:00 UTC schedule slot builds, as of ``now``.
+
+    The scheduled path builds ``last_day`` = the calendar date of its own fire
+    time: gamma's Scheduler input pins ``<aws.scheduler.scheduled-time>``
+    (``YYYY-MM-DDT06:00:00Z``), and production's bare Rule event falls through
+    to ``write_timestamp.date()`` at ~06:00 UTC. Both are the slot's date. So
+    the grain the last scheduled run built is the date of the latest 06:00 UTC
+    instant at or before ``now``: today from 06:00:00 UTC inclusive, otherwise
+    yesterday. Between 00:00 and 06:00 UTC the wall-clock date is a day AHEAD
+    of the slot, which is the case this function exists to get right.
+
+    ``now`` must be timezone-aware; it is normalised to UTC.
+    """
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    now = now.astimezone(timezone.utc)
+    slot_today = datetime.combine(now.date(), SCHEDULE_SLOT_UTC, tzinfo=timezone.utc)
+    slot = slot_today if now >= slot_today else slot_today - timedelta(days=1)
+    return slot.date()
 
 
 HEARTBEAT_NAMESPACE = "Enceladus/GovernanceMart"
@@ -121,6 +174,15 @@ def lambda_handler(event, context):  # noqa: ANN001 - AWS signature
     tables = event.get("tables") or None
     dry_run = bool(event.get("dry_run"))
     last_day = _parse_last_day(event.get("last_day"))
+    router_event = _is_router_event(event)
+    if router_event and last_day is None:
+        # Never fall through to refresh_mart's wall-clock default for a router
+        # event: a rerun at 03:00 UTC must rebuild yesterday's slot grain.
+        last_day = _last_scheduled_slot_day(_utc_now())
+        LOGGER.info(
+            "[INFO] router event without last_day: pinned to last 06:00 UTC slot date %s",
+            last_day,
+        )
 
     try:
         result = refresh_mart(tables=tables, last_day=last_day, dry_run=dry_run)
@@ -148,7 +210,17 @@ def lambda_handler(event, context):  # noqa: ANN001 - AWS signature
     # wrote nothing, and a full-refresh violation means the objects that landed
     # are the wrong SHAPE. Neither is a day the daily series should count as
     # healthy, so neither earns a heartbeat.
-    if not dry_run and not violations:
+    #
+    # ENC-TSK-T38: a router-sourced refresh writes its tables but never earns the
+    # heartbeat. The alarm's job is to notice a SCHEDULE that stopped firing; an
+    # agent-triggered rerun satisfying it would mask exactly that (ENC-ISS-665).
+    if router_event:
+        LOGGER.info(
+            "[INFO] heartbeat skipped: source=%s is an on-demand refresh, not a scheduled "
+            "run; MartLastSuccess is reserved for the schedule (ENC-ISS-665)",
+            ROUTER_SOURCE,
+        )
+    elif not dry_run and not violations:
         _emit_heartbeat(getattr(context, "function_name", None) or os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "unknown"))
 
     return {"statusCode": 200, "body": summary}
