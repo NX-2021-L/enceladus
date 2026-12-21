@@ -145,7 +145,7 @@ jobs:
             echo "environment_suffix=${ENVIRONMENT_SUFFIX}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Recover a failed/rolled-back stack before the change-set (self-heal + diagnostics)
+      - name: Recover a failed/rolled-back stack before the change-set (gamma self-heal, prod fail-closed)
         env:
           STACK: ${{ steps.params.outputs.stack_name }}
         run: |
@@ -153,9 +153,11 @@ jobs:
 
           # A prior apply can leave the stack in a terminal-failed state that
           # blocks a fresh CREATE (ROLLBACK_COMPLETE is not updatable). Surface
-          # the failure reason to the job log + summary, then delete so the
-          # subsequent change-set creates cleanly. Healthy/absent stacks are
-          # left untouched.
+          # the failure reason to the job log + summary, then (gamma only) delete
+          # so the subsequent change-set creates cleanly. Healthy/absent stacks
+          # are left untouched.
+          # ENC-ISS-816: this job has no Environment gate, so on the prod plane it
+          # must never delete — it reports the failure and stops for a human.
           status=$(aws cloudformation describe-stacks \
             --region "${AWS_REGION}" \
             --stack-name "${STACK}" \
@@ -165,11 +167,11 @@ jobs:
 
           case "${status}" in
             ROLLBACK_COMPLETE|ROLLBACK_FAILED|CREATE_FAILED|UPDATE_ROLLBACK_FAILED|DELETE_FAILED)
-              echo "Stack ${STACK} is in ${status} — capturing failure events, then deleting for a clean re-create."
+              echo "Stack ${STACK} is in ${status} — capturing failure events."
               {
                 echo "## UI CDN stack recovery — ${STACK}"
                 echo ""
-                echo "Stack was in \`${status}\`; deleting before re-create. Recent failure events:"
+                echo "Stack is in \`${status}\`. Recent failure events:"
                 echo ""
                 echo '```'
               } >> "$GITHUB_STEP_SUMMARY"
@@ -181,6 +183,13 @@ jobs:
                 --output table 2>/dev/null | head -60 | tee -a "$GITHUB_STEP_SUMMARY" || echo "(describe-stack-events unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
               echo '```' >> "$GITHUB_STEP_SUMMARY"
 
+              if [ "${ENVIRONMENT_SUFFIX}" != "-gamma" ]; then
+                echo "**Prod stack not deleted.** Recover it manually, then re-run this workflow." >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::Prod stack ${STACK} is in ${status} — refusing to auto-delete a prod stack; remediate manually."
+                exit 1
+              fi
+
+              echo "Deleting ${STACK} for a clean re-create (gamma self-heal)."
               aws cloudformation delete-stack \
                 --region "${AWS_REGION}" \
                 --stack-name "${STACK}"
