@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open one draft PR carrying main's content to v4/main. Never merges.
 # Called by .github/workflows/sync-main-to-v4main.yml (ENC-ISS-927 / ENC-TSK-T41).
-# Env: GH_TOKEN, DISPATCH_TOKEN, REPO (owner/name), RUN_ID. Needs full history.
+# Env: GH_TOKEN, REPO (owner/name), RUN_ID. Needs full history.
 set -euo pipefail
 
 PREFIX="auto/sync-main-to-v4main-"
@@ -85,6 +85,6 @@ while read -r NUMBER REF; do
   gh pr close "$NUMBER" --repo "$REPO"
 done <<< "$OPEN_PRS"
 
-GH_TOKEN="$DISPATCH_TOKEN" gh api -X POST \
+gh api -X POST \
   "/repos/$REPO/actions/workflows/pr-commit-gate.yml/dispatches" \
   -f ref="$BRANCH" -f "inputs[pr_number]=$PR_NUMBER"
