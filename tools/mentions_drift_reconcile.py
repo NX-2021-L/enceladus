@@ -102,17 +102,12 @@ def current_mentions(session, graphsearch_url, record_id, project_id="enceladus"
     status, body = _http(session, "GET", graphsearch_url + qs)
     if status != 200 or not isinstance(body, dict):
         return None
-    targets = set()
-    for edge in body.get("edges", []) or []:
-        t = edge.get("target") or edge.get("to") or edge.get("target_id")
-        if isinstance(t, str) and t:
-            targets.add(t)
-    if not targets:
-        for node in body.get("nodes", []) or []:
-            nid = node.get("record_id") or node.get("id")
-            if isinstance(nid, str) and nid and nid != record_id:
-                targets.add(nid)
-    return targets
+    # Only edges that start at this record are its own mentions (ENC-ISS-508).
+    return {
+        edge["end"]
+        for edge in body.get("edges") or []
+        if edge.get("start") == record_id and isinstance(edge.get("end"), str) and edge["end"]
+    }
 
 
 def touch_record(session, tracker_api_base, document_api_base, record_type,

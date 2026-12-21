@@ -852,6 +852,13 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     else:
         edge_pattern = f"[r*1..{depth}]"
 
+    # ENC-ISS-886: direction was accepted by every caller but ignored, so
+    # direction=outgoing also returned inbound edges. Directed matching also
+    # keeps a busy record's inbound neighbors from using up MAX_RESULTS.
+    # Omitted, "both" or any other value keeps the undirected behaviour.
+    direction = str(params.get("direction") or "both").strip().lower()
+    left, right = {"outgoing": ("-", "->"), "incoming": ("<-", "-")}.get(direction, ("-", "-"))
+
     weight_filter = ""
     if min_weight:
         weight_filter = f"AND ALL(rel IN r WHERE COALESCE(rel.weight, 1.0) >= {float(min_weight)}) "
@@ -887,7 +894,7 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     # min(size(r)) is the shortest path length per neighbor; ordering on it
     # guarantees every distance-1 neighbor precedes any distance-2 one.
     cypher = (
-        f"MATCH (start)-{edge_pattern}-(neighbor) "
+        f"MATCH (start){left}{edge_pattern}{right}(neighbor) "
         f"WHERE start.record_id = $record_id AND start.project_id = $project_id "
         f"{weight_filter}"
         "WITH start, neighbor, collect("

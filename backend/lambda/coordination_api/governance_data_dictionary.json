@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-20.01",
-  "updated_at": "2026-12-20T21:00:00Z",
-  "last_change_summary": "ENC-TSK-T38 (DVP-PLN-022, BRD DOC-103CEC1106EE R-Q3, D-15): governance mart lambda_function.py gains an on-demand router-source path. An event with source == 'io.refresh-router' resolves a missing last_day to the date of the most recent 06:00 UTC schedule slot (never the wall clock) and publishes no MartLastSuccess heartbeat. Every other event, including both schedules, is unchanged. No new resource, metric, alarm or schedule. Version bump required by the CI governance-dictionary guard (lambda_function.py modified).",
+  "version": "2026-12-21.01",
+  "updated_at": "2026-12-21T21:10:00Z",
+  "last_change_summary": "ENC-TSK-T43 (ENC-ISS-886, ENC-ISS-508): the mentions drift audit looks records up by bare id and counts only edges that start at the record. graphsearch neighbors honours direction=outgoing|incoming; omitted or both stays undirected. No new route, field or resource.",
   "owners": [
     "enceladus-platform"
   ],
@@ -6700,7 +6700,7 @@
         },
         "current_edge_query": {
           "type": "string",
-          "definition": "graph_query_api /api/v1/tracker/graphsearch with search_type=neighbors, edge_types=MENTIONS, direction=outgoing, depth=1. Resolved from env GRAPHSEARCH_URL falling back to ${TRACKER_API_URL}/graphsearch. Transport failures cause the affected record to be skipped (counted as skipped_transport, excluded from the divergence ratio) rather than scored as zero-divergence."
+          "definition": "graph_query_api /api/v1/tracker/graphsearch with search_type=neighbors, edge_types=MENTIONS, direction=outgoing, depth=1. record_id is the bare id (ENC-ISS-886), never the tracker row key (issue#ENC-ISS-886), and only edges whose start is the record count as its own mentions (ENC-ISS-886, ENC-ISS-508). neighbors honours direction=outgoing|incoming; omitted or both is undirected. Resolved from env GRAPHSEARCH_URL falling back to ${TRACKER_API_URL}/graphsearch. Transport failures cause the affected record to be skipped (counted as skipped_transport, excluded from the divergence ratio) rather than scored as zero-divergence."
         },
         "iss_emission": {
           "type": "object",

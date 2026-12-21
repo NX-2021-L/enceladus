@@ -69,6 +69,20 @@ class TestQueryNeighborsCrossProject(unittest.TestCase):
         self.assertIn("start.project_id = $project_id", cypher)
         self.assertNotIn("neighbor.project_id", cypher)
 
+    def test_direction_is_honoured(self):
+        """ENC-ISS-886: direction was ignored, so outgoing returned inbound edges."""
+        for direction, pattern in (
+            ("outgoing", "(start)-[r:MENTIONS*1..1]->(neighbor)"),
+            ("incoming", "(start)<-[r:MENTIONS*1..1]-(neighbor)"),
+            ("both", "(start)-[r:MENTIONS*1..1]-(neighbor)"),
+            (None, "(start)-[r:MENTIONS*1..1]-(neighbor)"),
+        ):
+            driver = _FakeDriver(rows=[])
+            lf._query_neighbors(driver, "enceladus", {
+                "record_id": "ENC-TSK-A01", "edge_types": "MENTIONS", "direction": direction,
+            })
+            self.assertIn(pattern, driver.captured_cypher[0][0])
+
     def test_cross_project_neighbor_is_returned(self):
         """A devops-project source with an enceladus-project neighbor
         (e.g. a MENTIONS edge from a DVP task to an ENC feature) must be
