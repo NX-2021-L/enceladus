@@ -23,8 +23,9 @@ import json
 import logging
 import os
 import time
-import urllib.request
 import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import boto3
@@ -864,24 +865,20 @@ def _current_mentions_for(record_id: str, project_id: str = "enceladus") -> Opti
     url = _graphsearch_url()
     if not url:
         return None
-    qs = (f"?project_id={project_id}&search_type=neighbors&record_id={record_id}"
-          f"&edge_types=MENTIONS&direction=outgoing&depth=1")
+    qs = "?" + urllib.parse.urlencode({
+        "project_id": project_id, "search_type": "neighbors", "record_id": record_id,
+        "edge_types": "MENTIONS", "direction": "outgoing", "depth": 1,
+    })
     status, body = _http("GET", url + qs)
     if status != 200 or not isinstance(body, dict):
         return None
-    targets: Set[str] = set()
-    for edge in body.get("edges", []) or []:
-        target = edge.get("target") or edge.get("to") or edge.get("target_id")
-        if isinstance(target, str) and target:
-            targets.add(target)
-    # Some graphsearch responses surface the neighbors as `nodes` with the
-    # source filtered out; consume that shape too.
-    if not targets:
-        for node in body.get("nodes", []) or []:
-            nid = node.get("record_id") or node.get("id")
-            if isinstance(nid, str) and nid and nid != record_id:
-                targets.add(nid)
-    return targets
+    # graphsearch edges are {start, end, type}. Only edges that START at this
+    # record are its own mentions; an inbound edge belongs to the other record.
+    return {
+        edge["end"]
+        for edge in body.get("edges") or []
+        if edge.get("start") == record_id and isinstance(edge.get("end"), str) and edge["end"]
+    }
 
 
 def _emit_drift_iss(run_at: str, sample_size: int, mismatch_count: int,
@@ -1010,7 +1007,11 @@ def _run_mentions_drift_audit() -> Dict:
     divergent: List[Dict] = []
     skipped = 0
 
-    for record_type, record_id, record in sample:
+    for record_type, record_key, record in sample:
+        # ENC-ISS-886: tracker rows are keyed "issue#ENC-ISS-886", but the graph
+        # and the prose tokens use the bare id. Sent as is, the "#" cut the
+        # request short and every sampled record read back with no edges.
+        record_id = record_key.rsplit("#", 1)[-1]
         expected = _expected_mentions_for(
             record_type, record_id, record, mentions_fields,
             extract_id_tokens, strip_code_fences,
