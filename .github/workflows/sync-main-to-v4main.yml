@@ -44,10 +44,10 @@ jobs:
 
       - name: Open a draft sync PR if v4/main lacks content from main
         env:
-          # With SYNC_PAT the PR fires the required checks by itself. A PR opened
-          # with GITHUB_TOKEN does not (ENC-ISS-307), so the gate is dispatched below.
-          GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
-          DISPATCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A PR opened with GITHUB_TOKEN does not fire pull_request checks
+          # (ENC-ISS-307), so the script dispatches PR Commit Gate itself. The other
+          # required checks carry over from main's push run on the same SHA.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: bash tools/open_v4main_sync_pr.sh

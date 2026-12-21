@@ -38,7 +38,7 @@ class OpenSyncPrTest(unittest.TestCase):
             **os.environ,
             "PATH": f"{root / 'bin'}:{os.environ['PATH']}",
             "GH_LOG": str(self.log), "ORIGIN": str(self.origin), "OPEN_PRS": "",
-            "GH_TOKEN": "x", "DISPATCH_TOKEN": "x", "REPO": "o/r", "RUN_ID": "7",
+            "GH_TOKEN": "x", "REPO": "o/r", "RUN_ID": "7",
         }
         subprocess.run(["git", "init", "-q", "--bare", str(self.origin)], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.work)], check=True)
