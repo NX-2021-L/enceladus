@@ -139,6 +139,10 @@
       "class": "inert",
       "notes": "ENC-TSK-Q05 / ENC-ISS-778: guard, no AWS mutation. Compares main's and v4/main's _deploy.yml + _build.yml on named invariants (artifact key prefixes, build producer counts, mcp_code packaging inputs) via tools/assert_deploy_lane_parity.py, so the two dispatch/gamma lanes' definitions of what gets shipped can't silently re-diverge the way the stale x86_64-py3.11 mcp_code pin did."
     },
+    "elr-manifest-guard.yml": {
+      "class": "inert",
+      "notes": "guard (ENC-ISS-902 / ENC-TSK-S58): unit tests + elr_manifest.json currency check; no AWS access"
+    },
     "gamma-tracker-mirror.yml": {
       "class": "gamma-only",
       "gated_jobs": [
