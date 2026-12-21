@@ -1,26 +1,22 @@
 name: Sync main to v4/main
 
-# ============================================================================
-# DISABLED — ENC-TSK-H63 (ENC-PLN-006 fork-mode).
-# v4/main has diverged from main and is now ahead with v4-only work, so
-# auto-syncing main -> v4/main is a collision risk (it would -s ours clobber
-# v4/main's tree, or fail-loud on every main push). The single `sync` job is
-# gated off via `if: ${{ false }}` below. Do NOT re-enable without io approval.
-# promote-gamma-to-prod-request.yml stays active — the approval gate there is
-# the cutover toggle. Re-enable only when v4 is cut over to main.
-# ============================================================================
+# When main gains content v4/main lacks, open a DRAFT PR carrying it to v4/main
+# for a person to merge. This workflow never merges anything.
 #
-# ENC-TSK-G71: Auto-sync main -> v4/main on every main push.
-# v4/main rulesets reject direct push from non-bypass actors, so the sync
-# runs as a transient PR with auto-merge enabled. The PR base is v4/main and
-# its head is auto/sync-main-to-v4main-<sha>. pr-commit-gate.yml exempts this
-# head_ref pattern from the CCI requirement (these PRs are not task-bound).
+# Why it exists: gamma deploys from v4/main, so a v4/main that lags main rolls
+# gamma back to older code (ENC-ISS-927). _deploy.yml's promote_preflight job
+# refuses such a gamma deploy; this PR is how the block gets cleared.
 #
-# Pre-fork mode: each main push fast-forward-merges into v4/main (or
-# absorbs prior merge-only divergence via -s ours; see G73).
-# Post-fork mode: when v4/main has commits with content delta vs the
-# merge-base, the workflow FAILS loudly with the v4-only file list,
-# which is the cutover signal.
+# History: ENC-TSK-G71 auto-merged these PRs. ENC-TSK-H63 switched the job off
+# while v4/main was ahead of main. ENC-TSK-T41 turned it back on with io's
+# approval (2026-12-21), as draft PRs, and dropped the `-s ours` path, which
+# could have discarded v4/main's own work.
+#
+# Merge sync PRs with a merge commit. Squash and rebase give v4/main commits
+# main does not have, and the branches diverge.
+#
+# pr-commit-gate.yml waives the CCI requirement for head branches named
+# auto/sync-main-to-v4main-*.
 
 on:
   push:
@@ -28,9 +24,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
-  actions: read
+  actions: write        # dispatch pr-commit-gate.yml against the PR
+  contents: write       # create the sync branch
+  pull-requests: write  # open the draft PR, close superseded ones
 
 concurrency:
   group: sync-main-to-v4main
@@ -38,10 +34,6 @@ concurrency:
 
 jobs:
   sync:
-    # ENC-TSK-H63: hard-disabled for the duration of ENC-PLN-006 fork-mode.
-    # See the DISABLED banner at the top of this file. Removing this guard
-    # re-enables the main -> v4/main auto-sync and requires io approval.
-    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -50,112 +42,12 @@ jobs:
           fetch-depth: 0
           ref: main
 
-      - name: Configure git
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Decide sync action
-        id: decide
+      - name: Open a draft sync PR if v4/main lacks content from main
         env:
-          MAIN_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          git fetch origin main v4/main
-          MAIN_SHA="$(git rev-parse origin/main)"
-          V4_SHA="$(git rev-parse origin/v4/main)"
-          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
-          echo "v4_sha=$V4_SHA" >> "$GITHUB_OUTPUT"
-
-          if [ "$MAIN_SHA" = "$V4_SHA" ]; then
-            echo "v4/main already at main HEAD ($MAIN_SHA) — no-op"
-            echo "action=noop" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if git merge-base --is-ancestor "$MAIN_SHA" "$V4_SHA"; then
-            echo "v4/main already strictly ahead of main (post-fork mode) — no-op"
-            echo "action=noop" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if git merge-base --is-ancestor "$V4_SHA" "$MAIN_SHA"; then
-            echo "Pre-fork fast-forward: main is ahead, v4/main is ancestor."
-            echo "action=ff_pr" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Histories diverge. Distinguish two cases:
-          #   merge-only divergence: v4/main has commits not in main, but they
-          #     contribute zero content delta vs the merge-base (e.g. -s ours
-          #     merges that absorbed obsolete or pre-Gen2 history). Safe to
-          #     forward-sync via -s ours to bring main's tree into v4/main
-          #     without losing v4/main's parent linkage.
-          #   real post-fork divergence: v4/main has commits that introduce
-          #     content changes vs the merge-base. Fail loud — manual
-          #     coordination required.
-          MB="$(git merge-base "$MAIN_SHA" "$V4_SHA")"
-          if git diff --quiet "$MB" "$V4_SHA"; then
-            echo "Merge-only divergence: v4/main has commits not in main but no content delta vs merge-base ($MB). Will -s ours sync."
-            echo "action=ours_pr" >> "$GITHUB_OUTPUT"
-            echo "merge_base=$MB" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "::error::v4/main has diverged from main with content changes vs merge-base ($MB) — post-fork mode. Manual coordination required."
-          echo "main:    $MAIN_SHA"
-          echo "v4/main: $V4_SHA"
-          echo "merge-base: $MB"
-          echo "v4-only files with content delta:"
-          git diff --name-only "$MB" "$V4_SHA" | sed 's/^/  /'
-          exit 1
-
-      - name: Open + auto-merge sync PR
-        if: steps.decide.outputs.action == 'ff_pr' || steps.decide.outputs.action == 'ours_pr'
-        env:
-          # ENC-TSK-G81 / ENC-ISS-307: prefer SYNC_PAT (a fine-grained PAT or
-          # GitHub App installation token) so PR creation fires required
-          # pull_request workflows on the auto-sync PR. GITHUB_TOKEN-created
-          # PRs are blocked from firing recursive workflows by GitHub design,
-          # which leaves the auto-merge armed but never triggered. If
-          # SYNC_PAT is not yet provisioned, fall back to GITHUB_TOKEN —
-          # the chain still works but requires a manual empty-commit nudge
-          # on the auto-sync PR to fire required checks.
+          # With SYNC_PAT the PR fires the required checks by itself. A PR opened
+          # with GITHUB_TOKEN does not (ENC-ISS-307), so the gate is dispatched below.
           GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
-          MAIN_SHA: ${{ steps.decide.outputs.main_sha }}
-          V4_SHA: ${{ steps.decide.outputs.v4_sha }}
-          ACTION: ${{ steps.decide.outputs.action }}
-        run: |
-          set -euo pipefail
-          BRANCH="auto/sync-main-to-v4main-${MAIN_SHA:0:12}"
-
-          if gh api -X GET "/repos/$GITHUB_REPOSITORY/branches/$BRANCH" >/dev/null 2>&1; then
-            echo "Sync branch $BRANCH already exists — assuming a previous run is in flight; exiting OK"
-            exit 0
-          fi
-
-          if [ "$ACTION" = "ff_pr" ]; then
-            git push origin "$MAIN_SHA:refs/heads/$BRANCH"
-          else
-            # ours_pr: build a branch starting at main and absorb v4/main via -s ours.
-            # Resulting branch's tree == main's tree but its history includes v4/main
-            # as a parent so the PR is FF-mergeable into v4/main.
-            git checkout -b "$BRANCH" "$MAIN_SHA"
-            git -c user.name="github-actions[bot]" \
-                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-                merge -s ours "$V4_SHA" \
-                  -m "chore(sync): absorb v4/main ($V4_SHA) via -s ours" \
-                  -m "Auto-generated by sync-main-to-v4main.yml. Tree of this merge equals main HEAD; v4/main parent linkage preserved."
-            git push origin "HEAD:refs/heads/$BRANCH"
-          fi
-
-          BODY="Automated forward-sync of main into v4/main (ENC-TSK-G71). Source SHA: $MAIN_SHA. Strategy: $ACTION. This PR is exempt from the PR Commit Gate via head_ref pattern auto/sync-main-to-v4main-*. Will auto-merge once required status checks pass."
-          PR_URL=$(gh pr create \
-            --base v4/main \
-            --head "$BRANCH" \
-            --title "chore(sync): main -> v4/main @ ${MAIN_SHA:0:12} (auto)" \
-            --body "$BODY")
-          echo "Opened sync PR: $PR_URL"
-
-          gh pr merge "$PR_URL" --auto --merge --delete-branch
-          echo "Auto-merge enabled on $PR_URL"
+          DISPATCH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash tools/open_v4main_sync_pr.sh
