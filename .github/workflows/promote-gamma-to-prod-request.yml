@@ -61,8 +61,8 @@ jobs:
       # ENC-TSK-H58: check out the DEFAULT branch (main), where the gate tooling
       # lives. MUST use ref: main explicitly — in workflow_run events github.sha is
       # the triggering workflow's HEAD SHA (v4/main), NOT main's HEAD. Without ref:main
-      # the checkout grabs the v4/main SHA which is FORKED (PLN-006 fork-mode,
-      # sync-main-to-v4main disabled) and may lack the latest gate tooling on main.
+      # the checkout grabs the v4/main SHA, which can lag main (sync PRs
+      # wait for a person to merge them) and may lack the latest gate tooling on main.
       # The gate probes the LIVE gamma environment, so it does not need the deployed tree.
       - name: Checkout gate tooling (default branch / main)
         uses: actions/checkout@v4
