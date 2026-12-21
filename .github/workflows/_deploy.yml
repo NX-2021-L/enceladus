@@ -117,8 +117,9 @@ jobs:
   # ---------------------------------------------------------------------------
   # PROMOTE PREFLIGHT — ENC-TSK-Q21 FR-8 (DOC-5368FE6515ED): "promote is a
   # merge". Every run passes through this job (build needs it). For any run
-  # that is NOT a v3-prod dispatch it is a trivial no-op success — the push
-  # (gamma) path and non-prod dispatch/call paths are unaffected. For a
+  # that is neither a v3-prod dispatch nor a push to v4/main it is a trivial
+  # no-op success. A push to v4/main fails here if main has deployable changes
+  # v4/main lacks (ENC-ISS-927, see tools/v4main_drift.py). For a
   # v3-prod workflow_dispatch/workflow_call it fails closed unless commit_sha
   # is a commit that has actually landed on origin/main (the promote PR
   # merged for real, not a hand-crafted dispatch), and — when gamma_sha is
@@ -135,6 +136,22 @@ jobs:
       - name: Skip (not a v3-prod promote)
         if: inputs.target_environment != 'v3-prod'
         run: echo "not a v3-prod promote -- skipped"
+
+      # ENC-ISS-927 / ENC-TSK-T41: a push to v4/main while it lacks deployable
+      # changes from main would roll gamma back to older code. Push only: a
+      # manual dispatch names its SHA on purpose (e.g. a rollback).
+      - name: Checkout (full history for gamma drift guard)
+        if: github.event_name == 'push' && github.ref_name == 'v4/main'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse a gamma deploy while v4/main is behind main (ENC-ISS-927)
+        if: github.event_name == 'push' && github.ref_name == 'v4/main'
+        run: |
+          set -euo pipefail
+          git fetch origin main --quiet
+          python3 tools/v4main_drift.py guard --main-ref origin/main --v4-ref HEAD
 
       - name: Checkout (full history for ancestry check)
         if: inputs.target_environment == 'v3-prod'

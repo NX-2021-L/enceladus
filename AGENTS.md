@@ -87,9 +87,10 @@ Tasks declare a `deploy_target` field:
 
 PR label convention: `target:prod`, `target:gamma`, `target:undeclared`.
 
-> **Fork-mode control (ENC-PLN-006 / ENC-TSK-H63):** the `main → v4/main` auto-sync
-> workflow (`sync-main-to-v4main.yml`) is **DISABLED** via job-level `if: ${{ false }}`.
-> v4/main has diverged ahead of main; do **not** re-enable without io approval.
+> **main → v4/main sync (ENC-ISS-927 / ENC-TSK-T41):** when `main` gains content
+> `v4/main` lacks, `sync-main-to-v4main.yml` opens a draft PR into `v4/main`. It never
+> merges. Merge those PRs with a merge commit. Until then, gamma Lambda deploys from
+> `v4/main` are refused if `main` has deployable changes it lacks.
 > `promote-gamma-to-prod-request.yml` stays active as the cutover toggle (ENC-TSK-G71).
 
 ### Evolution Chapter Contribution

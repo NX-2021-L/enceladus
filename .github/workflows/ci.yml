@@ -310,10 +310,18 @@ jobs:
           python3 tools/prod_gate_coverage_guard.py
           python3 -m unittest tools.test_prod_gate_coverage_guard
 
+      - name: UI CDN stack recovery is prod fail-closed (ENC-ISS-816)
+        run: python3 -m unittest tools.test_ui_cdn_stack_recovery -v
+
       - name: v3-prod promote preflight self-tests (ENC-TSK-Q21 FR-8)
         run: |
           set -euo pipefail
           python3 -m unittest tools.test_promote_preflight -v
+
+      - name: v4/main drift guard and sync PR self-tests (ENC-ISS-927)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_v4main_drift tools.test_open_v4main_sync_pr -v
 
       # ENC-TSK-P08 / ENC-ISS-665: nothing wired this harness into CI before
       # this task (git grep verify_arm64_validation_harness in
