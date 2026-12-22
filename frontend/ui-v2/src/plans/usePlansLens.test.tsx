@@ -22,15 +22,20 @@ let corpusState: {
   refresh: () => Promise<void>
 }
 
-vi.mock('../search/CorpusProvider', () => ({ useEnceladusCorpus: () => corpusState }))
+/** ENC-TSK-T47 (D-9): whether this device has completed a sync under the current corpus row contract. */
+let contractCurrent = true
+vi.mock('../search/CorpusProvider', () => ({
+  useEnceladusCorpus: () => corpusState,
+  corpusRowContractIsCurrent: () => contractCurrent,
+}))
 
 const planScope = vi.fn()
 vi.mock('../api/planScope', () => ({
-  fetchPlanScope: (...args: unknown[]) => planScope(...args),
+  postPlanScope: (...args: unknown[]) => planScope(...args),
   PlanScopeFetchError: class extends Error {},
 }))
 
-const { usePlansLens, __resetStampMemory } = await import('./usePlansLens')
+const { usePlansLens, __resetStampMemory, __resetReseedGuard, READY_CEILING_MS } = await import('./usePlansLens')
 
 const row = (id: string, type: string, fields: Record<string, unknown>) => ({ id, type, title: `${id} title`, fields })
 
@@ -50,8 +55,11 @@ const publish = (v: ReturnType<typeof usePlansLens>): void => {
   seen = v
 }
 
+/** ENC-TSK-T47: the filter and visible count the route would pass. */
+let probeOpts: { project?: string; count?: number } = {}
+
 function Probe() {
-  const lens = usePlansLens()
+  const lens = usePlansLens(probeOpts)
   useEffect(() => {
     publish(lens)
   }, [lens])
@@ -68,16 +76,19 @@ beforeEach(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   // ENC-TSK-T27: the stamp memory is module-scoped, so without this a stamp from one case would leak into the next.
   __resetStampMemory()
+  __resetReseedGuard()
+  contractCurrent = true
+  probeOpts = {}
   seen = null
   planScope.mockReset()
-  planScope.mockResolvedValue({ times: new Map(), truncated: false, generatedAt: null, totalPlans: 0 })
+  planScope.mockResolvedValue({ times: new Map(), generatedAt: null })
   corpusState = {
     rows: [
       row('ENC-PLN-1', 'plan', { project_id: 'enceladus', status: 'started', objectives_set: ['ENC-TSK-A'] }),
       row('ENC-TSK-A', 'task', { project_id: 'enceladus', status: 'closed', parent: 'ENC-PLN-1', wave: 'W1', checkout_state: 'checked_in' }),
       row('DOC-1', 'document', { project_id: 'enceladus' }),
     ],
-    status: 'ready',
+    status: 'live',
     lastSeededAt: '2026-11-19T00:00:00Z',
     staleNotice: null,
     error: null,
@@ -124,9 +135,7 @@ describe('usePlansLens (ENC-TSK-S98-0C)', () => {
         ['ENC-PLN-1', { created_at: '2026-11-01T00:00:00Z' }],
         ['ENC-TSK-A', { created_at: '2026-11-02T00:00:00Z', first_checked_out_at: '2026-11-03T00:00:00Z', closed_at: '2026-11-04T00:00:00Z' }],
       ]),
-      truncated: false,
       generatedAt: '2026-11-19T00:00:00Z',
-      totalPlans: 1,
     })
     await mount()
     const task = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-A')!
@@ -137,10 +146,11 @@ describe('usePlansLens (ENC-TSK-S98-0C)', () => {
     expect(plan.created_at).toBe('2026-11-01T00:00:00Z')
   })
 
-  /** ENC-TSK-T05 AC-4: one request per Plans page open, and none from any other route. */
+  /** ENC-TSK-T05 AC-4, as ENC-TSK-T47 (D-3) restates it: one request per page, none again for the same ids. */
   it('asks for the plan scope exactly once, even when the corpus notifies again', async () => {
     await mount()
     expect(planScope).toHaveBeenCalledTimes(1)
+    expect(planScope.mock.calls[0][0]).toEqual(['ENC-PLN-1', 'ENC-TSK-A'])
     // A corpus notification re-renders the hook; it must not re-request.
     await act(async () => {
       corpusState = { ...corpusState, rows: [...corpusState.rows] }
@@ -227,7 +237,7 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
 
   it('carries first_checked_out_at and closed_at through when the plan-scope map has no entry for the row', async () => {
     corpusState.rows = [...corpusState.rows, liveRow()]
-    planScope.mockResolvedValue({ times: new Map(), truncated: false, generatedAt: null, totalPlans: 0 })
+    planScope.mockResolvedValue({ times: new Map(), generatedAt: null })
     await mount()
     const live = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-LIVE')!
     expect(live.first_checked_out_at).toBe('2026-11-20T03:39:52Z')
@@ -249,9 +259,7 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
     corpusState.rows = [...corpusState.rows, liveRow()]
     planScope.mockResolvedValue({
       times: new Map([['ENC-TSK-LIVE', { first_checked_out_at: '2026-11-20T01:00:00Z', closed_at: '2026-11-20T02:00:00Z' }]]),
-      truncated: false,
       generatedAt: null,
-      totalPlans: 0,
     })
     await mount()
     const live = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-LIVE')!
@@ -264,9 +272,7 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
     corpusState.rows = [...corpusState.rows, liveRow()]
     planScope.mockResolvedValue({
       times: new Map([['ENC-TSK-LIVE', { first_checked_out_at: '2026-11-20T06:00:00Z', closed_at: '2026-11-20T07:00:00Z' }]]),
-      truncated: false,
       generatedAt: null,
-      totalPlans: 0,
     })
     await mount()
     const live = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-LIVE')!
@@ -278,9 +284,7 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
     corpusState.rows = [...corpusState.rows, liveRow()]
     planScope.mockResolvedValue({
       times: new Map([['ENC-TSK-LIVE', { created_at: '2026-11-18T00:00:00Z' }]]),
-      truncated: false,
       generatedAt: null,
-      totalPlans: 0,
     })
     await mount()
     const live = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-LIVE')!
@@ -370,9 +374,7 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
       corpusState.rows = [...corpusState.rows, liveRow()]
       planScope.mockResolvedValue({
         times: new Map([['ENC-PLN-1', { created_at: '2026-11-01T00:00:00Z' }]]),
-        truncated: false,
         generatedAt: null,
-        totalPlans: 1,
       })
       await mount()
       const rows = seen!.rows as PlansRow[]
@@ -388,6 +390,209 @@ describe('live lifecycle stamps from the corpus row (ENC-TSK-T22, ENC-ISS-922)',
       const task = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-A')!
       expect(task.first_checked_out_at ?? null).toBeNull()
       expect(task.closed_at ?? null).toBeNull()
+    })
+  })
+})
+
+/**
+ * ENC-TSK-T47 (ENC-ISS-933, DOC-AE30A50B5D31 section 9). io's report: every load of /plans opened on TRK-PLN-001 and
+ * reordered 15 to 21 s later. Plan rows now carry created_at on the corpus (D-1a), so the order is right from the
+ * device copy; the page asks POST /feed/plan-scope for exactly the visible plans and their trees (D-2, D-3); and it
+ * draws nothing but its header and skeletons until the corpus has settled and those times have landed (D-4).
+ */
+describe('order from the corpus, one POST per page, and the paint gate (ENC-TSK-T47)', () => {
+  const plan = (id: string, project: string, created: string | null, objectives: string[] = []) =>
+    row(id, 'plan', { project_id: project, status: 'started', objectives_set: objectives, ...(created ? { created_at: created } : {}) })
+  const task = (id: string, parent: string | null, project = 'enceladus', type = 'task') =>
+    row(id, type, { project_id: project, status: 'open', ...(parent ? { parent } : {}) })
+
+  /**
+   * Three projects. TRK-PLN-001 is the OLDEST plan and sorts first by id descending, which is exactly the order the
+   * page used to paint while no plan row had a date. Its tree is deep, to show the depth bound.
+   */
+  const world = () => [
+    plan('TRK-PLN-001', 'track', '2026-10-01T00:00:00Z', ['TRK-TSK-1']),
+    task('TRK-TSK-1', null, 'track'),
+    plan('ENC-PLN-108', 'enceladus', '2026-11-19T00:29:27Z', ['ENC-TSK-S94', 'ENC-ISS-1', 'ENC-TSK-GONE']),
+    task('ENC-TSK-S94', null),
+    task('ENC-TSK-S94-0A', 'ENC-TSK-S94'),
+    task('ENC-TSK-S94-0A1', 'ENC-TSK-S94-0A'),
+    task('ENC-TSK-S94-0A11', 'ENC-TSK-S94-0A1'),
+    task('ENC-TSK-S94-0A111', 'ENC-TSK-S94-0A11'), // four levels below the objective: outside the tree
+    row('ENC-ISS-1', 'issue', { project_id: 'enceladus' }), // a non-task objective is a chip, never asked for
+    plan('DVP-PLN-022', 'devops', '2026-12-20T00:00:00Z', ['DVP-TSK-1']),
+    task('DVP-TSK-1', null, 'devops'),
+    task('DVP-TSK-1-0A', 'DVP-TSK-1', 'devops'),
+  ]
+
+  const rerender = async () => {
+    await act(async () => {
+      root.render(<Probe />)
+    })
+  }
+
+  it('orders the device copy newest first from corpus plan dates: TRK-PLN-001 is not first', async () => {
+    corpusState = { ...corpusState, rows: world() }
+    await mount()
+    const plans = (seen!.rows as PlansRow[]).filter((r) => r.record_type === 'plan')
+    expect(plans.find((p) => p.item_id === 'TRK-PLN-001')!.created_at).toBe('2026-10-01T00:00:00Z')
+    // The ask is in page order, newest plan first, which is the order the page draws.
+    const ids = planScope.mock.calls[0][0] as string[]
+    expect(ids[0]).toBe('DVP-PLN-022')
+    expect(ids.indexOf('TRK-PLN-001')).toBeGreaterThan(ids.indexOf('ENC-PLN-108'))
+  })
+
+  it('POSTs exactly the visible plans and their trees from parent pointers, in one request', async () => {
+    corpusState = { ...corpusState, rows: world() }
+    probeOpts = { count: 2 }
+    await mount()
+    expect(planScope).toHaveBeenCalledTimes(1)
+    expect(planScope.mock.calls[0][0]).toEqual([
+      'DVP-PLN-022',
+      'DVP-TSK-1',
+      'DVP-TSK-1-0A',
+      'ENC-PLN-108',
+      'ENC-TSK-S94',
+      'ENC-TSK-S94-0A',
+      'ENC-TSK-S94-0A1',
+      'ENC-TSK-S94-0A11',
+    ])
+  })
+
+  it('on a filter change and on "Show older plans", POSTs only the ids not already held', async () => {
+    corpusState = { ...corpusState, rows: world() }
+    probeOpts = { count: 1 }
+    await mount()
+    expect(planScope.mock.calls[0][0]).toEqual(['DVP-PLN-022', 'DVP-TSK-1', 'DVP-TSK-1-0A'])
+
+    probeOpts = { count: 2 } // "Show older plans"
+    await rerender()
+    expect(planScope).toHaveBeenCalledTimes(2)
+    expect(planScope.mock.calls[1][0]).toEqual(['ENC-PLN-108', 'ENC-TSK-S94', 'ENC-TSK-S94-0A', 'ENC-TSK-S94-0A1', 'ENC-TSK-S94-0A11'])
+
+    probeOpts = { project: 'track', count: 20 } // filter to a project with no plan on the page yet
+    await rerender()
+    expect(planScope).toHaveBeenCalledTimes(3)
+    expect(planScope.mock.calls[2][0]).toEqual(['TRK-PLN-001', 'TRK-TSK-1'])
+
+    probeOpts = { project: 'devops', count: 20 } // everything held: no request at all
+    await rerender()
+    expect(planScope).toHaveBeenCalledTimes(3)
+  })
+
+  it('holds the gate until the corpus has settled AND the first page has landed', async () => {
+    let land: (v: unknown) => void = () => {}
+    planScope.mockReturnValue(new Promise((resolve) => (land = resolve)))
+    corpusState = { ...corpusState, rows: world(), status: 'warm' }
+    await mount()
+    // The device copy is dated, so the ask goes out while the sync is still running...
+    expect(planScope).toHaveBeenCalledTimes(1)
+    expect(seen!.loading).toBe(true)
+    expect(seen!.warm).toBe(true)
+    // ...but the page stays gated while the sync runs, even once the times are in.
+    await act(async () => land({ times: new Map(), generatedAt: null }))
+    expect(seen!.loading).toBe(true)
+    corpusState = { ...corpusState, status: 'live' }
+    await rerender()
+    expect(seen!.loading).toBe(false)
+    expect(seen!.timeScaleLoading).toBe(false)
+    expect(planScope).toHaveBeenCalledTimes(1)
+  })
+
+  it('a failed time read still opens the gate: structure draws with the error line', async () => {
+    planScope.mockRejectedValue(new Error('Failed to read plan scope (502)'))
+    corpusState = { ...corpusState, rows: world() }
+    await mount()
+    expect(seen!.loading).toBe(false)
+    expect(seen!.timeScaleError).toBe('Failed to read plan scope (502)')
+    expect(seen!.error).toBeNull()
+  })
+
+  it('fails open at 12 s with the time scale still loading, then fills in', async () => {
+    vi.useFakeTimers()
+    try {
+      let land: (v: unknown) => void = () => {}
+      planScope.mockReturnValue(new Promise((resolve) => (land = resolve)))
+      corpusState = { ...corpusState, rows: world() }
+      await mount()
+      expect(seen!.loading).toBe(true)
+      await act(async () => {
+        vi.advanceTimersByTime(READY_CEILING_MS - 1)
+      })
+      expect(seen!.loading).toBe(true)
+      await act(async () => {
+        vi.advanceTimersByTime(1)
+      })
+      expect(seen!.loading).toBe(false)
+      expect(seen!.timeScaleLoading).toBe(true)
+      await act(async () => land({ times: new Map([['DVP-TSK-1', { first_checked_out_at: '2026-12-21T00:00:00Z' }]]), generatedAt: null }))
+      expect(seen!.timeScaleLoading).toBe(false)
+      expect((seen!.rows as PlansRow[]).find((r) => r.item_id === 'DVP-TSK-1')!.first_checked_out_at).toBe('2026-12-21T00:00:00Z')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('once drawn never gates again: a later page shows its new plans as pending instead', async () => {
+    corpusState = { ...corpusState, rows: world() }
+    probeOpts = { count: 1 }
+    await mount()
+    expect(seen!.loading).toBe(false)
+    let land: (v: unknown) => void = () => {}
+    planScope.mockReturnValue(new Promise((resolve) => (land = resolve)))
+    probeOpts = { count: 3 }
+    await rerender()
+    expect(seen!.loading).toBe(false)
+    expect([...seen!.pendingPlanIds].sort()).toEqual(['ENC-PLN-108', 'TRK-PLN-001'])
+    await act(async () => land({ times: new Map(), generatedAt: null }))
+    expect(seen!.pendingPlanIds.size).toBe(0)
+  })
+
+  describe('D-9: a device copy from before plan rows carried created_at', () => {
+    const undated = () => [plan('ENC-PLN-1', 'enceladus', null, ['ENC-TSK-A']), task('ENC-TSK-A', 'ENC-PLN-1')]
+
+    it('re-seeds exactly once per tab and holds the gate until the re-seed is done', async () => {
+      contractCurrent = false
+      let reseeded: () => void = () => {}
+      const refresh = vi.fn(() => new Promise<void>((resolve) => (reseeded = resolve)))
+      corpusState = { ...corpusState, rows: undated(), refresh }
+      await mount()
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(refresh).toHaveBeenCalledWith({ seed: true })
+      expect(seen!.loading).toBe(true)
+      expect(planScope).not.toHaveBeenCalled() // the order is unknown until the dates arrive
+      // The seed lands: the kit swaps in dated rows, then the refresh promise resolves.
+      corpusState = { ...corpusState, rows: [plan('ENC-PLN-1', 'enceladus', '2026-11-01T00:00:00Z', ['ENC-TSK-A']), task('ENC-TSK-A', 'ENC-PLN-1')] }
+      await rerender()
+      await act(async () => reseeded())
+      expect(planScope).toHaveBeenCalledTimes(1)
+      expect(seen!.loading).toBe(false)
+
+      // Leaving the page and coming back in the same tab does not re-seed again, even on another old row.
+      await act(async () => root.unmount())
+      root = createRoot(host)
+      corpusState = { ...corpusState, rows: undated() }
+      await mount()
+      expect(refresh).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not re-seed once this device has synced under the current row contract (a plan with no date)', async () => {
+      contractCurrent = true
+      const refresh = vi.fn(async () => {})
+      corpusState = { ...corpusState, rows: undated(), refresh }
+      await mount()
+      expect(refresh).not.toHaveBeenCalled()
+      expect(seen!.loading).toBe(false)
+    })
+
+    it('waits for the corpus to settle before deciding', async () => {
+      contractCurrent = false
+      const refresh = vi.fn(async () => {})
+      corpusState = { ...corpusState, rows: undated(), status: 'warm', refresh }
+      await mount()
+      expect(refresh).not.toHaveBeenCalled()
+      expect(planScope).not.toHaveBeenCalled()
+      expect(seen!.loading).toBe(true)
     })
   })
 })
