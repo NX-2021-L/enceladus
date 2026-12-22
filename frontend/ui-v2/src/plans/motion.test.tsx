@@ -140,3 +140,42 @@ describe('usePlanMotion: the completion hold (ruling D-10)', () => {
     expect(seen!.heldOpen.size).toBe(0)
   })
 })
+
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): on desktop done waves stay open, so the collapse a viewer sees is the plan
+ * itself turning complete. That transition gets the same one second hold as a wave finishing.
+ */
+function StatusProbe({ rows, status }: { rows: readonly PlansRow[]; status: string }) {
+  const motion = usePlanMotion({ plans: [{ ...PLAN, status }], rows, now })
+  useEffect(() => {
+    publish(motion)
+  }, [motion])
+  return null
+}
+const renderStatus = async (rows: readonly PlansRow[], status: string) => {
+  await act(async () => {
+    root.render(<StatusProbe rows={rows} status={status} />)
+  })
+}
+
+describe('usePlanMotion: the hold when a plan turns complete (section 9.1)', () => {
+  it('holds every wave of the plan when its status turns complete, then releases them', async () => {
+    await renderStatus(DONE_ROWS, 'started')
+    expect(seen!.heldOpen.size).toBe(0)
+    await renderStatus(DONE_ROWS, 'complete')
+    expect(seen!.heldOpen.size).toBeGreaterThan(0)
+    expect([...seen!.heldOpen].every((k) => k.startsWith('ENC-PLN-900/'))).toBe(true)
+    clock += COMPLETION_HOLD_MS + 1
+    await act(async () => {
+      vi.advanceTimersByTime(COMPLETION_HOLD_MS + 1)
+    })
+    expect(seen!.heldOpen.size).toBe(0)
+  })
+
+  it('holds nothing for a plan that was already complete on the first paint, or stays complete', async () => {
+    await renderStatus(DONE_ROWS, 'complete')
+    expect(seen!.heldOpen.size).toBe(0)
+    await renderStatus(DONE_ROWS, 'complete')
+    expect(seen!.heldOpen.size).toBe(0)
+  })
+})

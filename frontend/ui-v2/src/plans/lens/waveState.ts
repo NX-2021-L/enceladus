@@ -10,7 +10,8 @@
  *   state(w)    = done    if resolved(w)
  *                 active  if touched(w) and not resolved(w)
  *                 todo    otherwise
- *   expanded_default(w) = plan.status in {started, incomplete} and hot(w) and state(w) != done
+ *   expanded_default(w) = phone:   plan.status in {started, incomplete} and hot(w) and state(w) != done
+ *                         desktop: plan.status != complete    (ENC-TSK-T53, DOC-EF1B4457188F section 9.1, io's ruling)
  *   shown(w)    = override(w) if the user set one since the last change of state(w) or hot(w), else expanded_default(w)
  *
  * Pure: state is recomputed from the rows every time and never remembered, so regression is legal (invariant 7): a task
@@ -85,8 +86,28 @@ export const waveState = (wave: WaveFacts): WaveState => waveStatus(wave).state
 
 export const isHot = (wave: WaveFacts): boolean => waveStatus(wave).hot
 
-/** expanded_default(w): the plan is started or incomplete, the wave is hot, and the wave is not done. */
-export function expandedDefault(wave: WaveFacts, planStatus: string | null | undefined): boolean {
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): the viewport from which the Plans page counts as desktop. It is the width
+ * at which the original artifact and the hosted page both show the duration columns. One constant, as the ruling says.
+ */
+export const DESKTOP_QUERY = '(min-width: 880px)'
+
+/** The plan status whose waves stay collapsed on desktop (io: "except plans that are complete"). */
+const COMPLETE_PLAN_STATUS = 'complete'
+
+/**
+ * expanded_default(w).
+ *
+ * Phone (`desktop` false, the default): the plan is started or incomplete, the wave is hot, and the wave is not done
+ * (R7, R8, R10 of DOC-5E1E205FA664, unchanged).
+ *
+ * Desktop: io's ruling of 2026-12-22, verbatim: "expand only on desktop, except plans that are complete which should be
+ * collapsed by default." Every wave of a plan that is not complete opens, done waves and drafted plans included; every
+ * wave of a complete plan is collapsed. `desktop` is passed in by the route (a matchMedia subscription on DESKTOP_QUERY)
+ * so this function stays pure.
+ */
+export function expandedDefault(wave: WaveFacts, planStatus: string | null | undefined, desktop = false): boolean {
+  if (desktop) return norm(planStatus) !== COMPLETE_PLAN_STATUS
   const { hot, state } = waveStatus(wave)
   return EXPANDING_PLAN_STATUSES.has(norm(planStatus)) && hot && state !== 'done'
 }
@@ -107,11 +128,12 @@ export function makeOverride(wave: WaveFacts, expanded: boolean): WaveOverride {
 /**
  * shown(w): the override while it still holds, otherwise expanded_default(w). An override lasts until state(w) or hot(w)
  * next changes, so the automatic behaviour always fires on a real transition and never fights a deliberate click between.
+ * Crossing the desktop width re-evaluates only the default: an override that still matches its wave holds on either side.
  */
-export function shown(wave: WaveFacts, planStatus: string | null | undefined, override?: WaveOverride | null): boolean {
+export function shown(wave: WaveFacts, planStatus: string | null | undefined, override?: WaveOverride | null, desktop = false): boolean {
   if (override) {
     const { state, hot } = waveStatus(wave)
     if (override.state === state && override.hot === hot) return override.expanded
   }
-  return expandedDefault(wave, planStatus)
+  return expandedDefault(wave, planStatus, desktop)
 }
