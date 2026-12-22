@@ -90,7 +90,7 @@ export const isHot = (wave: WaveFacts): boolean => waveStatus(wave).hot
  * ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): the viewport from which the Plans page counts as desktop. It is the width
  * at which the original artifact and the hosted page both show the duration columns. One constant, as the ruling says.
  */
-export const DESKTOP_QUERY = '(min-width: 880px)'
+export const DESKTOP_QUERY = '(min-width: 55rem)' // 880px at the 16px root; rem as the shell's own queries (adherence lint)
 
 /** The plan status whose waves stay collapsed on desktop (io: "except plans that are complete"). */
 const COMPLETE_PLAN_STATUS = 'complete'

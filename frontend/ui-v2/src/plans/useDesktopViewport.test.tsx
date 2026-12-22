@@ -46,7 +46,7 @@ describe('useDesktopViewport', () => {
   it('asks for the 880 px query and reads it on the first render', () => {
     matches = true
     act(() => root.render(<Probe />))
-    expect(DESKTOP_QUERY).toBe('(min-width: 880px)')
+    expect(DESKTOP_QUERY).toBe('(min-width: 55rem)') // 880 px at the 16 px root
     expect(asked).toContain(DESKTOP_QUERY)
     expect(host.textContent).toBe('desktop')
   })
