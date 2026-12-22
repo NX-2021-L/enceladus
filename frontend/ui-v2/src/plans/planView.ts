@@ -21,6 +21,8 @@ export type PlansRow = LensRow &
     /** ENC-TSK-T53 (P-8): tooltip lines, drawn only when a row carries them. */
     checkout_count?: number | string | null
     transition_type?: string | null
+    /** ENC-TSK-T60: the record's last write, for the tooltip's Last update line. */
+    updated_at?: string | null
   }
 
 /** Heading of the Unassigned group, which the page draws as a wave tagged `none` after every wave (D-20). */
@@ -44,6 +46,8 @@ export interface TaskTip {
   work: string
   checkouts: string
   arc: string
+  /** ENC-TSK-T60: updated_at in Pacific; empty when the row has none (the line is then hidden). */
+  lastUpdate: string
 }
 
 export interface TaskView {
@@ -222,6 +226,10 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
 
   const started = isStarted(plan.status)
 
+  const lastUpdateOf = (t: PlansRow): string => {
+    const u = toMs(t.updated_at)
+    return u !== null ? formatStampZone(u) : ''
+  }
   const taskView = (t: PlansRow): TaskView => {
     const c = toMs(t.created_at)
     const co = checkoutOf(t)
@@ -241,6 +249,7 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       work: co !== null && z !== null ? dur(z - co) : '',
       checkouts: n === null || n === undefined || n === '' ? '' : String(n),
       arc: t.transition_type ? String(t.transition_type) : '',
+      lastUpdate: lastUpdateOf(t),
     }
     const tipParts = [
       t.status ?? 'no status',

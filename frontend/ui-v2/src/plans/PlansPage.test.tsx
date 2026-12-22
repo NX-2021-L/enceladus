@@ -670,6 +670,48 @@ describe('the page tooltip (P-8)', () => {
     expect(lane().hasAttribute('aria-describedby')).toBe(false)
   })
 
+  it('ENC-TSK-T60: shows Last update after Closed on a closed task, in Pacific', () => {
+    const withUpdate = rows.map((r) => (r.item_id === 'SYN-TSK-1' ? { ...r, updated_at: '2026-11-11T03:12:30Z' } : r))
+    show(withUpdate, createWaveOverrideStore(() => null))
+    fire(q('.pl-track', lane()), 'pointerover', { clientX: 200 })
+    expect(qa('.pl-tip__line', tip() as HTMLElement).map((l) => l.children[0].textContent)).toEqual([
+      'Created',
+      'First checkout',
+      'Closed',
+      'Last update',
+      'Wait',
+      'Work',
+      'Checkouts',
+      'Arc',
+    ])
+    const line = qa('.pl-tip__line', tip() as HTMLElement).find((l) => l.children[0].textContent === 'Last update')!
+    expect(line.children[1].textContent).toBe('Nov 10 19:12 PST')
+  })
+
+  it('ENC-TSK-T60: shows Last update after First checkout on an open task, and never the update note', () => {
+    const open = rows.map((r) =>
+      r.item_id === 'SYN-TSK-1'
+        ? { ...r, status: 'in-progress', closed_at: null, updated_at: '2026-11-11T02:05:00Z', last_update_note: 'secret note' }
+        : r,
+    ) as PlansRow[]
+    show(open, createWaveOverrideStore(() => null))
+    fire(q('.pl-track', lane()), 'pointerover', { clientX: 200 })
+    const lines = qa('.pl-tip__line', tip() as HTMLElement).map((l) => [...l.children].map((c) => c.textContent))
+    expect(lines.slice(0, 4)).toEqual([
+      ['Created', 'Nov 10 17:00 PST'],
+      ['First checkout', 'Nov 10 17:40 PST'],
+      ['Last update', 'Nov 10 18:05 PST'],
+      ['Closed', 'not yet'],
+    ])
+    expect((tip() as HTMLElement).textContent).not.toContain('secret note')
+  })
+
+  it('ENC-TSK-T60: hides Last update when the row has no updated_at', () => {
+    show(rows, createWaveOverrideStore(() => null))
+    fire(q('.pl-track', lane()), 'pointerover', { clientX: 200 })
+    expect(qa('.pl-tip__line', tip() as HTMLElement).some((l) => l.children[0].textContent === 'Last update')).toBe(false)
+  })
+
   it('opens on focus of the record link and closes when focus leaves', () => {
     show(rows, createWaveOverrideStore(() => null))
     act(() => q<HTMLAnchorElement>('a.enc-id', lane()).focus())

@@ -6,8 +6,9 @@
  * on Escape, on a tap outside the row and the tip, and on scroll (it is placed in viewport coordinates, so a scroll would
  * leave it behind).
  *
- * Task fields: ID, status, title, created, first checkout, closed, wait, work, checkouts and arc, every stamp in Pacific
- * (ruling D-19). Checkouts and arc are drawn only when the row carries them.
+ * Task fields: ID, status, title, created, first checkout, closed, last update (ENC-TSK-T60), wait, work, checkouts and
+ * arc, every stamp in Pacific (ruling D-19). Last update, checkouts and arc are drawn only when the row carries them;
+ * last update sits after Closed on a closed task and after First checkout on an open one.
  */
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { StatusPill } from '../components/StatusPill'
@@ -65,7 +66,10 @@ function TaskTipBody({ task }: { task: TaskView }) {
       {task.title && task.title !== task.id ? <div className="pl-tip__title">{task.title}</div> : null}
       <Line label="Created" value={t.created || 'unknown'} />
       <Line label="First checkout" value={t.firstCheckout || 'not yet'} />
+      {/* ENC-TSK-T60: Last update follows First checkout on an open task and Closed on a closed one. */}
+      {t.lastUpdate && !t.closed ? <Line label="Last update" value={t.lastUpdate} /> : null}
       <Line label="Closed" value={t.closed || 'not yet'} />
+      {t.lastUpdate && t.closed ? <Line label="Last update" value={t.lastUpdate} /> : null}
       {t.wait ? <Line label="Wait" value={t.wait} /> : null}
       {t.work ? <Line label="Work" value={t.work} /> : null}
       {t.checkouts ? <Line label="Checkouts" value={t.checkouts} /> : null}

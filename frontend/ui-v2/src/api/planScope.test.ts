@@ -58,6 +58,21 @@ describe('postPlanScope', () => {
     expect(times.has('ENC-TSK-FRAC')).toBe(false)
   })
 
+  it('ENC-TSK-T60: keeps the row-level updated_at, not an attrs copy', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        ok([
+          { record_id: 'ENC-TSK-A', record_type: 'task', updated_at: '2026-12-22T19:36:45Z', attrs: {} },
+          { record_id: 'ENC-TSK-B', record_type: 'task', updated_at: ' ', attrs: { updated_at: '2026-12-22T00:00:00Z' } },
+        ]),
+      ),
+    )
+    const { times } = await postPlanScope([{ id: 'ENC-TSK-A' }, { id: 'ENC-TSK-B' }])
+    expect(times.get('ENC-TSK-A')).toEqual({ updated_at: '2026-12-22T19:36:45Z' })
+    expect(times.has('ENC-TSK-B')).toBe(false)
+  })
+
   it('sends nothing for no ids', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)

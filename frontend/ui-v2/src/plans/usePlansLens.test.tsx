@@ -166,6 +166,25 @@ describe('usePlansLens (ENC-TSK-S98-0C)', () => {
     expect('transition_type' in plan).toBe(false)
   })
 
+  it('ENC-TSK-T60: takes the newer updated_at of the corpus row and the plan-scoped read', async () => {
+    corpusState.rows = [
+      row('ENC-PLN-1', 'plan', { project_id: 'enceladus', status: 'started', objectives_set: ['ENC-TSK-A', 'ENC-TSK-B'] }),
+      row('ENC-TSK-A', 'task', { project_id: 'enceladus', status: 'closed', parent: 'ENC-PLN-1', updated_at: '2026-12-22T10:00:00Z' }),
+      row('ENC-TSK-B', 'task', { project_id: 'enceladus', status: 'open', parent: 'ENC-PLN-1', updated_at: '2026-12-22T12:00:00Z' }),
+    ]
+    planScope.mockResolvedValue({
+      times: new Map([
+        ['ENC-TSK-A', { updated_at: '2026-12-22T11:00:00Z' }], // newer than the corpus row: wins
+        ['ENC-TSK-B', { updated_at: '2026-12-22T09:00:00Z' }], // older than a live corpus row: loses
+      ]),
+      generatedAt: '2026-12-22T12:00:00Z',
+    })
+    await mount()
+    const rows = seen!.rows as PlansRow[]
+    expect(rows.find((r) => r.item_id === 'ENC-TSK-A')!.updated_at).toBe('2026-12-22T11:00:00Z')
+    expect(rows.find((r) => r.item_id === 'ENC-TSK-B')!.updated_at).toBe('2026-12-22T12:00:00Z')
+  })
+
   /** ENC-TSK-T05 AC-4, as ENC-TSK-T47 (D-3) restates it: one request per page, none again for the same ids. */
   it('asks for the plan scope exactly once, even when the corpus notifies again', async () => {
     await mount()
