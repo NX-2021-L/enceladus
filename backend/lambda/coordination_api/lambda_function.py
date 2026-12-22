@@ -62,6 +62,7 @@ try:  # DVP-TSK-A23 (E4-R29): web push primitives; absent -> notification routes
 except Exception:  # noqa: BLE001
     _webpush = None  # type: ignore[assignment]
 import notify_v2  # ENC-TSK-Q83: notify v2 routes + sender (no import of this module)
+import pings  # ENC-FTR-154 / ENC-TSK-T48: governed ping rows, checker and sender
 # ENC-TSK-S94 (ENC-ISS-908): the one sequencing rule for this lambda's status writes.
 from version_seq_ops import (
     closed_at_set_parts,
@@ -19311,7 +19312,15 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     # --- ENC-TSK-G19: Anthropic batch status poller (60s via rate(1 minute) rule) ---
     if event.get("action") == "coordination_batch_poll":
         logger.info("[INFO] Scheduled Anthropic batch poller invoked")
-        return _handle_coordination_batch_poll(event)
+        # ENC-FTR-154 / ENC-TSK-T48: governed pings ride the same clock. The ping check runs
+        # first and never raises, so neither side can stop the other: a ping failure cannot
+        # affect the batch poll, and a batch poll failure (which still propagates as before)
+        # happens after the pings were already checked.
+        ping_result = pings.run_isolated(sys.modules[__name__])
+        response = _handle_coordination_batch_poll(event)
+        if isinstance(response, dict) and ping_result.get("error"):
+            logger.warning("[WARN] ping check error isolated from batch poll: %s", ping_result["error"])
+        return response
 
     # --- ENC-ISS-441 / ENC-TSK-J94: scheduled unclaim TTL sweep (ghost registrations) ---
     # The AgentSessionUnclaimSweepSchedule rule delivers its Input JSON verbatim as the event.
