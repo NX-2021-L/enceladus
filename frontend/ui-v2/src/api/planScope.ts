@@ -59,11 +59,16 @@ export class PlanScopeFetchError extends Error {
   }
 }
 
-/** The three facts this route exists to deliver, keyed by record id. */
+/**
+ * The facts this route exists to deliver, keyed by record id: the three lifecycle stamps, and (ENC-TSK-T55) on task
+ * rows the checkout count and arc that the Plans tooltip prints. Each is present only when the row carries it.
+ */
 export interface PlanScopeTimes {
   created_at?: string | null
   first_checked_out_at?: string | null
   closed_at?: string | null
+  checkout_count?: number | null
+  transition_type?: string | null
 }
 
 export interface PlanScopeResult {
@@ -77,7 +82,7 @@ const text = (v: unknown): string | null => {
   return t ? t : null
 }
 
-/** Reduce response rows to the timestamp overlay the lens needs. Only the three timestamps are taken. */
+/** Reduce response rows to the overlay the lens needs: the three timestamps, plus checkout_count and transition_type. */
 function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTimes>): void {
   for (const item of items) {
     const id = text(item.record_id)
@@ -90,6 +95,11 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
     if (created) entry.created_at = created
     if (firstOut) entry.first_checked_out_at = firstOut
     if (closed) entry.closed_at = closed
+    // ENC-TSK-T55: the tooltip's Checkouts and Arc lines. A count must be a whole number of 0 or more to count.
+    const count = attrs.checkout_count
+    if (typeof count === 'number' && Number.isInteger(count) && count >= 0) entry.checkout_count = count
+    const arc = text(attrs.transition_type)
+    if (arc) entry.transition_type = arc
     // An empty entry still records "this row was in scope", which is not useful; skip it so the overlay stays small.
     if (Object.keys(entry).length > 0) into.set(id, entry)
   }
@@ -98,7 +108,8 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
 /**
  * POST the plan-scoped read for exactly `ids` and reduce it to the timestamp overlay.
  *
- * Only the three timestamps are taken. Everything else on these rows — title, status, parent, wave, objectives_set —
+ * Only the three timestamps, and the tooltip's checkout count and arc, are taken. Everything else on these rows — title,
+ * status, parent, wave, objectives_set —
  * is deliberately ignored in favour of the corpus copy, so there is exactly one source of truth for structure and
  * this route cannot drift the page's wave resolution. More than PLAN_SCOPE_MAX_IDS ids go out as several requests in
  * parallel; any one failing fails the whole call, so the caller sees one outcome per ask.

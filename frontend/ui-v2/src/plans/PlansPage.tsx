@@ -231,21 +231,34 @@ export function PlansPage({
         </li>
         <li>
           <span className="pl-key">
-            <span className="pl-wait" style={{ left: 0, width: '100%' }} />
+            <span className="pl-wait" data-open="true" style={{ left: 0, width: '100%' }} />
           </span>
-          Waiting for checkout
+          Not started, waiting for checkout
+        </li>
+        {/* ENC-TSK-T55 (io): bar colour is the task's status role. */}
+        <li>
+          <span className="pl-key">
+            <span className="pl-work" data-role="active" data-open="true" style={{ left: 0, width: '100%' }} />
+          </span>
+          In progress
+        </li>
+        <li>
+          <span className="pl-key">
+            <span className="pl-work" data-role="waiting" data-open="true" style={{ left: 0, width: '100%' }} />
+          </span>
+          In PR
+        </li>
+        <li>
+          <span className="pl-key">
+            <span className="pl-work" data-role="caution" data-open="true" style={{ left: 0, width: '100%' }} />
+          </span>
+          Coding updates
         </li>
         <li>
           <span className="pl-key">
             <span className="pl-work" data-role="done" style={{ left: 0, width: '100%' }} />
           </span>
           Checked out to closed
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-work" data-role="active" data-open="true" style={{ left: 0, width: '100%' }} />
-          </span>
-          Checked out, still open
         </li>
         <li>
           <span className="pl-key">

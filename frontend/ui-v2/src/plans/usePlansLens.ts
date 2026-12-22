@@ -119,10 +119,26 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
   const created = newest(newest(times?.created_at, seen?.created_at), row.created_at)
   const firstOut = newest(newest(times?.first_checked_out_at, seen?.first_checked_out_at), row.first_checked_out_at)
   const closed = newest(newest(times?.closed_at, seen?.closed_at), row.closed_at)
-  if (created === (row.created_at ?? null) && firstOut === (row.first_checked_out_at ?? null) && closed === (row.closed_at ?? null)) {
+  // ENC-TSK-T55: the tooltip facts come from the plan-scoped read only; no corpus row or live event carries them.
+  const count = times?.checkout_count ?? null
+  const arc = times?.transition_type ?? null
+  if (
+    created === (row.created_at ?? null) &&
+    firstOut === (row.first_checked_out_at ?? null) &&
+    closed === (row.closed_at ?? null) &&
+    count === null &&
+    arc === null
+  ) {
     return row
   }
-  return { ...row, created_at: created, first_checked_out_at: firstOut, closed_at: closed }
+  return {
+    ...row,
+    created_at: created,
+    first_checked_out_at: firstOut,
+    closed_at: closed,
+    ...(count !== null ? { checkout_count: count } : {}),
+    ...(arc !== null ? { transition_type: arc } : {}),
+  }
 }
 
 /**
