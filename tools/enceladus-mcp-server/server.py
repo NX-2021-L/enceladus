@@ -11199,6 +11199,67 @@ async def _component_get(args: dict) -> list[TextContent]:
     return _result_text(_coordination_api_request("GET", f"/components/{urllib.parse.quote(cid, safe='')}"))
 
 
+# ============================================================================
+# ENC-FTR-154 / ENC-TSK-T49: governed pings. Thin wrappers over coordination_api
+# /pings routes; the server owns validation, the condition check and the push.
+# ============================================================================
+
+def _ping_path(ping_id: str, verb: str) -> str:
+    # One quoted path segment: an id cannot reach another route; the server validates the shape.
+    return f"/pings/{urllib.parse.quote(ping_id, safe='')}/{verb}"
+
+
+async def _ping_arm(args: dict) -> list[TextContent]:
+    """ping.arm: arm a one-shot push for io. Never creates a task, escalation or gate card."""
+    if not args.get("project_id") or not args.get("trigger") or not args.get("label"):
+        return _result_text({"error": "project_id, trigger and label are required."})
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+    payload: Dict[str, Any] = {
+        "project_id": args.get("project_id"),
+        "trigger": args.get("trigger"),
+        "label": args.get("label"),
+        "armed_by": args.get("armed_by") or args.get("provider") or "",
+    }
+    if args.get("deadline_hours") not in (None, ""):
+        payload["deadline_hours"] = args.get("deadline_hours")
+    if args.get("deadline_at") not in (None, ""):
+        payload["deadline_at"] = args.get("deadline_at")
+    return _result_text(_coordination_api_request("POST", "/pings", payload=payload))
+
+
+async def _ping_fire(args: dict) -> list[TextContent]:
+    """ping.fire: fire a judgment ping, citing an existing record or document id."""
+    ping_id = str(args.get("ping_id") or "").strip()
+    evidence_id = str(args.get("evidence_id") or "").strip()
+    if not ping_id or not evidence_id:
+        return _result_text({"error": "ping_id and evidence_id are required."})
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+    payload = {"evidence_id": evidence_id, "provider": args.get("provider", "")}
+    return _result_text(_coordination_api_request("POST", _ping_path(ping_id, "fire"), payload=payload))
+
+
+async def _ping_cancel(args: dict) -> list[TextContent]:
+    """ping.cancel: cancel an armed ping."""
+    ping_id = str(args.get("ping_id") or "").strip()
+    if not ping_id:
+        return _result_text({"error": "ping_id is required."})
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+    payload = {"provider": args.get("provider", "")}
+    return _result_text(_coordination_api_request("POST", _ping_path(ping_id, "cancel"), payload=payload))
+
+
+async def _ping_list(args: dict) -> list[TextContent]:
+    """ping.list: newest first, at most 50, plus how many of io's devices have the ping type on."""
+    query = {"project_id": args.get("project_id"), "state": args.get("state")}
+    return _result_text(_coordination_api_request("GET", "/pings", query=query))
+
+
 async def _component_propose(args: dict) -> list[TextContent]:
     """Propose a new component record (ENC-FTR-076 / ENC-TSK-E08).
 
@@ -11567,6 +11628,10 @@ _TOOL_HANDLERS = {
     "document_create_note": _document_create_note,
     # ENC-FTR-076 / ENC-TSK-E08: Agent-proposable component registry
     "component_propose": _component_propose,
+    "ping_arm": _ping_arm,
+    "ping_fire": _ping_fire,
+    "ping_cancel": _ping_cancel,
+    "ping_list": _ping_list,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

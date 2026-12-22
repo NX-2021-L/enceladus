@@ -3113,6 +3113,37 @@ Resources:
       RouteKey: "POST /api/v1/coordination/notifications/anomaly"
       Target: !Sub integrations/${CoordinationApiIntegration}
 
+  # ENC-FTR-154 / ENC-TSK-T49: governed pings (ping.arm, ping.list, ping.fire, ping.cancel).
+  # Same integration and the coordination_api's own auth (service credential or allow-listed
+  # approver); no gateway authorizer. Both lanes, like the other newer coordination routes.
+  RoutePingsArm:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/pings"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RoutePingsList:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /api/v1/coordination/pings"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RoutePingsFire:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/pings/{pingId}/fire"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RoutePingsCancel:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/pings/{pingId}/cancel"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
   # ENC-TSK-Q83 notify v2: per-device routes (v1 unsubscribe/preferences routes removed).
   RouteNotificationsDevices:
     Type: AWS::ApiGatewayV2::Route
