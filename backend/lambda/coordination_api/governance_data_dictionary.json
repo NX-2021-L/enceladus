@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-22.03",
-  "updated_at": "2026-12-22T19:00:00Z",
-  "last_change_summary": "ENC-TSK-T48 (ENC-FTR-154): governed pings, unit 1. New entity notifications.ping: the ping row contract in enceladus-push-subscriptions (pk PING), the checker on the existing coordination_batch_poll clock (run first and isolated, so neither side can stop the other), claim-then-send with stale-claim retry, and the notify v2 type 'ping' (off by default). No table, queue, stream consumer or schedule is added.",
+  "version": "2026-12-22.04",
+  "updated_at": "2026-12-22T19:20:00Z",
+  "last_change_summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10607,9 +10607,30 @@
           "definition": "When the row reached fired, cancelled or expired; pruned 7 days later."
         }
       }
+    },
+    "mcp_server.ping_actions": {
+      "description": "ENC-FTR-154 / ENC-TSK-T49: code-mode MCP surface for governed pings (rows: notifications.ping). Unflagged: the actions write only a ping row in the push table, never a tracker record, escalation or gate card. An agent arms a ping only when io asks for one (DOC-419261DC0870 section 4.4). Route auth: coordination_api accepts a service credential (auth_mode internal-key or managed-token, i.e. agents through the MCP server) or an allow-listed approver Cognito session; anything else is 403. At most 50 pings may be armed at once (429 beyond that).",
+      "fields": {
+        "ping.arm": {
+          "type": "execute_action",
+          "definition": "execute(ping.arm, {project_id, trigger, label, deadline_hours? | deadline_at?, armed_by?, governance_hash}) -> POST /api/v1/coordination/pings. trigger: {kind: status, record_id, status} | {kind: criterion, record_id, criterion_index (0-based)} | {kind: plan_complete, record_id: <plan>} | {kind: judgment, record_id?}. The record is read by (project_id, record id): unknown record 404; criterion index out of range 400. Deadline default 8 h, at most 168 h. If the condition is already true (including a record already in a terminal state) it returns 200 {armed: false, already_true: true, actual_status, reason} and arms nothing. Otherwise 201 {armed: true, ping_id (server-minted PING-<12 hex>), ping, devices_enabled}. devices_enabled counts io's devices (distinct endpoints) with the ping type on; 0 means the ping would reach no device, and the agent should tell io."
+        },
+        "ping.fire": {
+          "type": "execute_action",
+          "definition": "execute(ping.fire, {ping_id, evidence_id, governance_hash}) -> POST /api/v1/coordination/pings/{pingId}/fire. Judgment pings only: a record trigger is refused 409 (the server fires those). evidence_id must be an existing DOC-* document or tracker record (looked up in the ping's project, then by prefix); missing or unknown evidence is 400 and nothing is sent. The server checks existence only, never the judgment. Sends once (claim-then-send); a second fire is 409."
+        },
+        "ping.cancel": {
+          "type": "execute_action",
+          "definition": "execute(ping.cancel, {ping_id, governance_hash}) -> POST /api/v1/coordination/pings/{pingId}/cancel. Armed only (else 409); no push."
+        },
+        "ping.list": {
+          "type": "search_action",
+          "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T48 (ENC-FTR-154): governed pings, unit 1. New entity notifications.ping: the ping row contract in enceladus-push-subscriptions (pk PING), the checker on the existing coordination_batch_poll clock (run first and isolated, so neither side can stop the other), claim-then-send with stale-claim retry, and the notify v2 type 'ping' (off by default). No table, queue, stream consumer or schedule is added.",
+  "change_summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11933,6 +11954,11 @@
       "version": "2026-12-22.03",
       "date": "2026-12-22",
       "summary": "ENC-TSK-T48 (ENC-FTR-154): governed pings, unit 1. New entity notifications.ping: the ping row contract in enceladus-push-subscriptions (pk PING), the checker on the existing coordination_batch_poll clock (run first and isolated, so neither side can stop the other), claim-then-send with stale-claim retry, and the notify v2 type 'ping' (off by default). No table, queue, stream consumer or schedule is added."
+    },
+    {
+      "version": "2026-12-22.04",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated."
     }
   ]
 }

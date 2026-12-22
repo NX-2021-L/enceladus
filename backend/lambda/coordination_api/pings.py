@@ -492,3 +492,176 @@ def run_isolated(host: Any) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001
             pass
         return {"error": str(exc)[:200]}
+
+
+# --------------------------------------------------------------------------- routes (ENC-TSK-T49)
+
+PATH_PREFIX = "/api/v1/coordination/pings"
+MAX_LIVE_PINGS = 50  # bounds the checker's per-minute work
+MAX_DEADLINE_HOURS = EXPIRY_DAYS * 24
+LIST_LIMIT = 50
+_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
+
+
+def _caller_allowed(claims: Dict[str, Any]) -> bool:
+    """Agents through the MCP server (service credential) or io in the PWA (allow-listed approver)."""
+    mode = str((claims or {}).get("auth_mode") or "").strip().lower()
+    if mode in ("internal-key", "managed-token"):
+        return True
+    try:
+        return bool(d._is_cognito_session(claims) and d._is_human_cognito_principal(claims)
+                    and d._is_allowlisted_escalation_decider(claims))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def evidence_exists(project_id: str, evidence_id: str) -> bool:
+    """A judgment fire must cite a record or document that exists. The server checks existence only."""
+    ref = str(evidence_id or "").strip()
+    if _DOC_ID_RE.match(ref):
+        item = d._get_ddb().get_item(TableName=d.DOCUMENTS_TABLE, Key={"document_id": {"S": ref}},
+                                     ProjectionExpression="document_id").get("Item")
+        return bool(item)
+    if _RECORD_ID_RE.match(ref):
+        if read_record(project_id, ref):
+            return True
+        return bool(d._get_tracker_record(ref))  # another project's record, resolved by its prefix
+    return False
+
+
+def _parse_deadline(body: Dict[str, Any], now: dt.datetime) -> Tuple[Optional[dt.datetime], str]:
+    if body.get("deadline_at") not in (None, ""):
+        at = _parse(body.get("deadline_at"))
+        if at is None:
+            return None, "deadline_at must be an ISO 8601 time."
+    elif body.get("deadline_hours") not in (None, ""):
+        hours = body.get("deadline_hours")
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+            return None, "deadline_hours must be a number."
+        at = now + dt.timedelta(hours=float(hours))
+    else:
+        return now + dt.timedelta(hours=DEFAULT_DEADLINE_HOURS), ""
+    if at <= now or at > now + dt.timedelta(hours=MAX_DEADLINE_HOURS):
+        return None, f"The deadline must be in the future and at most {MAX_DEADLINE_HOURS} hours away."
+    return at, ""
+
+
+def _arm(event: Dict[str, Any]) -> Dict[str, Any]:
+    body = d._json_body(event) or {}
+    project_id = str(body.get("project_id") or "").strip()
+    if not _PROJECT_RE.match(project_id):
+        return d._error(400, "project_id is required.", retryable=False)
+    trigger, why = validate_trigger(body.get("trigger"))
+    if trigger is None:
+        return d._error(400, why, retryable=False)
+    label = " ".join(str(body.get("label") or "").split())
+    if not 1 <= len(label) <= LABEL_MAX:
+        return d._error(400, f"label is required (1-{LABEL_MAX} characters).", retryable=False)
+    armed_by = str(body.get("armed_by") or body.get("session_id") or body.get("provider") or "").strip()
+    if armed_by and not _SESSION_RE.match(armed_by):
+        return d._error(400, "armed_by must be a session id.", retryable=False)
+    now = _now()
+    deadline, why = _parse_deadline(body, now)
+    if deadline is None:
+        return d._error(400, why, retryable=False)
+    devices = notify_v2.count_enabled_devices(d, PING_KIND)
+    if trigger["record_id"]:
+        record = read_record(project_id, trigger["record_id"])
+        if not record:
+            return d._error(404, f"{trigger['record_id']} was not found in project {project_id}.", retryable=False)
+        if trigger["kind"] in RECORD_TRIGGERS:
+            if trigger["kind"] == "criterion" and int(trigger["criterion_index"]) >= len(record.get("acceptance_criteria") or []):
+                return d._error(400, f"{trigger['record_id']} has no acceptance criterion {trigger['criterion_index']} (0-based).",
+                                retryable=False)
+            probe = {"trigger_kind": trigger["kind"], "record_id": trigger["record_id"],
+                     "record_type": trigger["record_type"], "target_status": trigger.get("target_status"),
+                     "criterion_index": trigger.get("criterion_index", -1)}
+            met, actual, reason = evaluate(probe, record)
+            if met:
+                return d._response(200, {"success": True, "armed": False, "already_true": True,
+                                         "actual_status": actual, "reason": reason, "devices_enabled": devices,
+                                         "message": "The condition is already true, so no ping was armed."})
+    live = [r for r in all_rows() if r.get("state") == "armed"]
+    if len(live) >= MAX_LIVE_PINGS:
+        return d._error(429, f"At most {MAX_LIVE_PINGS} pings can be armed at once; cancel one first.",
+                        retryable=False)
+    row = new_row(project_id, trigger, label, armed_by, now, deadline)
+    put_new(row)
+    return d._response(201, {"success": True, "armed": True, "ping_id": row["ping_id"],
+                             "ping": public_view(row), "devices_enabled": devices})
+
+
+def _fire(ping_id: str, event: Dict[str, Any]) -> Dict[str, Any]:
+    body = d._json_body(event) or {}
+    row = get_row(ping_id)
+    if not row:
+        return d._error(404, f"Ping {ping_id} not found.", retryable=False)
+    if row.get("trigger_kind") != "judgment":
+        return d._error(409, "Only a judgment ping can be fired by an agent; record triggers are fired by the server.",
+                        code="REQUEST_REJECTED", retryable=False)
+    if row.get("state") != "armed":
+        return d._error(409, f"Ping {ping_id} is {row.get('state')}, not armed.", retryable=False)
+    evidence_id = str(body.get("evidence_id") or "").strip().upper()
+    if not evidence_id:
+        return d._error(400, "evidence_id is required: a record or document id that shows the condition holds.",
+                        retryable=False)
+    if not evidence_exists(row.get("project_id", ""), evidence_id):
+        return d._error(400, f"Evidence {evidence_id} does not exist.", retryable=False)
+    outcome = deliver(row, "fire", _now(), "", "judgment", evidence_id)
+    if outcome is None:
+        return d._error(409, f"Ping {ping_id} is being sent by another caller.", retryable=True)
+    return d._response(200, {"success": True, "fired": True, **outcome, "evidence_id": evidence_id})
+
+
+def _cancel(ping_id: str) -> Dict[str, Any]:
+    row = get_row(ping_id)
+    if not row:
+        return d._error(404, f"Ping {ping_id} not found.", retryable=False)
+    if row.get("state") != "armed":
+        return d._error(409, f"Ping {ping_id} is {row.get('state')}, not armed.", retryable=False)
+    if not set_final(row, "cancelled", _now()):
+        return d._error(409, f"Ping {ping_id} changed while cancelling; read it again.", retryable=True)
+    row.update({"state": "cancelled"})
+    return d._response(200, {"success": True, "cancelled": True, "ping": public_view(get_row(ping_id) or row)})
+
+
+def _list(event: Dict[str, Any]) -> Dict[str, Any]:
+    q = event.get("queryStringParameters") or {}
+    project_id = str(q.get("project_id") or "").strip()
+    state = str(q.get("state") or "").strip().lower()
+    if state and state not in LIVE_STATES + FINISHED_STATES + ("all",):
+        return d._error(400, "state must be armed, fired, cancelled, expired or all.", retryable=False)
+    rows = all_rows()
+    if project_id:
+        rows = [r for r in rows if r.get("project_id") == project_id]
+    if state and state != "all":
+        rows = [r for r in rows if r.get("state") == state]
+    rows.sort(key=lambda r: r.get("armed_at") or "", reverse=True)
+    return d._response(200, {"success": True, "pings": [public_view(r) for r in rows[:LIST_LIMIT]],
+                             "count": len(rows), "devices_enabled": notify_v2.count_enabled_devices(d, PING_KIND)})
+
+
+def handle(host: Any, method: str, path: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /pings (arm), GET /pings (list), POST /pings/{ping_id}/fire, POST /pings/{ping_id}/cancel."""
+    _bind(host)
+    if not _caller_allowed(claims):
+        return d._error(403, "Pings require a service credential or an allow-listed approver.")
+    rest = path[len(PATH_PREFIX):].strip("/") if path.startswith(PATH_PREFIX) else None
+    try:
+        if rest == "":
+            if method == "POST":
+                return _arm(event)
+            if method == "GET":
+                return _list(event)
+            return d._error(405, "Method not allowed.")
+        match = re.fullmatch(r"(PING-[0-9a-f]{12})/(fire|cancel)", rest or "")
+        if match:
+            if method != "POST":
+                return d._error(405, "Method not allowed.")
+            return _fire(match.group(1), event) if match.group(2) == "fire" else _cancel(match.group(1))
+        return d._error(404, "Not found.")
+    except ValueError as exc:
+        return d._error(400, str(exc), retryable=False)
+    except Exception as exc:  # noqa: BLE001
+        d.logger.error("ping route failed: %s", exc)
+        return d._error(500, "Ping request failed.")

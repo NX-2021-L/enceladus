@@ -19483,6 +19483,10 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
 
     # DVP-TSK-A23 (E4-R29..R32): escalation web push — approver-only notification routes.
     # ENC-TSK-R82-0A (ENC-FTR-150 AC-4): service-credential anomaly push (sns-anomaly-responder).
+    # ENC-FTR-154 / ENC-TSK-T49: governed pings (arm, list, fire, cancel). Agents via the MCP server's
+    # service credential or io in the PWA; no escalation or gate card is ever created.
+    if path == pings.PATH_PREFIX or path.startswith(pings.PATH_PREFIX + "/"):
+        return pings.handle(sys.modules[__name__], method, path, event, claims or {})
     if method == "POST" and path == "/api/v1/coordination/notifications/anomaly":
         return notify_v2.handle_anomaly_push(sys.modules[__name__], event, claims or {})
     if path.startswith("/api/v1/coordination/notifications/"):
