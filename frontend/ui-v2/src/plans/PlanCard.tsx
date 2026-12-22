@@ -7,6 +7,11 @@
  * a manual toggle holds until the wave's state or hotness next changes (D-3), and a drafted plan collapses everything (R7).
  * A collapsed body stays in the document, as the canvas draws it, so W4 can animate its height; it is `inert` so its links
  * leave the tab order and the accessibility tree while it is closed.
+ *
+ * ENC-TSK-T53 (DOC-EF1B4457188F): the card reads as the original artifact's instrument panel. One grid per plan under a
+ * sticky axis (P-1); the project is plain mono text, not a tag; the plan title is the heading font, bold, one step above
+ * body (P-6); and the summary is a sentence with mono numerals (P-7). On desktop (`desktop`, from the route's matchMedia)
+ * every wave of a plan that is not complete opens by default (section 9.1); phones keep R7, R8 and R10.
  */
 import { Fragment, useRef } from 'react'
 import { RecordLink } from '../components/RecordLink'
@@ -34,6 +39,8 @@ export interface PlanCardProps {
    * only delays the collapse.
    */
   heldOpen?: ReadonlySet<string>
+  /** ENC-TSK-T53 (section 9.1): the viewport is desktop (DESKTOP_QUERY); the collapse default follows io's ruling. */
+  desktop?: boolean
 }
 
 /**
@@ -54,25 +61,33 @@ function WaveBody({ bodyId, open, tasks }: { bodyId: string; open: boolean; task
   )
 }
 
-export function PlanCard({ plan, overrides, onToggle, heldOpen }: PlanCardProps) {
+export function PlanCard({ plan, overrides, onToggle, heldOpen, desktop = false }: PlanCardProps) {
   const { stats } = plan
   return (
     <section className="pl-card" id={plan.id} aria-label={plan.id}>
       <div className="pl-card__top">
         <RecordLink id={plan.id} recordType="plan" className="enc-id" copyable />
-        {plan.project ? <Tag code>{plan.project}</Tag> : null}
+        {plan.project ? <span className="pl-proj">{plan.project}</span> : null}
         {plan.createdAt ? <time dateTime={plan.createdAt}>created {plan.createdText}</time> : null}
       </div>
       <h2 className="pl-card__title">{plan.title}</h2>
       <div className="pl-card__chips">
         <StatusPill status={plan.status} kind="plan" />
         <p className="pl-sum">
-          <b>{stats.nTasks}</b> tree {plural(stats.nTasks, 'task', 'tasks')} in <b>{stats.nWaves}</b> {plural(stats.nWaves, 'wave', 'waves')}, <b>{stats.nClosed}</b> closed
-          {stats.hasStats ? (
-            <span>
+          <b>{stats.nTasks}</b> tree {plural(stats.nTasks, 'task', 'tasks')} in <b>{stats.nWaves}</b> {plural(stats.nWaves, 'wave', 'waves')}, <b>{stats.nClosed}</b> closed.
+          {stats.span ? (
+            <>
               {' '}
-              · span <b>{stats.span}</b> · median wait <b>{stats.medianWait}</b>, work <b>{stats.medianWork}</b>
-            </span>
+              First creation to last event: <b>{stats.span}</b>.
+            </>
+          ) : null}
+          {stats.medianWait || stats.medianWork ? (
+            <>
+              {' '}
+              Median leaf {stats.medianWait ? <>wait <b>{stats.medianWait}</b></> : null}
+              {stats.medianWait && stats.medianWork ? ', ' : null}
+              {stats.medianWork ? <>work <b>{stats.medianWork}</b></> : null}.
+            </>
           ) : null}
         </p>
         {plan.chips.map((id) => (
@@ -89,7 +104,7 @@ export function PlanCard({ plan, overrides, onToggle, heldOpen }: PlanCardProps)
       <div className="pl-lanes">
         <TimeAxis axis={plan.axis} />
         {plan.waves.map((wave) => {
-          const open = shown(wave.facts, plan.status, overrides[wave.key]) || (heldOpen?.has(wave.key) ?? false)
+          const open = shown(wave.facts, plan.status, overrides[wave.key], desktop) || (heldOpen?.has(wave.key) ?? false)
           const bodyId = bodyIdOf(wave.key)
           return (
             <Fragment key={wave.key}>

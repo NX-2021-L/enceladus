@@ -4,15 +4,43 @@
  * The toggle is a real <button> with aria-expanded. Its `::after` (plans.css) is stretched over the whole row at z-index 1,
  * and the wave parent's record link sits at z-index 2 (`.pl a.enc-id`), so the row toggles from anywhere EXCEPT the link:
  * following the parent never opens or closes the wave. The link is a sibling of the button, never inside it.
+ *
+ * ENC-TSK-T53 (DOC-EF1B4457188F P-2, P-5): the wave is a 30 px band (44 px under a coarse pointer), not a box: no border
+ * and no status fill, a faint neutral plan tint and a 3 px inset rail. State shows on the window band and in the tally,
+ * which is mono text ("5/5", in the done colour once every task is closed): in the right column from 880 px of card
+ * width, in the label below that. The tooltip opens on hover and focus; a tap toggles the wave instead.
  */
+import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { RecordLink } from '../components/RecordLink'
-import { StatusPill } from '../components/StatusPill'
+import { usePlanTip } from './PlanTip'
 import { pct } from './TimeAxis'
 import type { WaveView } from './planView'
 
 export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; open: boolean; bodyId: string; onToggle: () => void }) {
+  const tip = usePlanTip()
+  const key = `wave:${wave.key}`
+  const content = { kind: 'wave' as const, wave }
+  const complete = wave.total > 0 && wave.closed === wave.total ? 'true' : undefined
+  const onEnter = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') tip.show(key, content, e.currentTarget, 'hover', e.clientX || null)
+  }
+  const onLeave = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') tip.hide(key, 'hover')
+  }
+  const onFocus = (e: ReactFocusEvent<HTMLDivElement>) => tip.show(key, content, e.currentTarget, 'focus')
+  const onBlur = (e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) tip.hide(key, 'focus')
+  }
   return (
-    <div className="pl-row pl-wave" data-state={wave.state}>
+    <div
+      className="pl-row pl-wave"
+      data-state={wave.state}
+      aria-describedby={tip.openKey === key ? tip.tipId : undefined}
+      onPointerEnter={onEnter}
+      onPointerLeave={onLeave}
+      onFocus={onFocus}
+      onBlur={onBlur}
+    >
       <div className="pl-lab">
         <button type="button" className="pl-toggle" aria-expanded={open} aria-controls={bodyId} aria-label={wave.ariaLabel(open)} onClick={onToggle}>
           <svg className="pl-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -20,15 +48,19 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
           </svg>
           <span className="pl-wtag">{wave.tag}</span>
         </button>
+        <span className="pl-tally pl-tally--lab" data-complete={complete}>
+          {wave.tallyShort}
+        </span>
         {wave.parentId ? <RecordLink id={wave.parentId} recordType="task" className="enc-id" /> : null}
         <span className="pl-ttl">{wave.title}</span>
-        <StatusPill status={wave.tally} role={wave.state} />
       </div>
       <div className="pl-track">
         {wave.band ? <span className="pl-band" data-open={wave.band.open ? 'true' : undefined} style={{ left: pct(wave.band.leftPct), width: pct(wave.band.widthPct) }} /> : null}
       </div>
       <div className="pl-dur">
-        <span />
+        <span className="pl-tally" data-complete={complete}>
+          {wave.tallyShort}
+        </span>
         <span>{wave.windowText}</span>
       </div>
     </div>

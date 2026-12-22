@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildDemoCorpus, DEMO_NOW, demoPlan } from './__fixtures__/demoCorpus'
-import { buildPlanView, type PlansRow } from './planView'
+import { buildPlanView, pageStatsOf, type PlansRow } from './planView'
 
 const iso = (d: number, hm: string): string => `2026-11-${String(d).padStart(2, '0')}T${hm}:00.000Z`
 const plan = (status: string, objectives: string[]): PlansRow => ({
@@ -143,5 +143,49 @@ describe('buildPlanView, the cases of States.dc.html', () => {
     const v = buildPlanView(p, corpus, DEMO_NOW)
     expect(v.createdText).toBe('Nov 13 15:31 PST')
     expect(v.waves[0]?.tasks[0]?.tip).toBe('closed · created Nov 13 15:31 · first checkout Nov 13 15:39 · closed Nov 13 15:51')
+  })
+})
+
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F P-7, section 7): the plan sentence and the page's lead sentence take their medians over
+ * LEAF tasks (members no other member names as its parent), as the original artifact does. Hand-computed fixture.
+ */
+describe('stats sentences (P-7): medians from the rows match a fixture', () => {
+  const at = (hm: string): string => iso(10, hm)
+  const done = (item_id: string, parent: string, created: string, co: string, z: string): PlansRow =>
+    task(item_id, { parent, status: 'closed', created_at: at(created), first_checked_out_at: at(co), closed_at: at(z) })
+  // Plan 1: wave parent P with members A, B and C, where C sits under A, so the leaves are B and C.
+  const p1 = plan('started', ['SYN-TSK-P'])
+  const rows1: PlansRow[] = [
+    p1,
+    task('SYN-TSK-P', { title: 'W1 parent', status: 'in-progress', created_at: at('00:30') }),
+    done('SYN-TSK-A', 'SYN-TSK-P', '01:00', '02:00', '03:00'), // wait 60m, work 60m: not a leaf
+    done('SYN-TSK-B', 'SYN-TSK-P', '01:00', '01:10', '01:40'), // wait 10m, work 30m
+    done('SYN-TSK-C', 'SYN-TSK-A', '01:00', '01:30', '03:30'), // wait 30m, work 2h
+  ]
+  // Plan 2: one leaf, D.
+  const p2: PlansRow = { ...plan('started', ['SYN-TSK-Q']), item_id: 'SYN-PLN-002' }
+  const rows2: PlansRow[] = [p2, task('SYN-TSK-Q', { title: 'W1 other', status: 'in-progress', created_at: at('00:30') }), done('SYN-TSK-D', 'SYN-TSK-Q', '01:00', '01:50', '02:10')]
+
+  it('a plan: medians over its leaves only (all members would give 30m and 1h)', () => {
+    const v = buildPlanView(p1, rows1, DEMO_NOW)
+    expect(v.stats.nTasks).toBe(3)
+    expect(v.stats.leafWaitsMs.map((ms) => ms / 60000).sort((a, b) => a - b)).toEqual([10, 30])
+    expect(v.stats.leafWorksMs.map((ms) => ms / 60000).sort((a, b) => a - b)).toEqual([30, 120])
+    expect([v.stats.medianWait, v.stats.medianWork]).toEqual(['20m', '1h 15m'])
+    expect(v.stats.span).toBe('2h 30m') // first member creation 01:00 to the last close 03:30
+  })
+
+  it('the page: plans, tasks and closed summed; medians over the leaves of every shown plan', () => {
+    const views = [buildPlanView(p1, rows1, DEMO_NOW), buildPlanView(p2, rows2, DEMO_NOW)]
+    // waits 10, 30, 50 -> 30m; works 30, 120, 20 -> 30m
+    expect(pageStatsOf(views)).toEqual({ nPlans: 2, nTasks: 4, nClosed: 4, medianWait: '30m', medianWork: '30m' })
+  })
+
+  it('no leaf with both stamps: the medians are empty and the sentence leaves them out', () => {
+    const bare = plan('drafted', ['SYN-TSK-X'])
+    const v = buildPlanView(bare, [bare, task('SYN-TSK-X', { title: 'W1 nothing yet' })], DEMO_NOW)
+    expect([v.stats.medianWait, v.stats.medianWork]).toEqual(['', ''])
+    expect(pageStatsOf([v])).toEqual({ nPlans: 1, nTasks: 1, nClosed: 0, medianWait: '', medianWork: '' })
   })
 })

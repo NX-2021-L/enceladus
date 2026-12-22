@@ -16,6 +16,7 @@ import { PLAN_PAGE_SIZE } from '../plans/lens/selectPlans'
 import { PlansPage } from '../plans/PlansPage'
 import { usePlansLens } from '../plans/usePlansLens'
 import { useNowTick } from '../plans/clock'
+import { useDesktopViewport } from '../plans/useDesktopViewport'
 
 export function PlansRoute() {
   const { project } = useSearch({ from: '/plans' }) as { project: string }
@@ -27,6 +28,8 @@ export function PlansRoute() {
   // ENC-TSK-S99-0B (W4.2): the now edge moves on a sixty second tick. Arithmetic only -- it issues no request, which
   // is what keeps an idle page down to the application's own heal deltas (criterion 12).
   const now = useNowTick()
+  // ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): desktop expands every wave of a plan that is not complete.
+  const desktop = useDesktopViewport()
 
   return (
     <PlansPage
@@ -39,6 +42,7 @@ export function PlansRoute() {
       timeScaleLoading={lens.timeScaleLoading}
       timeScaleError={lens.timeScaleError}
       pendingPlanIds={lens.pendingPlanIds}
+      desktop={desktop}
       error={lens.error}
       storageFault={lens.storageFault}
       onRefresh={lens.refresh}

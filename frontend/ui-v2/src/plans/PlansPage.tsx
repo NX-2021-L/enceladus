@@ -4,6 +4,9 @@
  * entry and the corpus hook are W3.3; the animation layer is W4.
  *
  * Shipped components only: PageHeader, RecordLink, StatusPill, Tag, Select, Button, SkeletonCard and Alert.
+ *
+ * ENC-TSK-T53 (DOC-EF1B4457188F P-6, P-7, P-8): a mono "Plan telemetry" eyebrow above the title, a lead sentence with the
+ * figures of the plans on the page, and one tooltip for the whole page (PlanTipProvider).
  */
 import { useEffect, useState } from 'react'
 import { Alert, Button, Select } from '../design-system'
@@ -13,7 +16,8 @@ import { formatFreshStamp, toMs } from './format'
 import type { TimeInput } from './lens/layoutTime'
 import { PLAN_PAGE_SIZE, nextPlanCount, selectPlans } from './lens/selectPlans'
 import { PlanCard } from './PlanCard'
-import type { PlansRow } from './planView'
+import { PlanTipProvider } from './PlanTip'
+import { pageStatsOf, type PlansRow } from './planView'
 import { planViewsOf } from './planViews'
 import { getDeviceWaveOverrideStore, useWaveOverrides, type WaveOverrideStore } from './waveOverrides'
 import { usePlanMotion } from './motion'
@@ -62,6 +66,11 @@ export interface PlansPageProps {
    */
   count?: number
   onCountChange?: (count: number) => void
+  /**
+   * ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): the viewport is desktop. The route passes its matchMedia subscription;
+   * phone (false) when omitted, the rule that held before io's ruling.
+   */
+  desktop?: boolean
 }
 
 const NO_PENDING: ReadonlySet<string> = new Set()
@@ -86,6 +95,7 @@ export function PlansPage({
   onProjectChange,
   count: countProp,
   onCountChange,
+  desktop = false,
 }: PlansPageProps) {
   const store = overrideStore ?? getDeviceWaveOverrideStore()
   const overrides = useWaveOverrides(store)
@@ -130,6 +140,9 @@ export function PlansPage({
     store.reconcile(JSON.parse(liveWaves) as Record<string, { state: 'todo' | 'active' | 'done'; hot: boolean }>)
   }, [store, liveWaves])
 
+  // P-7: the lead sentence's figures, from the cards the page drew (pending plans have no times yet and are left out).
+  const lead = pageStatsOf(views.filter((v) => !pendingPlanIds.has(v.id)))
+
   const asOfMs = toMs(asOf)
   const nowMs = toMs(now) ?? 0
   // The gate (D-4) holds the whole body, legend included, so the first thing drawn is the finished page.
@@ -139,6 +152,7 @@ export function PlansPage({
     <div className="pl">
       <div className="pl-head">
         <div className="pl-head__title">
+          <p className="pl-eyebrow">Plan telemetry</p>
           <PageHeader title="Plans" count={gated ? undefined : selection.total} />
         </div>
         <div className="pl-tools">
@@ -175,6 +189,37 @@ export function PlansPage({
           </div>
         </div>
       </div>
+
+      {!gated && !error && lead.nPlans > 0 ? (
+        <p className="pl-lead">
+          Showing the latest <b>{lead.nPlans}</b> {lead.nPlans === 1 ? 'plan' : 'plans'} by creation date{' '}
+          {project ? (
+            <>
+              in <b>{project}</b>
+            </>
+          ) : (
+            'across all projects'
+          )}
+          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed.
+          {lead.medianWait ? (
+            <>
+              {' '}
+              The median leaf task waited <b>{lead.medianWait}</b> between creation and first checkout
+              {lead.medianWork ? (
+                <>
+                  , then took <b>{lead.medianWork}</b> from checkout to close
+                </>
+              ) : null}
+              .
+            </>
+          ) : lead.medianWork ? (
+            <>
+              {' '}
+              The median leaf task took <b>{lead.medianWork}</b> from checkout to close.
+            </>
+          ) : null}
+        </p>
+      ) : null}
 
       {gated ? null : (
       <ul className="pl-legend" aria-label="How to read a lane">
@@ -248,6 +293,7 @@ export function PlansPage({
           <SkeletonCard label="Loading plans" />
         </div>
       ) : (
+        <PlanTipProvider>
         <div className="pl-list">
           {views.length === 0 ? <p className="pl-empty">No plans in this project.</p> : null}
           {views.map((v) =>
@@ -255,10 +301,11 @@ export function PlansPage({
             pendingPlanIds.has(v.id) ? (
               <SkeletonCard key={v.id} label={`Loading ${v.id}`} />
             ) : (
-              <PlanCard key={v.id} plan={v} overrides={overrides} onToggle={store.set} heldOpen={motion.heldOpen} />
+              <PlanCard key={v.id} plan={v} overrides={overrides} onToggle={store.set} heldOpen={motion.heldOpen} desktop={desktop} />
             ),
           )}
         </div>
+        </PlanTipProvider>
       )}
 
       {selection.hasMore && !error && !gated ? (

@@ -37,6 +37,8 @@ export interface PlanMotion {
 
 const EMPTY: ReadonlySet<string> = new Set<string>()
 
+const normStatus = (v: string | null | undefined): string => (v ?? '').trim().toLowerCase()
+
 /**
  * `key` is the wave key as `diff` reports it (plan-local). `PlanView` keys waves as `<plan id>/<wave key>`, so the
  * hold is recorded under the same composite the card asks with.
@@ -44,8 +46,8 @@ const EMPTY: ReadonlySet<string> = new Set<string>()
 const holdKey = (planId: string, waveKey: string): string => `${planId}/${waveKey}`
 
 export interface UsePlanMotionArgs {
-  /** The plans currently on screen, in display order. */
-  plans: readonly Pick<PlansRow, 'item_id' | 'objectives_set'>[]
+  /** The plans currently on screen, in display order. `status` drives the desktop hold of a plan turning complete. */
+  plans: readonly (Pick<PlansRow, 'item_id' | 'objectives_set'> & { status?: string | null })[]
   /** Every row the page may draw; snapshots are taken from these. */
   rows: readonly PlansRow[]
   /** Injected in tests. Production passes nothing and gets the real timers. */
@@ -59,6 +61,10 @@ export function usePlanMotion({ plans, rows, now = Date.now, holdMs = COMPLETION
   const snapshot: LensSnapshot = plans.map((p) => snapshotPlan(p, rows as readonly SnapshotRow[]))
 
   const previous = useRef<LensSnapshot | null>(null)
+  // ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): plan statuses as last drawn. On desktop done waves stay open, so the
+  // collapse a viewer sees is the plan turning complete; that transition gets the same hold as a wave finishing.
+  const planStatus = useRef<Map<string, string> | null>(null)
+  const statusKey = plans.map((p) => `${p.item_id}=${normStatus(p.status)}`).join('|')
   const [changes, setChanges] = useState<readonly LensChange[]>([])
   // waveKey -> the instant the hold expires.
   const [holds, setHolds] = useState<ReadonlyMap<string, number>>(() => new Map())
@@ -66,15 +72,23 @@ export function usePlanMotion({ plans, rows, now = Date.now, holdMs = COMPLETION
   useEffect(() => {
     const before = previous.current
     previous.current = snapshot
+    const statusBefore = planStatus.current
+    const statusNow = new Map(statusKey ? statusKey.split('|').map((kv) => kv.split('=') as [string, string]) : [])
+    planStatus.current = statusNow
     // The first snapshot is the baseline, not a change: a cold load must not animate the whole page.
     if (before === null) return
     const next = diff(before, snapshot)
-    if (next.length === 0) return
-    setChanges(next)
+    if (next.length > 0) setChanges(next)
 
     const finished: string[] = []
     for (const c of next) {
       if (c.type === 'wave-state-change' && c.to === 'done') finished.push(holdKey(c.planId, c.waveKey))
+    }
+    for (const p of snapshot) {
+      const was = statusBefore?.get(p.id)
+      if (was !== undefined && was !== 'complete' && statusNow.get(p.id) === 'complete') {
+        for (const w of p.waves) finished.push(holdKey(p.id, w.key))
+      }
     }
     if (finished.length === 0) return
     const until = now() + holdMs
@@ -83,7 +97,7 @@ export function usePlanMotion({ plans, rows, now = Date.now, holdMs = COMPLETION
       for (const k of finished) out.set(k, until)
       return out
     })
-  }, [snapshot, now, holdMs])
+  }, [snapshot, statusKey, now, holdMs])
 
   // One timer per expiry, cleared on unmount. A wave that finishes again while held simply extends its own entry.
   useEffect(() => {

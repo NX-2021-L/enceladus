@@ -94,19 +94,21 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(container.querySelector('.pl-enter')).toBeNull()
   })
 
-  it('draws the card: id link with copy button, project tag, created time, title, status pill, tally', () => {
+  it('draws the card: id link with copy button, project, created time, title, status pill, the plan sentence (P-6, P-7)', () => {
     show(buildDemoCorpus(), createWaveOverrideStore(() => null))
     const card = q('#FIN-PLN-009')
     expect([...card.children].map((c) => c.className)).toEqual(['pl-card__top', 'pl-card__title', 'pl-card__chips', 'pl-lanes'])
     const top = q('.pl-card__top', card)
     expect(q('a.enc-id', top).textContent).toBe('FIN-PLN-009')
     expect(q('a.enc-id', top).nextElementSibling?.getAttribute('aria-label')).toBe('Copy FIN-PLN-009')
-    expect(q('.enc-tag[data-kind="code"]', top).textContent).toBe('finance')
+    // ENC-TSK-T53 (P-5): the project is plain mono text, not a coloured tag.
+    expect(q('.pl-proj', top).textContent).toBe('finance')
+    expect(top.querySelector('.enc-tag')).toBeNull()
     expect(q('time', top).textContent).toBe('created Nov 13 15:31 PST')
     expect(q('h2.pl-card__title', card).textContent).toContain('FIN-PLN-009')
     const chips = q('.pl-card__chips', card)
     expect([q('.enc-pill', chips).dataset.role, q('.enc-pill', chips).textContent]).toEqual(['active', 'started'])
-    expect(q('p.pl-sum', chips).textContent).toBe('15 tree tasks in 5 waves, 9 closed · span 17h 54m · median wait 24m, work 13m')
+    expect(q('p.pl-sum', chips).textContent).toBe('15 tree tasks in 5 waves, 9 closed. First creation to last event: 17h 54m. Median leaf wait 24m, work 13m.')
     expect(qa('p.pl-sum b', chips)).toHaveLength(6)
   })
 
@@ -134,7 +136,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(qa('.pl-dur span', axis).map((s) => s.textContent)).toEqual(['wait', 'work'])
   })
 
-  it('draws a wave header: toggle button (chevron, tag), title, tally pill by state, band on the track, window in the last column', () => {
+  it('draws a wave header: toggle button (chevron, tag), mono tally, parent, title, band on the track, tally and window in the last column', () => {
     show(buildDemoCorpus(), createWaveOverrideStore(() => null))
     const card = q('#ENC-PLN-106')
     const row = waveRow(card, 'W0')
@@ -142,7 +144,9 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(row.dataset.state).toBe('done')
     expect([...row.children].map((c) => c.className)).toEqual(['pl-lab', 'pl-track', 'pl-dur'])
     const lab = q('.pl-lab', row)
-    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'enc-id', 'pl-ttl', 'enc-pill'])
+    // ENC-TSK-T53 (P-5): no pill inside a row; the tally is mono text, shown in the label until the 880 px column shows it.
+    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'pl-tally pl-tally--lab', 'enc-id', 'pl-ttl'])
+    expect(row.querySelector('.enc-pill')).toBeNull()
     const button = q<HTMLButtonElement>('button.pl-toggle', lab)
     expect(button.type).toBe('button')
     expect(button.getAttribute('aria-expanded')).toBe('false')
@@ -151,9 +155,10 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('svg.pl-chev', button).getAttribute('aria-hidden')).toBe('true')
     expect(q('a.enc-id', lab).getAttribute('href')).toBe('#ENC-TSK-S59')
     expect(q('.pl-ttl', lab).textContent).toBe('DS v1.1 W0 -- Baseline and decisions')
-    expect([q('.enc-pill', lab).dataset.role, q('.enc-pill', lab).textContent]).toEqual(['done', '1 of 1'])
+    expect([q('.pl-tally--lab', lab).textContent, q('.pl-tally--lab', lab).dataset.complete]).toEqual(['1/1', 'true'])
     expect(q('.pl-track .pl-band', row).dataset.open).toBeUndefined()
-    expect(qa('.pl-dur span', row).map((s) => s.textContent)).toEqual(['', '23m'])
+    expect(qa('.pl-dur span', row).map((s) => s.textContent)).toEqual(['1/1', '23m'])
+    expect(q('.pl-dur .pl-tally', row).dataset.complete).toBe('true')
   })
 
   it('draws a task lane: wait line, work bar by status role, creation ring, close dot, durations', () => {
@@ -167,7 +172,8 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('.pl-work', closed).dataset.role).toBe('done')
     expect(q('.pl-work', closed).dataset.open).toBeUndefined()
     expect(qa('.pl-dur span', closed).map((s) => s.textContent)).toEqual(['40m', '5h 23m'])
-    expect(closed.title).toBe('closed · created Nov 13 15:31 · first checkout Nov 13 16:11 · closed Nov 13 21:34')
+    // ENC-TSK-T53 (P-8): the page tooltip replaces the native title attribute.
+    expect(closed.hasAttribute('title')).toBe(false)
 
     const inFlight = lane('FIN-TSK-261')
     expect([...q('.pl-track', inFlight).children].map((c) => c.className)).toEqual(['pl-wait', 'pl-work', 'pl-c'])
@@ -520,5 +526,191 @@ describe('the paint gate and freshness (ENC-TSK-T47, ENC-ISS-933)', () => {
     expect(onCountChange).toHaveBeenCalledWith(40)
     show(many, store(), { count: 40, onCountChange })
     expect(qa('section.pl-card')).toHaveLength(25)
+  })
+})
+
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F): visual parity with the original plan-waves artifact. Section 9 (io's ruling on the
+ * collapse default), P-7 (the lead sentence), P-8 (the page tooltip) and P-9 (no motion on the first paint after the gate).
+ */
+describe('the desktop collapse default (section 9.1, io: "expand only on desktop, except plans that are complete")', () => {
+  const store = () => createWaveOverrideStore(() => null)
+  const expanded = (card: ParentNode) => qa('.pl-toggle', card).map((b) => b.getAttribute('aria-expanded'))
+
+  it('on desktop opens every wave of a started or drafted plan, done waves included, and none of a complete plan', () => {
+    show(buildDemoCorpus(), store(), { desktop: true })
+    expect(expanded(q('#FIN-PLN-009')).every((v) => v === 'true')).toBe(true)
+    expect(qa('.pl-wave[data-state="done"]', q('#FIN-PLN-009')).length).toBeGreaterThan(0)
+    expect(expanded(q('#INT-PLN-031')).every((v) => v === 'true')).toBe(true)
+    expect(expanded(q('#ENC-PLN-106')).every((v) => v === 'false')).toBe(true)
+    // Every lane of an open wave is in the document and reachable: the 38-bars-at-a-glance view.
+    expect(qa('#FIN-PLN-009 .pl-body[data-open="true"] .pl-task')).toHaveLength(qa('#FIN-PLN-009 .pl-task').length)
+  })
+
+  it('on a phone keeps the rule that held before: only hot, not-done waves of started plans open', () => {
+    show(buildDemoCorpus(), store(), { desktop: false })
+    const fin = q('#FIN-PLN-009')
+    const states = qa('.pl-wave', fin).map((w) => [w.dataset.state, q('.pl-toggle', w).getAttribute('aria-expanded')])
+    expect(states.filter(([s]) => s === 'done').every(([, e]) => e === 'false')).toBe(true)
+    expect(expanded(q('#INT-PLN-031')).every((v) => v === 'false')).toBe(true)
+    expect(expanded(q('#ENC-PLN-106')).every((v) => v === 'false')).toBe(true)
+  })
+
+  it('crossing 880 px re-evaluates the defaults and keeps a manual toggle that still matches its wave', () => {
+    const s = store()
+    show(buildDemoCorpus(), s, { desktop: false })
+    const done = () => q('.pl-wave[data-state="done"] .pl-toggle', q('#FIN-PLN-009'))
+    const untouched = () => qa('.pl-wave[data-state="done"] .pl-toggle', q('#FIN-PLN-009'))[1] ?? null
+    expect(done().getAttribute('aria-expanded')).toBe('false')
+    click(done()) // opened by hand on the phone
+    expect(done().getAttribute('aria-expanded')).toBe('true')
+    show(buildDemoCorpus(), s, { desktop: true })
+    expect(done().getAttribute('aria-expanded')).toBe('true')
+    click(done()) // collapsed by hand on desktop
+    show(buildDemoCorpus(), s, { desktop: false })
+    expect(done().getAttribute('aria-expanded')).toBe('false')
+    show(buildDemoCorpus(), s, { desktop: true })
+    expect(done().getAttribute('aria-expanded')).toBe('false')
+    // A done wave nobody touched follows the width.
+    const other = untouched()
+    if (other) {
+      expect(other.getAttribute('aria-expanded')).toBe('true')
+      show(buildDemoCorpus(), s, { desktop: false })
+      expect(untouched()?.getAttribute('aria-expanded')).toBe('false')
+    }
+    // The complete plan stays collapsed on both sides.
+    expect(expanded(q('#ENC-PLN-106')).every((v) => v === 'false')).toBe(true)
+  })
+})
+
+describe('the lead sentence (P-7)', () => {
+  it('sums the cards on the page and states the leaf medians, across all projects', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null))
+    const lead = q('.pl > p.pl-lead')
+    const sums = qa('.pl-card p.pl-sum').map((p) => qa('b', p).map((b) => Number(b.textContent)))
+    const tasks = sums.reduce((a, b) => a + (b[0] as number), 0)
+    const closed = sums.reduce((a, b) => a + (b[2] as number), 0)
+    expect(lead.textContent).toMatch(
+      new RegExp(`^Showing the latest 10 plans by creation date across all projects: ${tasks} tree tasks, ${closed} closed\\. The median leaf task waited \\S+( \\S+)? between creation and first checkout, then took \\S+( \\S+)? from checkout to close\\.$`),
+    )
+    expect(qa('b', lead)).toHaveLength(5)
+  })
+
+  it('names the project when the page is filtered', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null), { project: 'finance' })
+    expect(q('.pl-lead').textContent).toMatch(/^Showing the latest \d+ plans? by creation date in finance: /)
+    expect(q('.pl-lead b:nth-of-type(2)').textContent).toBe('finance')
+  })
+
+  it('is not drawn while the gate holds', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null), { loading: true })
+    expect(container.querySelector('.pl-lead')).toBeNull()
+    expect(q('.pl-head .pl-eyebrow').textContent).toBe('Plan telemetry')
+  })
+})
+
+describe('the page tooltip (P-8)', () => {
+  const rows: PlansRow[] = [
+    { item_id: 'SYN-PLN-001', record_type: 'plan', title: 'Synthetic', project_id: 'synthetic', status: 'started', created_at: '2026-11-10T00:00:00Z', objectives_set: ['SYN-TSK-1'] },
+    {
+      item_id: 'SYN-TSK-1',
+      record_type: 'task',
+      title: 'W1 the only task, with a long title',
+      status: 'closed',
+      created_at: '2026-11-11T01:00:00Z',
+      first_checked_out_at: '2026-11-11T01:40:00Z',
+      closed_at: '2026-11-11T03:10:00Z',
+      checkout_count: 2,
+      transition_type: 'github_pr_deploy',
+    },
+  ]
+  const lane = () => q('.pl-task')
+  const tip = () => container.querySelector<HTMLElement>('.pl-tip') ?? document.querySelector<HTMLElement>('.pl-tip')
+  const fire = (el: Element, type: string, init: MouseEventInit = {}) => act(() => void el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init })))
+
+  it('opens on hover with the ten fields, in Pacific, and closes when the pointer leaves', () => {
+    show(rows, createWaveOverrideStore(() => null))
+    expect(tip()).toBeNull()
+    fire(q('.pl-track', lane()), 'pointerover', { clientX: 200 })
+    const t = tip() as HTMLElement
+    expect(t.getAttribute('role')).toBe('tooltip')
+    expect(t.dataset.via).toBe('hover')
+    expect(lane().getAttribute('aria-describedby')).toBe(t.id)
+    expect(q('.pl-tip__id', t).textContent).toBe('SYN-TSK-1')
+    expect([q('.enc-pill', t).dataset.role, q('.enc-pill', t).textContent]).toEqual(['done', 'closed'])
+    expect(q('.pl-tip__title', t).textContent).toBe('W1 the only task, with a long title')
+    expect(qa('.pl-tip__line', t).map((l) => [...l.children].map((c) => c.textContent))).toEqual([
+      ['Created', 'Nov 10 17:00 PST'],
+      ['First checkout', 'Nov 10 17:40 PST'],
+      ['Closed', 'Nov 10 19:10 PST'],
+      ['Wait', '40m'],
+      ['Work', '1h 30m'],
+      ['Checkouts', '2'],
+      ['Arc', 'github_pr_deploy'],
+    ])
+    fire(q('.pl-track', lane()), 'pointerout', { relatedTarget: document.body })
+    expect(tip()).toBeNull()
+    expect(lane().hasAttribute('aria-describedby')).toBe(false)
+  })
+
+  it('opens on focus of the record link and closes when focus leaves', () => {
+    show(rows, createWaveOverrideStore(() => null))
+    act(() => q<HTMLAnchorElement>('a.enc-id', lane()).focus())
+    expect(tip()?.dataset.via).toBe('focus')
+    act(() => q<HTMLAnchorElement>('a.enc-id', lane()).blur())
+    expect(tip()).toBeNull()
+  })
+
+  it('opens on a tap, stays through a pointer leaving, and closes on Escape or a tap outside', () => {
+    show(rows, createWaveOverrideStore(() => null))
+    act(() => q('.pl-track', lane()).click())
+    expect(tip()?.dataset.via).toBe('tap')
+    // A touch lifts with a pointerleave right after the tap; the pinned tip holds.
+    fire(q('.pl-track', lane()), 'pointerout', { relatedTarget: document.body })
+    expect(tip()?.dataset.via).toBe('tap')
+    act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(tip()).toBeNull()
+
+    act(() => q('.pl-track', lane()).click())
+    expect(tip()).not.toBeNull()
+    fire(q('.pl-track', lane()), 'pointerdown') // inside the row: stays
+    expect(tip()).not.toBeNull()
+    fire(document.body, 'pointerdown') // outside: closes
+    expect(tip()).toBeNull()
+  })
+
+  it('a tap on the record link follows the link and does not pin the tip', () => {
+    show(rows, createWaveOverrideStore(() => null))
+    act(() => q<HTMLAnchorElement>('a.enc-id', lane()).click())
+    expect(tip()?.dataset.via).not.toBe('tap')
+  })
+
+  it('a wave row shows its tally and window on hover, and a tap on it toggles instead', () => {
+    show(rows, createWaveOverrideStore(() => null), { desktop: true })
+    const wave = q('.pl-wave')
+    fire(q('.pl-track', wave), 'pointerover')
+    expect(qa('.pl-tip__line', tip() as HTMLElement).map((l) => l.firstElementChild?.textContent)).toEqual(['Tasks closed', 'Wave window'])
+    fire(q('.pl-track', wave), 'pointerout', { relatedTarget: document.body })
+    expect(tip()).toBeNull()
+  })
+
+  it('draws no native title tooltip on rows', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null), { desktop: true })
+    expect(qa('.pl-row[title]')).toEqual([])
+  })
+})
+
+describe('the first paint after the gate runs no FLIP and no enter transition (P-9)', () => {
+  it('draws every row in place: no inline transform or transition, no pl-enter', () => {
+    const s = createWaveOverrideStore(() => null)
+    show(buildDemoCorpus(), s, { loading: true, desktop: true })
+    show(buildDemoCorpus(), s, { loading: false, desktop: true })
+    const moved = qa('.pl-list [data-flip-key]').filter((r) => r.style.transform !== '' || r.style.transition !== '')
+    expect(qa('.pl-list [data-flip-key]').length).toBeGreaterThan(20)
+    expect(moved).toEqual([])
+    expect(container.querySelector('.pl-enter')).toBeNull()
+    // A redraw with the same rows moves nothing either.
+    show(buildDemoCorpus(), s, { loading: false, desktop: true })
+    expect(qa('.pl-list [data-flip-key]').filter((r) => r.style.transform !== '')).toEqual([])
   })
 })

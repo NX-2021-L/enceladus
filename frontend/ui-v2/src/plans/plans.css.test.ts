@@ -113,34 +113,84 @@ describe('plans.css (acceptance criterion 3: the toggle overlay and the link abo
 describe('plans.css container query boundaries (card width, not viewport)', () => {
   it('is measured on the card', () => {
     expect(baseRules.find((r) => r.selector === '.pl-card')?.decls['container-type']).toBe('inline-size')
-    // 560 twice: the lanes block, then the one-line block that shows the axis label.
-    expect(containerBlocks.map((b) => b.minWidth)).toEqual([560, 880, 560])
+    expect(containerBlocks.map((b) => b.minWidth)).toEqual([560, 880])
   })
 
-  // 342: a 390 phone with 24 gutters on each side, which is a card well under 560. 1072: the 1360 desktop main column.
+  // ENC-TSK-T53 (DOC-EF1B4457188F P-4): rows never stack. 342: a 390 phone with 24 gutters on each side. 1072: the 1360
+  // desktop main column. The label is ID only below 560, ID and title from 560, and the durations join at 880.
   it.each([
-    [342, 'stack', 'none', 'none'],
-    [559, 'stack', 'none', 'none'],
-    [560, 'two', 'none', 'flex'],
-    [879, 'two', 'none', 'flex'],
-    [880, 'three', 'grid', 'flex'],
-    [1072, 'three', 'grid', 'flex'],
-  ])('at %ipx of card width the rows are %s, .pl-dur is %s and the axis label is %s', (width, layout, dur, axisLabel) => {
+    [342, 'two', '124px', 'none', 'none'],
+    [559, 'two', '124px', 'none', 'none'],
+    [560, 'two', '250px', 'block', 'none'],
+    [879, 'two', '250px', 'block', 'none'],
+    [880, 'three', '360px', 'block', 'grid'],
+    [1072, 'three', '360px', 'block', 'grid'],
+  ])('at %ipx of card width the rows have %s columns, a %s label, title %s and durations %s', (width, layout, label, ttl, dur) => {
     const cols = widthRule('.pl-row', 'grid-template-columns', width)
-    if (layout === 'stack') expect(cols).toBe('minmax(0, 1fr)')
-    else if (layout === 'two') expect(cols).toBe('var(--pl-label) minmax(0, 1fr)')
+    if (layout === 'two') expect(cols).toBe('var(--pl-label) minmax(0, 1fr)')
     else expect(cols).toBe('var(--pl-label) minmax(0, 1fr) var(--pl-dur)')
-    expect(widthRule('.pl-dur', 'display', width)).toBe(dur === 'none' ? 'none' : 'grid')
-    expect(widthRule('.pl-axis .pl-lab', 'display', width)).toBe(axisLabel)
+    expect(widthRule('.pl-lanes', '--pl-label', width)).toBe(label)
+    expect(widthRule('.pl-ttl', 'display', width)).toBe(ttl)
+    expect(widthRule('.pl-dur', 'display', width)).toBe(dur)
+    // The wave tally sits in the label while the duration column is hidden, and in the column once it shows.
+    expect(widthRule('.pl-tally--lab', 'display', width)).toBe(dur === 'grid' ? 'none' : undefined)
   })
 
-  it('widens the label column at 880 and gives the track its taller lane at 560', () => {
-    expect(widthRule('.pl-lanes', '--pl-label', 559)).toBe('0px')
-    expect(widthRule('.pl-lanes', '--pl-label', 560)).toBe('300px')
-    expect(widthRule('.pl-lanes', '--pl-label', 880)).toBe('340px')
-    expect(widthRule('.pl-lanes', '--pl-dur', 879)).toBe('0px')
-    expect(widthRule('.pl-lanes', '--pl-dur', 880)).toBe('132px')
-    expect(widthRule('.pl-track', 'height', 559)).toBe('20px')
-    expect(widthRule('.pl-track', 'height', 560)).toBe('28px')
+  it('never stacks a row: no rule at any width gives a single-column grid', () => {
+    for (const w of [320, 342, 559, 560, 880, 1440]) expect(widthRule('.pl-row', 'grid-template-columns', w)).not.toBe('minmax(0, 1fr)')
+  })
+})
+
+describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () => {
+  const rule = (selector: string): Record<string, string> => Object.assign({}, ...baseRules.filter((r) => r.selector.split(',').map((s) => s.trim()).includes(selector)).map((r) => r.decls))
+  const mediaBlock = (query: string): Rule[] => {
+    const m = stripped.match(new RegExp(`@media \\(${query.replace(/[()]/g, '\\$&')}\\)\\s*\\{((?:[^{}]*\\{[^{}]*\\})*)\\s*\\}`))
+    return m ? parseRules(m[1] as string) : []
+  }
+
+  it('task rows are 26 px and wave rows 30 px, with no border and no padding', () => {
+    expect(rule('.pl-row').height).toBe('26px')
+    expect(rule('.pl-wave').height).toBe('30px')
+    for (const sel of ['.pl-row', '.pl-wave', '.pl-task']) {
+      const d = rule(sel)
+      expect(Object.keys(d).filter((k) => k.startsWith('border') && k !== 'border-radius')).toEqual([])
+      expect(Object.keys(d).filter((k) => k.startsWith('padding'))).toEqual([])
+    }
+  })
+
+  it('a wave is a band: a faint neutral tint and a 3 px inset rail, not a status fill', () => {
+    const w = rule('.pl-wave')
+    expect(w.background).toBe('color-mix(in srgb, var(--text-dim) 7%, transparent)')
+    expect(w['box-shadow']).toBe('inset 3px 0 0 var(--text-dim)')
+    expect(css).not.toMatch(/\.pl-wave\[data-state="(?:active|done)"\]\s*\{/)
+    // The window band fills the row's height.
+    expect(rule('.pl-band').height).toBe('100%')
+  })
+
+  it('grows the wave band to the 44 px tap target under a coarse pointer', () => {
+    const coarse = mediaBlock('pointer: coarse')
+    expect(coarse.find((r) => r.selector === '.pl-wave')?.decls.height).toBe('var(--tap-min)')
+  })
+
+  it('keeps one sticky axis at the top of each card', () => {
+    const axis = rule('.pl-axis')
+    expect(axis.position).toBe('sticky')
+    expect(axis.top).toBe('0')
+    expect(axis.background).toBe('var(--surface)')
+    expect(Number(axis['z-index'])).toBeGreaterThan(Number(rule('.pl a.enc-id')['z-index']))
+  })
+
+  it('colours rows with only the done role and the muted foreground (P-5)', () => {
+    expect(rule('.pl-work').background).toBe('var(--text-dim)')
+    expect(rule('.pl-work[data-role="done"]').background).toBe('var(--status-done-dot)')
+    for (const role of ['active', 'waiting', 'caution', 'todo']) expect(rule(`.pl-work[data-role="${role}"]`).background).toBeUndefined()
+    // No status fill, blue, mist or teal tint on any row rule.
+    const rowRules = baseRules.filter((r) => /\.pl-(?:row|wave|task|band|work|wtag|tally)\b/.test(r.selector))
+    const colours = rowRules.flatMap((r) => Object.values(r.decls)).join(' ')
+    expect(colours).not.toMatch(/--status-(?:active|todo|waiting|caution)-|--tint-(?:blue|mist|teal|seafoam)-|--tag-code-/)
+  })
+
+  it('lets plans past the third skip layout off screen (P-9)', () => {
+    expect(rule('.pl-card:nth-child(n+4)')['content-visibility']).toBe('auto')
   })
 })
