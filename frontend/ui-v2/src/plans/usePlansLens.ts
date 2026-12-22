@@ -294,7 +294,9 @@ export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLe
   const plansDated = plans.every((p) => p.created_at)
   const selection = selectPlans(rows, { project: project || null, count })
   const wanted = planScopeIds(selection.plans, rows)
-  const wantedKey = wanted.join(',')
+  // Each id travels with the project from its own corpus row: the server keys the read by it (ENC-TSK-T46 follow-up).
+  const projectOf = new Map(rows.map((r) => [r.item_id, r.project_id ?? '']))
+  const wantedKey = wanted.map((id) => `${id}\u0001${projectOf.get(id) ?? ''}`).join('\u0002')
 
   // D-9: once per tab, when the settled corpus still holds plan rows from before they carried created_at. Not once
   // this device has synced under the current row contract: then an undated plan is a plan with no date, and a 4.9 MB
@@ -325,11 +327,15 @@ export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLe
     if (!canAsk) return
     const ac = abort.current
     if (!ac || ac.signal.aborted) return
-    const ids = wantedKey ? wantedKey.split(',') : []
-    const ask = ids.filter((id) => !settled.has(id) && !inflight.current.has(id))
+    const asks = (wantedKey ? wantedKey.split('\u0002') : []).map((pair) => {
+      const [id, project] = pair.split('\u0001')
+      return { id, project_id: project || null }
+    })
+    const pending = asks.filter((a) => !settled.has(a.id) && !inflight.current.has(a.id))
+    const ask = pending.map((a) => a.id)
     if (ask.length === 0) return
     for (const id of ask) inflight.current.add(id)
-    postPlanScope(ask, { signal: ac.signal })
+    postPlanScope(pending, { signal: ac.signal })
       .then((result) => {
         if (ac.signal.aborted) return
         setTimes((prev) => {

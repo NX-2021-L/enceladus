@@ -37,6 +37,16 @@ export interface PlanScopeResponse {
   items?: PlanScopeItem[]
 }
 
+/**
+ * One id to ask for, with the project from the client's own corpus row. The server keys the read by that project:
+ * an id's prefix does not determine its project (gamma keeps prod ids under gamma-prefixed projects), so a bare id
+ * is only a fallback.
+ */
+export interface PlanScopeAsk {
+  id: string
+  project_id?: string | null
+}
+
 /** The server's per-request bound (feed_query PLAN_SCOPE_POST_MAX_IDS). Larger asks are split. */
 export const PLAN_SCOPE_MAX_IDS = 1000
 
@@ -93,10 +103,11 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
  * this route cannot drift the page's wave resolution. More than PLAN_SCOPE_MAX_IDS ids go out as several requests in
  * parallel; any one failing fails the whole call, so the caller sees one outcome per ask.
  */
-export async function postPlanScope(ids: readonly string[], init?: { signal?: AbortSignal }): Promise<PlanScopeResult> {
+export async function postPlanScope(asks: readonly PlanScopeAsk[], init?: { signal?: AbortSignal }): Promise<PlanScopeResult> {
   const times = new Map<string, PlanScopeTimes>()
-  if (ids.length === 0) return { times, generatedAt: null }
-  const chunks: string[][] = []
+  if (asks.length === 0) return { times, generatedAt: null }
+  const ids = asks.map((a) => (a.project_id ? { id: a.id, project_id: a.project_id } : a.id))
+  const chunks: (string | { id: string; project_id: string })[][] = []
   for (let i = 0; i < ids.length; i += PLAN_SCOPE_MAX_IDS) chunks.push(ids.slice(i, i + PLAN_SCOPE_MAX_IDS))
   const bodies = await Promise.all(
     chunks.map(async (chunk) => {

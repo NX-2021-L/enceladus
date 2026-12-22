@@ -19,11 +19,18 @@ describe('postPlanScope', () => {
       ]),
     )
     vi.stubGlobal('fetch', fetchMock)
-    const result = await postPlanScope(['ENC-PLN-108', 'ENC-TSK-S94', 'ENC-TSK-BARE'])
+    const result = await postPlanScope([
+      { id: 'ENC-PLN-108', project_id: 'enceladus' },
+      { id: 'ENC-TSK-S94', project_id: 'enceladus' },
+      { id: 'ENC-TSK-BARE' },
+    ])
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
     expect(url).toMatch(/\/feed\/plan-scope$/)
     expect(init.method).toBe('POST')
-    expect(JSON.parse(String(init.body))).toEqual({ ids: ['ENC-PLN-108', 'ENC-TSK-S94', 'ENC-TSK-BARE'] })
+    // The project from the client's corpus row keys the read; an ask without one goes as a bare id (prefix fallback).
+    expect(JSON.parse(String(init.body))).toEqual({
+      ids: [{ id: 'ENC-PLN-108', project_id: 'enceladus' }, { id: 'ENC-TSK-S94', project_id: 'enceladus' }, 'ENC-TSK-BARE'],
+    })
     expect((init.headers as Record<string, string>)['content-type']).toBe('application/json')
     expect(result.times.get('ENC-PLN-108')).toEqual({ created_at: '2026-11-19T00:29:27Z' })
     expect(result.times.get('ENC-TSK-S94')).toEqual({ first_checked_out_at: '2026-11-20T00:00:00Z' })
@@ -40,15 +47,15 @@ describe('postPlanScope', () => {
   it('splits more than the server bound into parallel requests of at most 1000', async () => {
     const fetchMock = vi.fn(async () => ok([]))
     vi.stubGlobal('fetch', fetchMock)
-    await postPlanScope(Array.from({ length: 2 * PLAN_SCOPE_MAX_IDS + 1 }, (_, i) => `ENC-TSK-${i}`))
+    await postPlanScope(Array.from({ length: 2 * PLAN_SCOPE_MAX_IDS + 1 }, (_, i) => ({ id: `ENC-TSK-${i}`, project_id: 'enceladus' })))
     const sizes = fetchMock.mock.calls.map((c) => (JSON.parse(String((c as unknown as [string, RequestInit])[1].body)) as { ids: string[] }).ids.length)
     expect(sizes).toEqual([1000, 1000, 1])
   })
 
   it('maps 401 to SessionExpiredError and any other failure to PlanScopeFetchError', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 401 })))
-    await expect(postPlanScope(['ENC-PLN-1'])).rejects.toBeInstanceOf(SessionExpiredError)
+    await expect(postPlanScope([{ id: 'ENC-PLN-1', project_id: 'enceladus' }])).rejects.toBeInstanceOf(SessionExpiredError)
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 502 })))
-    await expect(postPlanScope(['ENC-PLN-1'])).rejects.toBeInstanceOf(PlanScopeFetchError)
+    await expect(postPlanScope([{ id: 'ENC-PLN-1', project_id: 'enceladus' }])).rejects.toBeInstanceOf(PlanScopeFetchError)
   })
 })

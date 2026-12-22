@@ -39,6 +39,9 @@ const { usePlansLens, __resetStampMemory, __resetReseedGuard, READY_CEILING_MS }
 
 const row = (id: string, type: string, fields: Record<string, unknown>) => ({ id, type, title: `${id} title`, fields })
 
+/** ENC-TSK-T47: the ids of the nth plan-scope ask (each ask is {id, project_id}). */
+const askedIds = (n: number): string[] => (planScope.mock.calls[n][0] as { id: string }[]).map((a) => a.id)
+
 let host: HTMLDivElement
 let root: Root
 /**
@@ -150,7 +153,7 @@ describe('usePlansLens (ENC-TSK-S98-0C)', () => {
   it('asks for the plan scope exactly once, even when the corpus notifies again', async () => {
     await mount()
     expect(planScope).toHaveBeenCalledTimes(1)
-    expect(planScope.mock.calls[0][0]).toEqual(['ENC-PLN-1', 'ENC-TSK-A'])
+    expect(askedIds(0)).toEqual(['ENC-PLN-1', 'ENC-TSK-A'])
     // A corpus notification re-renders the hook; it must not re-request.
     await act(async () => {
       corpusState = { ...corpusState, rows: [...corpusState.rows] }
@@ -437,7 +440,7 @@ describe('order from the corpus, one POST per page, and the paint gate (ENC-TSK-
     const plans = (seen!.rows as PlansRow[]).filter((r) => r.record_type === 'plan')
     expect(plans.find((p) => p.item_id === 'TRK-PLN-001')!.created_at).toBe('2026-10-01T00:00:00Z')
     // The ask is in page order, newest plan first, which is the order the page draws.
-    const ids = planScope.mock.calls[0][0] as string[]
+    const ids = askedIds(0)
     expect(ids[0]).toBe('DVP-PLN-022')
     expect(ids.indexOf('TRK-PLN-001')).toBeGreaterThan(ids.indexOf('ENC-PLN-108'))
   })
@@ -447,7 +450,7 @@ describe('order from the corpus, one POST per page, and the paint gate (ENC-TSK-
     probeOpts = { count: 2 }
     await mount()
     expect(planScope).toHaveBeenCalledTimes(1)
-    expect(planScope.mock.calls[0][0]).toEqual([
+    expect(askedIds(0)).toEqual([
       'DVP-PLN-022',
       'DVP-TSK-1',
       'DVP-TSK-1-0A',
@@ -459,21 +462,32 @@ describe('order from the corpus, one POST per page, and the paint gate (ENC-TSK-
     ])
   })
 
+  it('sends each id with the project from its own corpus row, never inferred from the id', async () => {
+    corpusState = { ...corpusState, rows: world() }
+    probeOpts = { count: 1 }
+    await mount()
+    expect(planScope.mock.calls[0][0]).toEqual([
+      { id: 'DVP-PLN-022', project_id: 'devops' },
+      { id: 'DVP-TSK-1', project_id: 'devops' },
+      { id: 'DVP-TSK-1-0A', project_id: 'devops' },
+    ])
+  })
+
   it('on a filter change and on "Show older plans", POSTs only the ids not already held', async () => {
     corpusState = { ...corpusState, rows: world() }
     probeOpts = { count: 1 }
     await mount()
-    expect(planScope.mock.calls[0][0]).toEqual(['DVP-PLN-022', 'DVP-TSK-1', 'DVP-TSK-1-0A'])
+    expect(askedIds(0)).toEqual(['DVP-PLN-022', 'DVP-TSK-1', 'DVP-TSK-1-0A'])
 
     probeOpts = { count: 2 } // "Show older plans"
     await rerender()
     expect(planScope).toHaveBeenCalledTimes(2)
-    expect(planScope.mock.calls[1][0]).toEqual(['ENC-PLN-108', 'ENC-TSK-S94', 'ENC-TSK-S94-0A', 'ENC-TSK-S94-0A1', 'ENC-TSK-S94-0A11'])
+    expect(askedIds(1)).toEqual(['ENC-PLN-108', 'ENC-TSK-S94', 'ENC-TSK-S94-0A', 'ENC-TSK-S94-0A1', 'ENC-TSK-S94-0A11'])
 
     probeOpts = { project: 'track', count: 20 } // filter to a project with no plan on the page yet
     await rerender()
     expect(planScope).toHaveBeenCalledTimes(3)
-    expect(planScope.mock.calls[2][0]).toEqual(['TRK-PLN-001', 'TRK-TSK-1'])
+    expect(askedIds(2)).toEqual(['TRK-PLN-001', 'TRK-TSK-1'])
 
     probeOpts = { project: 'devops', count: 20 } // everything held: no request at all
     await rerender()
