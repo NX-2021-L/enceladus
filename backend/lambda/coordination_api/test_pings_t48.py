@@ -90,6 +90,12 @@ class FakeDdb:
         item = self._tbl(TableName).get(key)
         names = ExpressionAttributeNames or {}
         vals = ExpressionAttributeValues or {}
+        # DynamoDB rejects a declared name or value that no expression uses (ValidationException);
+        # The overdue finish once declared #s unused and failed on gamma (ping UAT, ENC-FTR-154).
+        used = f"{UpdateExpression} {ConditionExpression or ''}"
+        unused = [k for k in list(names) + list(vals) if not re.search(re.escape(k) + r"(?![A-Za-z0-9_])", used)]
+        if unused:
+            raise ValueError(f"ValidationException: unused in expressions: {unused}")
         if item is None or not self._cond(ConditionExpression, item, names, vals):
             raise _CondFailed()
         set_part, _, remove_part = UpdateExpression.partition(" REMOVE ")

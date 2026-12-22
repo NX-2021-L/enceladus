@@ -295,7 +295,8 @@ def _finish_claim(row: Dict[str, Any], stamp: str, set_expr: str, values: Dict[s
             TableName=PINGS_TABLE, Key=_key(row),
             UpdateExpression=f"SET {set_expr} REMOVE #c, claimed_at",
             ConditionExpression="claimed_at = :mine",
-            ExpressionAttributeNames={"#s": "state", "#c": "claim"},
+            # DynamoDB rejects a declared name no expression uses: the overdue finish never sets #s.
+            ExpressionAttributeNames={"#c": "claim", **({"#s": "state"} if "#s" in set_expr else {})},
             ExpressionAttributeValues={":mine": {"S": stamp}, **{k: d._serialize(v) for k, v in values.items()}})
         return True
     except Exception as exc:  # noqa: BLE001
