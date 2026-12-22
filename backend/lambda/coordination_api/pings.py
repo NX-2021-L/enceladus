@@ -124,6 +124,18 @@ def valid_target_statuses(record_type: str) -> List[str]:
     return list(_ORDER.get(record_type, [])) + [s for s in TERMINAL.get(record_type, ()) if s not in _ORDER.get(record_type, [])]
 
 
+def push_topic(ping_id: str) -> str:
+    """Web Push Topic header for a ping (ENC-TSK-T56).
+
+    Apple's push service decodes the Topic as base64url and answers 400 BadWebPushTopic for a value
+    it cannot decode: the 17-character ping id (length 1 mod 4) was refused. The id without its dash
+    is 16 URL-safe characters, still unique per ping, so a repeated push for one ping still collapses."""
+    topic = re.sub(r"[^A-Za-z0-9_-]", "", ping_id.replace("-", ""))[:32]
+    if len(topic) % 4 == 1:
+        topic = topic[:-1]
+    return topic or "ping"
+
+
 def app_link(project_id: str, ref: str) -> str:
     """PWA deep link: /<project>/<type>/<id> for a tracker record, /document/<id> for a document."""
     base = notify_v2.APP_BASE_URL.rstrip("/")
@@ -400,7 +412,7 @@ def deliver(row: Dict[str, Any], event: str, now: dt.datetime, actual_status: st
         return None
     sender = fanout or (lambda kind, rend, topic: notify_v2.notify_fanout(d, kind, rend, topic))
     sent = sender(PING_KIND, lambda level: render(row, event, level, actual_status, evidence_id),
-                  row["ping_id"])
+                  push_topic(row["ping_id"]))
     finished_at = _fmt(_now())
     if event == "fire":
         values = {":fired": "fired", ":at": finished_at, ":fs": actual_status or "",
