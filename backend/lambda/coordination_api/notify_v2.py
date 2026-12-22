@@ -6,6 +6,7 @@ circular import the hosting module is injected: every hook passes it as
 ``host`` and ``d`` below refers to it (late-bound, so tests may patch the host's
 helpers such as _get_ddb or _load_escalation_approver_allowlist).
 """
+import base64
 import hashlib
 import json
 import os
@@ -130,6 +131,26 @@ def _purge_legacy_push_rows(email: str) -> int:
     return deleted
 
 
+_TOPIC_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def push_topic(raw: str) -> str:
+    """A Web Push ``Topic`` value Apple accepts, stable per input (ENC-TSK-T59).
+
+    Apple's push service decodes the Topic as base64url and answers 400 BadWebPushTopic for a value
+    it cannot decode: one whose length is 1 mod 4 (proven on gamma 2026-12-22 with a 13- and a
+    17-character id). RFC 8030 also caps it at 32 URL-safe characters. A value that is already valid
+    is returned unchanged, so existing collapse keys stay the same. An invalid length gets one "A"
+    appended (canonical base64url, accepted by Apple); an over-long or empty value is replaced by a
+    hash of the input, so distinct ids keep distinct topics."""
+    topic = _TOPIC_UNSAFE.sub("", raw or "")
+    if not topic or len(topic) > 32:
+        topic = base64.urlsafe_b64encode(hashlib.sha256((raw or "").encode("utf-8")).digest()).decode()[:32]
+    if len(topic) % 4 == 1:
+        topic += "A"
+    return topic
+
+
 def _notify_send_raw(item: Dict[str, Any], payload: Dict[str, Any], topic: str) -> int:
     endpoint = item["endpoint"]["S"]
     keys = item["keys"]["M"]
@@ -137,7 +158,7 @@ def _notify_send_raw(item: Dict[str, Any], payload: Dict[str, Any], topic: str) 
     body = d._webpush.encrypt_aes128gcm(data, keys["p256dh"]["S"], keys["auth"]["S"])
     headers = {**d._webpush.vapid_headers(endpoint, _notify_vapid()),
                "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
-               "TTL": str(PUSH_TTL_SECONDS), "Urgency": "high", "Topic": topic[:32]}
+               "TTL": str(PUSH_TTL_SECONDS), "Urgency": "high", "Topic": push_topic(topic)}
     return int(d._webpush.http_send(endpoint, body, headers))
 
 
