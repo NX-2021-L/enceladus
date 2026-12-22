@@ -429,7 +429,11 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
       expect(String((p[1] as RequestInit).body)).toContain('"callHash"')
     }
     expect(new Set(posts().map((p) => new Headers((p[1] as RequestInit).headers).get('Idempotency-Key'))).size).toBe(3)
-    for (const id of ['ENC-ESC-401', 'ENC-ESC-402', 'ENC-ESC-403']) expect(results()).toContain(`approve recorded for ${id}`)
+    for (const id of ['ENC-ESC-401', 'ENC-ESC-402', 'ENC-ESC-403']) expect(results()).toContain(`Approved ${id}`)
+    // compact: one line per escalation, the receipt collapsed (io's gamma test on a phone)
+    expect(document.body.querySelectorAll('[data-testid="bulk-results"] details:not([open])').length).toBe(3)
+    expect(document.body.querySelector('[data-testid="bulk-results"] details summary')?.textContent).toBe('Show receipt')
+    expect(results()).toContain('r-ENC-ESC-401')
     expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--success').length).toBe(3)
     const pendingTable = container.querySelector('tbody')?.textContent ?? ''
     for (const id of ['ENC-ESC-401', 'ENC-ESC-402', 'ENC-ESC-403']) expect(pendingTable).not.toContain(id)
@@ -451,9 +455,9 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     expect(postIds()).toEqual(['ENC-ESC-401/approve', 'ENC-ESC-402/approve', 'ENC-ESC-403/approve'])
     expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--success').length).toBe(2)
     expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--warning').length).toBe(1)
-    expect(results()).toContain('The record changed: ENC-ESC-402')
+    expect(results()).toContain('Conflict: ENC-ESC-402 stays in Pending for a second look')
+    expect(results()).toContain('The record changed. ')
     expect(results()).toContain('version 7 to 8')
-    expect(results()).toContain('The row stays in Pending for a second look.')
     expect(rowEl('ENC-ESC-402')).toBeTruthy()
     expect(rowEl('ENC-ESC-401')).toBeUndefined()
     // the row carries the fresh card: a second approve goes out against its new etag and subject version
@@ -483,7 +487,7 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     expect(String((posts()[0][1] as RequestInit).body)).toContain('wrong target, file against ENC-TSK-52')
     expect(String((posts()[1][1] as RequestInit).body)).toContain('not now, wait for the deploy')
     expect(String((posts()[0][1] as RequestInit).body)).not.toContain('callHash')
-    expect(results()).toContain('deny recorded for ENC-ESC-401')
+    expect(results()).toContain('Denied ENC-ESC-401')
   })
 
   it('a candidate card cannot be selected, and the toolbar says why', async () => {
@@ -493,7 +497,7 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     await selectRow('ENC-ESC-404')
     expect(rowEl('ENC-ESC-404')?.className).not.toContain('ev2-table__row--sel')
     expect(button('Approve')?.disabled).toBe(true)
-    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('1 row needs the single-card flow (candidates, acknowledge-only, destructive or step-up)')
+    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('1 row needs the single-card flow (candidates, acknowledge-only, derived, destructive or step-up)')
     await selectRow('ENC-ESC-401')
     expect(button('Approve (1)')).toBeTruthy()
   })
@@ -531,6 +535,32 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     expect(previews.length).toBe(2)
     expect(previews.join(' ')).toContain('/api/v1/tracker/enceladus/task/ENC-TSK-50')
     expect(previews.join(' ')).toContain('deploy-success')
+  })
+
+  it('derived cards (a paused GitHub approval DRV-PA, a stale lock DRV-SL) cannot be selected; the toolbar counts them', async () => {
+    // As the hub serves them with include_derived=true: built at read time, no stored record, so decide would 404.
+    const DRV_PA = base({
+      id: 'DRV-PA-50954482892', item_id: 'DRV-PA-50954482892', project_id: 'enceladus', kind: 'tool_call', family: 'decision', risk: 'high', state: 'pending',
+      derived: true, source: 'github_actions', title: 'Paused approval: Deploy UI (ui-v2 PWA)', etag: '"drvpa"', requiredAuth: 'interactive_human',
+      subject: { record_id: 'https://github.com/NX-2021-L/enceladus/actions/runs/50954482892', project: 'enceladus', version: 'bf5440fe' },
+      createdAt: iso(NOW - 900_000), expiresAt: iso(NOW + 3600_000), evidence: EV,
+    })
+    const DRV_SL = base({
+      id: 'DRV-SL-ENC-TSK-77', item_id: 'DRV-SL-ENC-TSK-77', project_id: 'enceladus', kind: 'stale_lock', family: 'decision', risk: 'low', state: 'pending',
+      derived: true, source: 'stale_checkout_monitor', title: 'Stale lock on ENC-TSK-77', etag: '"drvsl"',
+      subject: { record_id: 'ENC-TSK-77', project: '', version: '' }, createdAt: iso(NOW - 60_000), expiresAt: iso(NOW + 7200_000), evidence: EV,
+    })
+    hub([B401, DRV_PA, DRV_SL])
+    await mount(<EscalationsRoute />)
+    expect(rowEl('DRV-PA-50954482892')).toBeTruthy()
+    await selectAll()
+    expect(button('Approve (1)')).toBeTruthy()
+    expect(rowEl('DRV-PA-50954482892')?.className).not.toContain('ev2-table__row--sel')
+    expect(rowEl('DRV-SL-ENC-TSK-77')?.className).not.toContain('ev2-table__row--sel')
+    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('2 rows need the single-card flow')
+    await click(button('Approve (1)'))
+    await click(button('Approve & apply each'))
+    expect(postIds()).toEqual(['ENC-ESC-401/approve'])
   })
 
   it('the bulk controls live on the Pending tab only, never in the home slot', async () => {

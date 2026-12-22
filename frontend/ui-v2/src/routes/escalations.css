@@ -193,3 +193,8 @@
 /* DVP-TSK-A24: push deep-link decide panel, first in the page so Approve/Deny sit above the fold at 375x812. */
 .ev2-esc__focus { display: flex; flex-direction: column; gap: 8px; padding: 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 8px; }
 .ev2-esc__focus .ev2-esc__actions { position: static; }
+
+/* ENC-TSK-T44: bulk result flashes stay one line each; the copy and the raw receipt are collapsed. */
+.ev2-esc__flashmore { margin-top: 2px; font-size: var(--text-xs); }
+.ev2-esc__flashmore > summary { cursor: pointer; }
+.ev2-esc__flashmore .ev2-esc__receipt { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }

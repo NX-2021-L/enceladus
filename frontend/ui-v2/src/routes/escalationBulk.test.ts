@@ -35,6 +35,15 @@ describe('bulkEligible', () => {
     expect(bulkBlockReason(row({ etag: undefined } as never), true)).toBe('not decidable here')
   })
 
+  it('excludes cards the hub derives at read time: a paused approval DRV-PA and a stale lock DRV-SL', () => {
+    expect(bulkBlockReason(row({ id: 'DRV-PA-1', kind: 'tool_call', derived: true, source: 'github_actions' } as never), true)).toBe('derived')
+    expect(bulkBlockReason(row({ id: 'DRV-SL-ENC-TSK-1', kind: 'stale_lock', family: 'decision', derived: true } as never), true)).toBe('derived')
+    expect(bulkBlockReason(row({ id: 'DRV-PA-2', kind: 'tool_call' } as never), true)).toBe('derived')
+    // a stored tool_call or reconciliation record is decided by the hub like any escalation
+    expect(bulkEligible(row({ id: 'TC-200', kind: 'tool_call' } as never), true)).toBe(true)
+    expect(bulkEligible(row({ kind: 'reconciliation' } as never), true)).toBe(true)
+  })
+
   it('excludes destructive cards: destructiveHint, DELETE, irreversible blast radius, step_up (D-02)', () => {
     const destructive = call({ annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false } })
     expect(bulkBlockReason(row({ proposedCalls: [call(), destructive] } as never), true)).toBe('destructive call')
