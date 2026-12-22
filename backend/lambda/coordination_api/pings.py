@@ -42,6 +42,9 @@ import notify_v2
 
 d: Any = None  # the hosting lambda_function module
 
+# The existing push table (no new table). A named constant so the write_kind guard classifies these
+# writes as a non-tracker table (ENC-TSK-S47-0B): ping rows are not tracker or document records.
+PINGS_TABLE = notify_v2.PUSH_SUBSCRIPTIONS_TABLE
 PING_PK = "PING"
 PING_KIND = "ping"  # notify v2 type id; off by default on every device (ES-R1)
 DEFAULT_DEADLINE_HOURS = 8  # R3
@@ -104,8 +107,6 @@ def _parse(value: Any) -> Optional[dt.datetime]:
     return d._gate_parse_ts(value)
 
 
-def _table() -> str:
-    return notify_v2.PUSH_SUBSCRIPTIONS_TABLE
 
 
 def record_type_of(record_id: str) -> Optional[str]:
@@ -218,14 +219,14 @@ def public_view(row: Dict[str, Any], now: Optional[dt.datetime] = None) -> Dict[
 # --------------------------------------------------------------------------- storage
 
 def put_new(row: Dict[str, Any]) -> None:
-    d._get_ddb().put_item(TableName=_table(), Item=to_item(row),
+    d._get_ddb().put_item(TableName=PINGS_TABLE, Item=to_item(row),
                           ConditionExpression="attribute_not_exists(pk)")
 
 
 def get_row(ping_id: str) -> Optional[Dict[str, Any]]:
     if not _PING_ID_RE.match(str(ping_id or "")):
         return None
-    item = d._get_ddb().get_item(TableName=_table(), Key={"pk": {"S": PING_PK}, "sk": {"S": ping_id}},
+    item = d._get_ddb().get_item(TableName=PINGS_TABLE, Key={"pk": {"S": PING_PK}, "sk": {"S": ping_id}},
                                  ConsistentRead=True).get("Item")
     return from_item(item) if item else None
 
@@ -233,7 +234,7 @@ def get_row(ping_id: str) -> Optional[Dict[str, Any]]:
 def all_rows() -> List[Dict[str, Any]]:
     ddb, rows, kwargs = d._get_ddb(), [], {}
     while True:
-        out = ddb.query(TableName=_table(), KeyConditionExpression="pk = :pk",
+        out = ddb.query(TableName=PINGS_TABLE, KeyConditionExpression="pk = :pk",
                         ExpressionAttributeValues={":pk": {"S": PING_PK}}, **kwargs)
         rows.extend(from_item(i) for i in out.get("Items", []))
         if not out.get("LastEvaluatedKey"):
@@ -263,7 +264,7 @@ def claim(row: Dict[str, Any], event: str, now: dt.datetime) -> Optional[str]:
         cond += " AND attribute_not_exists(overdue_sent_at)"
     try:
         d._get_ddb().update_item(
-            TableName=_table(), Key=_key(row),
+            TableName=PINGS_TABLE, Key=_key(row),
             UpdateExpression="SET #c = :ev, claimed_at = :now",
             ConditionExpression=cond,
             ExpressionAttributeNames={"#s": "state", "#c": "claim"},
@@ -279,7 +280,7 @@ def claim(row: Dict[str, Any], event: str, now: dt.datetime) -> Optional[str]:
 def _finish_claim(row: Dict[str, Any], stamp: str, set_expr: str, values: Dict[str, Any]) -> bool:
     try:
         d._get_ddb().update_item(
-            TableName=_table(), Key=_key(row),
+            TableName=PINGS_TABLE, Key=_key(row),
             UpdateExpression=f"SET {set_expr} REMOVE #c, claimed_at",
             ConditionExpression="claimed_at = :mine",
             ExpressionAttributeNames={"#s": "state", "#c": "claim"},
@@ -296,7 +297,7 @@ def set_final(row: Dict[str, Any], state: str, now: dt.datetime, condition_state
     """Move an unclaimed (or stale-claimed) armed row to cancelled/expired without a push."""
     try:
         d._get_ddb().update_item(
-            TableName=_table(), Key=_key(row),
+            TableName=PINGS_TABLE, Key=_key(row),
             UpdateExpression="SET #s = :st, finished_at = :now REMOVE #c, claimed_at",
             ConditionExpression="#s = :cur AND (attribute_not_exists(claimed_at) OR claimed_at < :stale)",
             ExpressionAttributeNames={"#s": "state", "#c": "claim"},
@@ -439,7 +440,7 @@ def check(host: Any, now: Optional[dt.datetime] = None, budget_s: float = CHECK_
             if state in FINISHED_STATES:
                 fin = _parse(row.get("finished_at"))
                 if fin is not None and fin < retain_cut:
-                    d._get_ddb().delete_item(TableName=_table(), Key=_key(row))
+                    d._get_ddb().delete_item(TableName=PINGS_TABLE, Key=_key(row))
                     summary["pruned"] += 1
                 continue
             if state != "armed":
