@@ -58,6 +58,8 @@ export function rowSignature(row: PlansRow): string {
     // ENC-TSK-T55: the tooltip prints both.
     row.checkout_count ?? '',
     row.transition_type ?? '',
+    // ENC-TSK-T60: the tooltip prints it.
+    row.updated_at ?? '',
   ].join('\u001f')
 }
 
