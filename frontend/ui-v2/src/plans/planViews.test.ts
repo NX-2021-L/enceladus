@@ -66,6 +66,7 @@ describe('rowSignature covers exactly what the lens reads', () => {
     ['closed_at', { closed_at: '2026-11-09T00:00:00Z' }],
     ['checkout_count', { checkout_count: 2 }],
     ['transition_type', { transition_type: 'no_code' }],
+    ['updated_at', { updated_at: '2026-11-09T00:00:00Z' }],
     ['project_id', { project_id: 'other' }],
     ['record_type', { record_type: 'plan' }],
   ])('a change to %s changes the signature', (_name, patch) => {

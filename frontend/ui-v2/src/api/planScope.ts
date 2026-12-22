@@ -69,6 +69,8 @@ export interface PlanScopeTimes {
   closed_at?: string | null
   checkout_count?: number | null
   transition_type?: string | null
+  /** ENC-TSK-T60: the row's own updated_at (top level, not attrs), for the tooltip's Last update line. */
+  updated_at?: string | null
 }
 
 export interface PlanScopeResult {
@@ -100,6 +102,8 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
     if (typeof count === 'number' && Number.isInteger(count) && count >= 0) entry.checkout_count = count
     const arc = text(attrs.transition_type)
     if (arc) entry.transition_type = arc
+    const updated = text(item.updated_at)
+    if (updated) entry.updated_at = updated
     // An empty entry still records "this row was in scope", which is not useful; skip it so the overlay stays small.
     if (Object.keys(entry).length > 0) into.set(id, entry)
   }

@@ -79,6 +79,8 @@ function toLensRow(row: { id: string; type?: string; title?: string | null; fiel
     created_at: text(f.created_at),
     first_checked_out_at: text(f.first_checked_out_at),
     closed_at: text(f.closed_at),
+    // ENC-TSK-T60: every corpus row carries updated_at, and a live event moves it.
+    updated_at: text(f.updated_at),
   }
 }
 
@@ -122,10 +124,13 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
   // ENC-TSK-T55: the tooltip facts come from the plan-scoped read only; no corpus row or live event carries them.
   const count = times?.checkout_count ?? null
   const arc = times?.transition_type ?? null
+  // ENC-TSK-T60: updated_at only moves forward, so the newer of the corpus row and the plan-scoped read wins.
+  const updated = newest(times?.updated_at, row.updated_at)
   if (
     created === (row.created_at ?? null) &&
     firstOut === (row.first_checked_out_at ?? null) &&
     closed === (row.closed_at ?? null) &&
+    updated === (row.updated_at ?? null) &&
     count === null &&
     arc === null
   ) {
@@ -136,6 +141,7 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
     created_at: created,
     first_checked_out_at: firstOut,
     closed_at: closed,
+    updated_at: updated,
     ...(count !== null ? { checkout_count: count } : {}),
     ...(arc !== null ? { transition_type: arc } : {}),
   }
