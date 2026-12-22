@@ -1279,10 +1279,15 @@ def test_delta_rows_never_carry_the_lifecycle_timestamps():
             _delta_raw("plan", "ENC-PLN-001", objectives_set=_ddb_l(["ENC-TSK-1"]), **_STAMPS), "enceladus"
         ),
     ]
-    for entry in rows:
-        for key in ("created_at", "first_checked_out_at", "closed_at"):
-            assert key not in entry["attrs"], (entry["record_id"], key)
-            assert key not in entry, (entry["record_id"], key)
+    task_row, plan_row = rows
+    for key in ("created_at", "first_checked_out_at", "closed_at"):
+        assert key not in task_row["attrs"], key
+        assert key not in task_row, key
+    # ENC-TSK-T46 (DOC-AE30A50B5D31 D-1a): the PLAN delta row carries created_at, and only that one timestamp.
+    assert plan_row["attrs"]["created_at"] == "2026-01-01T00:00:00Z"
+    for key in ("first_checked_out_at", "closed_at"):
+        assert key not in plan_row["attrs"], key
+        assert key not in plan_row, key
 
 
 def test_corpus_and_delta_agree_on_lens_attributes():
