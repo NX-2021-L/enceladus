@@ -597,6 +597,81 @@ def _notify_push_component_proposal(proposal_ref: str, project_id: str, suggeste
     return sent
 
 
+def _approver_devices() -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """(approver email, device rows) for every allow-listed approver; a failed query skips that approver."""
+    out: List[Tuple[str, List[Dict[str, Any]]]] = []
+    ddb = d._get_ddb()
+    for email in sorted(d._load_escalation_approver_allowlist()):
+        try:
+            out.append((email, ddb.query(
+                TableName=PUSH_SUBSCRIPTIONS_TABLE, KeyConditionExpression="pk = :pk",
+                ExpressionAttributeValues={":pk": {"S": _notify_pk(email)}}).get("Items", [])))
+        except Exception as exc:  # noqa: BLE001 -- one approver never stops the rest
+            d.logger.warning("push prepare failed approver-hash=%s: %s",
+                             hashlib.sha256(email.encode()).hexdigest()[:8], exc)
+    return out
+
+
+def notify_fanout(host: Any, kind: str, render: Any, topic: str) -> int:
+    """ENC-FTR-154: one push per approver device with ``prefs.types[kind].enabled`` (absent == off).
+
+    ``render(level)`` returns the DeclarativePushPayload for level 1 (detailed) or 0 (generic).
+    Same per-endpoint dedupe and dead-endpoint pruning as the escalation, anomaly and component
+    proposal loops, which are left as they are. min_risk is stored by the contract and ignored here,
+    as component_proposal does. Returns the number of devices that accepted the push."""
+    global d
+    d = host
+    if d._webpush is None:
+        return 0
+    ddb, sent = d._get_ddb(), 0
+    for _email, devices in _approver_devices():
+        sent_endpoints: set = set()
+        for item in devices:
+            try:
+                ehash = (item.get("endpoint_hash") or {}).get("S")
+                if ehash and ehash in sent_endpoints:
+                    continue
+                prefs = _notify_prefs_from_item(item)
+                cfg = prefs["types"].get(kind)
+                if not cfg or not cfg.get("enabled"):
+                    continue
+                level = 1 if (cfg.get("detail") or prefs["detail"]) == "detailed" else 0
+                status = _notify_send_raw(item, render(level), topic)
+                if status in (404, 410):
+                    ddb.delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
+                elif 200 <= status < 300:
+                    sent += 1
+                    if ehash:
+                        sent_endpoints.add(ehash)
+                    try:
+                        _notify_mark_sent(item)
+                    except Exception as exc:  # noqa: BLE001
+                        d.logger.warning("%s push last_sent_at update failed: %s", kind, exc)
+                else:
+                    d.logger.warning("%s push rejected status=%s", kind, status)
+            except Exception as exc:  # noqa: BLE001 -- one device never stops the rest
+                d.logger.warning("%s push send failed: %s", kind, exc)
+    return sent
+
+
+def count_enabled_devices(host: Any, kind: str) -> int:
+    """ENC-FTR-154: approver devices (distinct endpoints) that would receive ``kind`` right now."""
+    global d
+    d = host
+    seen: set = set()
+    count = 0
+    for _email, devices in _approver_devices():
+        for item in devices:
+            cfg = _notify_prefs_from_item(item)["types"].get(kind)
+            if not cfg or not cfg.get("enabled"):
+                continue
+            ehash = (item.get("endpoint_hash") or {}).get("S") or item["sk"]["S"]
+            if ehash not in seen:
+                seen.add(ehash)
+                count += 1
+    return count
+
+
 def handle_component_proposal_push(host: Any, proposal_ref: str, project_id: str, suggested: str) -> int:
     """In-process entry from POST /components/propose. Never raises; 0 when web push is unavailable."""
     global d
