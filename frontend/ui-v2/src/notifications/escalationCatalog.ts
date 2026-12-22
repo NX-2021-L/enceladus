@@ -35,9 +35,24 @@ const COMPONENT_PROPOSAL_TYPE: NotifyType = {
   detailed: '{project_id}: {summary}',
 }
 
+/**
+ * ENC-FTR-154 / ENC-TSK-T50: governed pings. A one-shot push io asked for: it fires when a record
+ * reaches a state or an agent cites evidence, or once when its deadline passes. Off by default like
+ * every type (absent == disabled). Text matches the sender (coordination_api pings.render, DOC-419261DC0870
+ * section 4.5); the push itself carries the deep link to the record, or to the evidence document.
+ */
+const PING_TYPE: NotifyType = {
+  group: 'pings',
+  label: 'Ping',
+  desc: 'A ping you asked an agent to set has fired, or is overdue',
+  title: 'Ping',
+  generic: 'A ping you set has fired.',
+  detailed: '{record_id} {status}: {label}',
+}
+
 export const escalationCatalog: NotifyCatalog = {
-  groups: [{ id: 'escalations', label: 'Escalations' }, { id: ANOMALY_GROUP_ID, label: 'Anomalies' }, { id: 'components', label: 'Components' }],
-  types: { ...types, [ANOMALY_TYPE_ID]: anomalyNotifyType, component_proposal: COMPONENT_PROPOSAL_TYPE },
+  groups: [{ id: 'escalations', label: 'Escalations' }, { id: ANOMALY_GROUP_ID, label: 'Anomalies' }, { id: 'components', label: 'Components' }, { id: 'pings', label: 'Pings' }],
+  types: { ...types, [ANOMALY_TYPE_ID]: anomalyNotifyType, component_proposal: COMPONENT_PROPOSAL_TYPE, ping: PING_TYPE },
   levels: { generic: 'Generic', detailed: 'Detailed', hint: 'Detailed shows the project, kind and summary on the lock screen.' },
   extraFields: [
     {
@@ -45,5 +60,5 @@ export const escalationCatalog: NotifyCatalog = {
       options: ['low', 'medium', 'high', 'critical'].map((v) => ({ value: v, label: v })),
     },
   ],
-  sample: { risk: 'high', project_id: 'devops', kind: 'escalation', summary: 'Rotate signing key', service: 'AWS Lambda', impact: '$41.20' },
+  sample: { risk: 'high', project_id: 'devops', kind: 'escalation', summary: 'Rotate signing key', service: 'AWS Lambda', impact: '$41.20', record_id: 'ENC-TSK-T48', status: 'closed', label: 'ship the ping checker' },
 }
