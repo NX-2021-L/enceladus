@@ -2355,21 +2355,31 @@ _PLAN_SCOPE_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9]*)-(TSK|PLN)-([A-Za-z0-9][
 _PLAN_SCOPE_ID_TYPES = {"TSK": "task", "PLN": "plan"}
 
 
-def _plan_scope_keys(ids: List[str]) -> Tuple[List[Dict[str, Dict[str, str]]], List[str]]:
-    """BatchGetItem keys for plan and task ids, and the ids that cannot be keyed (unknown prefix, other record types).
+def _plan_scope_keys(
+    asks: List[Tuple[str, Optional[str]]],
+) -> Tuple[List[Dict[str, Dict[str, str]]], List[str]]:
+    """BatchGetItem keys for (record id, project_id or None) asks, and the ids that cannot be keyed.
 
-    The project comes from the id's prefix through the projects table (cached), so keying costs no tracker read.
+    The project the CLIENT names wins: it is the project_id on the corpus row the client already holds, and it is the
+    only reliable source. An id's prefix does not determine its project in general -- on gamma every prod-copied record
+    keeps its prod id (ENC-PLN-051) while the gamma project carries a gamma prefix (ZNC), which is how the first gamma
+    reading skipped all 158 ids (ENC-TSK-T46 follow-up). A bare id falls back to the prefix through the projects table
+    (cached), so keying never costs a tracker read. The record type always comes from the id's type segment.
     """
-    by_prefix = {
-        str(p.get("prefix") or "").upper(): p["project_id"]
-        for p in _get_active_projects()
-        if p.get("project_id") and p.get("prefix")
-    }
+    by_prefix: Optional[Dict[str, str]] = None
     keys: List[Dict[str, Dict[str, str]]] = []
     skipped: List[str] = []
-    for record_id in ids:
+    for record_id, named_project in asks:
         match = _PLAN_SCOPE_ID_RE.match(record_id)
-        project_id = by_prefix.get(match.group(1).upper()) if match else None
+        project_id = named_project
+        if match and not project_id:
+            if by_prefix is None:
+                by_prefix = {
+                    str(p.get("prefix") or "").upper(): p["project_id"]
+                    for p in _get_active_projects()
+                    if p.get("project_id") and p.get("prefix")
+                }
+            project_id = by_prefix.get(match.group(1).upper())
         if not match or not project_id:
             skipped.append(record_id)
             continue
@@ -2380,6 +2390,9 @@ def _plan_scope_keys(ids: List[str]) -> Tuple[List[Dict[str, Dict[str, str]]], L
 
 def _handle_plan_scope_post(event: Dict[str, Any]) -> Dict[str, Any]:
     """POST /api/v1/feed/plan-scope {ids: [...]} -- plan-scope rows for exactly the plan and task ids the client names.
+
+    Each entry is {"id": ..., "project_id": ...} (the project from the client's own corpus row; preferred) or a bare id
+    string, keyed by its prefix as a fallback. See _plan_scope_keys for why the client's project wins.
 
     The Plans page orders plans from the corpus (plan rows carry created_at since this task, D-1a), resolves each
     visible plan's tree from the parent pointers the corpus already holds (D-28), and asks here for the time scale of
@@ -2398,23 +2411,32 @@ def _handle_plan_scope_post(event: Dict[str, Any]) -> Dict[str, Any]:
     except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
         return _error(400, str(exc))
     raw_ids = body.get("ids", [])
+    shape_error = "'ids' must be an array of record ids or {id, project_id} objects"
     if not isinstance(raw_ids, list):
-        return _error(400, "'ids' must be an array of record ids")
+        return _error(400, shape_error)
     if len(raw_ids) > PLAN_SCOPE_POST_MAX_IDS:
         return _error(400, f"'ids' holds {len(raw_ids)} ids; at most {PLAN_SCOPE_POST_MAX_IDS} per request")
-    ids: List[str] = []
+    # An entry is a bare id, or {id, project_id} naming the project from the client's corpus row (preferred).
+    asks: List[Tuple[str, Optional[str]]] = []
     seen: set = set()
     for raw in raw_ids:
-        if not isinstance(raw, str):
-            return _error(400, "'ids' must be an array of record ids")
-        record_id = raw.strip()
+        if isinstance(raw, str):
+            record_id, project_id = raw.strip(), None
+        elif isinstance(raw, dict) and isinstance(raw.get("id"), str):
+            named = raw.get("project_id")
+            if named is not None and not isinstance(named, str):
+                return _error(400, shape_error)
+            record_id, project_id = raw["id"].strip(), (named or "").strip() or None
+        else:
+            return _error(400, shape_error)
         if record_id and record_id not in seen:
             seen.add(record_id)
-            ids.append(record_id)
+            asks.append((record_id, project_id))
+    ids = [record_id for record_id, _ in asks]
 
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLOSED_ITEM_MAX_AGE_DAYS)
     try:
-        keys, unkeyed = _plan_scope_keys(ids) if ids else ([], [])
+        keys, unkeyed = _plan_scope_keys(asks) if asks else ([], [])
         if keys:
             tasks, _issues, _features, _lessons, plans, _closed = _hydrate_records_via_batch_get(
                 keys, cutoff, _plan_scope_overlay
