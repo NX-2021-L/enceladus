@@ -576,6 +576,42 @@
    ],
    "visibilityWhenDenied": "hide"
   },
+  "ping.arm": {
+   "dry_run": [
+    "io-dev-admin"
+   ],
+   "execute": [
+    "io-dev-admin"
+   ],
+   "visibilityWhenDenied": "disable"
+  },
+  "ping.cancel": {
+   "dry_run": [
+    "io-dev-admin"
+   ],
+   "execute": [
+    "io-dev-admin"
+   ],
+   "visibilityWhenDenied": "disable"
+  },
+  "ping.fire": {
+   "dry_run": [
+    "io-dev-admin"
+   ],
+   "execute": [
+    "io-dev-admin"
+   ],
+   "visibilityWhenDenied": "disable"
+  },
+  "ping.list": {
+   "dry_run": [
+    "io-dev-admin"
+   ],
+   "execute": [
+    "io-dev-admin"
+   ],
+   "visibilityWhenDenied": "hide"
+  },
   "plan.add_objective": {
    "dry_run": [
     "io-dev-admin"
