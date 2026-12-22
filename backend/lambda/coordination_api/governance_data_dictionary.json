@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-22.02",
-  "updated_at": "2026-12-22T17:45:00Z",
-  "last_change_summary": "ENC-TSK-T46 follow-up (ENC-ISS-933): POST /api/v1/feed/plan-scope accepts each ids entry as {id, project_id} (preferred) as well as a bare id. The project the client names, taken from its own corpus row, is the key; a bare id still falls back to its prefix through the projects table. Found on gamma: prod-copied records keep their prod ids (ENC-PLN-051) while gamma projects carry gamma prefixes (ZNC), so prefix keying skipped all 158 ids of a real first page. An id's prefix does not determine its project in general. A malformed object entry is a 400. Response shape unchanged.",
+  "version": "2026-12-22.05",
+  "updated_at": "2026-12-22T22:10:00Z",
+  "last_change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
   "owners": [
     "enceladus-platform"
   ],
@@ -10432,7 +10432,7 @@
         },
         "items": {
           "type": "array",
-          "definition": "Plan rows first, newest first, then task rows in task-id order. Each is a corpus row: record_id, record_type, project_id, title, updated_at, source, record_key, attrs, and version_seq when the record has one. attrs are exactly the corpus attrs for the same record plus the three plan-scope timestamps.",
+          "definition": "Plan rows first, newest first, then task rows in task-id order. Each is a corpus row: record_id, record_type, project_id, title, updated_at, source, record_key, attrs, and version_seq when the record has one. attrs are exactly the corpus attrs for the same record plus the three plan-scope timestamps and, on task rows (ENC-TSK-T55), checkout_count and transition_type.",
           "usage_guidance": "Merge by record_key. A row here overlays the corpus row of the same record; it never replaces rows the corpus has and never introduces a row shape the corpus lacks."
         },
         "attrs.created_at": {
@@ -10455,6 +10455,20 @@
           "required": false,
           "definition": "Task rows, plan scope ONLY, omitted when the task has none. The instant of the task's most recent close (ENC-TSK-S96-0A; the W1 backfill dates historical tasks). Read from the raw item by the plan-scope overlay. Absent from corpus and delta rows per ruling D-26. closed_at_unknown is not carried: a task with no closed_at draws as any row without stamps.",
           "usage_guidance": "Ends a task's bar on the Plans time scale."
+        },
+        "attrs.checkout_count": {
+          "type": "integer",
+          "source_field": "checkout_count",
+          "required": false,
+          "definition": "ENC-TSK-T55. Task rows, plan scope ONLY, omitted when the item has no numeric checkout_count (a task never checked out has none; no 0 is invented). How many times the task has been checked out. Read from the raw item by the plan-scope overlay, not by _transform_task_from_ddb, so the legacy feed is unchanged. Absent from plan rows and from every corpus and delta row (D-26).",
+          "usage_guidance": "The Plans tooltip's Checkouts line. Hide the line when the attribute is absent."
+        },
+        "attrs.transition_type": {
+          "type": "string",
+          "source_field": "transition_type",
+          "required": false,
+          "definition": "ENC-TSK-T55. Task rows, plan scope ONLY, omitted when empty. The task's lifecycle arc (for example github_pr_deploy, no_code, code_only), already on the task transform. Absent from plan rows and from every corpus and delta row (D-26).",
+          "usage_guidance": "The Plans tooltip's Arc line. Hide the line when the attribute is absent."
         },
         "ordering": {
           "type": "string",
@@ -10483,9 +10497,154 @@
           "usage_guidance": "Send {id, project_id} for the visible plans and their tree task ids (resolved from corpus parent pointers), with project_id from each corpus row. On a filter change or a later page, send only ids not already held: the three timestamps are write-once facts."
         }
       }
+    },
+    "notifications.ping": {
+      "description": "ENC-FTR-154 governed pings (DOC-419261DC0870; io rulings R1 to R4). A ping is a one-shot push io asks for. It is a row in enceladus-push-subscriptions under pk PING (sk ping_id), never a tracker record: it creates no feed item, graph node, escalation or gate card, and it changes no other record. Checker: pings.check runs on the existing CoordinationBatchPollerRule call (action coordination_batch_poll; rate 1 minute on prod, 5 minutes on gamma) BEFORE the batch poll and never raises (pings.run_isolated), so a ping failure cannot affect the batch poll and a batch poll failure cannot stop the ping check. Each pass is one Query on pk PING plus one consistent tracker GetItem per armed record ping, keyed by the row's project_id (never by id prefix). Delivery: a conditional claim (claim, claimed_at) precedes every send; a claim older than CLAIM_STALE_S=300 s is retried, so a crash between claim and send yields a duplicate push, never a lost ping. Fan-out: notify_v2.notify_fanout over the approver allow-list's PUSHDEV devices with prefs.types.ping.enabled (absent == off, min_risk stored and ignored as for component_proposal), one push per endpoint_hash, 404/410 prunes the device. Rules: a status trigger fires at or past its target status (task order open, in-progress, coding-complete, committed, pr, merged-main, deploy-init, deploy-success, closed; pushed=pr, deployed=deploy-success, coding-updates=in-progress); a record that reaches a terminal state (task/issue closed, feature production/deprecated, plan complete/incomplete, lesson superseded/archived) fires every record trigger on it with fired_reason terminal and the actual status; deadline default 8 h (R3); one overdue push when the deadline passes and the ping stays armed and can still fire once; silent expiry 7 days after arming; finished rows are deleted by the checker 7 days after finished_at (the table has no TTL). Push text (notify v2 type ping): generic 'A ping you set has fired.' / 'A ping you set is overdue.'; detailed adds '<record_id> <actual status>: <label>' (judgment: 'evidence <id>: <label>', never a claim that the server verified the judgment); navigate opens /<project>/<type>/<id>, or /document/<DOC-id> for a judgment trigger's evidence document. Kill switch: env PINGS_DISABLED=true skips the check. The ping.* actions that write these rows are ENC-TSK-T49.",
+      "fields": {
+        "pk": {
+          "type": "string",
+          "enum": [
+            "PING"
+          ],
+          "definition": "Single partition shared by every ping row."
+        },
+        "ping_id": {
+          "type": "string",
+          "definition": "Server-minted 'PING-' + 12 lowercase hex; also the sort key. Never a tracker id."
+        },
+        "project_id": {
+          "type": "string",
+          "definition": "Project holding the target record; the tracker read key."
+        },
+        "trigger_kind": {
+          "type": "enum",
+          "enum": [
+            "status",
+            "criterion",
+            "plan_complete",
+            "judgment"
+          ],
+          "definition": "status/criterion/plan_complete are record triggers checked by the server; judgment is fired by an agent citing an evidence id."
+        },
+        "record_id": {
+          "type": "string",
+          "definition": "Target tracker record (task, issue, feature, plan or lesson; hierarchical child ids allowed). Required for record triggers, optional for judgment."
+        },
+        "record_type": {
+          "type": "string",
+          "definition": "Type derived from the record id's segment."
+        },
+        "target_status": {
+          "type": "string",
+          "definition": "status trigger only: fires when the record is at or past this status."
+        },
+        "criterion_index": {
+          "type": "integer",
+          "definition": "criterion trigger only: 0-based index into acceptance_criteria; fires when its evidence_acceptance is true."
+        },
+        "label": {
+          "type": "string",
+          "constraints": {
+            "max_length": 120
+          },
+          "definition": "io's short description, shown in detailed text."
+        },
+        "state": {
+          "type": "enum",
+          "enum": [
+            "armed",
+            "fired",
+            "cancelled",
+            "expired"
+          ],
+          "definition": "'overdue' is derived (armed with overdue_sent_at set), not a stored state."
+        },
+        "armed_at": {
+          "type": "string",
+          "definition": "ISO 8601 UTC (Z)."
+        },
+        "deadline_at": {
+          "type": "string",
+          "definition": "ISO 8601 UTC (Z); default armed_at + 8 h."
+        },
+        "expires_at": {
+          "type": "string",
+          "definition": "armed_at + 7 days; the ping then ends silently (state expired)."
+        },
+        "armed_by": {
+          "type": "string",
+          "definition": "Arming session id, provenance only; a ping is not bound to a session."
+        },
+        "overdue_sent_at": {
+          "type": "string",
+          "definition": "Set once the single overdue push went out."
+        },
+        "claim": {
+          "type": "enum",
+          "enum": [
+            "fire",
+            "overdue"
+          ],
+          "definition": "Transient: the send in flight."
+        },
+        "claimed_at": {
+          "type": "string",
+          "definition": "Transient claim timestamp; stale after 300 s and then re-claimable."
+        },
+        "fired_at": {
+          "type": "string",
+          "definition": "When the fire push was sent."
+        },
+        "fired_status": {
+          "type": "string",
+          "definition": "The record's actual status when the ping fired."
+        },
+        "fired_reason": {
+          "type": "enum",
+          "enum": [
+            "condition",
+            "terminal",
+            "judgment"
+          ],
+          "definition": "Why it fired."
+        },
+        "evidence_id": {
+          "type": "string",
+          "definition": "judgment trigger: the record or document id the agent cited."
+        },
+        "delivered": {
+          "type": "integer",
+          "definition": "Devices that accepted the fire push."
+        },
+        "finished_at": {
+          "type": "string",
+          "definition": "When the row reached fired, cancelled or expired; pruned 7 days later."
+        }
+      }
+    },
+    "mcp_server.ping_actions": {
+      "description": "ENC-FTR-154 / ENC-TSK-T49: code-mode MCP surface for governed pings (rows: notifications.ping). Unflagged: the actions write only a ping row in the push table, never a tracker record, escalation or gate card. An agent arms a ping only when io asks for one (DOC-419261DC0870 section 4.4). Route auth: coordination_api accepts a service credential (auth_mode internal-key or managed-token, i.e. agents through the MCP server) or an allow-listed approver Cognito session; anything else is 403. At most 50 pings may be armed at once (429 beyond that).",
+      "fields": {
+        "ping.arm": {
+          "type": "execute_action",
+          "definition": "execute(ping.arm, {project_id, trigger, label, deadline_hours? | deadline_at?, armed_by?, governance_hash}) -> POST /api/v1/coordination/pings. trigger: {kind: status, record_id, status} | {kind: criterion, record_id, criterion_index (0-based)} | {kind: plan_complete, record_id: <plan>} | {kind: judgment, record_id?}. The record is read by (project_id, record id): unknown record 404; criterion index out of range 400. Deadline default 8 h, at most 168 h. If the condition is already true (including a record already in a terminal state) it returns 200 {armed: false, already_true: true, actual_status, reason} and arms nothing. Otherwise 201 {armed: true, ping_id (server-minted PING-<12 hex>), ping, devices_enabled}. devices_enabled counts io's devices (distinct endpoints) with the ping type on; 0 means the ping would reach no device, and the agent should tell io."
+        },
+        "ping.fire": {
+          "type": "execute_action",
+          "definition": "execute(ping.fire, {ping_id, evidence_id, governance_hash}) -> POST /api/v1/coordination/pings/{pingId}/fire. Judgment pings only: a record trigger is refused 409 (the server fires those). evidence_id must be an existing DOC-* document or tracker record (looked up in the ping's project, then by prefix); missing or unknown evidence is 400 and nothing is sent. The server checks existence only, never the judgment. Sends once (claim-then-send); a second fire is 409."
+        },
+        "ping.cancel": {
+          "type": "execute_action",
+          "definition": "execute(ping.cancel, {ping_id, governance_hash}) -> POST /api/v1/coordination/pings/{pingId}/cancel. Armed only (else 409); no push."
+        },
+        "ping.list": {
+          "type": "search_action",
+          "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T46 follow-up (ENC-ISS-933): POST /api/v1/feed/plan-scope accepts each ids entry as {id, project_id} (preferred) as well as a bare id. The project the client names, taken from its own corpus row, is the key; a bare id still falls back to its prefix through the projects table. Found on gamma: prod-copied records keep their prod ids (ENC-PLN-051) while gamma projects carry gamma prefixes (ZNC), so prefix keying skipped all 158 ids of a real first page. An id's prefix does not determine its project in general. A malformed object entry is a 400. Response shape unchanged.",
+  "change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11804,6 +11963,21 @@
       "version": "2026-12-22.02",
       "date": "2026-12-22",
       "summary": "ENC-TSK-T46 follow-up (ENC-ISS-933): POST /api/v1/feed/plan-scope accepts each ids entry as {id, project_id} (preferred) as well as a bare id. The project the client names, taken from its own corpus row, is the key; a bare id still falls back to its prefix through the projects table. Found on gamma: prod-copied records keep their prod ids (ENC-PLN-051) while gamma projects carry gamma prefixes (ZNC), so prefix keying skipped all 158 ids of a real first page. An id's prefix does not determine its project in general. A malformed object entry is a 400. Response shape unchanged."
+    },
+    {
+      "version": "2026-12-22.03",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T48 (ENC-FTR-154): governed pings, unit 1. New entity notifications.ping: the ping row contract in enceladus-push-subscriptions (pk PING), the checker on the existing coordination_batch_poll clock (run first and isolated, so neither side can stop the other), claim-then-send with stale-claim retry, and the notify v2 type 'ping' (off by default). No table, queue, stream consumer or schedule is added."
+    },
+    {
+      "version": "2026-12-22.04",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated."
+    },
+    {
+      "version": "2026-12-22.05",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26)."
     }
   ]
 }

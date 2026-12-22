@@ -608,6 +608,47 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
         },
         ["document_id", "content", "agent_layer"],
     ),
+    "ping_arm": _governed(
+        {
+            "project_id": _str("Project that holds the target record (for example 'enceladus')."),
+            "trigger": _obj(
+                "What fires the ping. Record triggers are checked by the server: "
+                "{kind: 'status', record_id, status} fires when the record is at or past that status; "
+                "{kind: 'criterion', record_id, criterion_index} (0-based) fires when that criterion is stamped; "
+                "{kind: 'plan_complete', record_id: <plan>}. A record that ends by any route (closed, "
+                "deprecated, incomplete) fires every record trigger on it. {kind: 'judgment', record_id?} "
+                "is fired by an agent with ping.fire and an evidence id.",
+            ),
+            "label": _str("Short text io will see in detailed pushes (1-120 characters)."),
+            "deadline_hours": _num("Hours until one overdue push if it has not fired (default 8, at most 168)."),
+            "deadline_at": _str("Absolute deadline, ISO 8601 (instead of deadline_hours)."),
+            "armed_by": _str("Arming session id (ENC-SES-...), recorded as provenance only."),
+            "provider": _PROVIDER,
+        },
+        ["project_id", "trigger", "label"],
+    ),
+    "ping_fire": _governed(
+        {
+            "ping_id": _str("Ping id (PING-...) returned by ping.arm."),
+            "evidence_id": _str("An existing record or document id that shows the condition holds. "
+                                "The server checks that it exists, not that the judgment is right."),
+            "provider": _PROVIDER,
+        },
+        ["ping_id", "evidence_id"],
+    ),
+    "ping_cancel": _governed(
+        {
+            "ping_id": _str("Ping id (PING-...) to cancel while it is armed."),
+            "provider": _PROVIDER,
+        },
+        ["ping_id"],
+    ),
+    "ping_list": _schema(
+        {
+            "project_id": _PROJECT,
+            "state": _str("Filter by state.", enum=["armed", "fired", "cancelled", "expired", "all"]),
+        },
+    ),
     "component_propose": _governed(
         {
             "suggested_component_id": _str("Advisory component id; the approver chooses the real one."),

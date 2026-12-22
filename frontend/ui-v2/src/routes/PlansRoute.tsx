@@ -4,23 +4,32 @@
  * DOC-5E1E205FA664 section 5.9. The route is lazy and declared like /projects; `?project=` is validated like /docs
  * and is the single source of truth for the filter, so a filtered view is a shareable URL and the back button works.
  *
- * The page itself fetches nothing: `usePlansLens` reads the already-seeded corpus for structure and makes exactly
- * one plan-scoped request for the time scale (ENC-TSK-T05). No timer and no polling are added here — freshness
- * belongs to the corpus heal loop, which already runs on every route (section 5.8).
+ * The page itself fetches nothing: `usePlansLens` reads the already-seeded corpus for structure and order, and asks
+ * the plan-scoped read for the visible plans' times, one request per page (ENC-TSK-T47, DOC-AE30A50B5D31 D-3). The
+ * route owns the project filter and the visible count so the lens knows which plans are visible. No polling is added
+ * here — freshness belongs to the corpus heal loop, which already runs on every route (section 5.8).
  */
 
+import { useState } from 'react'
 import { useNavigate, useSearch } from '@tanstack/react-router'
+import { PLAN_PAGE_SIZE } from '../plans/lens/selectPlans'
 import { PlansPage } from '../plans/PlansPage'
 import { usePlansLens } from '../plans/usePlansLens'
 import { useNowTick } from '../plans/clock'
+import { useDesktopViewport } from '../plans/useDesktopViewport'
 
 export function PlansRoute() {
   const { project } = useSearch({ from: '/plans' }) as { project: string }
   const navigate = useNavigate()
-  const lens = usePlansLens()
+  // The visible count resets to the first page whenever the filter changes (the page did this itself before T47).
+  const [paged, setPaged] = useState({ project: project ?? '', count: PLAN_PAGE_SIZE })
+  const count = paged.project === (project ?? '') ? paged.count : PLAN_PAGE_SIZE
+  const lens = usePlansLens({ project: project ?? '', count })
   // ENC-TSK-S99-0B (W4.2): the now edge moves on a sixty second tick. Arithmetic only -- it issues no request, which
   // is what keeps an idle page down to the application's own heal deltas (criterion 12).
   const now = useNowTick()
+  // ENC-TSK-T53 (DOC-EF1B4457188F section 9.1): desktop expands every wave of a plan that is not complete.
+  const desktop = useDesktopViewport()
 
   return (
     <PlansPage
@@ -28,11 +37,18 @@ export function PlansRoute() {
       now={now}
       asOf={lens.asOf}
       stale={lens.stale}
+      warm={lens.warm}
       loading={lens.loading}
+      timeScaleLoading={lens.timeScaleLoading}
+      timeScaleError={lens.timeScaleError}
+      pendingPlanIds={lens.pendingPlanIds}
+      desktop={desktop}
       error={lens.error}
       storageFault={lens.storageFault}
       onRefresh={lens.refresh}
       project={project ?? ''}
+      count={count}
+      onCountChange={(next) => setPaged({ project: project ?? '', count: next })}
       onProjectChange={(next) => {
         // Replace rather than push: flicking through the filter should not bury the previous page in history.
         void navigate({ to: '/plans', search: next ? { project: next } : {}, replace: true })

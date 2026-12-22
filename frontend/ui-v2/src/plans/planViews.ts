@@ -55,6 +55,9 @@ export function rowSignature(row: PlansRow): string {
     row.created_at ?? '',
     row.first_checked_out_at ?? '',
     row.closed_at ?? '',
+    // ENC-TSK-T55: the tooltip prints both.
+    row.checkout_count ?? '',
+    row.transition_type ?? '',
   ].join('\u001f')
 }
 

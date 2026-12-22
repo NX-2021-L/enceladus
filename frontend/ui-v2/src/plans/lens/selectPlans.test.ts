@@ -109,4 +109,22 @@ describe('selectPlans', () => {
   it('an empty corpus selects nothing', () => {
     expect(selectPlans([])).toEqual({ plans: [], total: 0, remaining: 0, hasMore: false })
   })
+
+  /**
+   * ENC-ISS-933 (ENC-TSK-T47). With no dates on the device copy every plan tied and item_id descending put TRK-PLN-001
+   * above every ENC-, DVP- and INT- plan. Plan rows carry created_at on the corpus now (D-1a), so the newest plan
+   * across projects is first.
+   */
+  it('puts the newest plan across projects first, not TRK-PLN-001, once plan rows carry created_at', () => {
+    const corpus = [
+      plan('TRK-PLN-001', '2026-10-26T22:40:00Z', 'track'),
+      plan('ENC-PLN-108', '2026-11-19T00:29:27Z'),
+      plan('INT-PLN-035', '2026-11-18T09:00:00Z', 'intelligence'),
+      plan('DVP-PLN-022', '2026-12-20T03:00:00Z', 'devops'),
+    ]
+    expect(ids(selectPlans(corpus).plans)).toEqual(['DVP-PLN-022', 'ENC-PLN-108', 'INT-PLN-035', 'TRK-PLN-001'])
+    // The order the page painted before: undated, ids descending, TRK first.
+    const undated = corpus.map((r) => ({ ...r, created_at: null }))
+    expect(ids(selectPlans(undated).plans)[0]).toBe('TRK-PLN-001')
+  })
 })

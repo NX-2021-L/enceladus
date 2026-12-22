@@ -1,15 +1,15 @@
 /**
- * Plan-scoped read — GET /api/v1/feed/plan-scope (ENC-TSK-T05, ENC-PLN-108 W2.6).
+ * Plan-scoped read — POST /api/v1/feed/plan-scope {ids} (ENC-TSK-T46/T47, ENC-ISS-933, DOC-AE30A50B5D31 D-2).
  *
- * Ruling D-26 keeps the three lifecycle TIMESTAMPS off the corpus row: on 12,576 rows they were about 89 percent of
- * the widening's cost. They ride this route instead, which serves the newest twenty plans (decision D-9) and the
- * task rows of their trees THROUGH the same `build_tracker_entry` the corpus uses, at `scope=plan`. One row
- * contract, two scopes — a row from here and a row from the corpus have the same shape, which is the whole point of
- * P-4 and why the slim-corpus option was refused.
+ * The three lifecycle TIMESTAMPS of a task stay off the corpus row (ruling D-26). They ride this route instead, through
+ * the same `build_tracker_entry` the corpus uses at `scope=plan`: one row contract, two scopes (P-4).
  *
- * Called ONCE per Plans page open, by `usePlansLens`, and by no other route (ENC-TSK-T05 AC-4). `parent` and
- * `objectives_set` are already on corpus rows (D-28), so the page draws complete wave STRUCTURE before this read
- * lands; this read only fills in the time scale.
+ * The client names the ids. `usePlansLens` orders plans from the corpus (plan rows carry `created_at` since
+ * ENC-TSK-T46, D-1a), selects the visible page, resolves each plan's tree from the parent pointers the corpus already
+ * holds (D-28) and asks here for exactly those plans and tasks. The server therefore never rebuilds the task->parent
+ * index from a full tracker load, which is what made the old GET take 15 to 21 s on a cold Lambda (ENC-ISS-933).
+ *
+ * GET /feed/plan-scope still exists on the server for service-worker-cached bundles; this build no longer calls it.
  */
 
 import { API_BASE, SessionExpiredError } from './client'
@@ -28,14 +28,27 @@ export interface PlanScopeResponse {
   success: boolean
   generated_at?: string
   scope?: string
-  page_size?: number
-  total_plans?: number
+  /** Distinct ids the server was asked for. */
+  requested?: number
   plan_count?: number
   task_count?: number
-  /** The tree walk hit a bound (depth or task count) and the answer is partial. */
-  truncated?: boolean
+  /** Ids asked for and not returned: unknown, not a plan or task, or closed past the corpus window. */
+  skipped?: number
   items?: PlanScopeItem[]
 }
+
+/**
+ * One id to ask for, with the project from the client's own corpus row. The server keys the read by that project:
+ * an id's prefix does not determine its project (gamma keeps prod ids under gamma-prefixed projects), so a bare id
+ * is only a fallback.
+ */
+export interface PlanScopeAsk {
+  id: string
+  project_id?: string | null
+}
+
+/** The server's per-request bound (feed_query PLAN_SCOPE_POST_MAX_IDS). Larger asks are split. */
+export const PLAN_SCOPE_MAX_IDS = 1000
 
 export class PlanScopeFetchError extends Error {
   readonly status: number
@@ -46,18 +59,21 @@ export class PlanScopeFetchError extends Error {
   }
 }
 
-/** The three facts this route exists to deliver, keyed by record id. */
+/**
+ * The facts this route exists to deliver, keyed by record id: the three lifecycle stamps, and (ENC-TSK-T55) on task
+ * rows the checkout count and arc that the Plans tooltip prints. Each is present only when the row carries it.
+ */
 export interface PlanScopeTimes {
   created_at?: string | null
   first_checked_out_at?: string | null
   closed_at?: string | null
+  checkout_count?: number | null
+  transition_type?: string | null
 }
 
 export interface PlanScopeResult {
   times: ReadonlyMap<string, PlanScopeTimes>
-  truncated: boolean
   generatedAt: string | null
-  totalPlans: number | null
 }
 
 const text = (v: unknown): string | null => {
@@ -66,27 +82,9 @@ const text = (v: unknown): string | null => {
   return t ? t : null
 }
 
-/**
- * Fetch the plan-scoped read and reduce it to the timestamp overlay the lens needs.
- *
- * Only the three timestamps are taken. Everything else on these rows — title, status, parent, wave, objectives_set —
- * is deliberately ignored in favour of the corpus copy, so there is exactly one source of truth for structure and
- * this route cannot drift the page's wave resolution.
- */
-export async function fetchPlanScope(init?: { signal?: AbortSignal; project?: string }): Promise<PlanScopeResult> {
-  const qs = init?.project ? `?project=${encodeURIComponent(init.project)}` : ''
-  const res = await fetch(`${API_BASE}/feed/plan-scope${qs}`, {
-    signal: init?.signal,
-    credentials: 'include',
-    cache: 'no-store',
-    headers: { accept: 'application/json', 'x-requested-with': 'XMLHttpRequest' },
-  })
-  if (res.status === 401) throw new SessionExpiredError()
-  if (!res.ok) throw new PlanScopeFetchError(res.status, `Failed to read plan scope (${res.status})`)
-  const body = (await res.json()) as PlanScopeResponse
-
-  const times = new Map<string, PlanScopeTimes>()
-  for (const item of body.items ?? []) {
+/** Reduce response rows to the overlay the lens needs: the three timestamps, plus checkout_count and transition_type. */
+function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTimes>): void {
+  for (const item of items) {
     const id = text(item.record_id)
     if (!id) continue
     const attrs = item.attrs ?? {}
@@ -97,14 +95,50 @@ export async function fetchPlanScope(init?: { signal?: AbortSignal; project?: st
     if (created) entry.created_at = created
     if (firstOut) entry.first_checked_out_at = firstOut
     if (closed) entry.closed_at = closed
+    // ENC-TSK-T55: the tooltip's Checkouts and Arc lines. A count must be a whole number of 0 or more to count.
+    const count = attrs.checkout_count
+    if (typeof count === 'number' && Number.isInteger(count) && count >= 0) entry.checkout_count = count
+    const arc = text(attrs.transition_type)
+    if (arc) entry.transition_type = arc
     // An empty entry still records "this row was in scope", which is not useful; skip it so the overlay stays small.
-    if (Object.keys(entry).length > 0) times.set(id, entry)
+    if (Object.keys(entry).length > 0) into.set(id, entry)
   }
+}
 
-  return {
-    times,
-    truncated: body.truncated === true,
-    generatedAt: text(body.generated_at),
-    totalPlans: typeof body.total_plans === 'number' ? body.total_plans : null,
+/**
+ * POST the plan-scoped read for exactly `ids` and reduce it to the timestamp overlay.
+ *
+ * Only the three timestamps, and the tooltip's checkout count and arc, are taken. Everything else on these rows — title,
+ * status, parent, wave, objectives_set —
+ * is deliberately ignored in favour of the corpus copy, so there is exactly one source of truth for structure and
+ * this route cannot drift the page's wave resolution. More than PLAN_SCOPE_MAX_IDS ids go out as several requests in
+ * parallel; any one failing fails the whole call, so the caller sees one outcome per ask.
+ */
+export async function postPlanScope(asks: readonly PlanScopeAsk[], init?: { signal?: AbortSignal }): Promise<PlanScopeResult> {
+  const times = new Map<string, PlanScopeTimes>()
+  if (asks.length === 0) return { times, generatedAt: null }
+  const ids = asks.map((a) => (a.project_id ? { id: a.id, project_id: a.project_id } : a.id))
+  const chunks: (string | { id: string; project_id: string })[][] = []
+  for (let i = 0; i < ids.length; i += PLAN_SCOPE_MAX_IDS) chunks.push(ids.slice(i, i + PLAN_SCOPE_MAX_IDS))
+  const bodies = await Promise.all(
+    chunks.map(async (chunk) => {
+      const res = await fetch(`${API_BASE}/feed/plan-scope`, {
+        method: 'POST',
+        signal: init?.signal,
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { accept: 'application/json', 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' },
+        body: JSON.stringify({ ids: chunk }),
+      })
+      if (res.status === 401) throw new SessionExpiredError()
+      if (!res.ok) throw new PlanScopeFetchError(res.status, `Failed to read plan scope (${res.status})`)
+      return (await res.json()) as PlanScopeResponse
+    }),
+  )
+  let generatedAt: string | null = null
+  for (const body of bodies) {
+    toTimes(body.items ?? [], times)
+    generatedAt = text(body.generated_at) ?? generatedAt
   }
+  return { times, generatedAt }
 }

@@ -1,25 +1,37 @@
 /**
- * ENC-TSK-S98-0C (ENC-PLN-108 W3.3): the one piece of I/O the Plans page has.
+ * ENC-TSK-S98-0C (ENC-PLN-108 W3.3), reworked by ENC-TSK-T47 (ENC-ISS-933, DOC-AE30A50B5D31 section 9): the one piece
+ * of I/O the Plans page has.
  *
  * The lens itself is pure (DOC-5E1E205FA664 section 5.6) and knows nothing about the corpus or the kit. This hook is
  * the adapter between them: it maps the live corpus into `PlansRow`s and overlays the three lifecycle timestamps
- * from ENC-TSK-T05's plan-scoped read.
+ * from the plan-scoped read.
  *
- * Why two sources rather than one:
- *   - STRUCTURE (parent, wave, objectives_set, status) comes from the CORPUS, which is already seeded and healed on
- *     every route. Ruling D-28 keeps `parent` on the corpus row precisely so wave resolution needs no extra read.
- *   - TIME (created_at, first_checked_out_at, closed_at) comes from the PLAN-SCOPED READ. Ruling D-26 took these
- *     three off the corpus row because they were about 89 percent of the widening's cost.
+ * Where each fact comes from:
+ *   - STRUCTURE (parent, wave, objectives_set, status) and the PLAN ORDER come from the CORPUS. Ruling D-28 keeps
+ *     `parent` on the corpus row, and since ENC-TSK-T46 (D-1a, io's Q-1 ruling) a PLAN row carries `created_at`, so
+ *     the device copy is ordered newest-first with no read at all.
+ *   - TASK TIME (created_at, first_checked_out_at, closed_at) and the plans' own checkout and close times come from
+ *     POST /feed/plan-scope {ids}: one request per page, for exactly the visible plans and their trees (D-2, D-3).
+ *     On a filter change or "Show older plans" only the ids not already held are asked for; the stamps are write-once
+ *     facts, so a held value never needs fetching again within a page open.
  *
- * So the page renders complete wave structure immediately from the corpus and fills in the time scale when the
- * single plan-scope request lands. That request is made ONCE per page open and by no other route (ENC-TSK-T05 AC-4);
- * the page adds no polling of its own, because freshness is already owned by the corpus heal loop (section 5.8).
+ * And the PAINT GATE (D-4, io's ask): the page shows nothing but its header and skeletons until the corpus sync has
+ * settled and the first page's times have landed (or failed), so it never draws cards that then reorder and fill in.
+ * It fails open after READY_CEILING_MS. Once drawn, it never goes back to skeletons (D-5).
  */
 
 import { useEffect, useRef, useState } from 'react'
-import { useEnceladusCorpus } from '../search/CorpusProvider'
-import { fetchPlanScope, type PlanScopeTimes } from '../api/planScope'
+import { corpusRowContractIsCurrent, useEnceladusCorpus } from '../search/CorpusProvider'
+import { postPlanScope, type PlanScopeTimes } from '../api/planScope'
+import { PLAN_PAGE_SIZE, selectPlans } from './lens/selectPlans'
+import { planScopeIds } from './lens/planScopeIds'
 import type { PlansRow } from './planView'
+
+/** D-4: render what is ready after this long, with "Time scale is still loading", and fill in when it lands. */
+export const READY_CEILING_MS = 12_000
+
+/** Corpus states in which the sync has finished, well or badly. `warm` (device copy, sync running) and `seeding` have not. */
+const SETTLED = new Set(['live', 'stale', 'error'])
 
 /** Row types the Plans page can draw. Anything else in the corpus is not its business. */
 const LENS_TYPES = new Set(['plan', 'task'])
@@ -107,10 +119,26 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
   const created = newest(newest(times?.created_at, seen?.created_at), row.created_at)
   const firstOut = newest(newest(times?.first_checked_out_at, seen?.first_checked_out_at), row.first_checked_out_at)
   const closed = newest(newest(times?.closed_at, seen?.closed_at), row.closed_at)
-  if (created === (row.created_at ?? null) && firstOut === (row.first_checked_out_at ?? null) && closed === (row.closed_at ?? null)) {
+  // ENC-TSK-T55: the tooltip facts come from the plan-scoped read only; no corpus row or live event carries them.
+  const count = times?.checkout_count ?? null
+  const arc = times?.transition_type ?? null
+  if (
+    created === (row.created_at ?? null) &&
+    firstOut === (row.first_checked_out_at ?? null) &&
+    closed === (row.closed_at ?? null) &&
+    count === null &&
+    arc === null
+  ) {
     return row
   }
-  return { ...row, created_at: created, first_checked_out_at: firstOut, closed_at: closed }
+  return {
+    ...row,
+    created_at: created,
+    first_checked_out_at: firstOut,
+    closed_at: closed,
+    ...(count !== null ? { checkout_count: count } : {}),
+    ...(arc !== null ? { transition_type: arc } : {}),
+  }
 }
 
 /**
@@ -163,14 +191,41 @@ function rememberRowStamps(rows: readonly { id: string; fields?: Record<string, 
 }
 
 
+/**
+ * D-9: existing device copies were seeded before plan rows carried created_at, and a delta re-sends only rows whose
+ * version_seq moved, so an active device would never get the field on its own. One forced re-seed per tab fixes it.
+ * Module-scoped because it is per TAB, not per mount: leaving /plans and coming back must not re-seed again.
+ */
+let reseedState: 'idle' | 'running' | 'done' = 'idle'
+/** Mounted lenses to re-render when the re-seed finishes: the kit's own row update can land before the promise does. */
+const reseedListeners = new Set<() => void>()
+
+/** Test seam: the re-seed guard is per tab, so tests reset it themselves. */
+export const __resetReseedGuard = (): void => {
+  reseedState = 'idle'
+}
+
+export interface PlansLensOptions {
+  /** Project filter; empty or absent means all projects. */
+  project?: string | null
+  /** How many plans are visible: PLAN_PAGE_SIZE, plus PLAN_PAGE_SIZE per "Show older plans". */
+  count?: number
+}
+
 export interface PlansLens {
   /** Every row the page may draw, structure from the corpus and time from the plan-scoped read. */
   rows: readonly PlansRow[]
   /** Corpus `lastSeededAt` — the honest freshness signal (section 5.8), not a manual-refresh stamp. */
   asOf: string | null
   stale: boolean
-  /** True until the corpus has something to draw. The plan-scope read does not block the first paint. */
+  /** D-6: the corpus is the device copy and its sync is still running. */
+  warm: boolean
+  /** True until the page may draw (D-4): the paint gate, inverted. Once false it stays false (D-5). */
   loading: boolean
+  /** The page was drawn by the READY_CEILING_MS fail-open before the first page's times landed. */
+  timeScaleLoading: boolean
+  /** D-5: visible plans whose times have not landed yet. The page draws a skeleton row for each, never a blank card. */
+  pendingPlanIds: ReadonlySet<string>
   /**
    * FATAL only: the corpus could not be read, so there is nothing to draw. A failed plan-scope read is NOT fatal and
    * is reported separately -- the page keeps its wave structure and loses only the time scale.
@@ -184,36 +239,44 @@ export interface PlansLens {
    * can see why the first paint got slower, instead of the page looking broken for no stated reason.
    */
   storageFault: string | null
-  /** The plan-scope tree walk hit a bound and the time scale may be incomplete. */
-  truncated: boolean
   refresh: () => void
 }
 
-export function usePlansLens(): PlansLens {
+const addAll = (held: ReadonlySet<string>, ids: readonly string[]): ReadonlySet<string> => {
+  const next = new Set(held)
+  for (const id of ids) next.add(id)
+  return next
+}
+
+export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLensOptions = {}): PlansLens {
   const corpus = useEnceladusCorpus()
   const [times, setTimes] = useState<ReadonlyMap<string, PlanScopeTimes>>(() => new Map())
-  const [truncated, setTruncated] = useState(false)
+  /** Ids whose POST has settled, well or badly. A settled id is never asked for again (write-once facts). */
+  const [settled, setSettled] = useState<ReadonlySet<string>>(() => new Set())
+  /** Settled ids whose POST failed: the authoritative refresh clears these so they are asked for again. */
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set())
   const [scopeError, setScopeError] = useState<string | null>(null)
-  // One request per page open (ENC-TSK-T05 AC-4). StrictMode double-invokes effects in development, so the ref
-  // guards against a second call that would make the network capture lie.
-  const asked = useRef(false)
+  const [, setReseedTick] = useState(0)
+  const [ceilingPassed, setCeilingPassed] = useState(false)
+  const [everReady, setEverReady] = useState(false)
+  // Ids asked for and not yet settled. Read and written in effects only, so a re-render never re-asks for them.
+  const inflight = useRef(new Set<string>())
+  const abort = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    if (asked.current) return
-    asked.current = true
     const ac = new AbortController()
-    fetchPlanScope({ signal: ac.signal })
-      .then((result) => {
-        setTimes(result.times)
-        setTruncated(result.truncated)
-        setScopeError(null)
-      })
-      .catch((err: unknown) => {
-        if (ac.signal.aborted) return
-        // A failed overlay is not a failed page: structure still draws, the time scale is just missing.
-        setScopeError(err instanceof Error ? err.message : 'Could not read the plan time scale')
-      })
-    return () => ac.abort()
+    abort.current = ac
+    const held = inflight.current
+    const timer = setTimeout(() => setCeilingPassed(true), READY_CEILING_MS)
+    const onReseeded = () => setReseedTick((n) => n + 1)
+    reseedListeners.add(onReseeded)
+    return () => {
+      ac.abort()
+      clearTimeout(timer)
+      reseedListeners.delete(onReseeded)
+      // StrictMode re-runs effects: forget what this run asked for so the next run asks again.
+      held.clear()
+    }
   }, [])
 
   /**
@@ -230,7 +293,7 @@ export function usePlansLens(): PlansLens {
     rememberRowStamps(rows as readonly { id: string; fields?: Record<string, unknown> }[])
   }, [corpus.rows])
 
-  // No useMemo: the React Compiler is active and memoizes this on [corpus.rows, times] (eslint AC-16).
+  // No useMemo: the React Compiler is active and memoizes these (eslint AC-16).
   const rows: PlansRow[] = (() => {
     const out: PlansRow[] = []
     for (const row of corpus.rows ?? []) {
@@ -242,18 +305,98 @@ export function usePlansLens(): PlansLens {
     return out
   })()
 
+  const corpusSettled = SETTLED.has(corpus.status)
+  const plans = rows.filter((r) => r.record_type.toLowerCase() === 'plan')
+  const plansDated = plans.every((p) => p.created_at)
+  const selection = selectPlans(rows, { project: project || null, count })
+  const wanted = planScopeIds(selection.plans, rows)
+  // Each id travels with the project from its own corpus row: the server keys the read by it (ENC-TSK-T46 follow-up).
+  const projectOf = new Map(rows.map((r) => [r.item_id, r.project_id ?? '']))
+  const wantedKey = wanted.map((id) => `${id}\u0001${projectOf.get(id) ?? ''}`).join('\u0002')
+
+  // D-9: once per tab, when the settled corpus still holds plan rows from before they carried created_at. Not once
+  // this device has synced under the current row contract: then an undated plan is a plan with no date, and a 4.9 MB
+  // re-seed would not give it one.
+  const reseeding = reseedState === 'running'
+  const needsReseed = corpusSettled && plans.length > 0 && !plansDated && reseedState === 'idle' && !corpusRowContractIsCurrent()
+  const { refresh: corpusRefresh } = corpus
+  useEffect(() => {
+    if (!needsReseed || reseedState !== 'idle') return
+    // Module state, not React state: the guard is per tab, and the gate reads it during render (as T27's memory is).
+    reseedState = 'running'
+    // The kit keeps status 'live' through a forced re-seed, so the gate waits on the promise, not on status.
+    void corpusRefresh({ seed: true })
+      .catch(() => undefined)
+      .finally(() => {
+        reseedState = 'done'
+        for (const notify of reseedListeners) notify()
+      })
+  }, [needsReseed, corpusRefresh])
+
+  /**
+   * D-3: one POST per page for the ids not already held. The order is already right from the device copy when its
+   * plan rows are dated, so the ask goes out while the sync is still running (`warm`) rather than after it; anything
+   * the sync then adds to the page is asked for on the next pass.
+   */
+  const canAsk = !reseeding && !needsReseed && rows.length > 0 && (corpusSettled || (corpus.status === 'warm' && plansDated))
+  useEffect(() => {
+    if (!canAsk) return
+    const ac = abort.current
+    if (!ac || ac.signal.aborted) return
+    const asks = (wantedKey ? wantedKey.split('\u0002') : []).map((pair) => {
+      const [id, project] = pair.split('\u0001')
+      return { id, project_id: project || null }
+    })
+    const pending = asks.filter((a) => !settled.has(a.id) && !inflight.current.has(a.id))
+    const ask = pending.map((a) => a.id)
+    if (ask.length === 0) return
+    for (const id of ask) inflight.current.add(id)
+    postPlanScope(pending, { signal: ac.signal })
+      .then((result) => {
+        if (ac.signal.aborted) return
+        setTimes((prev) => {
+          const next = new Map(prev)
+          for (const [id, t] of result.times) next.set(id, t)
+          return next
+        })
+        setScopeError(null)
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return
+        // A failed overlay is not a failed page: structure still draws, the time scale is just missing.
+        setScopeError(err instanceof Error ? err.message : 'Could not read the plan time scale')
+        setFailed((prev) => addAll(prev, ask))
+      })
+      .finally(() => {
+        for (const id of ask) inflight.current.delete(id)
+        if (!ac.signal.aborted) setSettled((prev) => addAll(prev, ask))
+      })
+  }, [canAsk, wantedKey, settled])
+
+  // The gate (D-4). Every visible plan and tree id must have settled; a failed read counts as settled.
+  const pageSettled = wanted.every((id) => settled.has(id))
+  const gateOpen = corpusSettled && !reseeding && !needsReseed && pageSettled
+  // D-5: once drawn, never back to skeletons. Adjusting state while rendering, as React documents for derived state.
+  if (gateOpen && !everReady) setEverReady(true)
+  // Fail open only when there is something to draw: a cold seed still streaming its first rows keeps its skeleton.
+  const failedOpen = ceilingPassed && rows.length > 0 && !gateOpen && !everReady
+  const ready = everReady || gateOpen || failedOpen || Boolean(corpus.error && rows.length === 0)
+  const pendingPlanIds = new Set(selection.plans.map((p) => p.item_id).filter((id) => !settled.has(id)))
+
   return {
     rows,
     asOf: corpus.lastSeededAt ?? null,
     stale: Boolean(corpus.staleNotice),
-    loading: corpus.status === 'seeding' && rows.length === 0,
+    warm: corpus.status === 'warm',
+    loading: !ready,
+    timeScaleLoading: failedOpen,
+    pendingPlanIds: ready && !failedOpen ? pendingPlanIds : new Set(),
     // Deliberately NOT merged with scopeError: PlansPage treats `error` as fatal and replaces the whole page with
     // "Plans could not be loaded". Losing the time scale must not cost io the structure, which comes from the corpus
     // and is still perfectly good. Found on gamma, where /feed/plan-scope 404'd and blanked a page showing 60 plans.
     error: corpus.error ? String(corpus.error) : null,
     timeScaleError: scopeError,
     storageFault: corpus.storageFault ?? null,
-    truncated,
     /**
      * AUTHORITATIVE: `{ seed: true }` is what forces a full re-seed. Without it the kit's sync() takes the
      * heal-only branch whenever the stored seed is younger than seedMaxAgeMs, which W2.5 set to 24 hours --
@@ -265,8 +408,14 @@ export function usePlansLens(): PlansLens {
      * fields -- no objectives_set, no parent, no wave -- so every card read "0 tree tasks in 0 waves" and the
      * page's own refresh control could not repair it. CorpusRefreshButton already passes the flag for its
      * authoritative mode; this one did not.
+     *
+     * ENC-TSK-T47: it also forgets the ids whose time read FAILED, so they are asked for again.
      */
     refresh: () => {
+      if (failed.size > 0) {
+        setSettled((prev) => new Set([...prev].filter((id) => !failed.has(id))))
+        setFailed(new Set())
+      }
       void corpus.refresh({ seed: true })
     },
   }

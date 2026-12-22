@@ -148,6 +148,7 @@ Parameters:
     Description: >
       DVP-TSK-A23: PWA origin + base path; escalation push notifications deep-link to
       <AppBaseUrl>escalations/<ESC-ID>. Must end with a slash.
+      ENC-TSK-T54: production only; gamma always uses https://enceladus-gamma.jreese.net/.
   SharedLayerArn:
     Type: String
     # ENC-TSK-H05: bumped :7 -> :10 to match the live/working prod layer. The F65 hotfix
@@ -583,7 +584,9 @@ Resources:
           # DVP-TSK-A23 (E4-R29/R30): escalation web push. The VAPID key is derived from
           # COORDINATION_INTERNAL_API_KEY above (no new secret).
           PUSH_SUBSCRIPTIONS_TABLE: !Sub "enceladus-push-subscriptions${EnvironmentSuffix}"
-          APP_BASE_URL: !Ref AppBaseUrl
+          # ENC-TSK-T54: gamma pushes (pings, escalations) deep-link into the gamma PWA. Gamma passes no
+          # AppBaseUrl override, so the prod default used to leak in; prod still renders !Ref AppBaseUrl.
+          APP_BASE_URL: !If [IsGamma, https://enceladus-gamma.jreese.net/, !Ref AppBaseUrl]
           VAPID_SUBJECT: "https://jreese.net"
           # ENC-TSK-I71 (ENC-FTR-117 AC#8), backported to v4 by ENC-TSK-J91: idle-sweep
           # backstop config. Enable flag read by lambda_function; threshold read by

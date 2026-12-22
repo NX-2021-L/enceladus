@@ -31,6 +31,15 @@ export const formatStampZone = (ms: number): string => `${formatStamp(ms)} ${for
 /** "15:59:12 PST": the corpus freshness text. */
 export const formatClockSecondsZone = (ms: number): string => `${clockSeconds.format(ms)} ${formatZone(ms)}`
 
+/**
+ * ENC-TSK-T47 (DOC-AE30A50B5D31 D-6): a freshness stamp that never passes an old copy off as today's. On the Pacific
+ * day of `nowMs` it is the wall clock with seconds ("15:59:12 PST"); on any other day it carries its day and drops the
+ * seconds ("Dec 2 15:38 PST"). io's screenshot read a bare "15:38:36 PDT" in December, from before 2026-11-01.
+ */
+export function formatFreshStamp(ms: number, nowMs: number): string {
+  return formatDay(ms) === formatDay(nowMs) ? formatClockSecondsZone(ms) : formatStampZone(ms)
+}
+
 /** Epoch ms of an ISO string, a number or a Date; null when it is absent or does not parse. */
 export function toMs(v: string | number | Date | null | undefined): number | null {
   if (v === null || v === undefined || v === '') return null

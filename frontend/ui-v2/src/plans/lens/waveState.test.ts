@@ -242,3 +242,71 @@ describe('a member checked out with no stamp is active but not hot (ENC-TSK-T22)
     expect(expandedDefault(w, 'started')).toBe(false)
   })
 })
+
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F section 9, io's ruling 2026-12-22): "expand only on desktop, except plans that are
+ * complete which should be collapsed by default." Section 9.3's tests.
+ */
+describe('expandedDefault on desktop (section 9.1)', () => {
+  const fixtures: Record<string, WaveFacts> = {
+    hot: wave([inProgress()], { status: 'in-progress' }),
+    quiet: wave([closed(), open()]),
+    todo: wave([open(), open()]),
+    doneByParent: wave([closed()], { status: 'closed' }),
+    doneNoParent: wave([closed(), closed()]),
+    settling: wave([closed()], { status: 'in-progress' }),
+    empty: wave([]),
+  }
+  const statuses = ['drafted', 'started', 'incomplete', 'complete', 'Complete ', null, undefined, 'unknown']
+
+  it('expands every wave of a drafted, started or incomplete plan, done waves included', () => {
+    for (const status of ['drafted', 'started', 'incomplete', ' Started ']) {
+      for (const [name, w] of Object.entries(fixtures)) expect(expandedDefault(w, status, true), `${status} ${name}`).toBe(true)
+    }
+  })
+
+  it('collapses every wave of a complete plan', () => {
+    for (const status of ['complete', 'Complete ', 'COMPLETE']) {
+      for (const [name, w] of Object.entries(fixtures)) expect(expandedDefault(w, status, true), `${status} ${name}`).toBe(false)
+    }
+  })
+
+  it('a plan without a status is not complete, so it expands', () => {
+    expect(expandedDefault(fixtures.todo as WaveFacts, null, true)).toBe(true)
+    expect(expandedDefault(fixtures.todo as WaveFacts, undefined, true)).toBe(true)
+  })
+
+  it('desktop=false is identical to the phone rule on every fixture and status, and is the default', () => {
+    // The phone rule as it stood before the ruling, written out independently of the implementation.
+    const phone = (w: WaveFacts, s: string | null | undefined): boolean => {
+      const st = waveStatus(w)
+      return ['started', 'incomplete'].includes((s ?? '').trim().toLowerCase()) && st.hot && st.state !== 'done'
+    }
+    for (const s of statuses) {
+      for (const [name, w] of Object.entries(fixtures)) {
+        expect(expandedDefault(w, s, false), `${String(s)} ${name}`).toBe(phone(w, s))
+        expect(expandedDefault(w, s), `${String(s)} ${name} (default)`).toBe(phone(w, s))
+        expect(shown(w, s, null, false), `${String(s)} ${name} (shown)`).toBe(phone(w, s))
+      }
+    }
+  })
+
+  it('crossing 880 px re-evaluates the default and keeps a manual toggle that still matches its wave (D-3)', () => {
+    const w = fixtures.doneNoParent as WaveFacts
+    // No override: phone collapses a done wave, desktop opens it.
+    expect(shown(w, 'started', null, false)).toBe(false)
+    expect(shown(w, 'started', null, true)).toBe(true)
+    // Collapsed by hand on desktop: still collapsed after a resize to phone and back, because state and hotness held.
+    const collapsed = makeOverride(w, false)
+    expect(shown(w, 'started', collapsed, true)).toBe(false)
+    expect(shown(w, 'started', collapsed, false)).toBe(false)
+    // Opened by hand on a phone: still open on desktop and back.
+    const opened = makeOverride(w, true)
+    expect(shown(w, 'started', opened, false)).toBe(true)
+    expect(shown(w, 'started', opened, true)).toBe(true)
+    // Once the wave's state changes the override is spent on either width, and the width's default applies.
+    const reopened = wave([closed(), inProgress()])
+    expect(shown(reopened, 'started', collapsed, true)).toBe(true)
+    expect(shown(reopened, 'complete', collapsed, true)).toBe(false)
+  })
+})

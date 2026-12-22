@@ -81,8 +81,8 @@ routes:
     handlers:
       - "GET /api/v1/feed/corpus"
       - "GET /api/v1/feed/delta"
-      - "GET /api/v1/feed/plan-scope"
       - "GET /api/v1/projects"
+      - "POST /api/v1/feed/plan-scope"
     auth: "session"
     surface: "enceladus"
   - path: "/docs"

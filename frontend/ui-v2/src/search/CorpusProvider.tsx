@@ -93,7 +93,8 @@ export { SEED_MAX_AGE_MS }
  * ENC-TSK-T13 made the Plans page's refresh control authoritative, which fixes this ONLY for a user who presses it.
  * This fixes the first paint, which is what anyone actually sees.
  */
-export const CORPUS_ROW_CONTRACT = 'w2.1-objectives-set+parent+wave'
+export const CORPUS_ROW_CONTRACT = 'w2.1-objectives-set+parent+wave;t46-plan-created-at'
+// ENC-TSK-T47 (ENC-ISS-933, DOC-AE30A50B5D31 D-1a/D-9): plan rows gained created_at, so every device re-seeds once.
 const CONTRACT_KEY = 'enceladus:corpus-row-contract'
 
 const readContract = (): string | null => {
@@ -112,6 +113,13 @@ const writeContract = (): void => {
     /* best effort, exactly like the corpus store's own persistence */
   }
 }
+
+/**
+ * ENC-TSK-T47: has this device completed a sync under this build's row contract? The Plans lens asks before it forces
+ * its own re-seed (D-9): once the contract is current, a plan row without created_at is a plan with no date, not an
+ * old row, and re-seeding 4.9 MB would not give it one.
+ */
+export const corpusRowContractIsCurrent = (): boolean => !needsContractReseed(readContract())
 
 /** Pure so the decision is testable without a provider: a stored contract that is not this one needs a re-seed. */
 export const needsContractReseed = (stored: string | null): boolean => stored !== CORPUS_ROW_CONTRACT

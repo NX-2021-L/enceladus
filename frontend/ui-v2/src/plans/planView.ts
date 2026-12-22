@@ -15,7 +15,13 @@ import type { LensRow } from './lens/types'
 import { isCheckedOut, isTerminal, waveStatus, type WaveFacts, type WaveState, type WaveTaskFacts } from './lens/waveState'
 
 /** One corpus row as the page reads it: the lens row, the task facts of waveState, and the close stamp. */
-export type PlansRow = LensRow & WaveTaskFacts & { closed_at?: string | null }
+export type PlansRow = LensRow &
+  WaveTaskFacts & {
+    closed_at?: string | null
+    /** ENC-TSK-T53 (P-8): tooltip lines, drawn only when a row carries them. */
+    checkout_count?: number | string | null
+    transition_type?: string | null
+  }
 
 /** Heading of the Unassigned group, which the page draws as a wave tagged `none` after every wave (D-20). */
 export const UNASSIGNED_TITLE = 'Unassigned: no wave label and no wave number in the title'
@@ -29,6 +35,17 @@ export interface Bar {
   open: boolean
 }
 
+/** ENC-TSK-T53 (DOC-EF1B4457188F P-8): what the tooltip prints, in Pacific. Empty strings are drawn as their fallbacks. */
+export interface TaskTip {
+  created: string
+  firstCheckout: string
+  closed: string
+  wait: string
+  work: string
+  checkouts: string
+  arc: string
+}
+
 export interface TaskView {
   id: string
   title: string
@@ -36,6 +53,7 @@ export interface TaskView {
   /** The task's status role: the colour of its bar and nothing else (priority and record type never touch it). */
   role: StatusRole
   tip: string
+  tipData: TaskTip
   /** The creation ring; null when the row has no usable created_at. */
   createdPct: number | null
   wait: Bar | null
@@ -59,6 +77,8 @@ export interface WaveView {
   closed: number
   total: number
   tally: string
+  /** ENC-TSK-T53 (P-5): the mono tally of the right column, "5/5". */
+  tallyShort: string
   ariaLabel: (open: boolean) => string
   /** The inputs of waveState, kept so a toggle can be recorded and judged against the wave as it now is. */
   facts: WaveFacts
@@ -96,6 +116,23 @@ export interface PlanStats {
   span: string
   medianWait: string
   medianWork: string
+  /**
+   * ENC-TSK-T53 (P-7): the plan's leaf tasks' waits (creation to first checkout) and works (first checkout to close), in
+   * ms. A leaf is a member no other member names as its parent, as in the original artifact. The page's lead sentence
+   * takes its medians over these, across every plan it shows.
+   */
+  leafWaitsMs: number[]
+  leafWorksMs: number[]
+}
+
+/** ENC-TSK-T53 (P-7): the lead sentence's figures, across the plans on the page. */
+export interface PageStats {
+  nPlans: number
+  nTasks: number
+  nClosed: number
+  /** '' when no leaf task of the shown plans has the two stamps. */
+  medianWait: string
+  medianWork: string
 }
 
 export interface PlanView {
@@ -114,7 +151,7 @@ export interface PlanView {
   axis: AxisView
 }
 
-const median = (xs: readonly number[]): number | null => {
+export const median = (xs: readonly number[]): number | null => {
   if (xs.length === 0) return null
   const s = [...xs].sort((a, b) => a - b)
   const i = s.length >> 1
@@ -195,6 +232,16 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
     const waitOpen = c !== null && co === null && started && !fin && !isCheckedOut(t)
     const hasWork = co !== null && (z !== null || !fin)
     const cPct = c === null ? null : at(c)
+    const n = t.checkout_count
+    const tipData: TaskTip = {
+      created: c !== null ? formatStampZone(c) : '',
+      firstCheckout: co !== null ? formatStampZone(co) : '',
+      closed: z !== null ? formatStampZone(z) : '',
+      wait: c !== null && co !== null ? dur(co - c) : '',
+      work: co !== null && z !== null ? dur(z - co) : '',
+      checkouts: n === null || n === undefined || n === '' ? '' : String(n),
+      arc: t.transition_type ? String(t.transition_type) : '',
+    }
     const tipParts = [
       t.status ?? 'no status',
       c !== null ? `created ${formatStamp(c)}` : null,
@@ -207,6 +254,7 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       status: t.status ?? null,
       role,
       tip: tipParts.join(' · '),
+      tipData,
       createdPct: cPct,
       wait:
         cPct !== null && (co !== null || waitOpen)
@@ -247,6 +295,7 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       closed,
       total,
       tally: total > 0 ? `${closed} of ${total}` : 'no tasks',
+      tallyShort: `${closed}/${total}`,
       ariaLabel: (open) => `${open ? 'Collapse' : 'Expand'} wave ${g.tag}, ${st.state}, ${closed} of ${total} closed${ariaTail}`,
       facts,
       band,
@@ -256,10 +305,18 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
     }
   })
 
-  const waits = members.flatMap((t) => {
+  // P-7: a leaf is a member no other member names as its parent.
+  const parentsOfMembers = new Set(members.flatMap((t) => (t.parent ? [t.parent] : [])))
+  const leaves = members.filter((t) => !parentsOfMembers.has(t.item_id))
+  const leafWaitsMs = leaves.flatMap((t) => {
     const c = toMs(t.created_at)
     const co = checkoutOf(t)
-    return c !== null && co !== null ? co - c : []
+    return c !== null && co !== null && co >= c ? [co - c] : []
+  })
+  const leafWorksMs = leaves.flatMap((t) => {
+    const co = checkoutOf(t)
+    const z = closedAtOf(t)
+    return co !== null && z !== null && z >= co ? [z - co] : []
   })
   const works = members.flatMap((t) => {
     const co = checkoutOf(t)
@@ -285,8 +342,11 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       nClosed: members.filter(isTerminal).length,
       hasStats: works.length > 1,
       span: lastEvent !== null && firstEvent !== null ? dur(lastEvent - firstEvent) : '',
-      medianWait: dur(median(waits) ?? 0),
-      medianWork: dur(median(works) ?? 0),
+      // P-7: the medians are the leaf tasks' ("Median leaf wait ..., work ..."), '' when no leaf has both stamps.
+      medianWait: leafWaitsMs.length > 0 ? dur(median(leafWaitsMs) as number) : '',
+      medianWork: leafWorksMs.length > 0 ? dur(median(leafWorksMs) as number) : '',
+      leafWaitsMs,
+      leafWorksMs,
     },
     waves,
     axis: axisOf(layout),
@@ -319,4 +379,22 @@ export function axisOf(layout: TimeLayout): AxisView {
     }
   }
   return { days, ticks, gridsPct, gaps, hasNow: layout.hasNow }
+}
+
+/**
+ * ENC-TSK-T53 (DOC-EF1B4457188F P-7): the lead sentence's figures for the plans on the page, computed from the views
+ * the page already built: plans, tree tasks and closed tasks summed, and the medians over every shown plan's leaf tasks.
+ */
+export function pageStatsOf(views: readonly Pick<PlanView, 'stats'>[]): PageStats {
+  const waits = views.flatMap((v) => v.stats.leafWaitsMs)
+  const works = views.flatMap((v) => v.stats.leafWorksMs)
+  const mw = median(waits)
+  const mk = median(works)
+  return {
+    nPlans: views.length,
+    nTasks: views.reduce((a, v) => a + v.stats.nTasks, 0),
+    nClosed: views.reduce((a, v) => a + v.stats.nClosed, 0),
+    medianWait: mw === null ? '' : dur(mw),
+    medianWork: mk === null ? '' : dur(mk),
+  }
 }

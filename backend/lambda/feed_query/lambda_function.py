@@ -2187,8 +2187,9 @@ _task_parent_cache_at: float = 0.0
 def _plan_scope_overlay(raw_item: Dict[str, Any], transformed: Dict[str, Any]) -> None:
     """Copy what the shared transforms deliberately do not carry, for the plan scope only.
 
-    first_checked_out_at and closed_at are read here, from the raw item, rather than added to _transform_task_from_ddb:
-    that transform also feeds GET /api/v1/feed and /feed/tasks.json, whose bytes must not change. version_seq is what
+    first_checked_out_at, closed_at and (ENC-TSK-T55) checkout_count are read here, from the raw item, rather than added
+    to _transform_task_from_ddb: that transform also feeds GET /api/v1/feed and /feed/tasks.json, whose bytes must not
+    change. version_seq is what
     the corpus loader stamps (ENC-TSK-Q34) so a plan-scope row has the same fields as a corpus row.
     """
     for key in ("first_checked_out_at", "closed_at"):
@@ -2198,6 +2199,10 @@ def _plan_scope_overlay(raw_item: Dict[str, Any], transformed: Dict[str, Any]) -
     version_seq = _ddb_int(raw_item, "version_seq")
     if version_seq > 0:
         transformed["version_seq"] = version_seq
+    # ENC-TSK-T55: the tooltip's Checkouts line. Only when the item carries the attribute, so a task never checked out
+    # has no count rather than an invented 0. transition_type already rides the task transform.
+    if "N" in _ddb_attr(raw_item, "checkout_count"):
+        transformed["checkout_count"] = _ddb_int(raw_item, "checkout_count", -1)
 
 
 def _query_project_plan_records(pid: str, cutoff: dt.datetime) -> List[Dict[str, Any]]:

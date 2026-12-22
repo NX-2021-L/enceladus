@@ -346,6 +346,20 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "document_create_note", "Create note document", CREATE, gov=True, output=_minted("document_id"),
     )
 
+    # ENC-FTR-154 / ENC-TSK-T49: governed pings -- a one-shot push io asks for. Unflagged: the
+    # actions write only a row in the push table (never a tracker record, escalation or gate
+    # card), and io must turn the ping type on per device before any push arrives.
+    execute_actions["ping.arm"] = _entry(
+        "ping_arm", "Arm a ping", CREATE, gov=True, output=_minted("ping_id"),
+    )
+    execute_actions["ping.fire"] = _entry(
+        "ping_fire", "Fire a judgment ping", TRANSITION, gov=True,
+    )
+    execute_actions["ping.cancel"] = _entry(
+        "ping_cancel", "Cancel a ping", TRANSITION, gov=True,
+    )
+    search_actions["ping.list"] = _entry("ping_list", "List pings", READ)
+
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).
     execute_actions["component.propose"] = _entry(
