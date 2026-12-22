@@ -358,6 +358,26 @@ class Claims(Base):
         self.assertEqual(1, len(self.sent))
 
 
+class Topic(Base):
+    """ENC-TSK-T56: Apple refuses a Topic it cannot decode as base64url (BadWebPushTopic)."""
+
+    def test_sent_topic_is_valid_base64url(self):
+        self.device()
+        self.record("ENC-TSK-T48", "closed")
+        pid = self.arm({"kind": "status", "record_id": "ENC-TSK-T48", "status": "closed"})
+        self.check()
+        topic = self.sent[0][1]["Topic"]
+        self.assertRegex(topic, r"^[A-Za-z0-9_-]{1,32}$")
+        self.assertNotEqual(1, len(topic) % 4, topic)
+        self.assertEqual(pid.replace("-", ""), topic)
+
+    def test_push_topic_shape(self):
+        for raw in ("PING-47affb1fe274", "PING-a", "x" * 40, "PING-ab.cd!", ""):
+            topic = pings.push_topic(raw)
+            self.assertRegex(topic, r"^[A-Za-z0-9_-]{1,32}$", raw)
+            self.assertNotEqual(1, len(topic) % 4, raw)
+
+
 class Devices(Base):
     def test_device_with_type_off_or_absent_receives_nothing(self):
         self.device("dev-off-aaaa", ping_on=False)
