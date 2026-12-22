@@ -6,11 +6,12 @@
  * State ownership: records live in TanStack Query; useState holds only view state (the open
  * row key, bucket, draft note, chosen candidate).
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { allowedVerdicts, approve, cardFromConflict, deny, type Verdict } from '@io-kit/gates'
+import { allowedVerdicts, approve, cardFromConflict, deny, type DecideReceipt, type Verdict } from '@io-kit/gates'
 import { DiffView, ProposedCallPreview } from '@io-kit/gates/react'
-import { Alert, Button, Container, FormField, Header, KeyValuePairs, Modal } from '../design-system'
+import { decideEach, type DecisionResult } from '@io-kit/approvals'
+import { Alert, Button, Container, Flashbar, FormField, Header, KeyValuePairs, Modal } from '../design-system'
 import { Table } from '../components/StackedTable'
 import { Tabs } from '../components/StripTabs'
 import { Tag, UrgencyBadge } from '../components/Pill'
@@ -19,8 +20,9 @@ import { RecordLink } from '../components/RecordLink'
 import { useCanExecute } from '../auth/useCan'
 import { useEscalationRealtimeNonce } from './GateInboxPanel'
 import {
-  decideCard, describeError, describeReceipt, fetchCockpitFeed, normalizeCard, replaceCard,
-  type CockpitFeed, type CockpitNotice,
+  batchOrder, bulkEligible, decideCard, describeError, describeReceipt, EscalationDecisionError, escalationAdapter,
+  fetchCockpitFeed, hubVerdict, normalizeCard, replaceCard, reviewOrder,
+  type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
@@ -40,15 +42,25 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
   const [deciding, setDeciding] = useState(false)
   const [notice, setNotice] = useState<CockpitNotice | null>(null)
   const canDecide = useCanExecute('escalation.request')
+  // Bulk decide (ENC-TSK-T44): view state only. The rows stay in TanStack Query (D-08); the selection is keys.
+  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set())
+  const [dropped, setDropped] = useState(0)
+  const [bulkVerdict, setBulkVerdict] = useState<BulkVerdict | null>(null)
+  const [notes, setNotes] = useState<Record<string, string>>({})
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null)
+  const [bulkFlash, setBulkFlash] = useState<BulkFlashItem[]>([])
+  const bulkRunning = bulkProgress !== null
+  const bulkRunningRef = useRef(false)
 
   const feedQuery = useQuery({
     queryKey: [FEED_KEY, compact],
     queryFn: () => fetchCockpitFeed(compact),
-    refetchInterval: POLL_INTERVAL_MS,
+    // A running batch pauses the poll (§6); one invalidate at its end catches up.
+    refetchInterval: bulkRunning ? false : POLL_INTERVAL_MS,
   })
   const realtimeNonce = useEscalationRealtimeNonce()
   useEffect(() => {
-    if (realtimeNonce > 0) void queryClient.invalidateQueries({ queryKey: [FEED_KEY] })
+    if (realtimeNonce > 0 && !bulkRunningRef.current) void queryClient.invalidateQueries({ queryKey: [FEED_KEY] })
   }, [realtimeNonce, queryClient])
 
   const rows = toEscalationRows(feedQuery.data?.cards ?? [])
@@ -58,6 +70,71 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
   const visibleRows = compact ? filterRows(rows, 'pending').slice(0, COMPACT_LIMIT) : filterRows(rows, bucket)
   const focusRow = focusId ? (rows.find((r) => r.id === focusId) ?? null) : null
   const openRow = openKey ? (rows.find((r) => r.key === openKey) ?? null) : null
+  const bulkOn = !compact && bucket === 'pending'
+  const selectedRows = rows.filter((r) => selectedKeys.has(r.key) && bulkEligible(r, canDecide))
+  const approveRows = selectedRows.filter((r) => bulkEligible(r, canDecide, 'approve'))
+  const denyRows = selectedRows.filter((r) => bulkEligible(r, canDecide, 'reject'))
+  const bulkRows = bulkVerdict === 'approve' ? approveRows : bulkVerdict === 'reject' ? denyRows : []
+  const notesComplete = denyRows.length > 0 && denyRows.every((r) => (notes[r.key] ?? '').trim() !== '')
+
+  function onSelectionChange(picked: EscalationRow[]) {
+    const eligible = picked.filter((r) => bulkEligible(r, canDecide))
+    // ds2 Table's select-all toggles on "every row selected", which ineligible rows never are: a second
+    // select-all over an already complete eligible selection clears it instead of re-selecting.
+    const pendingEligible = visibleRows.filter((r) => bulkEligible(r, canDecide))
+    const toggleAll = picked.length === visibleRows.length && visibleRows.length > 0
+    const clear = toggleAll && pendingEligible.length > 0 && pendingEligible.every((r) => selectedKeys.has(r.key))
+    setSelectedKeys(clear ? new Set() : new Set(eligible.map((r) => r.key)))
+    setDropped(clear ? 0 : picked.length - eligible.length)
+  }
+
+  function openBulk(v: BulkVerdict) {
+    if (v === 'reject') setNotes((cur) => Object.fromEntries(denyRows.map((r) => [r.key, cur[r.key] ?? ''])))
+    setBulkVerdict(v)
+  }
+
+  /** One decide per escalation, sequential, createdAt order (D-06); a failure never stops the rest. */
+  async function runBulk(v: BulkVerdict) {
+    const batch = batchOrder(v === 'approve' ? approveRows : denyRows)
+    const noteFor = (r: EscalationRow) => (notes[r.key] ?? '').trim()
+    setBulkVerdict(null)
+    setBulkFlash([])
+    setBulkProgress({ done: 0, total: batch.length })
+    bulkRunningRef.current = true
+    const notices = new Map<string, CockpitNotice>()
+    const adapter = {
+      key: escalationAdapter.key,
+      decide: async (row: EscalationRow, verdict: BulkVerdict, note: string) => {
+        try {
+          return await escalationAdapter.decide(row, verdict, note)
+        } catch (e) {
+          if (e instanceof EscalationDecisionError) notices.set(row.key, e.notice)
+          throw e
+        }
+      },
+    }
+    let done = 0
+    try {
+      await decideEach(batch, adapter, v, (r) => (v === 'reject' ? noteFor(r) : ''), (result, refreshed, row) => {
+        done += 1
+        if (result.state === 'ok') {
+          setSelectedKeys((s) => { const n = new Set(s); n.delete(row.key); return n })
+        } else if (refreshed !== undefined) {
+          // ENC-TSK-R50 AC5: the re-rendered card replaces the row; it stays for a second look.
+          queryClient.setQueryData<CockpitFeed>([FEED_KEY, compact], (feed) => replaceCard(feed, refreshed.card))
+        }
+        // the flash copy needs only the verdict type; never build a deny here (it throws on an empty note)
+        const item = bulkFlashFor(result, row, v === 'approve' ? hubVerdict(v, '') : ({ type: 'deny', reason: noteFor(row) } as Verdict), notices.get(row.key))
+        setBulkFlash((cur) => [...cur, item])
+        setBulkProgress({ done, total: batch.length })
+      })
+    } finally {
+      bulkRunningRef.current = false
+      setBulkProgress(null)
+      setDropped(0)
+      void queryClient.invalidateQueries({ queryKey: [FEED_KEY] })
+    }
+  }
 
   function closeModal() {
     setOpenKey(null)
@@ -117,7 +194,30 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       items={feedQuery.isPending ? [] : items}
       trackBy="key"
       empty={feedQuery.isPending ? 'Loading escalations…' : emptyText}
+      {...(bulkOn ? {
+        selectionType: 'multi' as const,
+        selectedItems: selectedRows,
+        onSelectionChange: ({ detail }: { detail: { selectedItems: EscalationRow[] } }) => onSelectionChange(detail.selectedItems),
+      } : {})}
     />
+  )
+
+  const bulkBar = bulkOn && (
+    <div className="ev2-queue__bar ev2-esc__bulkbar" data-testid="bulk-bar">
+      <Button variant="primary" disabled={!canDecide || bulkRunning || approveRows.length === 0} onClick={() => openBulk('approve')}>
+        Approve{approveRows.length > 0 ? ` (${approveRows.length})` : ''}
+      </Button>
+      <Button variant="normal" disabled={!canDecide || bulkRunning || denyRows.length === 0} onClick={() => openBulk('reject')}>
+        Deny{denyRows.length > 0 ? ` (${denyRows.length})` : ''}
+      </Button>
+      {bulkProgress && <span>Deciding {bulkProgress.done} of {bulkProgress.total}…</span>}
+      {dropped > 0 && (
+        <span className="ev2-queue__sug" data-testid="bulk-dropped">
+          {dropped} {dropped === 1 ? 'row needs' : 'rows need'} the single-card flow (candidates, acknowledge-only, destructive or step-up)
+        </span>
+      )}
+      {!canDecide && <span className="ev2-queue__sug">Deciding needs execute permission.</span>}
+    </div>
   )
 
   const tabs = (
@@ -129,7 +229,12 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
     ] as const
   ).map((tab) => ({
     ...tab,
-    content: table(visibleRows, bucket === 'pending' ? 'Nothing awaiting your decision.' : 'No escalations in this bucket.'),
+    content: (
+      <>
+        {tab.id === 'pending' && bulkBar}
+        {table(visibleRows, bucket === 'pending' ? 'Nothing awaiting your decision.' : 'No escalations in this bucket.')}
+      </>
+    ),
   }))
 
   const verdicts = openRow ? allowedVerdicts(openRow.card) : []
@@ -191,6 +296,11 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       )}
       {/* With a card open the notice renders inside the modal (a 412 keeps it open), else here. */}
       {openRow === null && noticeAlert}
+      {!compact && bulkFlash.length > 0 && (
+        <div className="ev2-esc__notice" data-testid="bulk-results">
+          <Flashbar items={bulkFlash} />
+        </div>
+      )}
 
       {feedQuery.isError && (
         <div className="ev2-esc__notice">
@@ -262,7 +372,102 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
           </div>
         )}
       </Modal>
+
+      {!compact && (
+        <Modal
+          visible={bulkVerdict !== null}
+          header={`${bulkVerdict === 'approve' ? 'Approve' : 'Deny'} ${bulkRows.length} escalation${bulkRows.length === 1 ? '' : 's'}`}
+          size="large"
+          onDismiss={() => setBulkVerdict(null)}
+          footer={(
+            <div className="ev2-esc__actions">
+              <Button variant="normal" onClick={() => setBulkVerdict(null)}>Cancel</Button>
+              {bulkVerdict === 'approve' ? (
+                <Button variant="primary" disabled={bulkRows.length === 0} onClick={() => void runBulk('approve')}>Approve &amp; apply each</Button>
+              ) : (
+                <Button variant="primary" disabled={!notesComplete} onClick={() => void runBulk('reject')}>Deny each</Button>
+              )}
+            </div>
+          )}
+        >
+          <p className="ev2-esc__prose">Each escalation is decided on its own, with its own request.</p>
+          {bulkVerdict === 'reject' && <p className="ev2-esc__prose">Each needs a guidance note. It is recorded on the receipt and returned to the requesting session.</p>}
+          <div data-testid="bulk-review">
+            {reviewOrder(bulkRows).map((row) => (
+              <BulkReviewItem
+                key={row.key}
+                row={row}
+                note={bulkVerdict === 'reject' ? (notes[row.key] ?? '') : undefined}
+                onNote={(v) => setNotes((cur) => ({ ...cur, [row.key]: v }))}
+                onCopyToAll={() => setNotes((cur) => Object.fromEntries(bulkRows.map((r) => [r.key, cur[row.key] ?? ''])))}
+              />
+            ))}
+          </div>
+        </Modal>
+      )}
     </>
+  )
+}
+
+interface BulkFlashItem {
+  id: string
+  type: 'success' | 'warning' | 'error'
+  header: string
+  content: ReactNode
+  dismissible: boolean
+}
+
+/** One result flash per escalation, in the cockpit's own copy (describeReceipt / describeError). */
+function bulkFlashFor(result: DecisionResult<DecideReceipt>, row: EscalationRow, verdict: Verdict, notice: CockpitNotice | undefined): BulkFlashItem {
+  if (result.state === 'ok' && result.outcome !== undefined) {
+    const n = describeReceipt(row.card, verdict, result.outcome)
+    return { id: row.key, type: 'success', header: n.header, dismissible: true, content: <>{n.detail}{n.receipt && <code className="ev2-esc__mono"> {n.receipt}</code>}</> }
+  }
+  const header = notice ? `${notice.header}: ${row.id}` : `${verdict.type === 'approve' ? 'Approve' : 'Deny'} not applied: ${row.id}`
+  const detail = notice?.detail ?? result.message ?? 'Decision failed'
+  const stays = result.state === 'conflict' ? ' The row stays in Pending for a second look.' : ''
+  return { id: row.key, type: result.state === 'conflict' ? 'warning' : 'error', header, dismissible: true, content: `${detail}${stays}` }
+}
+
+function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
+  row: EscalationRow
+  note: string | undefined
+  onNote: (v: string) => void
+  onCopyToAll: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const card = row.card
+  const calls = card.proposedCalls ?? []
+  return (
+    <div className="ev2-queue__item ev2-esc__bulkitem" data-testid="bulk-item" data-key={row.key}>
+      <div className="ev2-esc__focus-head">
+        <span className="ev2-esc__mono">{row.id}</span> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
+      </div>
+      <div className="ev2-esc__mono">
+        <RecordLink id={row.targetRecordId} /> {row.title}
+        {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
+      </div>
+      <button type="button" className="ev2-esc__idlink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {open ? 'Hide what is applied' : 'Show what is applied'}
+      </button>
+      {open && (
+        <div className="ev2-esc__bulkpreview" data-testid="bulk-preview">
+          {calls.map((c) => <ProposedCallPreview key={c.callHash} call={c} diff={card.diff} />)}
+          {calls.length === 0 && card.diff && <DiffView diff={card.diff} />}
+          {calls.length === 0 && !card.diff && <p className="ev2-esc__prose">This card carries no proposed call or computed diff; the hub applies its requested mutation: {row.title}.</p>}
+        </div>
+      )}
+      {note !== undefined && (
+        <>
+          <textarea
+            className="ev2-esc__textarea" rows={2} value={note}
+            placeholder="Why this is denied, and what to do instead…" aria-label={`Guidance note for ${row.id}`}
+            onChange={(event) => onNote(event.target.value)}
+          />
+          <Button variant="link" disabled={note.trim() === ''} onClick={onCopyToAll}>Copy this note to all</Button>
+        </>
+      )}
+    </div>
   )
 }
 

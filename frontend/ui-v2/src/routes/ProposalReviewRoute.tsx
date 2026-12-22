@@ -5,8 +5,8 @@ import { Alert, Button, Modal } from '../design-system'
 import { PageHeader } from '../components/PageHeader'
 import { Tag } from '../components/Pill'
 import { useCanExecute } from '../auth/useCan'
-import { useApprovalQueue } from '../approvals/useApprovalQueue'
-import type { Verdict } from '../approvals/types'
+import { useApprovalQueue } from '@io-kit/approvals/react'
+import type { Verdict } from '@io-kit/approvals'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import {
   COMPONENT_ID_PATTERN, MIN_REJECT_REASON, componentProposalAdapter, getProposal,

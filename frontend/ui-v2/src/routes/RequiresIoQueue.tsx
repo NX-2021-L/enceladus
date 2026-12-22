@@ -7,8 +7,8 @@ import { Button, Flashbar, Modal, Select } from '../design-system'
 import { Table } from '../components/StackedTable'
 import { Tag } from '../components/Pill'
 import { useCanExecute } from '../auth/useCan'
-import { useApprovalQueue } from '../approvals/useApprovalQueue'
-import type { Verdict } from '../approvals/types'
+import { useApprovalQueue } from '@io-kit/approvals/react'
+import type { Verdict } from '@io-kit/approvals'
 import {
   COMPONENT_ID_PATTERN, MIN_REJECT_REASON, componentProposalAdapter,
   type ComponentFloor, type ComponentProposal, type ProposalPayload,

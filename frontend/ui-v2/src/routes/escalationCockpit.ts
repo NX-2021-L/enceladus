@@ -6,10 +6,12 @@
  * requiredAuth step_up cards. The backend remains the arbiter of the human-only gates.
  */
 import {
-  assertVerdictAllowed, callHashFor, createGateSource, GateHttpError, makeIdempotencyKey,
-  type DecideInput, type DecideReceipt, type GateCard, type State, type Verdict,
+  allowedVerdicts, approve, assertVerdictAllowed, callHashFor, cardFromConflict, createGateSource, deny, GateHttpError,
+  makeIdempotencyKey, type DecideInput, type DecideReceipt, type GateCard, type State, type Verdict,
 } from '@io-kit/gates'
+import { ApprovalDecisionError, type ApprovalAdapter, type Verdict as BulkVerdict } from '@io-kit/approvals'
 import { gateFetch, humanSession } from './GateInboxPanel'
+import { toEscalationRows, type EscalationRow } from './escalationRows'
 
 export const gateSource = createGateSource({ baseUrl: '', fetch: gateFetch, getHumanSession: humanSession })
 
@@ -142,4 +144,88 @@ export function describeError(e: unknown, fresh?: GateCard, sent?: GateCard): Co
     }
   }
   return { type: 'error', header: 'Decision was not recorded', detail: message }
+}
+
+/* ---- Bulk decide (ENC-TSK-T44, DOC-DB9467D97540 §5, D-01..D-08, D-12) -------------------------------------- */
+
+export type { BulkVerdict }
+
+/** The queue's reject is the hub's deny; a bulk approve never picks a candidate (candidate cards are single-card). */
+export function hubVerdict(verdict: BulkVerdict, note: string): Verdict {
+  return verdict === 'approve' ? approve(undefined) : deny(note)
+}
+
+/**
+ * Why a row cannot join a bulk decision, or null when it can. The line is drawn on destructiveness, not on risk
+ * (D-01, D-02): a proposed call with destructiveHint or method DELETE, an irreversible blast radius or a step_up
+ * requirement keeps a card on the single-card flow, as do candidates and acknowledge-only cards (D-12).
+ * With no verdict, a row qualifies when either Approve or Deny could take it.
+ */
+export function bulkBlockReason(row: EscalationRow, canDecide: boolean, verdict?: BulkVerdict): string | null {
+  const card = row.card
+  if (row.bucket !== 'pending') return 'not pending'
+  if (!row.decidable || !canDecide) return 'not decidable here'
+  const allowed = allowedVerdicts(card)
+  const wanted = verdict === undefined ? ['approve', 'deny'] : [verdict === 'approve' ? 'approve' : 'deny']
+  if (!wanted.some((v) => (allowed as string[]).includes(v))) return 'acknowledge-only'
+  if (card.candidates) return 'has candidates'
+  const calls = card.proposedCalls ?? []
+  if (calls.some((c) => c.annotations?.destructiveHint === true)) return 'destructive call'
+  if (calls.some((c) => c.method === 'DELETE')) return 'DELETE call'
+  if (card.blastRadius?.irreversible === true) return 'irreversible'
+  if (card.requiredAuth === 'step_up') return 'step-up'
+  return null
+}
+
+export function bulkEligible(row: EscalationRow, canDecide: boolean, verdict?: BulkVerdict): boolean {
+  return bulkBlockReason(row, canDecide, verdict) === null
+}
+
+const time = (iso: string | undefined) => {
+  const t = iso ? Date.parse(iso) : NaN
+  return Number.isNaN(t) ? Infinity : t
+}
+
+/** Batch order: createdAt ascending, so the earlier request applies first when two cards share a target (D-06). */
+export function batchOrder(rows: readonly EscalationRow[]): EscalationRow[] {
+  return [...rows].sort((a, b) => time(a.createdAt) - time(b.createdAt) || a.key.localeCompare(b.key))
+}
+
+const RISK_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 }
+
+/** Confirm-modal order: critical and high first, so they are read first (D-01); then the batch order. */
+export function reviewOrder(rows: readonly EscalationRow[]): EscalationRow[] {
+  return batchOrder(rows).sort((a, b) => (RISK_RANK[a.risk] ?? 4) - (RISK_RANK[b.risk] ?? 4))
+}
+
+/** A refused bulk decision, carrying the cockpit's copy for it (describeError) so the result flash reuses it. */
+export class EscalationDecisionError extends ApprovalDecisionError<EscalationRow> {
+  readonly notice: CockpitNotice
+  constructor(status: number, notice: CockpitNotice, refreshed?: EscalationRow) {
+    super(status, notice.detail, refreshed)
+    this.name = 'EscalationDecisionError'
+    this.notice = notice
+  }
+}
+
+/**
+ * The escalation adapter for @io-kit/approvals (§5). decide is the unchanged decideCard path (If-Match etag, subject
+ * version, a fresh Idempotency-Key, callHash on approve). A refusal becomes an ApprovalDecisionError whose 412
+ * carries the re-rendered card as a row, so decideEach hands it back and the cockpit swaps it into its cache.
+ * The cockpit owns its rows in TanStack Query (D-08), so list() is only here to complete the contract.
+ */
+export const escalationAdapter: ApprovalAdapter<EscalationRow, string, DecideReceipt> = {
+  list: async () => toEscalationRows((await fetchCockpitFeed(true)).cards).filter((r) => r.bucket === 'pending'),
+  key: (row) => row.key,
+  version: (row) => row.card.etag ?? '',
+  decide: async (row, verdict, note) => {
+    try {
+      return await decideCard(row.card, hubVerdict(verdict, note))
+    } catch (e) {
+      const conflict = cardFromConflict(e)
+      const fresh = conflict === undefined ? undefined : normalizeCard(conflict)
+      const status = e instanceof GateHttpError ? e.status : fresh !== undefined ? 412 : 0
+      throw new EscalationDecisionError(status, describeError(e, fresh, row.card), fresh === undefined ? undefined : toEscalationRows([fresh])[0])
+    }
+  },
 }
