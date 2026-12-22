@@ -158,12 +158,16 @@ export function hubVerdict(verdict: BulkVerdict, note: string): Verdict {
 /**
  * Why a row cannot join a bulk decision, or null when it can. The line is drawn on destructiveness, not on risk
  * (D-01, D-02): a proposed call with destructiveHint or method DELETE, an irreversible blast radius or a step_up
- * requirement keeps a card on the single-card flow, as do candidates and acknowledge-only cards (D-12).
+ * requirement keeps a card on the single-card flow, as do candidates and acknowledge-only cards (D-12) and cards the hub
+ * derives at read time (paused approvals, stale locks), which have no stored record to decide.
  * With no verdict, a row qualifies when either Approve or Deny could take it.
  */
 export function bulkBlockReason(row: EscalationRow, canDecide: boolean, verdict?: BulkVerdict): string | null {
   const card = row.card
   if (row.bucket !== 'pending') return 'not pending'
+  // The hub's decide route serves stored escalation records of any kind. Derived cards (paused GitHub approvals
+  // DRV-PA-*, stale locks DRV-SL-*) exist only at read time, so a decide on them is a 404 (io's gamma test).
+  if (isDerivedCard(card)) return 'derived'
   if (!row.decidable || !canDecide) return 'not decidable here'
   const allowed = allowedVerdicts(card)
   const wanted = verdict === undefined ? ['approve', 'deny'] : [verdict === 'approve' ? 'approve' : 'deny']
@@ -175,6 +179,11 @@ export function bulkBlockReason(row: EscalationRow, canDecide: boolean, verdict?
   if (card.blastRadius?.irreversible === true) return 'irreversible'
   if (card.requiredAuth === 'step_up') return 'step-up'
   return null
+}
+
+/** A card the hub builds at read time (include_derived) rather than a stored escalation record. */
+export function isDerivedCard(card: GateCard): boolean {
+  return (card as GateCard & { derived?: unknown }).derived === true || (card.id ?? '').startsWith('DRV-')
 }
 
 export function bulkEligible(row: EscalationRow, canDecide: boolean, verdict?: BulkVerdict): boolean {

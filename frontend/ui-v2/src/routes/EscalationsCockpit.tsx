@@ -213,7 +213,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       {bulkProgress && <span>Deciding {bulkProgress.done} of {bulkProgress.total}…</span>}
       {dropped > 0 && (
         <span className="ev2-queue__sug" data-testid="bulk-dropped">
-          {dropped} {dropped === 1 ? 'row needs' : 'rows need'} the single-card flow (candidates, acknowledge-only, destructive or step-up)
+          {dropped} {dropped === 1 ? 'row needs' : 'rows need'} the single-card flow (candidates, acknowledge-only, derived, destructive or step-up)
         </span>
       )}
       {!canDecide && <span className="ev2-queue__sug">Deciding needs execute permission.</span>}
@@ -417,16 +417,38 @@ interface BulkFlashItem {
   dismissible: boolean
 }
 
-/** One result flash per escalation, in the cockpit's own copy (describeReceipt / describeError). */
+/**
+ * One compact result flash per escalation (io's gamma test on a phone: full receipts were a wall of JSON): a one-line
+ * header with the outcome and the ID; the cockpit's own copy (describeReceipt / describeError) and the raw receipt sit
+ * in a collapsed details block.
+ */
 function bulkFlashFor(result: DecisionResult<DecideReceipt>, row: EscalationRow, verdict: Verdict, notice: CockpitNotice | undefined): BulkFlashItem {
   if (result.state === 'ok' && result.outcome !== undefined) {
     const n = describeReceipt(row.card, verdict, result.outcome)
-    return { id: row.key, type: 'success', header: n.header, dismissible: true, content: <>{n.detail}{n.receipt && <code className="ev2-esc__mono"> {n.receipt}</code>}</> }
+    return {
+      id: row.key, type: 'success', dismissible: true,
+      header: `${verdict.type === 'approve' ? 'Approved' : 'Denied'} ${row.id}`,
+      content: (
+        <details className="ev2-esc__flashmore">
+          <summary>Show receipt</summary>
+          <div>{n.detail}</div>
+          {n.receipt && <pre className="ev2-esc__payload ev2-esc__receipt">{n.receipt}</pre>}
+        </details>
+      ),
+    }
   }
-  const header = notice ? `${notice.header}: ${row.id}` : `${verdict.type === 'approve' ? 'Approve' : 'Deny'} not applied: ${row.id}`
   const detail = notice?.detail ?? result.message ?? 'Decision failed'
-  const stays = result.state === 'conflict' ? ' The row stays in Pending for a second look.' : ''
-  return { id: row.key, type: result.state === 'conflict' ? 'warning' : 'error', header, dismissible: true, content: `${detail}${stays}` }
+  const conflict = result.state === 'conflict'
+  return {
+    id: row.key, type: conflict ? 'warning' : 'error', dismissible: true,
+    header: conflict ? `Conflict: ${row.id} stays in Pending for a second look` : `Not recorded: ${row.id}`,
+    content: (
+      <details className="ev2-esc__flashmore">
+        <summary>Show details</summary>
+        <div>{notice ? `${notice.header}. ` : ''}{detail}</div>
+      </details>
+    ),
+  }
 }
 
 function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
