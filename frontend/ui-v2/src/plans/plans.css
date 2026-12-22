@@ -112,6 +112,8 @@
 
 /* wave window on the plan axis: it fills the row, so a collapsed plan reads as a slim wave Gantt */
 .pl-band { height: 100%; transform: translateY(-50%); min-width: 2px; border-left: 1px solid var(--text-dim); border-right: 1px solid var(--text-dim); background: color-mix(in srgb, var(--text-dim) 16%, transparent); }
+/* ENC-TSK-T55 (io): an active wave's window is blue again, a done one green; the wave row itself stays unfilled (P-3). */
+.pl-wave[data-state="active"] .pl-band { border-color: var(--status-active-dot); background: var(--tint-blue-14); }
 .pl-wave[data-state="done"] .pl-band { border-color: var(--status-done-dot); background: var(--tint-green-14); }
 .pl-band[data-open="true"] { border-right-color: var(--tint-none); -webkit-mask-image: linear-gradient(90deg, black calc(100% - 18px), transparent); mask-image: linear-gradient(90deg, black calc(100% - 18px), transparent); }
 
@@ -130,6 +132,12 @@
 .pl-wait { height: 0; transform: translateY(-50%); border-top: 1.5px solid var(--text-dim); opacity: .6; }
 .pl-wait[data-open="true"] { border-top-style: dashed; }
 .pl-work { height: 10px; min-width: 3px; transform: translateY(-50%); border-radius: var(--radius-xs); background: var(--text-dim); transition: width var(--dur-slow) var(--ease-orbit), background-color var(--dur-base) var(--ease-orbit); }
+/* ENC-TSK-T55 (io): "blue for gant bars that are in progress, yellow for pr, green only for complete". Roles come from
+   status-map.json: active is in-progress through deployed, waiting is pr, caution is coding-updates, done is closed only.
+   Anything else (todo, retired, unknown) keeps the muted base. */
+.pl-work[data-role="active"] { background: var(--status-active-dot); }
+.pl-work[data-role="waiting"] { background: var(--status-waiting-fill); }
+.pl-work[data-role="caution"] { background: var(--status-caution-dot); }
 .pl-work[data-role="done"] { background: var(--status-done-dot); }
 .pl-work[data-open="true"] { border-radius: var(--radius-xs) 0 0 var(--radius-xs); -webkit-mask-image: linear-gradient(90deg, black max(0px, calc(100% - 18px)), transparent); mask-image: linear-gradient(90deg, black max(0px, calc(100% - 18px)), transparent); }
 .pl-z { width: 9px; height: 9px; margin-left: -4.5px; transform: translateY(-50%); border: 1.5px solid var(--surface); border-radius: 50%; background: var(--status-done-dot); }

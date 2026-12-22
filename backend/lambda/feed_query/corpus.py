@@ -423,6 +423,12 @@ LIFECYCLE_TIMESTAMP_ATTRS = ("created_at", "first_checked_out_at", "closed_at")
 # About 219 rows x 40 B, about 9 KB of the 4.8 MB seed. Task, issue, feature, lesson and document rows keep D-26.
 PLAN_CORPUS_TIMESTAMP_ATTRS = ("created_at",)
 
+# ENC-TSK-T55 (io, 2026-12-22, "fix tooltips now"): the Plans tooltip's Checkouts and Arc lines. On TASK rows at plan
+# scope only, each present only when the record carries it: transition_type a non-empty string, checkout_count an
+# integer of 0 or more. Both come from the record the plan-scope read already loads, so they cost no read; the corpus
+# and delta rows never carry them (D-26 / D-30 seed size).
+PLAN_SCOPE_TASK_FACT_ATTRS = ("checkout_count", "transition_type")
+
 
 def lens_attrs(
     record_type: str,
@@ -444,8 +450,10 @@ def lens_attrs(
     created_at, first_checked_out_at and closed_at are NOT on a corpus or delta row (D-26): they are about 89 percent
     of the widening's cost (about 793 KiB of 927 KiB). They reach the Plans page through the plan-scoped read
     (ENC-TSK-T05), which asks for LENS_SCOPE_PLAN. At that scope the same three attributes above are present and, on
-    plan and task rows, each of the three timestamps is added when the record carries a non-empty value. One row
-    contract, two scopes: the scope selects which attributes are present, never a different row shape.
+    plan and task rows, each of the three timestamps is added when the record carries a non-empty value. Since
+    ENC-TSK-T55 a TASK row at plan scope also carries checkout_count and transition_type when the record has them
+    (PLAN_SCOPE_TASK_FACT_ATTRS). One row contract, two scopes: the scope selects which attributes are present, never
+    a different row shape.
 
     The corpus builder, the /feed/delta builder and the plan-scoped read all call this, so the paths cannot drift. The
     default is the corpus scope on purpose: a caller that does not ask for the timestamps never gets them.
@@ -474,6 +482,14 @@ def lens_attrs(
             value = record.get(key)
             if isinstance(value, str) and value.strip():
                 out[key] = value.strip()
+    if scope == LENS_SCOPE_PLAN and record_type == "task":
+        # ENC-TSK-T55: see PLAN_SCOPE_TASK_FACT_ATTRS. A bool is an int in Python and is never a count.
+        count = record.get("checkout_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            out["checkout_count"] = count
+        arc = record.get("transition_type")
+        if isinstance(arc, str) and arc.strip():
+            out["transition_type"] = arc.strip()
     return out
 
 

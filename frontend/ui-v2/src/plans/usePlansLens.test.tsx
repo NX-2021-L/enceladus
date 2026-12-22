@@ -149,6 +149,23 @@ describe('usePlansLens (ENC-TSK-S98-0C)', () => {
     expect(plan.created_at).toBe('2026-11-01T00:00:00Z')
   })
 
+  it('ENC-TSK-T55: overlays checkout_count and transition_type from the plan-scoped read, and leaves them off otherwise', async () => {
+    planScope.mockResolvedValue({
+      times: new Map([
+        ['ENC-PLN-1', { created_at: '2026-11-01T00:00:00Z' }],
+        ['ENC-TSK-A', { created_at: '2026-11-02T00:00:00Z', checkout_count: 0, transition_type: 'github_pr_deploy' }],
+      ]),
+      generatedAt: '2026-11-19T00:00:00Z',
+    })
+    await mount()
+    const task = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-TSK-A')!
+    expect(task.checkout_count).toBe(0)
+    expect(task.transition_type).toBe('github_pr_deploy')
+    const plan = (seen!.rows as PlansRow[]).find((r) => r.item_id === 'ENC-PLN-1')!
+    expect('checkout_count' in plan).toBe(false)
+    expect('transition_type' in plan).toBe(false)
+  })
+
   /** ENC-TSK-T05 AC-4, as ENC-TSK-T47 (D-3) restates it: one request per page, none again for the same ids. */
   it('asks for the plan scope exactly once, even when the corpus notifies again', async () => {
     await mount()

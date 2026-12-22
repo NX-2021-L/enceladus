@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-22.04",
-  "updated_at": "2026-12-22T19:20:00Z",
-  "last_change_summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated.",
+  "version": "2026-12-22.05",
+  "updated_at": "2026-12-22T22:10:00Z",
+  "last_change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
   "owners": [
     "enceladus-platform"
   ],
@@ -10432,7 +10432,7 @@
         },
         "items": {
           "type": "array",
-          "definition": "Plan rows first, newest first, then task rows in task-id order. Each is a corpus row: record_id, record_type, project_id, title, updated_at, source, record_key, attrs, and version_seq when the record has one. attrs are exactly the corpus attrs for the same record plus the three plan-scope timestamps.",
+          "definition": "Plan rows first, newest first, then task rows in task-id order. Each is a corpus row: record_id, record_type, project_id, title, updated_at, source, record_key, attrs, and version_seq when the record has one. attrs are exactly the corpus attrs for the same record plus the three plan-scope timestamps and, on task rows (ENC-TSK-T55), checkout_count and transition_type.",
           "usage_guidance": "Merge by record_key. A row here overlays the corpus row of the same record; it never replaces rows the corpus has and never introduces a row shape the corpus lacks."
         },
         "attrs.created_at": {
@@ -10455,6 +10455,20 @@
           "required": false,
           "definition": "Task rows, plan scope ONLY, omitted when the task has none. The instant of the task's most recent close (ENC-TSK-S96-0A; the W1 backfill dates historical tasks). Read from the raw item by the plan-scope overlay. Absent from corpus and delta rows per ruling D-26. closed_at_unknown is not carried: a task with no closed_at draws as any row without stamps.",
           "usage_guidance": "Ends a task's bar on the Plans time scale."
+        },
+        "attrs.checkout_count": {
+          "type": "integer",
+          "source_field": "checkout_count",
+          "required": false,
+          "definition": "ENC-TSK-T55. Task rows, plan scope ONLY, omitted when the item has no numeric checkout_count (a task never checked out has none; no 0 is invented). How many times the task has been checked out. Read from the raw item by the plan-scope overlay, not by _transform_task_from_ddb, so the legacy feed is unchanged. Absent from plan rows and from every corpus and delta row (D-26).",
+          "usage_guidance": "The Plans tooltip's Checkouts line. Hide the line when the attribute is absent."
+        },
+        "attrs.transition_type": {
+          "type": "string",
+          "source_field": "transition_type",
+          "required": false,
+          "definition": "ENC-TSK-T55. Task rows, plan scope ONLY, omitted when empty. The task's lifecycle arc (for example github_pr_deploy, no_code, code_only), already on the task transform. Absent from plan rows and from every corpus and delta row (D-26).",
+          "usage_guidance": "The Plans tooltip's Arc line. Hide the line when the attribute is absent."
         },
         "ordering": {
           "type": "string",
@@ -10630,7 +10644,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated.",
+  "change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11959,6 +11973,11 @@
       "version": "2026-12-22.04",
       "date": "2026-12-22",
       "summary": "ENC-TSK-T49 (ENC-FTR-154): governed pings, unit 2. New entity mcp_server.ping_actions: ping.arm, ping.fire and ping.cancel (execute, governance hash required) and ping.list (search), forwarding to new coordination_api routes POST|GET /api/v1/coordination/pings, POST /pings/{pingId}/fire and POST /pings/{pingId}/cancel (03-api.yaml, both lanes). Callers: a service credential (internal-key or managed-token) or an allow-listed approver Cognito session. Caps snapshots, ui-v2 parity map and the auth_refresh policy table (ping rows only) updated."
+    },
+    {
+      "version": "2026-12-22.05",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26)."
     }
   ]
 }

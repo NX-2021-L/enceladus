@@ -180,14 +180,35 @@ describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () 
     expect(Number(axis['z-index'])).toBeGreaterThan(Number(rule('.pl a.enc-id')['z-index']))
   })
 
-  it('colours rows with only the done role and the muted foreground (P-5)', () => {
+  it('colours work bars by status role: blue in progress, amber in pr, caution in coding-updates, green only when closed (ENC-TSK-T55)', () => {
     expect(rule('.pl-work').background).toBe('var(--text-dim)')
+    expect(rule('.pl-work[data-role="active"]').background).toBe('var(--status-active-dot)')
+    expect(rule('.pl-work[data-role="waiting"]').background).toBe('var(--status-waiting-fill)')
+    expect(rule('.pl-work[data-role="caution"]').background).toBe('var(--status-caution-dot)')
     expect(rule('.pl-work[data-role="done"]').background).toBe('var(--status-done-dot)')
-    for (const role of ['active', 'waiting', 'caution', 'todo']) expect(rule(`.pl-work[data-role="${role}"]`).background).toBeUndefined()
-    // No status fill, blue, mist or teal tint on any row rule.
-    const rowRules = baseRules.filter((r) => /\.pl-(?:row|wave|task|band|work|wtag|tally)\b/.test(r.selector))
-    const colours = rowRules.flatMap((r) => Object.values(r.decls)).join(' ')
-    expect(colours).not.toMatch(/--status-(?:active|todo|waiting|caution)-|--tint-(?:blue|mist|teal|seafoam)-|--tag-code-/)
+    for (const role of ['todo', 'retired', 'unknown']) expect(rule(`.pl-work[data-role="${role}"]`).background).toBeUndefined()
+    // Green means complete and nothing else: the done bar, the close dot, a done wave's window and a complete tally.
+    const green = baseRules.filter((r) => /--(?:status-done|tint-green)-/.test(Object.values(r.decls).join(' '))).map((r) => r.selector)
+    expect(green.sort()).toEqual(
+      ['.pl-tally[data-complete="true"]', '.pl-wave[data-state="done"] .pl-band', '.pl-work[data-role="done"]', '.pl-z'].sort(),
+    )
+  })
+
+  it('keeps the dashed wait line for a task not yet checked out (io: "keep dotted line for not started")', () => {
+    expect(rule('.pl-wait')['border-top']).toBe('1.5px solid var(--text-dim)')
+    expect(rule('.pl-wait[data-open="true"]')['border-top-style']).toBe('dashed')
+  })
+
+  it('tints only the window band of an active or done wave; the wave row and labels stay unfilled (P-3)', () => {
+    expect(rule('.pl-wave[data-state="active"] .pl-band')).toEqual({ 'border-color': 'var(--status-active-dot)', background: 'var(--tint-blue-14)' })
+    expect(rule('.pl-wave[data-state="done"] .pl-band')).toEqual({ 'border-color': 'var(--status-done-dot)', background: 'var(--tint-green-14)' })
+    // No status colour on the wave row, the task row, or the labels: colour stays on the data marks.
+    // The one exception is T53's complete tally, whose text turns the done colour (P-6).
+    const chrome = baseRules.filter(
+      (r) => /\.pl-(?:row|wave|task|wtag|tally)\b/.test(r.selector) && !/\.pl-(?:band|work)\b/.test(r.selector) && r.selector !== '.pl-tally[data-complete="true"]',
+    )
+    const colours = chrome.flatMap((r) => Object.values(r.decls)).join(' ')
+    expect(colours).not.toMatch(/--status-(?:active|todo|waiting|caution|done)-|--tint-(?:blue|green|mist|teal|seafoam)-|--tag-code-/)
   })
 
   it('lets plans past the third skip layout off screen (P-9)', () => {

@@ -37,6 +37,27 @@ describe('postPlanScope', () => {
     expect(result.times.has('ENC-TSK-BARE')).toBe(false)
   })
 
+  it('ENC-TSK-T55: keeps checkout_count and transition_type when a row carries them, and nothing when it does not', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        ok([
+          { record_id: 'ENC-TSK-A', record_type: 'task', attrs: { checkout_count: 3, transition_type: ' github_pr_deploy ' } },
+          { record_id: 'ENC-TSK-Z', record_type: 'task', attrs: { checkout_count: 0, transition_type: 'no_code' } },
+          { record_id: 'ENC-TSK-BAD', record_type: 'task', attrs: { checkout_count: '3', transition_type: ' ' } },
+          { record_id: 'ENC-TSK-NEG', record_type: 'task', attrs: { checkout_count: -1 } },
+          { record_id: 'ENC-TSK-FRAC', record_type: 'task', attrs: { checkout_count: 1.5 } },
+        ]),
+      ),
+    )
+    const { times } = await postPlanScope([{ id: 'ENC-TSK-A' }, { id: 'ENC-TSK-Z' }, { id: 'ENC-TSK-BAD' }, { id: 'ENC-TSK-NEG' }, { id: 'ENC-TSK-FRAC' }])
+    expect(times.get('ENC-TSK-A')).toEqual({ checkout_count: 3, transition_type: 'github_pr_deploy' })
+    expect(times.get('ENC-TSK-Z')).toEqual({ checkout_count: 0, transition_type: 'no_code' })
+    expect(times.has('ENC-TSK-BAD')).toBe(false)
+    expect(times.has('ENC-TSK-NEG')).toBe(false)
+    expect(times.has('ENC-TSK-FRAC')).toBe(false)
+  })
+
   it('sends nothing for no ids', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)

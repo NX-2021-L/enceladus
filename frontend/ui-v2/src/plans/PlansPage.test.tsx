@@ -74,14 +74,31 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('.pl-tools .pl-filter .ev2-select__value', head).textContent).toBe('All projects')
   })
 
-  it('draws the legend as a labelled list of seven marks, in the canvas order', () => {
+  it('draws the legend as a labelled list of nine marks, the bar colours by status (ENC-TSK-T55)', () => {
     show(buildDemoCorpus(), createWaveOverrideStore(() => null))
     const legend = q('ul.pl-legend')
     expect(legend.getAttribute('aria-label')).toBe('How to read a lane')
     const items = qa('li', legend)
-    expect(items.map((li) => li.textContent)).toEqual(['Created', 'Waiting for checkout', 'Checked out to closed', 'Checked out, still open', 'Closed', 'Wave window', 'Folded idle gap'])
-    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-z', 'pl-band', 'pl-gap'])
-    expect(qa('.pl-key > .pl-work').map((m) => [m.dataset.role, m.dataset.open])).toEqual([['done', undefined], ['active', 'true']])
+    expect(items.map((li) => li.textContent)).toEqual([
+      'Created',
+      'Not started, waiting for checkout',
+      'In progress',
+      'In PR',
+      'Coding updates',
+      'Checked out to closed',
+      'Closed',
+      'Wave window',
+      'Folded idle gap',
+    ])
+    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-work', 'pl-work', 'pl-z', 'pl-band', 'pl-gap'])
+    // The not-started key is the dashed (open) wait line, as on a lane.
+    expect(q('.pl-key > .pl-wait').dataset.open).toBe('true')
+    expect(qa('.pl-key > .pl-work').map((m) => [m.dataset.role, m.dataset.open])).toEqual([
+      ['active', 'true'],
+      ['waiting', 'true'],
+      ['caution', 'true'],
+      ['done', undefined],
+    ])
   })
 
   it('draws one section.pl-card per plan with its id as anchor and label, newest first, and no entry animation class', () => {

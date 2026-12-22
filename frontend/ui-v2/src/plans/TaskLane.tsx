@@ -3,8 +3,8 @@
  * creation ring, close dot (Main.dc.html, States.dc.html).
  *
  * ENC-TSK-T53 (DOC-EF1B4457188F P-3, P-5, P-8): a 26 px row with no border and no padding; hover and focus are its only
- * highlight. Only a done bar takes a colour (the done role); every other bar is the muted foreground, so the bars are
- * the brightest thing on the page. The native title attribute is replaced by the page tooltip (PlanTip), which opens on
+ * highlight. ENC-TSK-T55 (io) brings the status colours back to the work bar only: active blue, pr amber, coding-updates
+ * caution, closed green; anything else is the muted foreground. The row itself stays unfilled. The native title attribute is replaced by the page tooltip (PlanTip), which opens on
  * hover, on focus of the record link, and on tap.
  */
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, FocusEvent as ReactFocusEvent } from 'react'
