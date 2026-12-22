@@ -227,9 +227,46 @@ def test_post_skips_tasks_closed_past_the_corpus_window(world, no_scan):
     assert out["items"] == [] and out["skipped"] == 1
 
 
+def test_post_keys_by_the_project_the_client_names_not_by_the_prefix(world, no_scan, monkeypatch):
+    """Gamma's shape, which the first gamma reading hit: prod-copied ids (ENC-*) live in projects whose gamma prefix is
+    different (ZNC). Keyed by prefix every id was skipped; keyed by the project from the client's corpus row, none is."""
+    fake = world(_world_items(), projects=[{"project_id": "enceladus", "prefix": "ZNC"}, {"project_id": "devops", "prefix": "ZVP"}])
+    scans = []
+    real = feed_query._get_active_projects
+    monkeypatch.setattr(feed_query, "_get_active_projects", lambda: scans.append(1) or real())
+    asks = [
+        {"id": "ENC-PLN-002", "project_id": "enceladus"},
+        {"id": "ENC-TSK-B", "project_id": "enceladus"},
+        {"id": "DVP-TSK-X", "project_id": "devops"},
+    ]
+    out = _ok(_post({"ids": asks}))
+    assert [r["record_id"] for r in out["items"]] == ["ENC-PLN-002", "ENC-TSK-B", "DVP-TSK-X"]
+    assert out["skipped"] == 0
+    assert scans == []  # every ask named its project: no projects read at all
+    assert sorted(fake.batch_get_keys) == ["plan#ENC-PLN-002", "task#DVP-TSK-X", "task#ENC-TSK-B"]
+    # The same ids bare fall back to the prefix, which does not match here: skipped, never an error.
+    bare = _ok(_post({"ids": [a["id"] for a in asks]}))
+    assert bare["items"] == [] and bare["skipped"] == 3
+
+
+def test_post_mixes_named_and_bare_entries_and_dedupes_by_id(world, no_scan):
+    world(_world_items())
+    out = _ok(_post({"ids": [{"id": "ENC-PLN-002", "project_id": "enceladus"}, "ENC-PLN-002", "DVP-PLN-005", {"id": " ", "project_id": "x"}]}))
+    assert [r["record_id"] for r in out["items"]] == ["ENC-PLN-002", "DVP-PLN-005"]
+    assert out["requested"] == 2
+
+
 @pytest.mark.parametrize(
     "raw",
-    ['{"ids": "ENC-PLN-002"}', '{"ids": [1, 2]}', '{"ids": [null]}', "[]", "{not json"],
+    [
+        '{"ids": "ENC-PLN-002"}',
+        '{"ids": [1, 2]}',
+        '{"ids": [null]}',
+        "[]",
+        "{not json",
+        '{"ids": [{"project_id": "enceladus"}]}',
+        '{"ids": [{"id": "ENC-PLN-002", "project_id": 7}]}',
+    ],
 )
 def test_post_rejects_a_malformed_body(world, no_scan, raw):
     world(_world_items())
