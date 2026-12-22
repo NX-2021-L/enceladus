@@ -819,6 +819,15 @@ Resources:
       RouteKey: GET /api/v1/feed/plan-scope
       Target: !Sub integrations/${FeedQueryIntegration}
 
+  # ENC-TSK-T46 (ENC-ISS-933, DOC-AE30A50B5D31 D-2) -- the same plan-scope rows for exactly the ids the Plans page names
+  # (body {ids}, at most 1000): no parent index and no tracker load. JWT-gated by the feed_query handler.
+  RouteFeedPlanScopePost:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/feed/plan-scope
+      Target: !Sub integrations/${FeedQueryIntegration}
+
   RouteFeedRefresh:
     Type: AWS::ApiGatewayV2::Route
     Properties:

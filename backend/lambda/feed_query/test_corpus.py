@@ -409,18 +409,37 @@ def test_lifecycle_timestamps_are_absent_from_corpus_rows():
     )
     assert len(entries) == 5
     for entry in entries:
+        # ENC-TSK-T46 (DOC-AE30A50B5D31 D-1a, io's Q-1 ruling): a PLAN row carries created_at; nothing else does.
+        allowed_here = {"created_at"} if entry["record_type"] == "plan" else set()
         for key in _FORBIDDEN_LENS_ATTRS:
-            assert key not in entry["attrs"], (entry["record_id"], key)
             assert key not in entry, (entry["record_id"], key)
-    # A fully populated row grows by exactly the three allowed attributes and nothing else.
+            if key in allowed_here:
+                assert entry["attrs"][key] == stamped[key], (entry["record_id"], key)
+            else:
+                assert key not in entry["attrs"], (entry["record_id"], key)
+    # A fully populated row grows by exactly the three allowed attributes (plus created_at on a plan) and nothing else.
     for entry in entries:
-        assert set(entry["attrs"]) <= _BASE_ATTRS | _ALLOWED_NEW_ATTRS, entry["record_id"]
+        extra = {"created_at"} if entry["record_type"] == "plan" else set()
+        assert set(entry["attrs"]) <= _BASE_ATTRS | _ALLOWED_NEW_ATTRS | extra, entry["record_id"]
 
 
 def test_lens_attrs_never_emits_the_forbidden_timestamps():
     everything = {**_task_record(parent="P", wave="W1", objectives_set=["A"]),
                   "created_at": "x", "first_checked_out_at": "y", "closed_at": "z"}
-    for record_type in ("task", "plan", "issue", "feature", "lesson"):
+    for record_type in ("task", "issue", "feature", "lesson"):
         out = corpus.lens_attrs(record_type, "ID-1", everything)
         assert set(out) <= _ALLOWED_NEW_ATTRS
         assert not set(out) & set(_FORBIDDEN_LENS_ATTRS)
+    # ENC-TSK-T46 (D-1a): the plan row's one exception is created_at; the other two stay off.
+    plan_out = corpus.lens_attrs("plan", "ID-1", everything)
+    assert set(plan_out) <= _ALLOWED_NEW_ATTRS | {"created_at"}
+    assert plan_out["created_at"] == "x"
+    assert not set(plan_out) & {"first_checked_out_at", "closed_at"}
+
+
+def test_plan_row_created_at_is_omitted_when_empty_and_never_invented():
+    """ENC-TSK-T46 (D-1a): an undated plan carries no created_at rather than a null or a guess (it sorts last)."""
+    for empty in (None, "", "   "):
+        assert "created_at" not in _attrs_for(plans=[_plan_record(created_at=empty)]), empty
+    assert "created_at" not in _attrs_for(plans=[_plan_record()])
+    assert _attrs_for(plans=[_plan_record(created_at=" 2026-12-01T00:00:00Z ")])["created_at"] == "2026-12-01T00:00:00Z"

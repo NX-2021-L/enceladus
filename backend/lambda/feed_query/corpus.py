@@ -418,6 +418,11 @@ LENS_SCOPES = (LENS_SCOPE_CORPUS, LENS_SCOPE_PLAN)
 # about 89 percent of the widening's cost (about 793 KiB of 927 KiB).
 LIFECYCLE_TIMESTAMP_ATTRS = ("created_at", "first_checked_out_at", "closed_at")
 
+# ENC-TSK-T46 (ENC-ISS-933, DOC-AE30A50B5D31 section 9, D-1a): io's ruling on Q-1 (2026-12-22) narrows D-26 for PLAN
+# rows only. A plan row carries created_at at EVERY scope, so the Plans page can order the device copy with no read.
+# About 219 rows x 40 B, about 9 KB of the 4.8 MB seed. Task, issue, feature, lesson and document rows keep D-26.
+PLAN_CORPUS_TIMESTAMP_ATTRS = ("created_at",)
+
 
 def lens_attrs(
     record_type: str,
@@ -432,6 +437,9 @@ def lens_attrs(
       objectives_set  PLAN rows only, in the plan's STORED order (never sorted or de-duplicated here).
       parent          TASK rows only: the resolver's precedence step 2 derives wave membership from parent pointers.
       wave            TASK rows only: the optional wave field (W1.6); absent on every record until it is written.
+
+    Since ENC-TSK-T46 (DOC-AE30A50B5D31 D-1a, io's Q-1 ruling) a PLAN row also carries created_at at every scope, so
+    the device copy orders plans with no read. That is the only exception to the next paragraph.
 
     created_at, first_checked_out_at and closed_at are NOT on a corpus or delta row (D-26): they are about 89 percent
     of the widening's cost (about 793 KiB of 927 KiB). They reach the Plans page through the plan-scoped read
@@ -449,6 +457,11 @@ def lens_attrs(
         objectives = normalize_str_list(record.get("objectives_set"), record_id, "objectives_set")
         if objectives:
             out["objectives_set"] = objectives
+        # ENC-TSK-T46 (D-1a): plan rows only, at every scope. See PLAN_CORPUS_TIMESTAMP_ATTRS.
+        for key in PLAN_CORPUS_TIMESTAMP_ATTRS:
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
     elif record_type == "task":
         parent = record.get("parent")
         if isinstance(parent, str) and parent.strip():

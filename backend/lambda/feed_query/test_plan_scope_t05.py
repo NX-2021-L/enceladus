@@ -165,7 +165,9 @@ def test_corpus_scope_is_the_default_and_never_emits_a_timestamp():
         assert corpus.lens_attrs(record_type, "X-1", record) == corpus.lens_attrs(
             record_type, "X-1", record, corpus.LENS_SCOPE_CORPUS
         )
-        assert not set(STAMPS) & set(corpus.lens_attrs(record_type, "X-1", record))
+        # ENC-TSK-T46 (DOC-AE30A50B5D31 D-1a): a plan row's one corpus-scope timestamp is created_at.
+        allowed = {"created_at"} if record_type == "plan" else set()
+        assert set(STAMPS) & set(corpus.lens_attrs(record_type, "X-1", record)) == allowed
 
 
 def test_plan_scope_adds_exactly_the_three_timestamps_to_task_and_plan_rows():
@@ -205,8 +207,12 @@ def test_same_record_one_row_shape_in_both_scopes():
     for a, b in zip(in_corpus, in_plan):
         assert list(a) == list(b)  # same top-level keys in the same order: the same row
         assert {k: v for k, v in b.items() if k != "attrs"} == {k: v for k, v in a.items() if k != "attrs"}
-        assert {k: v for k, v in b["attrs"].items() if k not in STAMPS} == a["attrs"]  # plan = corpus + three
-        assert not set(STAMPS) & set(a["attrs"])
+        corpus_stamps = {"created_at"} if a["record_type"] == "plan" else set()  # ENC-TSK-T46 (D-1a)
+        assert {k: v for k, v in b["attrs"].items() if k not in STAMPS} == {
+            k: v for k, v in a["attrs"].items() if k not in STAMPS
+        }  # plan scope = corpus + the timestamps
+        assert set(STAMPS) & set(a["attrs"]) == corpus_stamps
+        assert all(b["attrs"][k] == a["attrs"][k] for k in corpus_stamps)
         assert {"created_at", "closed_at", "first_checked_out_at"} >= set(b["attrs"]) & set(STAMPS)
     assert {k: in_plan[0]["attrs"][k] for k in STAMPS} == _STAMPED
     assert in_plan[0]["attrs"]["parent"] == "ENC-TSK-0" and in_plan[0]["attrs"]["wave"] == "W2.6"
@@ -418,8 +424,16 @@ def test_route_rows_have_the_corpus_row_shape(world):
         twin = corpus_rows[record_id]
         assert list(row) == list(twin), record_id
         assert {k: v for k, v in row.items() if k != "attrs"} == {k: v for k, v in twin.items() if k != "attrs"}
-        assert {k: v for k, v in row["attrs"].items() if k not in STAMPS} == twin["attrs"], record_id
-        assert not set(STAMPS) & set(twin["attrs"]), record_id  # D-26: never on the corpus row
+        assert {k: v for k, v in row["attrs"].items() if k not in STAMPS} == {
+            k: v for k, v in twin["attrs"].items() if k not in STAMPS
+        }, record_id
+        # D-26 as narrowed by ENC-TSK-T46 (D-1a): only a plan's created_at rides the corpus row, and it agrees.
+        corpus_stamps = set(STAMPS) & set(twin["attrs"])
+        if row["record_type"] == "plan":
+            assert corpus_stamps <= {"created_at"}, record_id
+            assert twin["attrs"].get("created_at") == row["attrs"].get("created_at"), record_id
+        else:
+            assert not corpus_stamps, record_id
 
 
 def test_corpus_and_delta_scopes_still_omit_the_timestamps_next_to_this_route(world):
@@ -428,7 +442,8 @@ def test_corpus_and_delta_scopes_still_omit_the_timestamps_next_to_this_route(wo
     tracker = [r for r in page["items"] if r["source"] == "tracker"]
     assert tracker
     for row in tracker:
-        assert not set(STAMPS) & set(row["attrs"]), row["record_id"]
+        allowed = {"created_at"} if row["record_type"] == "plan" else set()  # ENC-TSK-T46 (D-1a)
+        assert set(STAMPS) & set(row["attrs"]) <= allowed, row["record_id"]
         assert not set(STAMPS) & set(row), row["record_id"]
     delta_row = feed_query._delta_corpus_entry(
         _task_item("ENC-TSK-B2", parent="ENC-TSK-B1", closed_at="2026-11-04T00:00:00Z", first_checked_out_at="2026-11-03T12:00:00Z"),
