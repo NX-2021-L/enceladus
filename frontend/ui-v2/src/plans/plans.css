@@ -18,6 +18,10 @@
 .pl-fresh { display: inline-flex; align-items: center; gap: var(--space-2); font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-dim); }
 .pl-fresh::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--status-live-dot); }
 .pl-fresh[data-stale="true"]::before { background: var(--status-caution-dot); }
+/* ENC-TSK-T47 (D-6): the device copy while its sync runs is not live, so it carries no dot. */
+.pl-fresh[data-warm="true"]::before { content: none; }
+/* ENC-TSK-T47 (D-4): the time-scale line, for the 12 s fail-open and a failed time read. */
+.pl-note { font-size: var(--text-xs); color: var(--text-dim); }
 .pl-iconbtn { display: inline-grid; place-items: center; width: var(--tap-min); height: var(--tap-min); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--tint-none); color: var(--text-dim); cursor: pointer; transition: border-color var(--dur-fast) var(--ease-orbit), color var(--dur-fast) var(--ease-orbit); }
 .pl-iconbtn:hover { border-color: var(--border-strong); color: var(--link-hover); }
 .pl-iconbtn:focus-visible, .pl-toggle:focus-visible, .pl a:focus-visible { outline: 2px solid var(--focus); outline-offset: var(--focus-offset); }

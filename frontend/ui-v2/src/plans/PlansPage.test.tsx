@@ -429,13 +429,96 @@ describe('the rest of the page', () => {
     expect(container.querySelector('.pl-fresh')).toBeNull()
   })
 
-  it('shows a SkeletonCard while loading and an Alert on error, instead of the list', () => {
-    show([], store(), { loading: true })
-    expect(q('[role="status"][aria-busy="true"]').getAttribute('aria-label')).toBe('Loading plans')
-    expect(container.querySelector('.pl-list')).toBeNull()
+  /**
+   * CHANGED by ENC-TSK-T47 (DOC-AE30A50B5D31 D-4), deliberately: io asked that the page show nothing until it is ready.
+   * While gated it draws its header with no count and THREE skeleton cards -- no legend and no plan card, so nothing
+   * drawn can reorder or fill in afterwards.
+   */
+  it('shows the header and three SkeletonCards while gated, and an Alert on error, instead of the list', () => {
+    show(buildDemoCorpus(), store(), { loading: true })
+    expect(q('[data-page-header] h1').textContent).toBe('Plans')
+    expect(qa('[role="status"][aria-busy="true"]').map((el) => el.getAttribute('aria-label'))).toEqual([
+      'Loading plans',
+      'Loading plans',
+      'Loading plans',
+    ])
+    expect(container.querySelector('.pl-card')).toBeNull()
+    expect(container.querySelector('.pl-legend')).toBeNull()
+    expect(container.querySelector('.pl-foot')).toBeNull()
+    expect(q('.pl-iconbtn').getAttribute('aria-label')).toBe('Refresh the corpus')
     show([], store(), { error: 'The corpus is unreachable.' })
     expect(q('[role="alert"]').textContent).toContain('Plans could not be loaded')
     expect(q('[role="alert"]').textContent).toContain('The corpus is unreachable.')
     expect(container.querySelector('[aria-busy]')).toBeNull()
+  })
+})
+
+describe('the paint gate and freshness (ENC-TSK-T47, ENC-ISS-933)', () => {
+  const store = () => createWaveOverrideStore(() => null)
+
+  it('draws the whole page in one go when the gate opens: count, legend and every card', () => {
+    show(buildDemoCorpus(), store(), { loading: true })
+    expect(container.querySelector('.pl-card')).toBeNull()
+    show(buildDemoCorpus(), store(), { loading: false })
+    expect(q('[data-page-header] h1').textContent).toBe('Plans (10)')
+    expect(container.querySelector('.pl-legend')).not.toBeNull()
+    expect(qa('section.pl-card')).toHaveLength(10)
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull()
+  })
+
+  it('fails open with "Time scale is still loading" and the structure drawn', () => {
+    show(buildDemoCorpus(), store(), { loading: false, timeScaleLoading: true })
+    expect(q('.pl-note').textContent).toBe('Time scale is still loading')
+    expect(qa('section.pl-card')).toHaveLength(10)
+  })
+
+  it('a failed time read draws the structure with an error line, never a blank page', () => {
+    show(buildDemoCorpus(), store(), { loading: false, timeScaleError: 'Failed to read plan scope (502)' })
+    expect(q('.pl-note').textContent).toContain('Failed to read plan scope (502)')
+    expect(qa('section.pl-card')).toHaveLength(10)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('draws a skeleton row for a newly requested plan and leaves the drawn cards alone (D-5)', () => {
+    const corpus = buildDemoCorpus()
+    show(corpus, store(), { loading: false })
+    const ids = qa('section.pl-card').map((c) => c.id)
+    show(corpus, store(), { loading: false, pendingPlanIds: new Set([ids[9]]) })
+    expect(qa('section.pl-card').map((c) => c.id)).toEqual(ids.slice(0, 9))
+    expect(q(`[role="status"][aria-label="Loading ${ids[9]}"]`)).toBeTruthy()
+  })
+
+  it('while warm says "updating, device copy from" with no live dot (D-6)', () => {
+    show(buildDemoCorpus(), store(), { warm: true })
+    const fresh = q('.pl-fresh')
+    expect(fresh.textContent).toBe('updating, device copy from 16:00:00 PST')
+    expect(fresh.dataset.warm).toBe('true')
+  })
+
+  it('gives a stamp from another day its day, warm or settled (D-6)', () => {
+    const weeksAgo = Date.parse('2026-10-02T22:38:36Z') // 15:38:36 PDT on Oct 2
+    show(buildDemoCorpus(), store(), { warm: true, asOf: weeksAgo })
+    expect(q('.pl-fresh').textContent).toBe('updating, device copy from Oct 2 15:38 PDT')
+    show(buildDemoCorpus(), store(), { asOf: weeksAgo })
+    expect(q('.pl-fresh').textContent).toBe('current as of Oct 2 15:38 PDT')
+  })
+
+  it('a controlled count is the route\'s: "Show older plans" asks it to grow', () => {
+    const many: PlansRow[] = Array.from({ length: 25 }, (_, i) => ({
+      item_id: `SYN-PLN-${String(i + 1).padStart(3, '0')}`,
+      record_type: 'plan',
+      title: `Plan ${i + 1}`,
+      project_id: 'synthetic',
+      status: 'drafted',
+      created_at: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString(),
+      objectives_set: [],
+    }))
+    const onCountChange = vi.fn()
+    show(many, store(), { count: 20, onCountChange })
+    expect(qa('section.pl-card')).toHaveLength(20)
+    click(q('.pl-foot button'))
+    expect(onCountChange).toHaveBeenCalledWith(40)
+    show(many, store(), { count: 40, onCountChange })
+    expect(qa('section.pl-card')).toHaveLength(25)
   })
 })

@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Select } from '../design-system'
 import { PageHeader } from '../components/PageHeader'
 import { SkeletonCard } from '../components/SkeletonCard'
-import { formatClockSecondsZone, toMs } from './format'
+import { formatFreshStamp, toMs } from './format'
 import type { TimeInput } from './lens/layoutTime'
 import { PLAN_PAGE_SIZE, nextPlanCount, selectPlans } from './lens/selectPlans'
 import { PlanCard } from './PlanCard'
@@ -28,7 +28,19 @@ export interface PlansPageProps {
   asOf?: TimeInput | null
   /** The corpus is older than it should be: the freshness dot takes the caution colour. */
   stale?: boolean
+  /** D-6: the corpus is the device copy and its sync is still running; the freshness text says so, with no live dot. */
+  warm?: boolean
+  /**
+   * ENC-TSK-T47 (DOC-AE30A50B5D31 D-4): the paint gate. While true the page draws only its header (no count) and three
+   * skeleton cards, so nothing is drawn that then reorders or fills in.
+   */
   loading?: boolean
+  /** D-4: the page was drawn by the 12 s fail-open before the time scale landed. It fills in when it does. */
+  timeScaleLoading?: boolean
+  /** The time scale could not be read: structure still draws, and this line says why the bars are missing. */
+  timeScaleError?: string | null
+  /** D-5: visible plans whose times have not landed. Each draws a skeleton row in its place, never a blank card. */
+  pendingPlanIds?: ReadonlySet<string>
   error?: string | null
   /**
    * ENC-TSK-T16 W7-F1: the device cache is unusable and this session is memory-only. Deliberately NOT `error` --
@@ -44,20 +56,51 @@ export interface PlansPageProps {
    */
   project?: string
   onProjectChange?: (project: string) => void
+  /**
+   * ENC-TSK-T47: how many plans are visible, controlled. The route owns it so the lens can ask for exactly the visible
+   * plans' times; uncontrolled (the page's own state) when omitted.
+   */
+  count?: number
+  onCountChange?: (count: number) => void
 }
+
+const NO_PENDING: ReadonlySet<string> = new Set()
 
 const ALL_PROJECTS = { label: 'All projects', value: '' }
 
-export function PlansPage({ corpus, now, asOf = null, stale = false, loading = false, error = null, storageFault = null, onRefresh, overrideStore, project: projectProp, onProjectChange }: PlansPageProps) {
+export function PlansPage({
+  corpus,
+  now,
+  asOf = null,
+  stale = false,
+  warm = false,
+  loading = false,
+  timeScaleLoading = false,
+  timeScaleError = null,
+  pendingPlanIds = NO_PENDING,
+  error = null,
+  storageFault = null,
+  onRefresh,
+  overrideStore,
+  project: projectProp,
+  onProjectChange,
+  count: countProp,
+  onCountChange,
+}: PlansPageProps) {
   const store = overrideStore ?? getDeviceWaveOverrideStore()
   const overrides = useWaveOverrides(store)
   const [ownProject, setOwnProject] = useState('')
-  const [count, setCount] = useState(PLAN_PAGE_SIZE)
+  const [ownCount, setOwnCount] = useState(PLAN_PAGE_SIZE)
   // Controlled when the route supplies it, uncontrolled otherwise.
   const project = projectProp ?? ownProject
   const setProject = (next: string) => {
     if (projectProp === undefined) setOwnProject(next)
     onProjectChange?.(next)
+  }
+  const count = countProp ?? ownCount
+  const setCount = (next: number) => {
+    if (countProp === undefined) setOwnCount(next)
+    onCountChange?.(next)
   }
 
   // No hand-written memoisation: the React Compiler memoises these (AC-16).
@@ -88,18 +131,28 @@ export function PlansPage({ corpus, now, asOf = null, stale = false, loading = f
   }, [store, liveWaves])
 
   const asOfMs = toMs(asOf)
+  const nowMs = toMs(now) ?? 0
+  // The gate (D-4) holds the whole body, legend included, so the first thing drawn is the finished page.
+  const gated = loading && !error
 
   return (
     <div className="pl">
       <div className="pl-head">
         <div className="pl-head__title">
-          <PageHeader title="Plans" count={selection.total} />
+          <PageHeader title="Plans" count={gated ? undefined : selection.total} />
         </div>
         <div className="pl-tools">
           {asOfMs !== null ? (
-            <span className="pl-fresh" data-stale={stale ? 'true' : undefined} title="Corpus lastSeededAt: moves on every heal">
-              current as of {formatClockSecondsZone(asOfMs)}
-            </span>
+            warm ? (
+              // D-6: a device copy whose sync is still running is not "current", and gets no live dot.
+              <span className="pl-fresh" data-warm="true" title="The device copy; the corpus sync is still running">
+                updating, device copy from {formatFreshStamp(asOfMs, nowMs)}
+              </span>
+            ) : (
+              <span className="pl-fresh" data-stale={stale ? 'true' : undefined} title="Corpus lastSeededAt: moves on every heal">
+                current as of {formatFreshStamp(asOfMs, nowMs)}
+              </span>
+            )
           ) : null}
           <button type="button" className="pl-iconbtn" aria-label="Refresh the corpus" onClick={onRefresh}>
             <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
@@ -123,6 +176,7 @@ export function PlansPage({ corpus, now, asOf = null, stale = false, loading = f
         </div>
       </div>
 
+      {gated ? null : (
       <ul className="pl-legend" aria-label="How to read a lane">
         <li>
           <span className="pl-key">
@@ -167,6 +221,7 @@ export function PlansPage({ corpus, now, asOf = null, stale = false, loading = f
           Folded idle gap
         </li>
       </ul>
+      )}
 
       {storageFault ? (
         <Alert type="warning" header="This device could not open its saved copy">
@@ -175,22 +230,38 @@ export function PlansPage({ corpus, now, asOf = null, stale = false, loading = f
         </Alert>
       ) : null}
 
+      {!gated && timeScaleLoading ? <p className="pl-note" role="status">Time scale is still loading</p> : null}
+      {!gated && !timeScaleLoading && timeScaleError ? (
+        <p className="pl-note" role="status">
+          The time scale could not be read, so bars and rings are missing: {timeScaleError}
+        </p>
+      ) : null}
+
       {error ? (
         <Alert type="error" header="Plans could not be loaded">
           {error}
         </Alert>
-      ) : loading ? (
-        <SkeletonCard label="Loading plans" />
+      ) : gated ? (
+        <div className="pl-list" aria-busy="true">
+          <SkeletonCard label="Loading plans" />
+          <SkeletonCard label="Loading plans" />
+          <SkeletonCard label="Loading plans" />
+        </div>
       ) : (
         <div className="pl-list">
           {views.length === 0 ? <p className="pl-empty">No plans in this project.</p> : null}
-          {views.map((v) => (
-            <PlanCard key={v.id} plan={v} overrides={overrides} onToggle={store.set} heldOpen={motion.heldOpen} />
-          ))}
+          {views.map((v) =>
+            // D-5: a newly requested plan holds a skeleton row until its times land; drawn cards are never blanked.
+            pendingPlanIds.has(v.id) ? (
+              <SkeletonCard key={v.id} label={`Loading ${v.id}`} />
+            ) : (
+              <PlanCard key={v.id} plan={v} overrides={overrides} onToggle={store.set} heldOpen={motion.heldOpen} />
+            ),
+          )}
         </div>
       )}
 
-      {selection.hasMore && !error && !loading ? (
+      {selection.hasMore && !error && !gated ? (
         <div className="pl-foot">
           <Button variant="normal" onClick={() => setCount(nextPlanCount(count))}>
             Show {Math.min(PLAN_PAGE_SIZE, selection.remaining)} older plans
