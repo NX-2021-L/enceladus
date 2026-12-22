@@ -361,3 +361,188 @@ describe('push deep link (DVP-TSK-A24)', () => {
     expect(container.textContent).toContain('NOPE-1 was not found')
   })
 })
+
+describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8)', () => {
+  // Table order is soonest expiry first (403, 402, 401); the batch must still run in createdAt order (401, 402, 403).
+  // 401 and 402 change the same target record (D-06).
+  const mk = (id: string, o: Record<string, unknown>) => base({
+    id, project_id: 'enceladus', kind: 'escalation', family: 'decision', risk: 'high', state: 'pending', title: `Close for ${id}`,
+    requiredAuth: 'interactive_human', evidence: EV, ...o,
+  })
+  const B401 = mk('ENC-ESC-401', { subject: { record_id: 'ENC-TSK-50', project: 'enceladus', version: '7' }, etag: '"e401"', createdAt: iso(NOW - 3 * 3600_000), expiresAt: iso(NOW + 9 * 3600_000) })
+  const B402 = mk('ENC-ESC-402', { subject: { record_id: 'ENC-TSK-50', project: 'enceladus', version: '7' }, etag: '"e402"', createdAt: iso(NOW - 2 * 3600_000), expiresAt: iso(NOW + 8 * 3600_000), risk: 'critical' })
+  const B403 = mk('ENC-ESC-403', { subject: { record_id: 'ENC-TSK-51', project: 'enceladus', version: '2' }, etag: '"e403"', createdAt: iso(NOW - 1 * 3600_000), expiresAt: iso(NOW + 5 * 3600_000), risk: 'medium' })
+  const BULK = [B401, B402, B403]
+  const CALL = {
+    capability: 'tracker.set_status', method: 'PATCH', path: '/api/v1/tracker/enceladus/task/ENC-TSK-50', args: { status: 'closed' },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, ifMatch: '7', callHash: 'c401'.padEnd(64, '0'),
+  }
+
+  /** A hub that lists `cards` as pending until each is decided; `onPost` may answer a POST instead. */
+  function hub(cards: Record<string, unknown>[], onPost?: (id: string, init: RequestInit) => Response | undefined) {
+    const decided = new Set<string>()
+    let live = [...cards]
+    authFetch.mockImplementation(async (url: unknown, init?: RequestInit) => {
+      const u = String(url)
+      if ((init?.method ?? 'GET') === 'POST') {
+        const id = u.split('/').slice(-2)[0]!
+        const answered = onPost?.(id, init!)
+        if (answered) {
+          const body = await answered.clone().json().catch(() => ({})) as { card?: Record<string, unknown> }
+          if (body.card) live = live.map((c) => (c.id === id ? body.card! : c))
+          return answered
+        }
+        decided.add(id)
+        return json(JSON.stringify({ success: true, decision: { decision: u.endsWith('/deny') ? 'deny' : 'approve', hash: `r-${id}` } }))
+      }
+      return json(listBody(u.includes('pending') ? live.filter((c) => !decided.has(String(c.id))) : TERMINAL))
+    })
+    return decided
+  }
+  const rowEl = (id: string) => [...container.querySelectorAll('tbody tr')].find((tr) => tr.textContent?.includes(id))
+  const selectRow = async (id: string) => click(rowEl(id)?.querySelector('td.ev2-table__sel span') ?? undefined)
+  const selectAll = async () => click(container.querySelector('thead th.ev2-table__sel span') ?? undefined)
+  const postIds = () => posts().map((p) => String(p[0]).split('/').slice(-2).join('/'))
+  const setText = async (label: string, v: string) => {
+    const ta = document.body.querySelector(`textarea[aria-label="${label}"]`) as HTMLTextAreaElement
+    expect(ta).toBeTruthy()
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(ta, v); ta.dispatchEvent(new Event('input', { bubbles: true })) })
+  }
+  const button = (text: string) => byText('button', text) as HTMLButtonElement | undefined
+  const results = () => document.body.querySelector('[data-testid="bulk-results"]')?.textContent ?? ''
+
+  it('select 3 pending, Approve (3), confirm: 3 decide calls in createdAt order, 3 success flashes, rows leave Pending', async () => {
+    hub(BULK)
+    await mount(<EscalationsRoute />)
+    for (const id of ['ENC-ESC-403', 'ENC-ESC-401', 'ENC-ESC-402']) await selectRow(id)
+    await click(button('Approve (3)'))
+    // the confirm modal lists critical and high first (D-01) and says each is its own request
+    const review = [...document.body.querySelectorAll('[data-testid="bulk-item"]')].map((el) => el.getAttribute('data-key'))
+    expect(review).toEqual(['enceladus/ENC-ESC-402', 'enceladus/ENC-ESC-401', 'enceladus/ENC-ESC-403'])
+    expect(document.body.textContent).toContain('Each escalation is decided on its own, with its own request.')
+    await click(button('Approve & apply each'))
+    expect(postIds()).toEqual(['ENC-ESC-401/approve', 'ENC-ESC-402/approve', 'ENC-ESC-403/approve'])
+    for (const p of posts()) {
+      const h = new Headers((p[1] as RequestInit).headers)
+      expect(h.get('If-Match')).toBeTruthy()
+      expect(h.get('Idempotency-Key')).toBeTruthy()
+      expect(String((p[1] as RequestInit).body)).toContain('"callHash"')
+    }
+    expect(new Set(posts().map((p) => new Headers((p[1] as RequestInit).headers).get('Idempotency-Key'))).size).toBe(3)
+    for (const id of ['ENC-ESC-401', 'ENC-ESC-402', 'ENC-ESC-403']) expect(results()).toContain(`approve recorded for ${id}`)
+    expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--success').length).toBe(3)
+    const pendingTable = container.querySelector('tbody')?.textContent ?? ''
+    for (const id of ['ENC-ESC-401', 'ENC-ESC-402', 'ENC-ESC-403']) expect(pendingTable).not.toContain(id)
+    expect(pendingTable).toContain('Nothing awaiting your decision.')
+  })
+
+  it('one 412 subject_changed: that row stays with the fresh card and a warning flash; the others succeed', async () => {
+    const FRESH = { ...B402, subject: { record_id: 'ENC-TSK-50', project: 'enceladus', version: '8' }, etag: '"e402b"' }
+    let refused = false
+    hub(BULK, (id) => {
+      if (id !== 'ENC-ESC-402' || refused) return undefined
+      refused = true
+      return json(JSON.stringify({ error: 'The subject record changed since it was rendered; no call was made.', reason: 'subject_changed', subject_version: '8', card: FRESH }), 412)
+    })
+    await mount(<EscalationsRoute />)
+    await selectAll()
+    await click(button('Approve (3)'))
+    await click(button('Approve & apply each'))
+    expect(postIds()).toEqual(['ENC-ESC-401/approve', 'ENC-ESC-402/approve', 'ENC-ESC-403/approve'])
+    expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--success').length).toBe(2)
+    expect(document.body.querySelectorAll('[data-testid="bulk-results"] .ev2-flash--warning').length).toBe(1)
+    expect(results()).toContain('The record changed: ENC-ESC-402')
+    expect(results()).toContain('version 7 to 8')
+    expect(results()).toContain('The row stays in Pending for a second look.')
+    expect(rowEl('ENC-ESC-402')).toBeTruthy()
+    expect(rowEl('ENC-ESC-401')).toBeUndefined()
+    // the row carries the fresh card: a second approve goes out against its new etag and subject version
+    await openRow('ENC-ESC-402')
+    await click(button('Approve & apply'))
+    const last = posts().at(-1)!
+    expect(new Headers((last[1] as RequestInit).headers).get('If-Match')).toBe('"e402b"')
+    expect(String((last[1] as RequestInit).body)).toContain('"subjectVersion":"8"')
+  })
+
+  it('Deny is disabled until every selected item has a note; copy-to-all fills the rest and each stays editable', async () => {
+    hub(BULK)
+    await mount(<EscalationsRoute />)
+    await selectRow('ENC-ESC-401')
+    await selectRow('ENC-ESC-403')
+    await click(button('Deny (2)'))
+    expect(button('Deny each')?.disabled).toBe(true)
+    await setText('Guidance note for ENC-ESC-401', 'wrong target, file against ENC-TSK-52')
+    expect(button('Deny each')?.disabled).toBe(true)
+    const copy = [...document.body.querySelectorAll('[data-testid="bulk-item"]')].find((el) => el.getAttribute('data-key') === 'enceladus/ENC-ESC-401')!
+    await click([...copy.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Copy this note to all'))
+    expect((document.body.querySelector('textarea[aria-label="Guidance note for ENC-ESC-403"]') as HTMLTextAreaElement).value).toBe('wrong target, file against ENC-TSK-52')
+    await setText('Guidance note for ENC-ESC-403', 'not now, wait for the deploy')
+    expect(button('Deny each')?.disabled).toBe(false)
+    await click(button('Deny each'))
+    expect(postIds()).toEqual(['ENC-ESC-401/deny', 'ENC-ESC-403/deny'])
+    expect(String((posts()[0][1] as RequestInit).body)).toContain('wrong target, file against ENC-TSK-52')
+    expect(String((posts()[1][1] as RequestInit).body)).toContain('not now, wait for the deploy')
+    expect(String((posts()[0][1] as RequestInit).body)).not.toContain('callHash')
+    expect(results()).toContain('deny recorded for ENC-ESC-401')
+  })
+
+  it('a candidate card cannot be selected, and the toolbar says why', async () => {
+    const CAND = mk('ENC-ESC-404', { subject: { record_id: 'ENC-TSK-53', project: 'enceladus', version: '1' }, etag: '"e404"', createdAt: iso(NOW - 600_000), expiresAt: iso(NOW + 3600_000), candidates: [{ id: 'k1', label: 'Keep ENC-TSK-53' }, { id: 'k2', label: 'Keep ENC-TSK-54' }] })
+    hub([B401, CAND])
+    await mount(<EscalationsRoute />)
+    await selectRow('ENC-ESC-404')
+    expect(rowEl('ENC-ESC-404')?.className).not.toContain('ev2-table__row--sel')
+    expect(button('Approve')?.disabled).toBe(true)
+    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('1 row needs the single-card flow (candidates, acknowledge-only, destructive or step-up)')
+    await selectRow('ENC-ESC-401')
+    expect(button('Approve (1)')).toBeTruthy()
+  })
+
+  it('a destructiveHint call, a DELETE call, an irreversible blast radius or requiredAuth step_up cannot be selected', async () => {
+    const at = (id: string, mins: number, o: Record<string, unknown>) => mk(id, { subject: { record_id: `ENC-TSK-${mins}`, project: 'enceladus', version: '1' }, etag: `"${id}"`, createdAt: iso(NOW - mins * 60_000), expiresAt: iso(NOW + mins * 60_000), ...o })
+    const cards = [
+      at('ENC-ESC-501', 10, { proposedCalls: [{ ...CALL, annotations: { ...CALL.annotations, destructiveHint: true } }] }),
+      at('ENC-ESC-502', 20, { proposedCalls: [{ ...CALL, method: 'DELETE' }] }),
+      at('ENC-ESC-503', 30, { blastRadius: { irreversible: true, records: 1 } }),
+      at('ENC-ESC-504', 40, { requiredAuth: 'step_up' }),
+      at('ENC-ESC-505', 50, {}),
+    ]
+    hub(cards)
+    await mount(<EscalationsRoute />)
+    await selectAll()
+    expect(button('Approve (1)')).toBeTruthy()
+    expect(button('Deny (1)')).toBeTruthy()
+    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('4 rows need the single-card flow')
+    for (const id of ['ENC-ESC-501', 'ENC-ESC-502', 'ENC-ESC-503', 'ENC-ESC-504']) expect(rowEl(id)?.className).not.toContain('ev2-table__row--sel')
+    expect(rowEl('ENC-ESC-505')?.className).toContain('ev2-table__row--sel')
+  })
+
+  it('expanding an item in the confirm modal shows its proposed call or its diff', async () => {
+    const WITH_CALL = { ...B401, proposedCalls: [CALL] }
+    const WITH_DIFF = { ...B403, diff: { before: { status: 'merged-main' }, after: { status: 'deploy-success' }, renderedAt: iso(NOW), drift: false } }
+    hub([WITH_CALL, WITH_DIFF])
+    await mount(<EscalationsRoute />)
+    await selectAll()
+    await click(button('Approve (2)'))
+    expect(document.body.querySelector('[data-testid="bulk-preview"]')).toBeNull()
+    const items = [...document.body.querySelectorAll('[data-testid="bulk-item"]')]
+    for (const item of items) await click([...item.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Show what is applied'))
+    const previews = [...document.body.querySelectorAll('[data-testid="bulk-preview"]')].map((p) => p.textContent ?? '')
+    expect(previews.length).toBe(2)
+    expect(previews.join(' ')).toContain('/api/v1/tracker/enceladus/task/ENC-TSK-50')
+    expect(previews.join(' ')).toContain('deploy-success')
+  })
+
+  it('the bulk controls live on the Pending tab only, never in the home slot', async () => {
+    hub(BULK)
+    await mount(<EscalationsRoute />)
+    expect(container.querySelector('[data-testid="bulk-bar"]')).toBeTruthy()
+    await click(tab('Approved'))
+    expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
+    expect(container.querySelector('th.ev2-table__sel')).toBeNull()
+    act(() => root.unmount()); root = createRoot(container)
+    await mount(<EscalationsCockpit compact />)
+    expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
+    expect(container.querySelector('th.ev2-table__sel')).toBeNull()
+  })
+})

@@ -7,7 +7,7 @@
  * Same fetch helper and base as src/api/coordination.ts. Ported from frontend/ui/src/api/components.ts.
  */
 import { API_BASE, SessionExpiredError } from './client'
-import { ApprovalDecisionError, type ApprovalAdapter, type Verdict } from '../approvals/types'
+import { ApprovalDecisionError, type ApprovalAdapter, type Verdict } from '@io-kit/approvals'
 
 export type ComponentStatus = 'active' | 'deprecated' | 'archived'
 export type ComponentCategory = 'lambda' | 'frontend' | 'infrastructure' | 'library' | 'workflow' | 'external'
