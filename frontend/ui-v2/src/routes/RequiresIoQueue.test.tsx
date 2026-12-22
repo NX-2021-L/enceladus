@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ApprovalDecisionError } from '../approvals/types'
+import { ApprovalDecisionError } from '@io-kit/approvals'
 
 vi.mock('../auth/useCan', () => ({ useCanExecute: () => true }))
 import { draftValid } from './RequiresIoQueue'

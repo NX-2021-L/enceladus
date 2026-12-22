@@ -113,27 +113,26 @@ class TestCurrentMentionsFor:
              patch.object(lf, "TRACKER_API_URL", ""):
             assert lf._current_mentions_for("ENC-TSK-G99") is None
 
-    def test_extracts_target_from_edges(self):
+    def test_reads_only_edges_that_start_at_the_record(self):
+        # The live graphsearch shape. Inbound edges are other records' mentions.
         body = {
+            "nodes": [{"record_id": "ENC-TSK-G99"}, {"record_id": "ENC-TSK-G43"},
+                      {"record_id": "DOC-ABCDEF012345"}],
             "edges": [
-                {"source": "ENC-TSK-G99", "target": "ENC-TSK-G43"},
-                {"source": "ENC-TSK-G99", "target": "ENC-FTR-098"},
-            ]
+                {"start": "ENC-TSK-G99", "end": "ENC-TSK-G43", "type": "MENTIONS"},
+                {"start": "DOC-ABCDEF012345", "end": "ENC-TSK-G99", "type": "MENTIONS"},
+            ],
         }
         with patch.object(lf, "GRAPHSEARCH_URL", "https://api.example/gs"), \
              patch.object(lf, "_http", return_value=(200, body)):
-            out = lf._current_mentions_for("ENC-TSK-G99")
-        assert out == {"ENC-TSK-G43", "ENC-FTR-098"}
+            assert lf._current_mentions_for("ENC-TSK-G99") == {"ENC-TSK-G43"}
 
-    def test_falls_back_to_nodes_when_edges_empty(self):
-        body = {"edges": [], "nodes": [
-            {"record_id": "ENC-TSK-G99"},  # source filtered out
-            {"record_id": "ENC-TSK-G43"},
-        ]}
+    def test_record_id_is_url_encoded(self):
         with patch.object(lf, "GRAPHSEARCH_URL", "https://api.example/gs"), \
-             patch.object(lf, "_http", return_value=(200, body)):
-            out = lf._current_mentions_for("ENC-TSK-G99")
-        assert out == {"ENC-TSK-G43"}
+             patch.object(lf, "_http", return_value=(200, {"edges": []})) as http:
+            lf._current_mentions_for("a#b", "devops")
+        url = http.call_args.args[1]
+        assert "record_id=a%23b" in url and "edge_types=MENTIONS" in url
 
     def test_returns_none_on_http_error(self):
         with patch.object(lf, "GRAPHSEARCH_URL", "https://api.example/gs"), \
@@ -289,6 +288,26 @@ class TestRunMentionsDriftAudit:
         assert result["mismatch_count"] == 1
         assert result["mismatch_ratio"] == 1.0
         assert result["threshold_breached"] is True
+
+    def test_tracker_row_key_is_looked_up_by_bare_id(self):
+        # ENC-ISS-886: live rows are keyed "issue#ENC-ISS-886". The lookup and the
+        # self-mention check must both use the bare id.
+        sample = [("issue", "issue#ENC-ISS-886", {
+            "title": "ENC-ISS-886 mentions ENC-TSK-R83", "project_id": "enceladus",
+        })]
+
+        def fake_http(_method, url, **_kw):
+            assert "record_id=ENC-ISS-886&" in url
+            return 200, {"edges": [
+                {"start": "ENC-ISS-886", "end": "ENC-TSK-R83", "type": "MENTIONS"}]}
+
+        with patch.object(lf, "_sample_recent_records", _make_sample(sample)), \
+             patch.object(lf, "GRAPHSEARCH_URL", "https://api.example/gs"), \
+             patch.object(lf, "_http", side_effect=fake_http), \
+             patch.object(lf, "_emit_drift_iss") as emit:
+            result = lf._run_mentions_drift_audit()
+        assert result["mismatch_count"] == 0
+        emit.assert_not_called()
 
     def test_threads_record_project_id_to_current_mentions(self):
         # ENC-TSK-L87: _sample_recent_records draws from the shared tracker
