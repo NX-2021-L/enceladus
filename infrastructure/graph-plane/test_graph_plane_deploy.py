@@ -75,6 +75,25 @@ class LabelStateTests(unittest.TestCase):
         self.assertIsNotNone(gpd.label_state([self.ev("labeled"), self.ev("unlabeled"), self.ev("labeled")]))
 
 
+class PlaneLabelTests(unittest.TestCase):
+    def ev(self, name):
+        return {"event": "labeled", "label": {"name": name}, "actor": {"type": "Bot", "login": "x"}, "created_at": "t"}
+
+    def test_required_label_per_plane(self):
+        self.assertEqual(gpd.required_label("gamma"), "cost-approved")
+        self.assertEqual(gpd.required_label("prod"), "cost-approved-prod")
+
+    def test_gamma_label_does_not_satisfy_production(self):
+        events = [self.ev("cost-approved")]
+        self.assertIsNotNone(gpd.label_state(events, gpd.required_label("gamma")))
+        self.assertIsNone(gpd.label_state(events, gpd.required_label("prod")))
+
+    def test_production_label_is_not_needed_for_gamma(self):
+        self.assertIsNotNone(gpd.label_state([self.ev("cost-approved")], gpd.required_label("gamma")))
+        self.assertIsNotNone(gpd.label_state([self.ev("cost-approved-prod")], gpd.required_label("prod")))
+        self.assertIsNone(gpd.label_state([self.ev("cost-approved-prod")], gpd.required_label("gamma")))
+
+
 class ParamsTests(unittest.TestCase):
     def test_host_params_have_no_default_slots(self):
         rc, out = run(gpd.params, ns(part="host", engine_image_tag="v6.0.3", image_sha256=SHA, expected_image_id=IMG, asset_name="e.tar.gz"))
