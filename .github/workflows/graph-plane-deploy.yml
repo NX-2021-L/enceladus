@@ -12,7 +12,8 @@ name: Graph Plane Deploy
 # Production (plane prod) runs tools/pre-deploy-health-gate.sh before the plan job and stops on a failure.
 #
 # Cost: the parts that create billed resources (network: bucket request-metrics filter; host: instance, volume, alarm)
-# need the pull request number that carries io's `cost-approved` label, applied by a person and not removed.
+# need the pull request number that carries io's `cost-approved` label, present and not removed (the lead applies it on
+# io's approval; the run records who applied it).
 
 on:
   workflow_dispatch:

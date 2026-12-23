@@ -60,6 +60,21 @@ class PublicSourceTests(unittest.TestCase):
         self.assertEqual(run(gpd.validate, ns(part="image", engine_image_tag="6.0.3", asset_name="x.tar.gz"))[0], 1)
 
 
+class LabelStateTests(unittest.TestCase):
+    def ev(self, kind, name="cost-approved", actor="Bot"):
+        return {"event": kind, "label": {"name": name}, "actor": {"type": actor, "login": "x"}, "created_at": "t"}
+
+    def test_present_label_counts_whoever_applied_it(self):
+        self.assertIsNotNone(gpd.label_state([self.ev("labeled", actor="Bot")]))
+        self.assertIsNotNone(gpd.label_state([self.ev("labeled", actor="User")]))
+
+    def test_removed_or_other_label_does_not_count(self):
+        self.assertIsNone(gpd.label_state([]))
+        self.assertIsNone(gpd.label_state([self.ev("labeled"), self.ev("unlabeled")]))
+        self.assertIsNone(gpd.label_state([self.ev("labeled", name="other")]))
+        self.assertIsNotNone(gpd.label_state([self.ev("labeled"), self.ev("unlabeled"), self.ev("labeled")]))
+
+
 class ParamsTests(unittest.TestCase):
     def test_host_params_have_no_default_slots(self):
         rc, out = run(gpd.params, ns(part="host", engine_image_tag="v6.0.3", image_sha256=SHA, expected_image_id=IMG, asset_name="e.tar.gz"))
