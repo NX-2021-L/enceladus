@@ -429,7 +429,7 @@ def _fn_map_gaps(fn_map: Dict[str, str], lambda_dirs: List[str]) -> List[str]:
 # ---------------------------------------------------------------------------
 # GH Deployments API polling
 # ---------------------------------------------------------------------------
-def _poll_gh_deployment(repo: str, commit_sha: str, env_name: str = "v4-gamma",
+def _poll_gh_deployment(repo: str, commit_sha: str, env_name: str = "gamma",
                          timeout_s: int = 1800, interval_s: int = 30) -> Dict:
     token = _github_token()
     if not token:
@@ -1157,7 +1157,7 @@ def _run_deploy_watch(event: Dict) -> Dict:
     repo        = event.get("repo", "NX-2021-L/enceladus")
     doc_id      = event.get("readiness_doc_id",
                             f"readiness-pr{pr_number}-{commit_sha[:7]}")
-    env_name    = "v4-gamma" if ENVIRONMENT_SUFFIX == "-gamma" else "v3-prod"
+    env_name    = "gamma" if ENVIRONMENT_SUFFIX == "-gamma" else "prod"
 
     logger.info("[START] deploy_watch PR #%d commit=%s", pr_number, commit_sha[:7])
     outcome = _poll_gh_deployment(repo, commit_sha, env_name=env_name)

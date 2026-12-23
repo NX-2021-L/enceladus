@@ -12,7 +12,7 @@ name: IAM CFN Deploy Role — Legacy DynamoDB Table Patch
 # 2026-07-08 failed at dynamodb:DescribeTable, rolled 01-data back to UPDATE_ROLLBACK_COMPLETE,
 # and skipped the 02-compute change-set — which is why devops-governance-mart, and every other
 # Lambda added to 02-compute since, never existed in AWS despite being merged to main. This was
-# misread as "the pipeline is broken"; the pipeline was fine, and the v3-prod required-reviewer
+# misread as "the pipeline is broken"; the pipeline was fine, and the prod required-reviewer
 # pause in front of it is a deliberate ENC-FTR-120 control, not a failure.
 #
 # WHY A MANAGED POLICY, NOT AN INLINE GRANT: DVP-TSK-704 first tried to extend DynamoDBTableOps
@@ -45,7 +45,7 @@ permissions:
 jobs:
   patch-role:
     name: Attach legacy 01-data DynamoDB managed policy to the CFN deploy role
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

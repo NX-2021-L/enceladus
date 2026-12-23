@@ -8,7 +8,7 @@ conflate them:
     HTTPS calls vs the JSON-RPC MCP-over-HTTP gateway). Selected via
     elr_lib.config.get_profile(name=...).
 
-  * This module's ENVIRONMENT profile ("prod" / "v4-gamma") picks WHICH
+  * This module's ENVIRONMENT profile ("prod" / "gamma") picks WHICH
     DEPLOYED ENCELADUS ENVIRONMENT ELR talks to -- i.e. which host every
     base URL points at. Selected via ENCELADUS_PROFILE (env) or a
     script's --profile CLI flag, resolved with get_environment_profile().
@@ -48,8 +48,13 @@ from typing import Dict, Optional, Tuple
 ENV_PROFILE_ENV_VAR = "ENCELADUS_PROFILE"
 
 PROFILE_PROD = "prod"
-PROFILE_V4_GAMMA = "v4-gamma"
+PROFILE_V4_GAMMA = "gamma"
 VALID_ENVIRONMENT_PROFILES: Tuple[str, ...] = (PROFILE_PROD, PROFILE_V4_GAMMA)
+# ENC-TSK-T84 (environment rename): the gamma profile used to be named "v4-gamma". The old spelling stays ACCEPTED for one
+# release so installed ELR copies, scripts and ENCELADUS_PROFILE settings keep working; it resolves to "gamma".
+# Deprecated: remove in the release after the rename has landed everywhere.
+DEPRECATED_PROFILE_ALIASES: Dict[str, str] = {"v4-gamma": PROFILE_V4_GAMMA}
+ACCEPTED_ENVIRONMENT_PROFILES: Tuple[str, ...] = VALID_ENVIRONMENT_PROFILES + tuple(DEPRECATED_PROFILE_ALIASES)
 
 _PROD_API_HOST = "https://enceladus.jreese.net"
 _GAMMA_API_HOST = "https://enceladus-gamma.jreese.net"
@@ -68,7 +73,7 @@ _PROD_DIRECT_HOST = "https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com"
 # this table (their prod bases are direct API-Gateway URLs, not
 # jreese.net paths); they are set explicitly per profile in _direct_overrides()
 # (ENC-TSK-Q51 closed the gap that previously let graph_query fall through to
-# the PROD host under the v4-gamma profile).
+# the PROD host under the gamma profile).
 _MIRRORED_API_PATHS: Dict[str, str] = {
     "coordination": "/api/v1/coordination",
     "document": "/api/v1/documents",
@@ -135,11 +140,13 @@ def get_environment_profile(name: Optional[str] = None) -> EnvironmentProfile:
     VALID_ENVIRONMENT_PROFILES, per AC-1's fail-fast requirement.
     """
     resolved = (name or "").strip() or os.environ.get(ENV_PROFILE_ENV_VAR, "").strip() or PROFILE_PROD
+    resolved = DEPRECATED_PROFILE_ALIASES.get(resolved, resolved)
     try:
         return _PROFILES[resolved]
     except KeyError as exc:
         raise ValueError(
             f"unknown ELR environment profile {resolved!r}; expected one of {VALID_ENVIRONMENT_PROFILES}"
+            f" (the old name {tuple(DEPRECATED_PROFILE_ALIASES)[0]!r} is still accepted as a deprecated alias)"
         ) from exc
 
 

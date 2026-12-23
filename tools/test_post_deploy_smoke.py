@@ -205,7 +205,7 @@ class TestRunFunctionSmoke(unittest.TestCase):
 
     def test_gamma_env_variant_of_a_known_probed_function_is_distinct_from_no_probe(self):
         # ENC-TSK-Q05 review finding (major): main's own _deploy.yml
-        # workflow_dispatch allows target_environment=v4-gamma, whose
+        # workflow_dispatch allows target_environment=gamma, whose
         # deployed function name is "enceladus-mcp-code-gamma" --
         # PROBE_TABLE has no entry for that name. This must NOT report the
         # same "no_probe" status as a function that legitimately has no
@@ -230,7 +230,7 @@ class TestRunFunctionSmoke(unittest.TestCase):
         self.assertEqual(outcome.status, "no_probe")
 
     def test_env_variant_lookup_without_a_suffix_is_plain_no_probe(self):
-        # No environment_suffix supplied (e.g. a v3-prod run) -> a name not
+        # No environment_suffix supplied (e.g. a prod run) -> a name not
         # in PROBE_TABLE is a plain no_probe, never no_probe_env_variant.
         outcome = pds.run_function_smoke(
             "enceladus-mcp-code-gamma", "7",
@@ -806,7 +806,7 @@ class TestCheckCli(unittest.TestCase):
 
     def test_gamma_env_variant_is_a_non_failing_but_distinct_outcome(self):
         # ENC-TSK-Q05 review finding (major): main's workflow_dispatch to
-        # v4-gamma must not look identical to a fully-verified prod run.
+        # gamma must not look identical to a fully-verified prod run.
         rc = pds.main([
             "check",
             "--function-name-map-json", json.dumps({"mcp_code": "enceladus-mcp-code-gamma"}),

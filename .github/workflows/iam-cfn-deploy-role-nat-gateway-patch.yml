@@ -6,7 +6,7 @@ name: IAM CFN Deploy Role — NAT Gateway Patch
 # the grant live ahead of the next github-roles stack deploy. The backend deploy
 # role lacks iam:CreatePolicy — if this workflow fails AccessDenied, apply with
 # product-lead/admin credentials or dispatch github-roles stack deploy instead.
-# io-gated: environment v3-prod (required reviewer).
+# io-gated: environment prod (required reviewer).
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ permissions:
 jobs:
   patch-role:
     name: Patch CFN deploy role with NAT gateway EC2 permissions
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

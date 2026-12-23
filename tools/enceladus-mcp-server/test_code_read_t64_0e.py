@@ -605,3 +605,389 @@ def test_the_registry_and_the_installation_list_are_read_at_the_same_time(fk):
     )
     out = client.repos()  # a serial implementation would time the barrier out
     assert out["success"] is True and sorted(started) == ["installation", "registry"]
+
+
+# --------------------------------------------------------------- unknown arguments are refused, never dropped (ENC-ISS-940)
+
+REPO = "NX-2021-L/enceladus"
+VALID = {
+    "code.tree": {"repo": REPO, "ref": "v4/main", "path": "tools", "depth": 2},
+    "code.get": {"repo": REPO, "ref": "v4/main", "path": "README.md", "line_start": 10, "line_end": 12},
+    "code.search": {
+        "repo": REPO, "ref": "v4/main", "pattern": "x", "regex": False, "path_glob": "**/*.py",
+        "context_lines": 1, "max_results": 10,
+    },
+}
+
+
+def test_accepted_names_equal_the_declared_schema_properties():
+    from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
+
+    for action, tool in (("code.tree", "code_tree"), ("code.get", "code_get"), ("code.search", "code_search"), ("code.repos", "code_repos")):
+        assert set(cr.ACCEPTED_ARGS[action]) == set(ACTION_INPUT_SCHEMAS[tool]["properties"]), action
+
+
+@pytest.mark.parametrize("action", ["code.tree", "code.get", "code.search"])
+def test_every_valid_argument_name_still_succeeds(fk, action):
+    out = fk.client().read(action, VALID[action])
+    assert out["success"] is True, out
+
+
+@pytest.mark.parametrize(
+    "action,args,unknown",
+    [
+        ("code.get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12}, ["end_line", "start_line"]),
+        ("code.get", {"repo": REPO, "path": "a.py", "line_start": 10, "colour": "red"}, ["colour"]),
+        ("code.tree", {"repo": REPO, "recursive": True}, ["recursive"]),
+        ("code.tree", {"repo": REPO, "dir": "tools"}, ["dir"]),
+        ("code.search", {"repo": REPO, "pattern": "x", "case_sensitive": True}, ["case_sensitive"]),
+        ("code.search", {"repo": REPO, "query": "x"}, ["query"]),
+    ],
+)
+def test_an_unknown_argument_is_refused_before_any_call_naming_it_and_the_accepted_names(fk, action, args, unknown):
+    out = fk.client().read(action, args)
+    err = out["error"]
+    assert out["success"] is False
+    assert err["code"] == "UNKNOWN_ARGUMENT" and err["status"] == 400 and err["retryable"] is False
+    for name in unknown:
+        assert f"'{name}'" in err["message"]
+    for accepted in cr.ACCEPTED_ARGS[action]:
+        assert accepted in err["message"]
+    assert "Nothing was read" in err["message"]
+    assert "Rule:" in err["message"] and "Next step (caller)" in err["message"]
+    assert err["details"]["unknown"] == ", ".join(unknown)
+    assert fk.snapshot_calls == [] and fk.invokes == []  # no snapshot, no read
+
+
+def test_start_line_and_end_line_are_refused_with_a_hint_not_accepted_as_aliases(fk):
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12})["error"]
+    assert "'start_line' (did you mean 'line_start'?)" in err["message"]
+    assert "'end_line' (did you mean 'line_end'?)" in err["message"]
+    assert fk.invokes == []
+
+
+def test_a_typo_gets_a_close_match_hint(fk):
+    err = fk.client().read("code.search", {"repo": REPO, "pattren": "x"})["error"]
+    assert "did you mean 'pattern'?" in err["message"]
+
+
+def test_a_known_name_is_never_refused_even_beside_an_unknown_one(fk):
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "line_start": 1, "bogus": 1})["error"]
+    assert "'bogus'" in err["message"] and "'line_start'" not in err["message"].split("Accepted arguments:")[0]
+
+
+def test_code_repos_refuses_any_argument(fk):
+    called = []
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=lambda: called.append("registry") or fk.registry_answer,
+        installation=lambda: called.append("installation") or fk.installation_answer,
+    )
+    err = client.repos({"repo": REPO})["error"]
+    assert err["code"] == "UNKNOWN_ARGUMENT" and "'repo'" in err["message"]
+    assert "none (it takes no arguments)" in err["message"]
+    assert called == []  # neither the registry nor the installation list was read
+    assert client.repos({})["success"] is True
+    assert client.repos()["success"] is True
+
+
+@pytest.mark.parametrize(
+    "handler,args",
+    [
+        ("_code_get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12}),
+        ("_code_tree", {"repo": REPO, "depht": 2}),
+        ("_code_search", {"repo": REPO, "pattern": "x", "limit": 5}),
+        ("_code_repos", {"include_excluded": True}),
+    ],
+)
+def test_the_handlers_refuse_an_unknown_argument_without_touching_a_transport(server, monkeypatch, handler, args):
+    import asyncio
+
+    def boom(*_a, **_k):
+        raise AssertionError("a transport was reached")
+
+    for name in ("_code_snapshot_request", "_code_read_invoke", "_code_registry_call", "_code_installation_call"):
+        monkeypatch.setattr(server, name, boom)
+    out = json.loads(asyncio.run(getattr(server, handler)(dict(args)))[0].text)
+    assert out["success"] is False and out["error"]["code"] == "UNKNOWN_ARGUMENT"
+
+
+def test_the_issue_reproduction_no_longer_answers_from_line_1(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_code_snapshot_request", lambda b, t: (200, {"success": True, "repo": REPO, "ref": "v4/main", "commit": COMMIT}))
+    monkeypatch.setattr(server, "_code_read_invoke", lambda p, r: {"status": 200, "success": True, "text": "line one\n", "line_start": 1, "line_end": 1, "total_lines": 900})
+    out = json.loads(asyncio.run(server._code_get({"repo": REPO, "ref": "v4/main", "path": "AGENTS.md", "start_line": 10, "end_line": 12}))[0].text)
+    assert out["success"] is False and "line_start" in out["error"]["message"] and "line_end" in out["error"]["message"]
+    # and the declared names reach the read function exactly as given
+    seen = {}
+    monkeypatch.setattr(server, "_code_read_invoke", lambda p, r: seen.update(p) or {"status": 200, "success": True, "text": "x", "line_start": 10, "line_end": 12})
+    ok = json.loads(asyncio.run(server._code_get({"repo": REPO, "ref": "v4/main", "path": "AGENTS.md", "line_start": 10, "line_end": 12}))[0].text)
+    assert ok["success"] is True
+    assert seen["args"]["line_start"] == 10 and seen["args"]["line_end"] == 12
+
+
+# --------------------------------------------------------------- S6: the pointer line in the rendered bootstraps
+
+INSTALL = Path(__file__).resolve().parent / "install_profile.sh"
+_POINTER_CHECK = "Code and GitHub: use the Enceladus connector"
+
+
+@pytest.mark.parametrize("eof", ["GLOBAL_AGENTS_EOF", "AGENTS_EOF", "CLAUDE_EOF"])
+def test_each_rendered_bootstrap_carries_the_pointer_line_once(eof):
+    text = INSTALL.read_text(encoding="utf-8")
+    start = text.index(f"<< '{eof}'\n") + len(f"<< '{eof}'\n")
+    body = text[start : text.index(f"\n{eof}\n", start)]
+    assert body.count(POINTER) == 1
+    assert "rule-block v" not in POINTER
+
+
+@pytest.mark.parametrize("variable", ["CODEX_GLOBAL_AGENTS_MD", "WORKSPACE_AGENTS_MD", "CLAUDE_GLOBAL_MD"])
+def test_a_current_file_is_never_regenerated_just_to_gain_the_line(variable):
+    # The regenerate branch is `cat >`: it replaces the whole file. The pointer line must not be a reason to take it.
+    text = INSTALL.read_text(encoding="utf-8")
+    start = text.index(f'if [ ! -f "${{{variable}}}" ]')
+    condition = text[start : text.index("; then", start)]
+    assert _POINTER_CHECK not in condition
+    assert f'ensure_pointer_line "${{{variable}}}"' in text  # the current-file branch inserts it instead
+
+
+def _run_ensure(path):
+    import re
+    import subprocess
+
+    text = INSTALL.read_text(encoding="utf-8")
+    func = re.search(r"^ensure_pointer_line\(\) \{.*?^\}\n", text, re.S | re.M).group(0)
+    return subprocess.run(
+        ["bash", "-c", func + '\nensure_pointer_line "$1"', "bash", str(path)],
+        env={"PATH": "/usr/bin:/bin", "PYTHON_BIN": "", "HOME": str(path.parent)} | {"PYTHON_BIN": sys.executable},
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def _prep(tmp_path, name, body):
+    path = tmp_path / name
+    path.write_bytes(body.encode("utf-8"))
+    return path
+
+
+CUSTOM = (
+    "# Enceladus Claude Bootstrap\n\nSource: `governance://agents/bootstrap-template.md`\nManaged MCP profile: remote HTTP\n"
+    "Remote URL: `https://mcp.example.net`\n\n## Session Init\n\n1. `connection_health()`\n\n"
+    "## Documents and handoffs (io's own section)\n\n- Save every brief with documents.put.\n- Never paste a table.\n"
+)
+
+
+def test_a_current_customized_file_keeps_every_other_byte_and_gains_the_line(tmp_path):
+    path = _prep(tmp_path, "CLAUDE.md", CUSTOM)
+    original = path.read_bytes()
+    done = _run_ensure(path)
+    assert done.returncode == 0, done.stderr
+    after = path.read_bytes().decode("utf-8")
+    assert POINTER in after and after.count(POINTER) == 1
+    # Removing exactly the inserted lines gives back the original, byte for byte.
+    assert after.replace("\n" + POINTER + "\n", "", 1).encode("utf-8") == original
+    assert "io's own section" in after and "https://mcp.example.net" in after  # the section and the URL survive
+    backups = sorted(tmp_path.glob("CLAUDE.md.bak-*"))
+    assert len(backups) == 1 and backups[0].read_bytes() == original  # a dated copy of the file as it was
+
+
+def test_a_second_run_changes_nothing_and_makes_no_new_copy(tmp_path):
+    path = _prep(tmp_path, "AGENTS.md", CUSTOM)
+    _run_ensure(path)
+    once = path.read_bytes()
+    backups = sorted(p.name for p in tmp_path.glob("AGENTS.md.bak-*"))
+    done = _run_ensure(path)
+    assert done.returncode == 0 and path.read_bytes() == once
+    assert sorted(p.name for p in tmp_path.glob("AGENTS.md.bak-*")) == backups
+
+
+def test_a_file_that_has_the_line_is_not_touched_and_a_missing_file_is_ignored(tmp_path):
+    path = _prep(tmp_path, "CLAUDE.md", CUSTOM.replace("\n## Session Init", "\n" + POINTER + "\n\n## Session Init"))
+    before = path.read_bytes()
+    assert _run_ensure(path).returncode == 0
+    assert path.read_bytes() == before and not list(tmp_path.glob("*.bak-*"))
+    assert _run_ensure(tmp_path / "absent.md").returncode == 0 and not (tmp_path / "absent.md").exists()
+
+
+def test_a_file_without_a_remote_url_line_gets_the_line_after_its_heading_or_at_the_end(tmp_path):
+    with_heading = _prep(tmp_path, "a.md", "# Title\n\nbody\n")
+    _run_ensure(with_heading)
+    assert with_heading.read_text(encoding="utf-8").startswith("# Title\n\n" + POINTER + "\n")
+    no_heading = _prep(tmp_path, "b.md", "plain text without newline at the end")
+    _run_ensure(no_heading)
+    text = no_heading.read_text(encoding="utf-8")
+    assert text.startswith("plain text without newline at the end\n") and text.endswith(POINTER + "\n")
+
+
+def test_the_briefing_pack_copies_are_wrappers_around_the_canonical_script():
+    packs = Path(__file__).resolve().parent / "briefings"
+    for pack in ("native-desktop-mcp-briefing", "native-terminal-mcp-briefing"):
+        text = (packs / pack / "tools" / "enceladus-mcp-server" / "install_profile.sh").read_text(encoding="utf-8")
+        assert "exec \"${CANONICAL_INSTALLER}\"" in text  # no copy of the heredocs to keep in step
+
+
+# --------------------------------------------------------------- a search that finds nothing about code says where code is read
+
+NEXT_STEP_NEEDLES = ("code.search", "repo or project_id", "pattern", "code.repos")
+
+
+def _assert_names_the_code_actions(text):
+    for needle in NEXT_STEP_NEEDLES:
+        assert needle in text, needle
+
+
+def test_the_next_step_names_only_live_actions():
+    from mcp_server.code_read import CODE_ACTIONS, CODE_NEXT_STEP
+
+    import re
+
+    assert set(re.findall(r"\bcode\.[a-z]+\b", CODE_NEXT_STEP)) <= set(CODE_ACTIONS)
+    assert "github.pr" not in CODE_NEXT_STEP
+
+
+def test_reference_search_with_no_match_carries_a_next_step_and_keeps_its_fields(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: ("# Title\nsome prose\n", {"source": "docstore"}, None))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "_code_read_invoke"}))[0].text)
+    assert out["success"] is True and out["match_count"] == 0 and out["snippets"] == []
+    _assert_names_the_code_actions(out["next_step"])
+    assert "not source code" in out["next_step"]
+    # existing fields are unchanged
+    assert {"project_id", "query", "search_mode", "match_count", "snippets", "document_info"} <= set(out)
+
+
+def test_reference_search_with_a_match_has_no_next_step(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: ("# Title\nthe needle is here\n", {"source": "docstore"}, None))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "needle"}))[0].text)
+    assert out["match_count"] == 1 and "next_step" not in out
+
+
+def test_reference_search_when_the_document_cannot_be_read_carries_a_next_step(server, monkeypatch):
+    import asyncio
+
+    err = server._error_payload("NOT_FOUND", "no reference document")
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: (None, None, err))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "x"}))[0].text)
+    assert out["success"] is False and out["error"]["code"] == "NOT_FOUND"  # the error is as it was
+    _assert_names_the_code_actions(out["next_step"])
+
+
+def test_an_empty_code_map_carries_a_next_step_and_a_full_one_does_not(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_coordination_api_request", lambda *a, **k: {"components": []})
+    out = json.loads(asyncio.run(server._get_code_map({"project_id": "enceladus"}))[0].text)
+    assert out["components"] == []
+    _assert_names_the_code_actions(out["next_step"])
+    monkeypatch.setattr(
+        server, "_coordination_api_request",
+        lambda *a, **k: {"components": [{"component_id": "comp-x", "category": "c", "transition_type": "t", "source_paths": {"primary": "p"}}]},
+    )
+    out = json.loads(asyncio.run(server._get_code_map({"project_id": "enceladus"}))[0].text)
+    assert len(out["components"]) == 1 and "next_step" not in out
+
+
+def test_compact_context_says_where_code_is_read_when_the_code_map_is_unavailable(server, monkeypatch):
+    import asyncio
+
+    from mcp_server.runtime import RUNTIME, bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE,
+        invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed,
+        result_text=server._result_text,
+        error_payload=server._error_payload,
+        action_catalog=server._action_catalog,
+    )
+
+    async def fake_invoke(tool, tool_args):
+        if tool == "get_code_map":
+            return {"tool": tool, "status": "error", "error_code": "tool_error", "payload": {}, "arguments": tool_args}
+        return {"tool": tool, "status": "success", "payload": {"project_id": "enceladus", "documents": []}, "arguments": tool_args}
+
+    monkeypatch.setattr(RUNTIME, "invoke_raw_tool", fake_invoke)
+    out = json.loads(asyncio.run(server.get_compact_context_meta({"mode": "project", "project_id": "enceladus", "include_related_documents": False, "include_governance": False}))[0].text)
+    blob = json.dumps(out)
+    assert "code map unavailable" in blob
+    _assert_names_the_code_actions(blob)
+
+
+def test_the_search_description_names_source_code_and_how_to_ask_for_fewer_schemas(server):
+    tool = next(t for t in server._code_mode_tool_catalog() if t.name == "search")
+    text = tool.description
+    for needle in ("code.repos", "code.get", "names", "via", "fewer"):
+        assert needle in text, needle
+    # the two filters it names are real
+    import mcp_server.catalog as catalog
+
+    assert {"search", "execute", "coordination"} <= set(catalog.VIA_ORDER)
+
+
+def test_actions_schemas_can_already_be_narrowed_by_names_or_by_via(server):
+    import asyncio
+
+    from mcp_server.runtime import bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE, invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed, result_text=server._result_text,
+        error_payload=server._error_payload, action_catalog=server._action_catalog,
+    )
+
+    def call(**arguments):
+        out = asyncio.run(server.search({"action": "actions.schemas", "arguments": arguments}))
+        return json.loads(out[0].text)["result"]
+
+    everything = call()
+    one = call(names=["code.get"])
+    assert one["count"] == 1 and one["actions"][0]["name"] == "code.get"
+    assert 0 < call(via="search")["count"] < everything["count"]
+    assert len(json.dumps(one)) < len(json.dumps(everything)) / 20
+
+
+def test_a_null_on_an_accepted_name_is_read_as_absent_as_before(fk):
+    out = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "ref": None, "line_start": None, "line_end": None})
+    assert out["success"] is True
+    assert fk.invokes[-1][0]["args"]["line_start"] == 1  # the default, as if it had not been sent
+    out = fk.client().read("code.tree", {"repo": REPO, "path": None, "depth": None})
+    assert out["success"] is True
+
+
+def test_a_null_on_an_unknown_name_is_ignored_as_before_but_a_value_is_refused(fk):
+    ok = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": None, "end_line": None})
+    assert ok["success"] is True  # nothing was asked for, so nothing can be misread
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": None, "end_line": 12})["error"]
+    assert err["code"] == "UNKNOWN_ARGUMENT" and "'end_line'" in err["message"] and "'start_line'" not in err["message"].split("Accepted")[0]
+    assert fk.client().repos({"x": None})["success"] is True
+
+
+def test_the_dispatcher_adds_no_key_to_a_code_actions_arguments(server, monkeypatch):
+    import asyncio
+
+    from mcp_server.runtime import bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE, invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed, result_text=server._result_text,
+        error_payload=server._error_payload, action_catalog=server._action_catalog,
+    )
+    seen = []
+
+    class FakeClient:
+        def read(self, action, args):
+            seen.append(dict(args))
+            return {"success": True}
+
+        def repos(self, args=None):
+            seen.append(dict(args or {}))
+            return {"success": True}
+
+    monkeypatch.setattr(server, "_code_read_client", lambda: FakeClient())
+    asyncio.run(server.search({"action": "code.get", "arguments": {"repo": REPO, "path": "a"}}))
+    asyncio.run(server.search({"action": "code.tree", "repo": REPO}))  # top-level form
+    asyncio.run(server.search({"action": "code.repos", "arguments": {}}))
+    assert seen == [{"repo": REPO, "path": "a"}, {"repo": REPO}, {}]

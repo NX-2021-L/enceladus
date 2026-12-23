@@ -214,7 +214,7 @@ text += (
     "# Codex startup contract for Enceladus (remote HTTP MCP):\n"
     "# - Workspace AGENTS.md is loaded at session start via project_doc_fallback_filenames.\n"
     "# - During init, load governance://agents/bootstrap-template.md and governance://agents/lifecycle-primer.md.\n"
-    "# - Use MCP checkout_task / advance_task_status for the CAI -> CCI lifecycle; put CCI-... in the PR body.\n"
+    "# - Use MCP checkout_task / advance_task_status for the CAI -> CCI lifecycle; with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.\n"
     "# - Prefer non-interactive git flows and operate from the task worktree CWD, not the shared main checkout.\n"
     "# - For stdio-mode sessions (server.py direct): set ENCELADUS_MCP_INTERFACE_MODE=code to surface the governed 4-tool interface.\n"
     "# END ENCELADUS CODEX STARTUP (managed)\n\n"
@@ -254,6 +254,51 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# ensure_pointer_line FILE -- surface S6 (ENC-TSK-T64-0K, BRD DOC-DAA271DB76AF 5.8).
+#
+# A bootstrap file that is current but customized must never be regenerated just to gain the
+# pointer line (the regenerate branch below is `cat >`, which replaces the whole file). So a
+# current file that lacks the line gets exactly two lines inserted, after the "Remote URL:" line
+# (else after the first heading, else at the end), and every other byte stays as it is. A dated
+# copy is saved beside the file first. A file that already has the line is not touched and no
+# copy is made, so a second run changes nothing. A new file gets the line from its heredoc.
+# ---------------------------------------------------------------------------
+ensure_pointer_line() {
+    local file="$1"
+    [ -f "${file}" ] || return 0
+    if grep -q "Code and GitHub: use the Enceladus connector" "${file}" 2>/dev/null; then
+        return 0
+    fi
+    local backup
+    backup="${file}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "${file}" "${backup}"
+    "${PYTHON_BIN}" - "${file}" <<'POINTER_PY'
+import sys
+
+path = sys.argv[1]
+LINES = [
+    b"Code and GitHub: use the Enceladus connector and follow its instructions and agents.md\n",
+    "\u00a7github. Read code before describing it. Never use a GitHub app, a gh login or a token.\n".encode("utf-8"),
+]
+data = open(path, "rb").read()
+lines = data.splitlines(keepends=True)
+at = next((i for i, l in enumerate(lines) if l.startswith(b"Remote URL:")), None)
+if at is None:
+    at = next((i for i, l in enumerate(lines) if l.startswith(b"# ")), None)
+if at is None:
+    if lines and not lines[-1].endswith(b"\n"):
+        lines[-1] += b"\n"
+    out = lines + [b"\n"] + LINES
+else:
+    nxt = lines[at + 1] if at + 1 < len(lines) else b""
+    after = [] if nxt.strip() == b"" and nxt != b"" else [b"\n"]
+    out = lines[: at + 1] + [b"\n"] + LINES + after + lines[at + 1 :]
+open(path, "wb").write(b"".join(out))
+POINTER_PY
+    echo "[SUCCESS] Pointer line added to ${file}; previous copy saved as ${backup}"
+}
+
+# ---------------------------------------------------------------------------
 # Write global ~/.codex/AGENTS.md (Codex bootstrap) if missing or outdated.
 # ---------------------------------------------------------------------------
 CODEX_GLOBAL_AGENTS_MD="${CODEX_SETTINGS_DIR}/AGENTS.md"
@@ -267,6 +312,9 @@ if [ ! -f "${CODEX_GLOBAL_AGENTS_MD}" ] \
 
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
+
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
 
 MCP server `enceladus` is configured in `~/.codex/config.toml`.
 
@@ -284,15 +332,16 @@ Follow all instructions in `agents.md` and `agents/lifecycle-primer.md` before p
 - Set `task.components` and `task.transition_type` before `checkout_task`.
 - `checkout_task` is required before any code changes; work only inside the task worktree.
 - `advance_task_status("coding-complete")` returns `CAI-...`; `advance_task_status("committed", {"commit_sha": ...})` returns `CCI-...`.
-- The PR body must include the `CCI-...` token before `PR Commit Gate` will pass.
-- Run `git` / `gh` from the task worktree CWD, not the shared main checkout.
+- The PR body must include the `CCI-...` token before `PR Commit Gate` will pass; with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.
+- Run `git` from the task worktree CWD, not the shared main checkout. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login.
 - Branch protection is strict: merge or rebase `origin/main` into the task branch before attempting to merge.
-- GitHub Actions re-runs can observe stale PR-body payloads; if the CCI or body changed, push or update the PR before assuming the gate saw it.
+- GitHub Actions re-runs can observe stale PR-body payloads; push a new commit or call `github.pr.update_branch` before assuming the gate saw a change.
 - See `governance://agents/lifecycle-primer.md` for the full gate matrix, component strictness rules, and evidence requirements.
 GLOBAL_AGENTS_EOF
     echo "[SUCCESS] Global Codex AGENTS.md written to ${CODEX_GLOBAL_AGENTS_MD}"
 else
     echo "[INFO] Global Codex AGENTS.md already present at ${CODEX_GLOBAL_AGENTS_MD}"
+    ensure_pointer_line "${CODEX_GLOBAL_AGENTS_MD}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -309,6 +358,9 @@ if [ ! -f "${WORKSPACE_AGENTS_MD}" ] \
 
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
+
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
 
 MCP server `enceladus` is configured via remote HTTP gateway.
 Source: `tools/enceladus-mcp-server/server.py` (deployed as Lambda)
@@ -331,10 +383,10 @@ Do not proceed with any work until steps 1-5 are complete.
 - Set `task.components` and `task.transition_type` before `checkout_task`.
 - `checkout_task` is required before code changes; never edit from the shared main checkout.
 - `coding-complete` returns `CAI-...`; `committed` requires `commit_sha` and returns `CCI-...`.
-- Put the `CCI-...` token in the PR body before opening or updating the PR.
-- Run `git` / `gh` from the task worktree CWD so branch, PR, and status commands target the right repo state.
+- The `CCI-...` token goes in the PR body: with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.
+- Run `git` from the task worktree CWD so branch and commit commands target the right repo state. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login.
 - If GitHub says the branch is behind, merge or rebase `origin/main` in the worktree before merging.
-- Re-running PR workflows after only editing the PR body can use stale payloads; push or update the PR body before assuming the CCI gate saw the change.
+- Re-running PR workflows can use stale payloads; push a new commit or call `github.pr.update_branch` before assuming the CCI gate saw a change.
 - Read `governance://agents/lifecycle-primer.md` for the full lifecycle arc, strictness rank table, and evidence schema.
 
 ## Pre-Code Protocol (every task pickup)
@@ -353,6 +405,7 @@ AGENTS_EOF
     echo "[SUCCESS] Workspace AGENTS.md written to ${WORKSPACE_AGENTS_MD}"
 else
     echo "[INFO] Workspace AGENTS.md already present at ${WORKSPACE_AGENTS_MD}"
+    ensure_pointer_line "${WORKSPACE_AGENTS_MD}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -371,6 +424,9 @@ Source: `governance://agents/bootstrap-template.md`
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
 
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
+
 ## Session Init
 
 1. `connection_health()`
@@ -387,16 +443,17 @@ Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
 | --- | --- |
 | Set `components` + `transition_type` before `checkout_task` | Checkout enforcement and strictness matching happen before code work starts |
 | `coding-complete` returns `CAI`; `committed` with `commit_sha` returns `CCI` | The checkout service gates commit and PR progression |
-| Put `CCI-...` in the PR body | `PR Commit Gate` rejects PRs without it |
-| Run `git` / `gh` from the task worktree CWD | Avoid wrong-repo commands and shared-checkout mutations |
+| Put `CCI-...` in the PR body: with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it | `PR Commit Gate` rejects PRs without it |
+| Run `git` from the task worktree CWD. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login | Avoid wrong-repo commands, shared-checkout mutations and stray GitHub credentials |
 | Merge or rebase `origin/main` before merge | Strict branch protection blocks stale branches |
-| Re-run with care after PR body edits | GitHub workflow payloads can lag body-only updates |
+| Push a new commit or call `github.pr.update_branch` after any body or CCI change | GitHub workflow payloads can lag body-only updates |
 
 See `governance://agents/lifecycle-primer.md` for the full lifecycle arc, evidence schema, and component strictness ranking.
 CLAUDE_EOF
     echo "[SUCCESS] Global Claude bootstrap written to ${CLAUDE_GLOBAL_MD}"
 else
     echo "[INFO] Global Claude bootstrap already present at ${CLAUDE_GLOBAL_MD}"
+    ensure_pointer_line "${CLAUDE_GLOBAL_MD}"
 fi
 
 # ---------------------------------------------------------------------------

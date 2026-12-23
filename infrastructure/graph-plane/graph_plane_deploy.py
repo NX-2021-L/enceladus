@@ -8,6 +8,9 @@ AWS calls, so they can be tested without a runner:
   label      require io's `cost-approved` label on a named pull request: present and not removed; prints who applied it
   sha256     print the sha256 of a file
   params     print the `--parameter-overrides` list for one stack part
+  engine-gate refuse plane prod while lambda_workflow_manifest.json says production runs neo4j (ENC-TSK-T84-0T)
+  wait-stack poll a stack to its first terminal state (rollback states first, capped); the stack read is the authority
+  protect    turn termination protection on, idempotently (ENC-TSK-T84-0T)
 
 Nothing here reads, prints or stores a secret. The GitHub token is read from GH_TOKEN only by `label`.
 Exit 0 = ok, 1 = refused, 2 = could not run.
@@ -20,7 +23,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -179,6 +184,122 @@ def params(a: argparse.Namespace) -> int:
     return 0
 
 
+# --- engine gate (ENC-TSK-T84-0T) ------------------------------------------------------------------------------------
+MANIFEST = "infrastructure/lambda_workflow_manifest.json"
+
+
+def engine_gate(a: argparse.Namespace) -> int:
+    """Production is refused while the manifest says it runs Neo4j. Gamma is never refused here."""
+    if a.plane == "gamma":
+        print("engine gate: plane gamma, nothing to refuse")
+        return 0
+    try:
+        with open(a.manifest) as fh:
+            expected = (json.load(fh).get("expected_graph_engine") or {}).get("prod")
+    except (OSError, ValueError) as exc:
+        die(f"cannot read expected_graph_engine from {a.manifest}: {exc}", 2)
+    if not expected:
+        die("the manifest has no expected_graph_engine.prod: refusing plane prod", 1)
+    if expected == "neo4j":
+        die(f"plane {a.plane} refused: lambda_workflow_manifest.json says production runs neo4j (expected_graph_engine.prod). "
+            "The graph plane for production opens with the production cutover commit, not before.")
+    print(f"engine gate: manifest says production runs {expected}")
+    return 0
+
+
+# --- stack wait and termination protection (ENC-TSK-T84-0T) ------------------------------------------------------------
+GOOD = ("CREATE_COMPLETE", "UPDATE_COMPLETE")
+
+
+def classify_stack(status: str) -> str:
+    """rollback and failure states are tested FIRST: ROLLBACK_IN_PROGRESS also ends in IN_PROGRESS."""
+    if "ROLLBACK" in status or "FAILED" in status or status.startswith("DELETE") or status == "NONE":
+        return "failed"
+    if status in GOOD:
+        return "done"
+    return "wait"
+
+
+def wait_for_stack(read_stack, read_changeset, sleep=time.sleep, now=time.monotonic, timeout=1200, interval=20,
+                   grace=90, log=print):
+    """Poll the stack (the authority) to its first terminal state. Returns (ok, status).
+
+    read_stack() -> status string; read_changeset() -> ExecutionStatus string or "" when unreadable. A terminal-looking
+    stack status is not accepted until the change set has started executing (it still reads AVAILABLE for a moment after
+    execute-change-set, and a stack that was already UPDATE_COMPLETE would otherwise be taken as done), except after
+    `grace` seconds, when the stack status alone decides.
+    """
+    start = now()
+    last = ""
+    while True:
+        status = read_stack()
+        es = read_changeset()
+        started = es not in ("AVAILABLE", "")
+        kind = classify_stack(status)
+        if status != last:
+            log(f"stack {status} (change set execution {es or 'unreadable'})")
+            last = status
+        if kind == "failed":
+            return False, status
+        if kind == "done" and (started or now() - start >= grace):
+            return True, status
+        if now() - start >= timeout:
+            return False, f"{status} (timed out after {timeout}s)"
+        sleep(interval)
+
+
+def _aws(*args):
+    proc = subprocess.run(["aws", *args], capture_output=True, text=True, timeout=120)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def stack_status(region: str, stack: str) -> str:
+    rc, out, _ = _aws("cloudformation", "describe-stacks", "--region", region, "--stack-name", stack,
+                      "--query", "Stacks[0].StackStatus", "--output", "text")
+    return out if rc == 0 and out else "NONE"
+
+
+def wait_stack(a: argparse.Namespace) -> int:
+    ok, status = wait_for_stack(
+        lambda: stack_status(a.region, a.stack),
+        lambda: _aws("cloudformation", "describe-change-set", "--region", a.region, "--change-set-name", a.changeset,
+                     "--query", "ExecutionStatus", "--output", "text")[1] if a.changeset else "",
+        timeout=int(a.timeout),
+    )
+    if not ok:
+        rc, out, _ = _aws("cloudformation", "describe-stack-events", "--region", a.region, "--stack-name", a.stack,
+                          "--max-items", "25", "--query",
+                          "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]",
+                          "--output", "text")
+        print(f"::error::stack {a.stack} ended {status}")
+        if out:
+            print(out)
+        return 1
+    print(f"stack {a.stack} reached {status}")
+    return 0
+
+
+def protect(a: argparse.Namespace) -> int:
+    status = stack_status(a.region, a.stack)
+    if classify_stack(status) != "done":
+        die(f"stack {a.stack} is {status}; termination protection is set only on a completed stack")
+    rc, cur, _ = _aws("cloudformation", "describe-stacks", "--region", a.region, "--stack-name", a.stack,
+                      "--query", "Stacks[0].EnableTerminationProtection", "--output", "text")
+    if rc == 0 and cur.lower() == "true":
+        print(f"termination protection already on for {a.stack}")
+        return 0
+    rc, _, err = _aws("cloudformation", "update-termination-protection", "--region", a.region, "--stack-name", a.stack,
+                      "--enable-termination-protection")
+    if rc != 0:
+        die(f"update-termination-protection failed: {err[:300]}")
+    rc, cur, _ = _aws("cloudformation", "describe-stacks", "--region", a.region, "--stack-name", a.stack,
+                      "--query", "Stacks[0].EnableTerminationProtection", "--output", "text")
+    if cur.lower() != "true":
+        die("termination protection did not read back as on")
+    print(f"termination protection turned on for {a.stack}")
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -203,6 +324,10 @@ def main() -> int:
     v = sub.add_parser("validate"); common(v); v.set_defaults(fn=validate)
     pr = sub.add_parser("params"); common(pr); pr.set_defaults(fn=params)
     lb = sub.add_parser("label"); lb.add_argument("--repo", required=True); lb.add_argument("--pr", required=True); lb.add_argument("--plane", required=True); lb.set_defaults(fn=label)
+    eg = sub.add_parser("engine-gate"); eg.add_argument("--plane", required=True); eg.add_argument("--manifest", default=MANIFEST); eg.set_defaults(fn=engine_gate)
+    ws = sub.add_parser("wait-stack")
+    ws.add_argument("--stack", required=True); ws.add_argument("--region", default="us-west-2"); ws.add_argument("--changeset", default=""); ws.add_argument("--timeout", default="1200"); ws.set_defaults(fn=wait_stack)
+    pr2 = sub.add_parser("protect"); pr2.add_argument("--stack", required=True); pr2.add_argument("--region", default="us-west-2"); pr2.set_defaults(fn=protect)
     sh = sub.add_parser("sha256"); sh.add_argument("file"); sh.set_defaults(fn=sha256)
     a = p.parse_args()
     return a.fn(a)

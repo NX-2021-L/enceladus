@@ -33,7 +33,7 @@ Transient AWS errors (throttling, a ResourceConflict "update is in
 progress", etc. -- see _TRANSIENT_MARKERS) are retried with backoff by
 _run() before being treated as anything at all, mirroring _deploy.yml's own
 run_with_retry() for this same Lambda API surface -- so a single throttle
-blip on a ~28-function v3-prod promote does not fail the whole guard for a
+blip on a ~28-function prod promote does not fail the whole guard for a
 reason unrelated to any real architecture mismatch.
 
 Two testable layers:
@@ -74,7 +74,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 _NOT_PROVISIONED_MARKERS = ("ResourceNotFoundException", "Function not found")
 
 # ENC-TSK-Q05 review finding (major): a single un-retried get-function-
-# configuration call on a ~28-function v3-prod promote, run immediately
+# configuration call on a ~28-function prod promote, run immediately
 # after aws-actions/configure-aws-credentials assumes the prod deploy role,
 # can hit a transient throttle/IAM-eventual-consistency blip and fail the
 # ENTIRE promote for a reason unrelated to any real architecture mismatch.

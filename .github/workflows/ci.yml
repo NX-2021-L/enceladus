@@ -179,7 +179,7 @@ jobs:
           python3 -m unittest tools.test_write_kind_stamp_guard_s47_0b -v
 
       # ENC-TSK-J65 / ENC-FTR-120: no agent-reachable git operation may mutate
-      # v3-prod without the environment reviewer gate. Fail-closed: unclassified
+      # prod without the environment reviewer gate. Fail-closed: unclassified
       # workflows and ungated prod-mutating jobs fail CI here.
       # ENC-TSK-O99 / ENC-ISS-660: nothing in CI had any notion of IAM REACH.
       # ENC-TSK-O80 introduced an AWS::Glue::Database the CloudFormation deploy
@@ -304,6 +304,34 @@ jobs:
           python3 tools/verify_layer_arch_coherence.py --plane gamma --offline --scope declared
           python3 -m unittest tools.test_verify_layer_arch_coherence
 
+      - name: Graph engine contract (ENC-TSK-T84-0T; DOC-3E8A49AA7305 section 3)
+        run: |
+          set -euo pipefail
+          # Credential-free: both planes' renders must agree with expected_graph_engine in lambda_workflow_manifest.json, and the
+          # negative control proves the gate still fails a poisoned production render.
+          python3 tools/verify_graph_engine_contract.py --negative-control
+          python3 -m unittest tools.test_verify_graph_engine_contract
+          # The graph plane deploy lane's helper and the static assertions on its job conditions.
+          python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
+
+      - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_production_freeze -v
+
+      - name: Environment names are prod and gamma (ENC-TSK-T84)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 tools/check_environment_names.py
+          python3 -m unittest tools.test_check_environment_names tools.test_planes_declaration -v
+
+      - name: Surgical fix decision tool and workflow guard (ENC-TSK-T84-0X)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest tools.test_surgical_fix tools.test_surgical_workflows -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
@@ -313,7 +341,7 @@ jobs:
       - name: UI CDN stack recovery is prod fail-closed (ENC-ISS-816)
         run: python3 -m unittest tools.test_ui_cdn_stack_recovery -v
 
-      - name: v3-prod promote preflight self-tests (ENC-TSK-Q21 FR-8)
+      - name: prod promote preflight self-tests (ENC-TSK-Q21 FR-8)
         run: |
           set -euo pipefail
           python3 -m unittest tools.test_promote_preflight -v
@@ -383,7 +411,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet mcp==1.26.0 jsonschema pytest
           export PYTHONPATH="$PWD/backend/lambda/shared_layer/python"
-          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py -q -p no:cacheprovider
+          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py tools/enceladus-mcp-server/test_*_t66_*.py -q -p no:cacheprovider
           python3 tools/enceladus-mcp-server/parity/emit_caps.py --check
 
       # ENC-TSK-T63-0B (ENC-PLN-109, BRD DOC-DAA271DB76AF 5.1 / D-09): the shared
@@ -411,6 +439,18 @@ jobs:
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_one_mint_t63_0c.py -q -p no:cacheprovider
 
+      # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. The module, the
+      # delivery_lease card in the ENC-FTR-121 queue (request writes a card, only io's approved card
+      # writes a lease), and coordination_api's read, check and io-only revoke. No AWS, no network.
+      - name: Delivery lease (ENC-TSK-T66-0A)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          PYTHONPATH="$PWD/backend/lambda/shared_layer/python" python3 -m pytest backend/lambda/shared_layer/test_delivery_lease.py -q -p no:cacheprovider
+          (cd backend/lambda/tracker_mutation && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
+          (cd backend/lambda/coordination_api && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
+          python3 -m pytest tests/infrastructure/test_delivery_lease_stream_readers_t66_0a.py -q -p no:cacheprovider
+
       # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
       # the gate serves one repo. github_integration's registry tests run in the step above.
       - name: deploy_decide gate repo (ENC-TSK-T64-0B)
@@ -427,6 +467,30 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet pytest
           python3 -m pytest backend/lambda/code_read -q -p no:cacheprovider
+
+      # ENC-TSK-T66-0B (BRD DOC-DAA271DB76AF 5.5, T-8, T-9, T-21): the pull request desk writes in checkout_service.
+      # Every caller case is refused, the merge is pinned and refused while a run fails, and the token scopes never
+      # hold workflows. Fakes only; no AWS or GitHub call. Run from the function directory, like its own suites.
+      - name: pull request desk writes (ENC-TSK-T66-0B)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          cd backend/lambda/checkout_service
+          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_*_t66_*.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+      # ENC-TSK-T66-0R: the Actions run desk (rerun, start, dispatch) and the run reads. Fakes only; no AWS or GitHub call.
+      - name: Actions run desk (ENC-TSK-T66-0R)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+      # ENC-TSK-T66-0X: github.pr.status merged fields (github_integration); the preflight table test runs with the MCP parity step above.
+      - name: pull request merged fields (ENC-TSK-T66-0X)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_merged_t66_0x.py -q -p no:cacheprovider)
 
   frontend-ui-tests:
     name: Frontend UI Tests

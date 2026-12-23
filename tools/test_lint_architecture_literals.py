@@ -56,7 +56,7 @@ class TestJsonWalk(unittest.TestCase):
         self.assertEqual(len(self._walk({"architecture_exceptions": {"x86_64": ["some-fn"]}})), 1)
 
     def test_unrelated_string_ignored(self):
-        self.assertEqual(self._walk({"env_name": "v3-prod"}), [])
+        self.assertEqual(self._walk({"env_name": "prod"}), [])
 
 
 class TestTextScan(unittest.TestCase):
