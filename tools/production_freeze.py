@@ -4,17 +4,18 @@
 The marker is .github/production-freeze.json: {"state": "open"|"frozen",
 "governed_by": "DOC-40D13241DF46"}. A missing file means open.
 
-Rule for a promote (head branch auto/promote-v4main-to-main-*): it FAILS iff
-the marker on the BASE (main) is frozen AND the marker on the HEAD is frozen.
-A marker that cannot be parsed counts as frozen on either side (fail closed),
-so a malformed marker on a frozen base fails, and a malformed marker on main
-fails every later promote until a promote carries a good "open" marker.
-Any other head branch is not touched.
+Rule for a promote (head branch auto/promote-v4main-to-main-*): base missing =
+open. It FAILS when the marker on the BASE (main) is frozen AND the HEAD is
+frozen or missing; and when the marker is unreadable or malformed on EITHER
+side. Base open passes; base frozen + head open passes (the cutover promote).
+Any other head branch (Channel X) is not touched.
 
 Subcommands (files are read from disk; a path that does not exist = missing):
   promote   --head-ref REF --base-file P --head-file P [--fail-if-frozen]
-  flip      --base-file P --head-file P --body-file P   (marker state change
-            needs DOC-40D13241DF46 in the pull request body)
+  flip      --base-file P --head-file P --body-file P --changed-files P
+            (a marker state change must be alone in its pull request and the
+            body must name DOC-40D13241DF46; the rule is that it merges only on
+            io's word for that pull request)
 Exit 0 = pass, 1 = fail, 2 = usage error.
 """
 from __future__ import annotations
@@ -50,40 +51,52 @@ def parse_marker(text: Optional[str]) -> Tuple[str, str]:
     return str(state), "ok"
 
 
-def effective(state: str) -> str:
-    """Malformed counts as frozen (fail closed)."""
-    return OPEN if state == OPEN else FROZEN
-
-
 def decide_promote(head_ref: str, base_text: Optional[str], head_text: Optional[str]) -> dict:
+    """The two-sided rule. Only heads named auto/promote-v4main-to-main-* are checked.
+
+    base missing = open (the file does not exist there yet).
+    Unreadable or malformed on EITHER side fails (fail closed).
+    Missing on the HEAD while the base is frozen fails: deleting the marker is not
+    opening it. Base frozen + head frozen fails. Base frozen + head open passes
+    (the cutover promote). Anything else passes (base open: the promote that first
+    carries a frozen marker, or an ordinary promote).
+    """
     if not head_ref.startswith(PROMOTE_PREFIX):
         return {"frozen": False, "reason": f"head branch {head_ref!r} is not a promote branch; freeze check does not apply"}
     b_state, b_detail = parse_marker(base_text)
     h_state, h_detail = parse_marker(head_text)
-    frozen = effective(b_state) == FROZEN and effective(h_state) == FROZEN
-    reason = f"base marker: {b_state} ({b_detail}); head marker: {h_state} ({h_detail}); "
-    if frozen:
-        reason += "production is frozen: main's marker is frozen and the promote head does not open it"
-    else:
-        reason += "not frozen: the rule needs both base and head frozen"
-    return {"frozen": frozen, "reason": reason, "base": b_state, "head": h_state}
+    head_missing = head_text is None
+    base_missing = base_text is None
+    desc = f"base marker: {b_state} ({b_detail}); head marker: {h_state} ({h_detail}); "
+    if b_state == MALFORMED or h_state == MALFORMED:
+        return {"frozen": True, "reason": desc + "a malformed marker fails closed", "base": b_state, "head": h_state}
+    if b_state == FROZEN and head_missing:
+        return {"frozen": True, "reason": desc + "main is frozen and the promote head carries no marker: deleting it does not open the freeze", "base": b_state, "head": "missing"}
+    if b_state == FROZEN and h_state == FROZEN:
+        return {"frozen": True, "reason": desc + "production is frozen: main's marker is frozen and the promote head does not open it", "base": b_state, "head": h_state}
+    return {"frozen": False, "reason": desc + "not frozen", "base": "missing" if base_missing else b_state, "head": "missing" if head_missing else h_state}
 
 
-def decide_flip(base_text: Optional[str], head_text: Optional[str], body: str) -> dict:
+def decide_flip(base_text: Optional[str], head_text: Optional[str], body: str, changed_files: Optional[list] = None) -> dict:
+    """A marker STATE change must be alone in its pull request and name the governing document.
+
+    Creating the file with state open (missing -> open) is not a state change. A
+    missing marker means open, so missing -> frozen and frozen -> missing are changes.
+    """
     b_state, b_detail = parse_marker(base_text)
     h_state, h_detail = parse_marker(head_text)
     if h_state == MALFORMED:
         return {"ok": False, "reason": f"marker on the head is malformed: {h_detail}"}
-    if b_state == MALFORMED:
-        # repairing a malformed base to a valid marker is a state change by definition
-        changed = True
-    else:
-        changed = b_state != h_state
+    changed = True if b_state == MALFORMED else b_state != h_state
     if not changed:
         return {"ok": True, "reason": f"marker state unchanged ({h_state})"}
-    if DOC_ID in (body or ""):
-        return {"ok": True, "reason": f"marker state {b_state} -> {h_state}; pull request body names {DOC_ID}"}
-    return {"ok": False, "reason": f"marker state {b_state} -> {h_state} but the pull request body does not name {DOC_ID}"}
+    others = sorted(f for f in (changed_files or []) if f != MARKER_PATH)
+    if changed_files is None or MARKER_PATH not in changed_files or others:
+        extra = ", ".join(others[:5]) + (" ..." if len(others) > 5 else "")
+        return {"ok": False, "reason": f"marker state {b_state} -> {h_state} must be the ONLY change in its pull request (other files: {extra or 'changed-file list missing'})"}
+    if DOC_ID not in (body or ""):
+        return {"ok": False, "reason": f"marker state {b_state} -> {h_state} but the pull request body does not name {DOC_ID}"}
+    return {"ok": True, "reason": f"marker state {b_state} -> {h_state}, alone in its pull request, body names {DOC_ID}; it merges only on io's word for this pull request"}
 
 
 def _read(path: Optional[str]) -> Optional[str]:
@@ -105,6 +118,7 @@ def main(argv=None) -> int:
     f.add_argument("--base-file", required=True)
     f.add_argument("--head-file", required=True)
     f.add_argument("--body-file", required=True)
+    f.add_argument("--changed-files", required=True, help="file with one changed path per line")
     args = ap.parse_args(argv)
 
     if args.cmd == "promote":
@@ -114,7 +128,8 @@ def main(argv=None) -> int:
             print(f"::notice::production freeze ({DOC_ID}): {res['reason']}")
             return 1 if args.fail_if_frozen else 0
         return 0
-    res = decide_flip(_read(args.base_file), _read(args.head_file), _read(args.body_file) or "")
+    changed = [l.strip() for l in (_read(args.changed_files) or "").splitlines() if l.strip()]
+    res = decide_flip(_read(args.base_file), _read(args.head_file), _read(args.body_file) or "", changed)
     print(json.dumps(res, sort_keys=True))
     if not res["ok"]:
         print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}")

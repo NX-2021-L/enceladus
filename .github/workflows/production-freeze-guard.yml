@@ -2,8 +2,11 @@ name: Production Freeze Marker Guard
 
 # DOC-40D13241DF46 section 6 (E1 guard): the freeze marker .github/production-freeze.json
 # must not change state by accident. A pull request into v4/main that changes the
-# marker's state (open <-> frozen, or adds/removes a non-open marker) fails unless the
-# pull request body names DOC-40D13241DF46. Decision logic and tests: tools/production_freeze.py.
+# marker's state (open <-> frozen, or adds/removes a non-open marker) fails unless that
+# change is the ONLY change in the pull request AND the body names DOC-40D13241DF46.
+# Creating the file with state open is the one allowed exception (it is not a state
+# change). Naming the document is not the control: a marker change merges only on io's
+# word for that pull request. Decision logic and tests: tools/production_freeze.py.
 # Read-only; deploys nothing.
 
 on:
@@ -25,7 +28,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Marker state change needs the governing document in the PR body
+      - name: Marker state change must be alone and name the governing document
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -42,7 +45,9 @@ jobs:
           read_marker "$BASE_SHA" "$RUNNER_TEMP/freeze/base.json"
           read_marker "$HEAD_SHA" "$RUNNER_TEMP/freeze/head.json"
           printf '%s' "$PR_BODY" > "$RUNNER_TEMP/freeze/body.txt"
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/freeze/files.txt"
           python3 tools/production_freeze.py flip \
             --base-file "$RUNNER_TEMP/freeze/base.json" \
             --head-file "$RUNNER_TEMP/freeze/head.json" \
-            --body-file "$RUNNER_TEMP/freeze/body.txt"
+            --body-file "$RUNNER_TEMP/freeze/body.txt" \
+            --changed-files "$RUNNER_TEMP/freeze/files.txt"
