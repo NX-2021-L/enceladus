@@ -57,6 +57,12 @@ class _Env(unittest.TestCase):
 
 
 class ApplierAndDiffTests(unittest.TestCase):
+    def setUp(self):
+        # the card reads the session's claimed_at; never a real table in these tests
+        p = patch.object(coord._agent_id_alloc, "get_session", return_value={"session_id": SESSION, "claimed_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_delivery_lease_has_an_applier_in_the_queue_beside_the_two_legacy_types(self):
         for subject in ("deploy_arc_change", "direct_state_override", "delivery_lease"):
             self.assertIn(subject, coord._ESCALATION_APPLIERS)
@@ -87,15 +93,22 @@ class ApplierAndDiffTests(unittest.TestCase):
         card = {"project_id": PROJECT, "mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A",
                 "payload": json.dumps({"repo": REPO, "session_id": SESSION, "ttl_days": 3})}
         rendered = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
-        with patch.object(coord, "_get_ddb", return_value=FakeDdb()), patch.object(coord, "_gate_now", return_value=rendered):
+        with patch.object(coord, "_get_ddb", return_value=FakeDdb()), patch.object(coord, "_gate_now", return_value=rendered), \
+             patch.object(coord._agent_id_alloc, "get_session", return_value={"session_id": SESSION, "claimed_at": "2026-12-23T12:00:00Z"}):
             diff = coord._render_escalation_diff(card, {"record_type": "task", "item_id": "ENC-TSK-T66-0A"})
         after = diff["after"]["delivery_lease"]
-        self.assertEqual(after["ends_at_if_approved_now"], "2026-12-26T12:00:00Z")
+        # a 3 day lease for a session claimed at the render time ends with the claim, one day on (card change A)
+        self.assertEqual(after["ends_at_if_approved_now"], "2026-12-24T12:00:00Z")
         self.assertIn("your approval", after["counts_from"])
         self.assertIn("not from when it is applied", after["counts_from"])
 
 
 class MergePermissionCardTextTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(coord._agent_id_alloc, "get_session", return_value={"session_id": SESSION, "claimed_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        p.start()
+        self.addCleanup(p.stop)
+
     def _diff(self, payload, registry):
         card = {"project_id": PROJECT, "mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A",
                 "payload": json.dumps({"repo": REPO, "session_id": SESSION, **payload})}
@@ -122,9 +135,61 @@ class MergePermissionCardTextTests(unittest.TestCase):
         self.assertNotIn('"main"', body)
         self.assertIn("default_ref", body)
 
-    def test_a_registry_entry_with_no_ref_names_no_branch_it_did_not_read(self):
-        after = self._diff({"merge_when_green": True}, REGISTRY)
-        self.assertIn("the repo's default branch", after["merge_permission"])
+    def test_a_repo_with_no_separate_working_branch_never_offers_merging_even_if_the_payload_asks(self):
+        # ENC-TSK-T66-0B card change B: no default_ref means the default branch is production.
+        for payload in ({"merge_when_green": True}, {"merge_when_green": False}, {}):
+            after = self._diff(payload, REGISTRY)
+            self.assertIs(after["merge_when_green"], False, payload)
+            self.assertEqual(after["merge_permission"], "May not merge without asking you. Production is never included.", payload)
+            self.assertNotIn("default branch", after["merge_permission"])
+
+
+class EndTimeCardTests(unittest.TestCase):
+    """ENC-TSK-T66-0B card change A: the end io approves is the earlier of the ttl and the claim limit."""
+
+    RENDERED = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+
+    def _after(self, ttl, claimed_at, *, raises=False):
+        card = {"project_id": PROJECT, "mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A",
+                "payload": json.dumps({"repo": REPO, "session_id": SESSION, "ttl_days": ttl})}
+        node = {"session_id": SESSION}
+        if claimed_at is not None:
+            node["claimed_at"] = claimed_at
+        side = {"side_effect": RuntimeError("table unreadable")} if raises else {"return_value": node}
+        with patch.object(coord, "_get_ddb", return_value=FakeDdb()), patch.object(coord, "_gate_now", return_value=self.RENDERED), \
+             patch.object(coord._agent_id_alloc, "get_session", **side):
+            return coord._render_escalation_diff(card, {"record_type": "task", "item_id": "ENC-TSK-T66-0A"})["after"]["delivery_lease"]
+
+    def test_the_claim_limit_is_earlier_than_the_ttl(self):
+        # claimed 3 hours ago: the claim ends 21 hours from now, long before 7 days
+        after = self._after(7, "2026-12-23T09:00:00Z")
+        self.assertEqual(after["ends_at_if_approved_now"], "2026-12-24T09:00:00Z")
+        self.assertEqual(after["ends_at_basis"], "the session's claim limit")
+        self.assertNotIn("ends_at_note", after)
+
+    def test_the_ttl_is_earlier_than_the_claim_limit(self):
+        # a 12 hour lease is not possible (days), so use a claim from just now with a 1 day ttl: ttl end equals claim end
+        # at the boundary; make the claim newer than the render so the claim end is later than 1 day
+        after = self._after(1, "2026-12-23T13:00:00Z")
+        self.assertEqual(after["ends_at_if_approved_now"], "2026-12-24T12:00:00Z")
+        self.assertEqual(after["ends_at_basis"], "the lease's own time limit")
+
+    def test_claimed_at_missing_keeps_the_ttl_end_and_says_so(self):
+        for after in (self._after(3, None), self._after(3, "", raises=False), self._after(3, None, raises=True), self._after(3, "not a time")):
+            self.assertEqual(after["ends_at_if_approved_now"], "2026-12-26T12:00:00Z")
+            self.assertIn("claim time could not be read", after["ends_at_note"])
+
+    def test_the_plain_line_names_the_idle_limit_from_the_setting(self):
+        after = self._after(7, "2026-12-23T09:00:00Z")
+        self.assertEqual(after["also_ends"], "It also ends if the session is idle for 2 hours or ends.")
+        with patch.object(coord._agent_id_alloc, "AGENT_SESSIONS_IDLE_THRESHOLD_SECONDS", 5400):
+            self.assertEqual(self._after(7, "2026-12-23T09:00:00Z")["also_ends"], "It also ends if the session is idle for 1.5 hours or ends.")
+
+    def test_the_hours_are_never_a_literal_in_the_source(self):
+        text = (HERE / "lambda_function.py").read_text(encoding="utf-8")
+        body = text[text.index('elif mutation_type == "delivery_lease"'):text.index('if diff.get("field"):\n        diff["before"]')]
+        self.assertIn("AGENT_SESSIONS_IDLE_THRESHOLD_SECONDS", body)
+        self.assertIn("SCI_TTL_SECONDS", body)
 
 
 class MergePermissionReadTests(_Env):

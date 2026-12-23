@@ -1011,6 +1011,15 @@ Resources:
           # (gamma: CheckoutServiceRoleAgentSessionsGammaAccess; prod: CheckoutServiceRoleInvokeTrackerLive).
           # Rollback: set to `http`. The code default in checkout_service stays as the fallback.
           CHECKOUT_TRACKER_INVOKE_MODE: direct
+          # ENC-TSK-T66-0B (ENC-PLN-109 W3-B, BRD DOC-DAA271DB76AF 5.5): the pull request desk writes read the delivery
+          # lease through this plane's coordination route (internal key, no IAM) and need a lease only on these repos
+          # (D-03). The lease base is its own variable so COORDINATION_API_BASE, which the component lookup uses,
+          # does not change.
+          DELIVERY_LEASE_API_BASE: !If
+            - IsGamma
+            - "https://enceladus-gamma.jreese.net/api/v1/coordination"
+            - "https://enceladus.jreese.net/api/v1/coordination"
+          DELIVERY_LEASE_REPOS: NX-2021-L/enceladus
       Tags:
         - Key: Project
           Value: enceladus
@@ -1123,6 +1132,33 @@ Resources:
             Action:
               - lambda:InvokeFunction
             Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:devops-tracker-mutation-api${EnvironmentSuffix}:live"
+
+  # ENC-ISS-706 (via ENC-TSK-T66-0B, ENC-PLN-109 W3): production's enceladus-checkout-service-role has no
+  # dynamodb:UpdateItem on agent-sessions, so _touch_session_activity (the heartbeat every session-requiring
+  # call rides on) fails on every call, last_activity_at never moves, and the idle sweep retires working
+  # sessions after 2 hours. A delivery lease ends with its session, so the desk writes cannot work properly
+  # without this. Gamma has its own statement (CheckoutServiceRoleAgentSessionsGammaAccess, left alone).
+  # ONE action, ONE resource: the base table. No Get, Query, Scan or index (the role already reads), and no
+  # dynamodb:Attributes condition: the touch's ConditionExpression names session_id and status as well as the two
+  # attributes it sets, and whether IAM counts condition-expression attributes as accessed could not be proven
+  # without a live write, so a condition that might make the heartbeat fail again was left out.
+  # Attached by role name like its sibling above (the role is not CFN-managed), under its own policy name, and
+  # applied only by the production compute stack.
+  CheckoutServiceRoleAgentSessionsTouch:
+    Type: AWS::IAM::Policy
+    Condition: IsProduction
+    Properties:
+      PolicyName: AgentSessionsTouchCfn
+      Roles:
+        - !Sub "enceladus-checkout-service-role${EnvironmentSuffix}"
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AgentSessionsTouch
+            Effect: Allow
+            Action:
+              - dynamodb:UpdateItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
 
   # ENC-TSK-H47 / B63 Phase 2B — Scoring Service. Standalone, SNS-triggered ASYNC consumer that owns
   # lesson constitutional scoring (pillar_composite + resonance_score, ENC-FTR-054) and the lesson

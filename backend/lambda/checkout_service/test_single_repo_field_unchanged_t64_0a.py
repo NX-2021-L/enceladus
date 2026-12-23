@@ -49,9 +49,18 @@ class SingleRepoFieldTests(unittest.TestCase):
                 checkout_service._resolve_task_github_repo({"github_repo": "acme/override"}, "alpha"),
                 ("acme", "override"))
 
-    def test_checkout_service_does_not_import_the_registry(self):
-        src = open(os.path.join(os.path.dirname(__file__), "lambda_function.py"), encoding="utf-8").read()
-        self.assertNotIn("code_repos", src)
+    def test_the_old_resolvers_do_not_read_the_registry(self):
+        # ENC-TSK-T66-0B: the pull request desk writes (desk_writes.py) do read the registry, on purpose and
+        # only on their own paths. What this pins is that the two resolvers the checkout and advance paths
+        # use are still the single-field ones.
+        import inspect
+
+        for fn in (checkout_service._resolve_github_repo, checkout_service._resolve_task_github_repo):
+            self.assertNotIn("code_repos", inspect.getsource(fn))
+            self.assertNotIn("_code_repos", inspect.getsource(fn))
+        advance_src = inspect.getsource(checkout_service._handle_advance)
+        self.assertNotIn("code_repos", advance_src)
+        self.assertNotIn("_desk_writes", advance_src)
 
 
 if __name__ == "__main__":
