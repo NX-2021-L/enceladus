@@ -426,7 +426,7 @@ def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
         try:
-            from neo4j import GraphDatabase
+            _graph_repo.require_driver()
         except ImportError:
             logger.error("[ERROR] neo4j driver not installed")
             return None
@@ -434,7 +434,8 @@ def _get_neo4j_driver():
         uri = creds["NEO4J_URI"]
         user = creds.get("NEO4J_USERNAME", "neo4j")
         password = creds["NEO4J_PASSWORD"]
-        _neo4j_driver = GraphDatabase.driver(uri, auth=(user, password))
+        _neo4j_driver = _graph_repo.open_repository(
+            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password}).driver
     return _neo4j_driver
 
 

@@ -56,11 +56,13 @@ def get_neo4j_credentials(secret_name: str, region: str) -> Dict[str, str]:
 
 
 def get_neo4j_driver(creds: Dict[str, str]):
-    from neo4j import GraphDatabase
-    return GraphDatabase.driver(
-        creds["NEO4J_URI"],
-        auth=(creds["NEO4J_USERNAME"], creds["NEO4J_PASSWORD"]),
-    )
+    import os as _os
+    import sys as _sys
+    _gs = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "..", "backend", "lambda", "graph_sync")
+    if _gs not in _sys.path:
+        _sys.path.insert(0, _gs)
+    import graph_repo  # ENC-TSK-T83-0A: the one graph adapter factory
+    return graph_repo.open_repository(creds).driver
 
 
 def scan_table(region: str, table_name: str):
