@@ -609,22 +609,60 @@ class TemplateTests(unittest.TestCase):
             for st in policy["PolicyDocument"]["Statement"]:
                 yield policy["PolicyName"], st
 
-    def test_the_agent_sessions_grant_is_gamma_only_one_action_one_base_table(self):
-        found = []
-        for policy, st in self._statements():
-            if isinstance(st, dict) and "If" in st:  # [condition, then, else]
-                condition, then, _otherwise = st["If"]
-                if "agent-sessions" in json.dumps(then):
-                    found.append((policy, condition, then))
-            else:
-                self.assertNotIn("agent-sessions", json.dumps(st), "an unconditional statement names agent-sessions: production would gain IAM")
+    def test_the_agent_sessions_grant_is_one_action_on_one_base_table_on_both_planes(self):
+        """The PRODUCTION grant (needs io's word): unconditional, in the existing inline policy, GetItem only."""
+        found = [(pn, st) for pn, st in self._statements() if "agent-sessions" in json.dumps(st)]
         self.assertEqual(len(found), 1)
-        policy, condition, then = found[0]
-        self.assertEqual((policy, condition), ("tracker-dynamodb", "IsGamma"))  # an existing inline policy, no new one
-        self.assertEqual(then["Action"], ["dynamodb:GetItem"])  # no UpdateItem, no Query, no Scan
-        self.assertEqual(then["Resource"], [{"Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"}])
+        policy, st = found[0]
+        self.assertEqual(policy, "tracker-dynamodb")
+        self.assertNotIn("If", st)  # no condition: it applies on production too
+        self.assertEqual(st["Effect"], "Allow")
+        self.assertEqual(st["Action"], ["dynamodb:GetItem"])  # no UpdateItem, no Query, no Scan
+        self.assertEqual(st["Resource"], [{"Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"}])  # base table, no /index
 
-    def test_the_role_gains_no_new_inline_policy_and_production_gains_no_iam(self):
+    def _statements_for(self, is_gamma):
+        """Resolve the role's statements for one plane: an If[IsGamma, then, else] takes its branch."""
+        out = []
+        for policy, st in self._statements():
+            if isinstance(st, dict) and "If" in st:
+                condition, then, otherwise = st["If"]
+                assert condition == "IsGamma", condition
+                st = then if is_gamma else otherwise
+            if isinstance(st, dict) and "Ref" in st:  # !Ref AWS::NoValue
+                continue
+            out.append((policy, st))
+        return out
+
+    def test_production_gains_exactly_one_action_on_one_table_and_nothing_else(self):
+        """io's approval (in chat to the coordination session, 2026-12-23 about 12:50 AM PST): devops-tracker-mutation-lambda-role
+        gets dynamodb:GetItem on the base table agent-sessions, single records only, no list and no write. Nothing wider."""
+        pairs = set()
+        for _policy, st in self._statements_for(is_gamma=False):
+            actions = st["Action"] if isinstance(st["Action"], list) else [st["Action"]]
+            resources = st["Resource"] if isinstance(st["Resource"], list) else [st["Resource"]]
+            for resource in resources:
+                text = resource["Sub"] if isinstance(resource, dict) and "Sub" in resource else json.dumps(resource)
+                if "agent-sessions" in text:
+                    for action in actions:
+                        pairs.add((action, text.replace("${EnvironmentSuffix}", "")))
+        self.assertEqual(pairs, {("dynamodb:GetItem", "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions")})
+        # and the same shape on gamma, with its own suffix
+        gamma = [st for _p, st in self._statements_for(is_gamma=True) if "agent-sessions" in json.dumps(st)]
+        self.assertEqual(len(gamma), 1)
+        self.assertEqual(gamma[0]["Action"], ["dynamodb:GetItem"])
+        # nothing else about the tokens table or the sessions table's indexes was granted along with it
+        for _policy, st in self._statements_for(is_gamma=False):
+            self.assertNotIn("checkout-tokens", json.dumps(st))
+            self.assertNotIn("agent-sessions${EnvironmentSuffix}/index", json.dumps(st))
+
+    def test_the_roles_managed_policies_are_not_touched(self):
+        role = self.template["Resources"]["TrackerMutationRole"]["Properties"]
+        self.assertEqual(role["ManagedPolicyArns"], [
+            "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+            "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess",
+        ])
+
+    def test_the_role_gains_no_new_inline_policy(self):
         names = [p["PolicyName"] for p in self.template["Resources"]["TrackerMutationRole"]["Properties"]["Policies"]]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(names[0], "tracker-dynamodb")

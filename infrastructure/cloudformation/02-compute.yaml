@@ -5789,19 +5789,18 @@ Resources:
                   Resource:
                     - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker"
                 - !Ref AWS::NoValue
-              # ENC-TSK-T66-0J: the delivery-lease filing and apply read one session record (GetItem), and nothing
-              # else here reads agent-sessions on the grant's behalf. Gamma only, base table only, ONE action: no
-              # UpdateItem (the heartbeat and worklog-mirror writes are older, best-effort and separate), no Query, no
-              # index. Production's equivalent is a separate, unmerged change that waits for io's word.
-              - !If
-                - IsGamma
-                - Sid: AgentSessionsGammaRead
-                  Effect: Allow
-                  Action:
-                    - dynamodb:GetItem
-                  Resource:
-                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
-                - !Ref AWS::NoValue
+              # ENC-TSK-T66-0J / ENC-TSK-T66-0K: the delivery-lease filing and apply read one session record (GetItem).
+              # ONE action on ONE base table, on both planes: no UpdateItem (the heartbeat and worklog-mirror writes are
+              # older, best-effort and separate), no Query, no Scan, no index, no other table.
+              # PRODUCTION PERMISSION, APPROVED: io, in chat to the coordination session (ENC-SES-1EO), about 12:50 AM PST
+              # on 2026-12-23: devops-tracker-mutation-lambda-role gets dynamodb:GetItem on the base table agent-sessions,
+              # single records only, no list and no write, going live with the production release. Nothing wider is approved.
+              - Sid: AgentSessionsRead
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:
