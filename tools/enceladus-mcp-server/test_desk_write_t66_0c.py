@@ -75,6 +75,8 @@ def args_for(action, **over):
     base = {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV}
     if action == "github.pr.open":
         base["draft"] = False
+    elif action == "github.commit.create":  # ENC-TSK-T66-0O
+        base.update(branch="agent/enc-tsk-x", base_sha="a" * 40, message="m", files=[{"path": "a.txt", "content": "x"}])
     else:
         base["pr_number"] = 12
     base.update(over)
@@ -554,7 +556,7 @@ def test_a_gateway_504_with_no_body_comes_back_as_an_empty_answer_for_the_client
 @pytest.mark.parametrize(
     "handler,args",
     [
-        ("_github_pr_open", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "title": "x"}),
+        ("_github_pr_open", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "x"}),
         ("_github_pr_merge", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "pr_number": 1, "merge_method": "squash"}),
         ("_github_pr_update_branch", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "pr_number": 1, "task_id": TASK}),
     ],

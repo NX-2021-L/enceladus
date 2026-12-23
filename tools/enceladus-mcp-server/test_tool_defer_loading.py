@@ -171,7 +171,7 @@ class ServerInstructionsT63Tests(unittest.TestCase):
         self.assertTrue(named <= set(server._SEARCH_ACTIONS))
         desk = set(re.findall(r"\bgithub\.[a-z]+\.[a-z_]+\b", ENCELADUS_MCP_SERVER_INSTRUCTIONS))
         reads = {"github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status"}
-        writes = {"github.pr.open", "github.pr.merge", "github.pr.update_branch"}
+        writes = {"github.pr.open", "github.pr.merge", "github.pr.update_branch", "github.commit.create"}
         self.assertEqual(desk, reads | writes)
         self.assertTrue(reads <= set(server._SEARCH_ACTIONS))
         self.assertTrue(writes <= set(server._EXECUTE_ACTIONS))

@@ -314,6 +314,11 @@ jobs:
           # The graph plane deploy lane's helper and the static assertions on its job conditions.
           python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
 
+      - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_production_freeze -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
@@ -393,7 +398,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet mcp==1.26.0 jsonschema pytest
           export PYTHONPATH="$PWD/backend/lambda/shared_layer/python"
-          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py -q -p no:cacheprovider
+          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py tools/enceladus-mcp-server/test_*_t66_*.py -q -p no:cacheprovider
           python3 tools/enceladus-mcp-server/parity/emit_caps.py --check
 
       # ENC-TSK-T63-0B (ENC-PLN-109, BRD DOC-DAA271DB76AF 5.1 / D-09): the shared
@@ -458,7 +463,21 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
-          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_*_t66_*.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+      # ENC-TSK-T66-0R: the Actions run desk (rerun, start, dispatch) and the run reads. Fakes only; no AWS or GitHub call.
+      - name: Actions run desk (ENC-TSK-T66-0R)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+      # ENC-TSK-T66-0X: github.pr.status merged fields (github_integration); the preflight table test runs with the MCP parity step above.
+      - name: pull request merged fields (ENC-TSK-T66-0X)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_merged_t66_0x.py -q -p no:cacheprovider)
 
   frontend-ui-tests:
     name: Frontend UI Tests

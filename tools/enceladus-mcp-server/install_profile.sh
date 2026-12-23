@@ -214,7 +214,7 @@ text += (
     "# Codex startup contract for Enceladus (remote HTTP MCP):\n"
     "# - Workspace AGENTS.md is loaded at session start via project_doc_fallback_filenames.\n"
     "# - During init, load governance://agents/bootstrap-template.md and governance://agents/lifecycle-primer.md.\n"
-    "# - Use MCP checkout_task / advance_task_status for the CAI -> CCI lifecycle; put CCI-... in the PR body.\n"
+    "# - Use MCP checkout_task / advance_task_status for the CAI -> CCI lifecycle; with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.\n"
     "# - Prefer non-interactive git flows and operate from the task worktree CWD, not the shared main checkout.\n"
     "# - For stdio-mode sessions (server.py direct): set ENCELADUS_MCP_INTERFACE_MODE=code to surface the governed 4-tool interface.\n"
     "# END ENCELADUS CODEX STARTUP (managed)\n\n"
@@ -332,10 +332,10 @@ Follow all instructions in `agents.md` and `agents/lifecycle-primer.md` before p
 - Set `task.components` and `task.transition_type` before `checkout_task`.
 - `checkout_task` is required before any code changes; work only inside the task worktree.
 - `advance_task_status("coding-complete")` returns `CAI-...`; `advance_task_status("committed", {"commit_sha": ...})` returns `CCI-...`.
-- The PR body must include the `CCI-...` token before `PR Commit Gate` will pass.
-- Run `git` / `gh` from the task worktree CWD, not the shared main checkout.
+- The PR body must include the `CCI-...` token before `PR Commit Gate` will pass; with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.
+- Run `git` from the task worktree CWD, not the shared main checkout. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login.
 - Branch protection is strict: merge or rebase `origin/main` into the task branch before attempting to merge.
-- GitHub Actions re-runs can observe stale PR-body payloads; if the CCI or body changed, push or update the PR before assuming the gate saw it.
+- GitHub Actions re-runs can observe stale PR-body payloads; push a new commit or call `github.pr.update_branch` before assuming the gate saw a change.
 - See `governance://agents/lifecycle-primer.md` for the full gate matrix, component strictness rules, and evidence requirements.
 GLOBAL_AGENTS_EOF
     echo "[SUCCESS] Global Codex AGENTS.md written to ${CODEX_GLOBAL_AGENTS_MD}"
@@ -383,10 +383,10 @@ Do not proceed with any work until steps 1-5 are complete.
 - Set `task.components` and `task.transition_type` before `checkout_task`.
 - `checkout_task` is required before code changes; never edit from the shared main checkout.
 - `coding-complete` returns `CAI-...`; `committed` requires `commit_sha` and returns `CCI-...`.
-- Put the `CCI-...` token in the PR body before opening or updating the PR.
-- Run `git` / `gh` from the task worktree CWD so branch, PR, and status commands target the right repo state.
+- The `CCI-...` token goes in the PR body: with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it.
+- Run `git` from the task worktree CWD so branch and commit commands target the right repo state. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login.
 - If GitHub says the branch is behind, merge or rebase `origin/main` in the worktree before merging.
-- Re-running PR workflows after only editing the PR body can use stale payloads; push or update the PR body before assuming the CCI gate saw the change.
+- Re-running PR workflows can use stale payloads; push a new commit or call `github.pr.update_branch` before assuming the CCI gate saw a change.
 - Read `governance://agents/lifecycle-primer.md` for the full lifecycle arc, strictness rank table, and evidence schema.
 
 ## Pre-Code Protocol (every task pickup)
@@ -443,10 +443,10 @@ Code and GitHub: use the Enceladus connector and follow its instructions and age
 | --- | --- |
 | Set `components` + `transition_type` before `checkout_task` | Checkout enforcement and strictness matching happen before code work starts |
 | `coding-complete` returns `CAI`; `committed` with `commit_sha` returns `CCI` | The checkout service gates commit and PR progression |
-| Put `CCI-...` in the PR body | `PR Commit Gate` rejects PRs without it |
-| Run `git` / `gh` from the task worktree CWD | Avoid wrong-repo commands and shared-checkout mutations |
+| Put `CCI-...` in the PR body: with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it | `PR Commit Gate` rejects PRs without it |
+| Run `git` from the task worktree CWD. For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login | Avoid wrong-repo commands, shared-checkout mutations and stray GitHub credentials |
 | Merge or rebase `origin/main` before merge | Strict branch protection blocks stale branches |
-| Re-run with care after PR body edits | GitHub workflow payloads can lag body-only updates |
+| Push a new commit or call `github.pr.update_branch` after any body or CCI change | GitHub workflow payloads can lag body-only updates |
 
 See `governance://agents/lifecycle-primer.md` for the full lifecycle arc, evidence schema, and component strictness ranking.
 CLAUDE_EOF
