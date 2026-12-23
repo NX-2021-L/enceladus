@@ -2582,7 +2582,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # ENC-TSK-S47-0C: one repository per invocation over the module-level driver (built once per
     # container); entity upserts of the batch commit in one UNWIND transaction.
-    repo = _graph_repo.Neo4jRepository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
+    repo = _graph_repo.bind_repository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
                                        batching=_GRAPH_BATCH_TX, state_property_hash=EMBEDDING_HASH_PROPERTY)
     if repo.batching:
         repo.prefetch_node_state(_wa_prefetch_keys(records))
