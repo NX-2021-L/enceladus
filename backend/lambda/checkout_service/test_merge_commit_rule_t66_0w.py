@@ -252,6 +252,23 @@ class MergedMainGateTests(unittest.TestCase):
         self.assertIn("revert_reason", advice)
         self.assertFalse(self.written)
 
+    def test_a_commit_already_on_the_base_gets_its_own_sentence_and_the_flag(self):
+        gh = FakeGitHub(commits=[sha(1)], ancestors={TASK_COMMIT}, base_ancestors={TASK_COMMIT})
+        resp = self.advance(_task(), gh)
+        self.assertEqual(resp["statusCode"], 409)
+        out = self.body(resp)
+        env = out["error_envelope"]
+        self.assertEqual(env["code"], "MERGE_NOT_THIS_TASKS")
+        self.assertIs(env["details"]["already_on_base"], True)
+        self.assertIn("already on the base", out["error"])
+        self.assertIn("earlier merge carries it", out["error"])
+        self.assertNotIn("not an ancestor", out["error"])
+        self.assertFalse(self.written)
+        # the plain refusal keeps its sentence and the flag is false
+        out = self.body(self.advance(_task(), FakeGitHub(commits=[sha(1)], ancestors=())))
+        self.assertIs(out["error_envelope"]["details"]["already_on_base"], False)
+        self.assertIn("not an ancestor of its merge commit", out["error"])
+
     def test_a_task_with_no_commit_recorded_is_refused_with_its_own_code_and_the_way_out(self):
         task = _task()
         task.pop("commit_sha")

@@ -1281,16 +1281,27 @@ def _merge_commit_refusal(task: dict, task_id: str, owner: str, repo: str, pr_id
         logger.info("[INFO] merged-main: %s commit %s is in %s#%s (%s)", task_id, commit_sha[:12], full, pr_id, verdict["how"])
         return None
     logger.warning("[ERROR] merged-main refused: %s commit %s is not in %s#%s", task_id, commit_sha[:12], full, pr_id)
+    already_on_base = bool(verdict.get("already_on_base"))
+    if already_on_base:
+        message = (
+            f"This task's commit {commit_sha} was already on the base of {full} before pull request #{pr_id} was merged, "
+            f"so an earlier merge carries it and #{pr_id} did not bring it (it is not the pull request's head "
+            f"{(verdict['pr_head'] or 'unknown')[:12]} and not one of its commits)."
+        )
+    else:
+        message = (
+            f"Pull request #{pr_id} of {full} does not carry this task's commit {commit_sha}: it is not the pull request's "
+            f"head ({(verdict['pr_head'] or 'unknown')[:12]}), not one of its commits and not an ancestor of its merge commit "
+            f"({(verdict['merge_commit'] or 'unknown')[:12]})."
+        )
     return _error(
         409,
-        f"Pull request #{pr_id} of {full} does not carry this task's commit {commit_sha}: it is not the pull request's "
-        f"head ({(verdict['pr_head'] or 'unknown')[:12]}), not one of its commits and not an ancestor of its merge commit "
-        f"({(verdict['merge_commit'] or 'unknown')[:12]}).",
+        message,
         code="MERGE_NOT_THIS_TASKS",
         details={
             "task_id": task_id, "pr_id": pr_id, "github_owner": owner, "github_repo": repo,
             "commit_sha": commit_sha, "pr_head": verdict["pr_head"], "merge_commit": verdict["merge_commit"],
-            "pr_commits": verdict["pr_commits"],
+            "pr_commits": verdict["pr_commits"], "already_on_base": already_on_base,
         },
         next_actions=[
             f"Use the pull request that carries your commit {commit_sha[:12]} (merged_at and pr_id of that pull request).",

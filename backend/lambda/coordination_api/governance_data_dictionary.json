@@ -11390,7 +11390,7 @@
         },
         "MERGE_NOT_THIS_TASKS": {
           "type": "error_code",
-          "definition": "409. The pull request does not carry the task's commit. Details: task_id, pr_id, github_owner, github_repo, commit_sha, pr_head, merge_commit, pr_commits. Next steps: use the pull request that carries your commit; if the head was rewritten (force-push, rebase), move the task back to committed with the new commit_sha and a revert_reason, then to pr, then retry."
+          "definition": "409. The pull request does not carry the task's commit. Details: task_id, pr_id, github_owner, github_repo, commit_sha, pr_head, merge_commit, pr_commits, already_on_base (true when the commit was already on the base before the pull request, so an earlier merge carries it; the message then says so instead of 'not an ancestor'). Next steps: use the pull request that carries your commit; if the head was rewritten (force-push, rebase), move the task back to committed with the new commit_sha and a revert_reason, then to pr, then retry."
         },
         "MERGE_NO_COMMIT_RECORDED": {
           "type": "error_code",
