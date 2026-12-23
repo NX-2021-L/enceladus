@@ -22,6 +22,12 @@ repo with exactly ``perms`` and nothing else. Reads of runs use pull_requests re
 write uses pull_requests write and contents write. ``workflows`` is in neither, so a merge or an update
 that would create or change a workflow file is refused by GitHub (WORKFLOW_CHANGE_NEEDS_HUMAN).
 
+ENC-TSK-U03 (io's instruction, ledger turn 344): ONE exception. ``pr_merge`` of a pull request that changes a file under
+.github/workflows, called with io_word true and head_sha, mints its token with ``workflows`` write added
+(MERGE_WORKFLOW_PERMISSIONS), for that one call only, and writes an audit line that names the workflow files. Without
+io_word the answer stays WORKFLOW_CHANGE_NEEDS_HUMAN. No other verb (open, update, update_branch, close, reopen, commit)
+ever mints with workflows. The desk cannot verify that io said it; the audit line records that it was stated.
+
 Nothing here returns a pull request title or body, a log, or a credential. Responses carry numbers,
 states, branch names, shas and links, which is also all an excluded-but-writable repo (D-28) may show.
 """
@@ -62,6 +68,10 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 #: What each token may do. Two scopes, never more, and ``workflows`` in neither.
 READ_PERMISSIONS: Mapping[str, str] = {"pull_requests": "read", "actions": "read"}
 WRITE_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write", "contents": "write"}
+#: The one wider token (ENC-TSK-U03): the merge call of a pull request that changes a workflow file, on io's stated word.
+#: Used by pr_merge only, never by a read, never by any other verb.
+MERGE_WORKFLOW_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write", "contents": "write", "workflows": "write"}
+WORKFLOW_DIR = ".github/workflows/"
 
 #: A newest run of a workflow that ended any of these way is not green. ``success``, ``neutral`` and
 #: ``skipped`` pass. An unfinished run is refused too.
@@ -351,6 +361,26 @@ def _refused_for_workflows(deps: Deps, caller: Caller, number: int, status: int,
             upstream_status=status,
         )
     return None
+
+
+def _workflow_files(deps: Deps, caller: Caller, number: int) -> List[str]:
+    """Every file of the pull request under .github/workflows (a rename counts through its previous name), read with the
+    read scope. Empty when there is none. If the files cannot be read the merge is refused (fail closed): the token for
+    the merge is chosen from this answer."""
+    found: List[str] = []
+    for page in range(1, 4):
+        status, data = _perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}/files?per_page=100&page={page}")
+        if status != 200 or not isinstance(data, list):
+            raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not list the files of pull request #{number}; nothing was merged", upstream_status=status)
+        for f in data:
+            if not isinstance(f, dict):
+                continue
+            for name in (str(f.get("filename") or ""), str(f.get("previous_filename") or "")):
+                if name.startswith(WORKFLOW_DIR) and name not in found:
+                    found.append(name)
+        if len(data) < 100:
+            break
+    return found
 
 
 def _repo_default_branch(deps: Deps, caller: Caller, perms: Mapping[str, str]) -> str:
@@ -815,7 +845,7 @@ def _io_word_args(body: Mapping[str, Any]) -> Tuple[bool, str]:
 
 def _write_io_word_audit(
     deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any], caller: Caller, number: int, head_sha: str, base: str,
-    checks: str = "",
+    checks: str = "", workflow_files: Optional[List[str]] = None,
 ) -> None:
     """The audit line, on the caller's own checked-out task, before the merge. Refuses the merge if it cannot be written."""
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -823,6 +853,12 @@ def _write_io_word_audit(
         f"[INFO] [IO-WORD-MERGE] session {caller.provider} asked to merge {caller.repo}#{number} on io's word (io_word true, "
         f"as stated by the session, not verified by the desk): head {head_sha}, base {base}, at {stamp}."
         + (f" checks: {checks}." if checks else "")
+        + (
+            f" A workflow-file change was merged on io's stated word, not verified by the desk, with workflows write added to the "
+            f"merge call only ({len(workflow_files)} file(s) under .github/workflows): " + ", ".join(workflow_files[:20])
+            + (f" and {len(workflow_files) - 20} more" if len(workflow_files) > 20 else "") + "."
+            if workflow_files else ""
+        )
     )
     refusal = _fail(
         503, "AUDIT_WRITE_FAILED",
@@ -911,13 +947,29 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
     if not green:
         raise _fail(409, "CHECKS_NOT_GREEN", f"the merge is refused: {reason}", head_sha=head_sha, runs=lines)
 
+    # ENC-TSK-U03: which token the merge call gets. The pull request's files decide, read with the read scope. A change under
+    # .github/workflows is merged only on io's stated word; everything else keeps the two-scope token.
+    workflow_files = _workflow_files(deps, caller, number)
+    merge_perms = WRITE_PERMISSIONS
+    if workflow_files:
+        if not on_io_word:
+            raise _fail(
+                409, "WORKFLOW_CHANGE_NEEDS_HUMAN",
+                f"pull request #{number} changes {len(workflow_files)} file(s) under .github/workflows ({', '.join(workflow_files[:5])}). "
+                "The desk merges such a pull request only on io's stated word: state io's word (io_word true with head_sha). "
+                "Without it a human merges this one in the browser.",
+                workflow_files=workflow_files[:20],
+            )
+        merge_perms = MERGE_WORKFLOW_PERMISSIONS
+
     if on_io_word:
         _write_io_word_audit(
             deps, project_id, task_id, body, caller, number, head_sha, str((pr.get("base") or {}).get("ref") or ""), checks=checks_note,
+            workflow_files=workflow_files or None,
         )
 
     status, data = _perm(
-        deps, caller, WRITE_PERMISSIONS, "PUT", f"/repos/{caller.repo}/pulls/{number}/merge",
+        deps, caller, merge_perms, "PUT", f"/repos/{caller.repo}/pulls/{number}/merge",
         {"merge_method": "merge", "sha": head_sha},
     )
     if status == 200:
@@ -926,6 +978,8 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
         if g_status == 200 and isinstance(fresh, dict):
             merged_at = fresh.get("merged_at")
         extra: Dict[str, Any] = ({"on_io_word": True} if on_io_word else {})
+        if workflow_files:
+            extra["workflow_files"] = workflow_files[:20]
         if checks_note:
             extra["checks"] = checks_note
         return 200, _ok(

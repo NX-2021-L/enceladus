@@ -14,7 +14,8 @@ Each is a thin client of one checkout-service route (ENC-TSK-T66-0B, PR 2053):
 the work and all of the deciding: it checks the caller (a live server-minted session with a valid Session Claim
 ID that holds the active checkout on the task), the repo's registry entry and write flag, the delivery lease on
 repo enceladus, the production base, the merge mark and the checks, and it mints the one narrowed token
-(pull_requests write and contents write on the one repo; never workflows). This module only:
+(pull_requests write and contents write on the one repo; workflows write only on the merge call of a pull request that
+changes a workflow file, on io's stated word, ENC-TSK-U03). This module only:
 
 * refuses an argument the action does not know before any call is spent, with a hint at the likely intended
   name (the same rule as the code actions, ENC-ISS-940), and checks the few arguments it needs to build the call;
@@ -343,8 +344,10 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "WORKFLOW_CHANGE_NEEDS_HUMAN": (
         _R7,
         "io",
-        "A pull request that changes .github/workflows cannot be merged or updated through the desk: the desk's token "
-        "has no workflows permission, by design. Say that io merges this one in the browser, and stop.",
+        "A pull request that changes .github/workflows is merged through the desk only on io's stated word: state io's "
+        "word (io_word true with head_sha) when io, or the session coordinating you, told you to merge it. It cannot be "
+        "updated (update_branch) or committed to through the desk: the token for those has no workflows permission, by "
+        "design. Without io's word, say that io merges this one in the browser, and stop.",
     ),
     "LEASE_CHECK_FAILED": (
         _R9,
