@@ -437,7 +437,7 @@ Conditions:
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
   SearchNetworkOn: !And
-    - !Condition IsGamma
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Equals [!Ref EnableSearchNetwork, "true"]
   ResponderEnabled: !Equals [!Ref ResponderEnabled, "true"]
   HasCorsOrigin: !Not [!Equals [!Ref CorsOrigin, ""]]
