@@ -165,8 +165,11 @@ jobs:
             --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --image-source "${IMAGE_SOURCE}" --image-digest "${{ steps.pin.outputs.image_digest }}" --asset-name "${ASSET_NAME}" \
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
+      - name: Refuse production while the manifest says it runs Neo4j (ENC-TSK-T84-0T)
+        run: python3 "${HELPER}" engine-gate --plane "${PLANE}"
+
       - name: Require io's cost label for the plane (cost-approved for gamma, cost-approved-prod for production; network and host)
-        if: github.event.inputs.part == 'network' || github.event.inputs.part == 'host'
+        if: inputs.part == 'network' || inputs.part == 'host'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}" --plane "${PLANE}"
@@ -201,7 +204,7 @@ jobs:
   health_gate:
     name: Pre-deploy health gate (production only)
     needs: prepare
-    if: github.event.inputs.plane == 'prod'
+    if: inputs.plane == 'prod'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -233,7 +236,8 @@ jobs:
   plan:
     name: Plan (change set, no execute)
     needs: [prepare, health_gate]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || needs.health_gate.result == 'skipped') }}
+    # health_gate is skipped on gamma by design; on production it must have succeeded (a skipped, failed or cancelled gate blocks the plan).
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -326,6 +330,12 @@ jobs:
               --query 'Changes[].{Action:ResourceChange.Action,Resource:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
+          # The same table in the job log: one line per resource (action, logical id, type, replacement) and a count by action.
+          rows=$(aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
+            --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text)
+          echo "change set for ${STACK_NAME}: ${arn}"
+          printf '%s\n' "${rows}" | awk 'NF {printf "  %-8s %-26s %-36s replacement=%s\n", $1, $2, $3, ($4 == "" || $4 == "None") ? "-" : $4}'
+          printf '%s\n' "${rows}" | awk 'NF {c[$1]++; n++} END {for (a in c) printf "  count %s=%d\n", a, c[a]; printf "  count total=%d\n", n}'
           # A replacement or removal of the host or its data volume is never applied by this lane.
           if aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
               --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True'].ResourceChange.LogicalResourceId" --output text | grep -Eq 'FalkorDbHost|DataVolume|PlaneBucket'; then
@@ -333,8 +343,12 @@ jobs:
             exit 1
           fi
 
+      - name: Report the plan decision (values printed unmasked)
+        if: ${{ always() }}
+        run: echo "has_changes=${{ steps.cs.outputs.has_changes }} plan_only=${{ inputs.plan_only }} part=${{ github.event.inputs.part }} plane=${{ github.event.inputs.plane }}"
+
       - name: Discard the change set and any empty stack (plan_only)
-        if: ${{ always() && github.event.inputs.plan_only == 'true' && github.event.inputs.part != 'image' }}
+        if: ${{ always() && inputs.plan_only && inputs.part != 'image' }}
         run: |
           set -euo pipefail
           # plan_only leaves nothing behind: delete this run's change set, then the stack if the plan was a first create
@@ -354,11 +368,14 @@ jobs:
 
   apply:
     name: Apply inside the plane's environment gate
-    needs: [prepare, plan]
-    if: needs.plan.outputs.has_changes == 'true' && github.event.inputs.plan_only != 'true'
+    needs: [prepare, health_gate, plan]
+    # An explicit status function is required: without one GitHub applies success(), which is false when ANY job in the needs
+    # chain was skipped, and health_gate is skipped on every gamma run (ENC-TSK-T84-0S).
+    # Every result is named: nothing is left to the implicit success(). On production a skipped, failed or cancelled health_gate blocks apply.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: ${{ github.event.inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
     permissions:
       contents: read
       id-token: write
@@ -384,24 +401,22 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Execute the reviewed change set
-        if: github.event.inputs.part != 'image'
+        if: inputs.part != 'image' && needs.plan.outputs.has_changes == 'true'
         run: |
           set -euo pipefail
-          type=$(aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${CHANGESET_ARN}" --query ChangeSetType --output text 2>/dev/null || echo UPDATE)
           aws cloudformation execute-change-set --region "${AWS_REGION}" --change-set-name "${CHANGESET_ARN}"
-          if [ "${type}" = "CREATE" ]; then
-            aws cloudformation wait stack-create-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
-          else
-            aws cloudformation wait stack-update-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
-          fi
-          if [ "${PART}" = "network" ] || [ "${PART}" = "host" ]; then
-            aws cloudformation update-termination-protection --region "${AWS_REGION}" --stack-name "${STACK_NAME}" --enable-termination-protection
-          fi
+          # The stack read is the authority, not the change set type and not the job conclusion: poll describe-stacks to the
+          # first terminal state (rollback states first), capped at 20 minutes. A failure prints the failing stack events.
+          python3 "${HELPER}" wait-stack --stack "${STACK_NAME}" --region "${AWS_REGION}" --changeset "${CHANGESET_ARN}" --timeout 1200
           aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" \
             --query 'Stacks[0].{Name:StackName,Status:StackStatus}' --output table
 
+      - name: Termination protection on (idempotent; also runs when the plan showed no changes)
+        if: inputs.part == 'network' || inputs.part == 'host'
+        run: python3 "${HELPER}" protect --stack "${STACK_NAME}" --region "${AWS_REGION}"
+
       - name: Copy the io-kit release asset into the plane bucket, sha256 checked
-        if: github.event.inputs.part == 'image' && github.event.inputs.image_source == 'release'
+        if: inputs.part == 'image' && inputs.image_source == 'release'
         env:
           # A read token for the private io-kit repository. This repository has none today; io adds the secret.
           # Without it this step fails closed and nothing is copied.
@@ -426,7 +441,7 @@ jobs:
           echo "engine image verified in the plane bucket at ${key}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Build the engine image archive from the public image by digest and put it in the plane bucket
-        if: github.event.inputs.part == 'image' && github.event.inputs.image_source == 'public'
+        if: inputs.part == 'image' && inputs.image_source == 'public'
         env:
           ENGINE_IMAGE_REPO: falkordb/falkordb
         run: |

@@ -71,6 +71,7 @@ function_name_map:
   bedrock_agent_actions: enceladus-bedrock-agent-actions-gamma
   changelog_api: devops-changelog-api-gamma
   checkout_service: enceladus-checkout-service-gamma,enceladus-checkout-service-auto-gamma
+  code_read: enceladus-code-read-gamma
   convergence_telemetry: enceladus-convergence-telemetry-gamma
   coordination_api: devops-coordination-api-gamma
   coordination_monitor_api: devops-coordination-monitor-api-gamma
