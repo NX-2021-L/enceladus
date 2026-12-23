@@ -2709,6 +2709,24 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
         return [], [], [anchor_record_id]
 
     def _walk():
+        _repo = _graph_repo.as_repository(driver)
+        if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+            # Pre-seam statement and edge id, byte for byte (ENC-TSK-T83-0D, DOC-3E8A49AA7305 section 4).
+            cypher = (
+                "MATCH (anchor {record_id: $rid, project_id: $pid}) "
+                "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+                "AND target.record_id <> $rid "
+                f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+                "UNWIND relationships(path) AS rel "
+                "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
+                "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
+                "RETURN edge_id, etype, s, e"
+            )
+            rows = []
+            for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
+                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+            return rows
+        # Other engines: shortestPath bound in a WITH clause; the edge id is the stable triple.
         cypher = (
             "MATCH (anchor {record_id: $rid, project_id: $pid}) "
             "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
@@ -2721,10 +2739,7 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             "RETURN etype, s, e"
         )
         rows = []
-        for r in _graph_repo.as_repository(driver).query(cypher, rid=anchor_record_id, pid=project_id,
-                                                         rids=targets):
-            # ENC-TSK-T83-0F: the edge id is the stable triple (source id | type | target id), never
-            # an engine-internal id; flow_weight_refresh matches relationships on the same triple.
+        for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
             rows.append((_edge_key(r["s"], r["etype"], r["e"]), r["etype"], r["s"], r["e"]))
         return rows
 
