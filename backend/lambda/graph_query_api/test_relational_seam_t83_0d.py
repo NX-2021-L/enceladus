@@ -89,3 +89,39 @@ class RelationalSeam(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GdsRefusal(unittest.TestCase):
+    """ENC-TSK-T83-0E: graph data science stays on Neo4j and is refused elsewhere."""
+
+    def _repo(self):
+        sink = []
+        r = _Repo("falkordb", sink)
+        r.supports_gds = False
+        return r, sink
+
+    def test_check_gds_available_false_without_touching_engine(self):
+        r, sink = self._repo()
+        lf._gds_probe_state.update({"available": None, "checked_at": 0})
+        self.assertFalse(lf._check_gds_available(r))
+        self.assertEqual(sink, [])
+
+    def test_gds_ranks_degrade_to_empty(self):
+        r, sink = self._repo()
+        self.assertEqual(lf._hybrid_graph_ranks_gds(r, "enceladus", "A", 5), [])
+        self.assertEqual(lf._hybrid_graph_ranks_gds_warm(r, "enceladus", "A", 5), [])
+        self.assertEqual(sink, [])
+
+    def test_refresh_and_status_report_unsupported(self):
+        r, sink = self._repo()
+        from unittest import mock
+        with mock.patch.object(lf, "_GDS_HARD_DISABLED", False), \
+                mock.patch.object(lf, "_standing_projection_name", return_value="sp_enceladus"):
+            out = lf._refresh_standing_projection(r, "enceladus")
+            status = lf._standing_projection_status(r, "enceladus")
+        self.assertEqual(out["reason"], "UNSUPPORTED_ON_ENGINE")
+        self.assertEqual(status["reason"], "UNSUPPORTED_ON_ENGINE")
+        self.assertEqual(sink, [])
+
+    def test_neo4j_repository_allows_gds(self):
+        graph_repo.Neo4jRepository(object()).require_gds()

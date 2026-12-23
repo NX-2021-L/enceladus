@@ -1458,6 +1458,17 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
 # unless include_below_threshold=true is passed.
 
 
+def _gds_repo(driver):
+    """The repository for a graph-data-science call, or None when the engine refuses GDS
+    (FalkorDB). Callers degrade exactly as they do when the plugin is absent (ENC-TSK-T83-0E)."""
+    repo = _graph_repo.as_repository(driver)
+    try:
+        repo.require_gds()
+    except _graph_repo.UnsupportedOnEngine:
+        return None
+    return repo
+
+
 def _check_gds_available(driver) -> bool:
     """Probe gamma AuraDB for the GDS plugin. Cached for 5 minutes.
 
@@ -1465,6 +1476,9 @@ def _check_gds_available(driver) -> bool:
     """
     if _GDS_HARD_DISABLED:
         return False  # ENC-ISS-465/J41: force cypher_fallback; never create an AGA session
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return False
     import time as _time
     now = _time.time()
     if (
@@ -1475,7 +1489,7 @@ def _check_gds_available(driver) -> bool:
 
     available = False
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             session.run("CALL gds.list() YIELD name RETURN name LIMIT 1").consume()
         available = True
     except Exception as exc:
@@ -1682,8 +1696,11 @@ def _hybrid_graph_ranks_gds(
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
 
     ranked: List[Dict[str, Any]] = []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection with this name.
             session.run(
                 f"CALL gds.graph.exists($name) YIELD exists "
@@ -1948,9 +1965,12 @@ def _hybrid_graph_ranks_gds_warm(
     graph_name = _standing_projection_name(project_id)
     if not graph_name:
         return []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,
@@ -2050,8 +2070,11 @@ def _refresh_standing_projection(driver, project_id: str) -> Dict[str, Any]:
     )
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     result: Dict[str, Any] = {"project_id": project_id, "graph_name": graph_name}
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return {"refreshed": False, "reason": "UNSUPPORTED_ON_ENGINE", "project_id": project_id}
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection of this name (idempotent rebuild). Meta
             # marker nodes are excluded from the projection node set below.
             session.run(
@@ -2110,8 +2133,12 @@ def _standing_projection_status(driver, project_id: str) -> Dict[str, Any]:
     status: Dict[str, Any] = {"configured": bool(graph_name), "name": graph_name or None}
     if not graph_name:
         return status
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        status.update({"exists": False, "reason": "UNSUPPORTED_ON_ENGINE"})
+        return status
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,

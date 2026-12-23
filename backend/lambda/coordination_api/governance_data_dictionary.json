@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.07",
-  "updated_at": "2026-12-23T04:10:00Z",
-  "last_change_summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(); the pathway-edge statement binds shortestPath in a WITH clause and returns toString(id(rel)) instead of elementId; _query_path keeps the in-search predicate on Neo4j and uses the WITH-bound form on other engines. flow_weight_refresh matches edges by toString(id(r)); ids minted before this change (elementId strings containing ':') are still matched by elementId on Neo4j only. Behaviour on Aura unchanged.",
+  "version": "2026-12-23.08",
+  "updated_at": "2026-12-23T04:30:00Z",
+  "last_change_summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12006,6 +12006,11 @@
       "version": "2026-12-23.07",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(); the pathway-edge statement binds shortestPath in a WITH clause and returns toString(id(rel)) instead of elementId; _query_path keeps the in-search predicate on Neo4j and uses the WITH-bound form on other engines. flow_weight_refresh matches edges by toString(id(r)); ids minted before this change (elementId strings containing ':') are still matched by elementId on Neo4j only. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.08",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
     }
   ]
 }
