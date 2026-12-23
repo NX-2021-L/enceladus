@@ -392,16 +392,15 @@ Parameters:
       Subnet(s) for OpenSearch indexer + graph_query_api Lambda ENIs (must route
       to OpenSearch :9200). Associated with OpenSearchIndexerSubnetRouteTable
       (0.0.0.0/0 via NAT) so in-VPC Lambdas reach Neo4j Aura + Bedrock.
-  # ENC-TSK-T73-0A (E-B1, ENC-PLN-110): one switch over gamma's search network. It governs the
+  # ENC-TSK-T73-0A/0C (E-B1, ENC-PLN-110): one switch over gamma's search network. It governs the
   # NAT gateway, its address, the route table/association/route, the search security group, both
-  # search Lambdas, and the 9 search feeders (3 event sources, 2 pipes, DLQ, 3 roles). STAGED
-  # DEFAULT "true" in this first deploy so the DeletionPolicy Retain -> Delete change lands with no
-  # resource change (CloudFormation honours the policy of the last DEPLOYED template when a
-  # resource leaves the stack). ENC-TSK-T73-0C flips the default to "false" in the next change;
-  # io then dispatches the compute deploy with acknowledge_replacements to remove the resources.
+  # search Lambdas, and the 9 search feeders (3 event sources, 2 pipes, DLQ, 3 roles). Default
+  # "false": with it off the template declares none of them. The 02-compute deploy that first
+  # carries this default REMOVES them; the replacement gate refuses that until io dispatches the
+  # compute deploy with acknowledge_replacements=true. Set "true" to bring the network back.
   EnableSearchNetwork:
     Type: String
-    Default: "true"
+    Default: "false"
     AllowedValues: ["true", "false"]
     Description: >-
       Gamma search network switch (NAT, address, routes, security group, search Lambdas and
