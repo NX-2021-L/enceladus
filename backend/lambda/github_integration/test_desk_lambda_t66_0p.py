@@ -74,7 +74,7 @@ class HappyPath(unittest.TestCase):
     def test_the_four_fields_come_from_the_lines_that_name_the_function(self):
         out = Fakes().go()
         self.assertEqual(out["lambda_deploy_evidence"], {
-            "function_name": FN, "version": "716", "updated_at": "2026-12-23T10:46:06.000+00:00", "status": "Success"})
+            "function_name": FN, "version": "716", "updated_at": "2026-12-23T10:46:06+00:00", "status": "Success"})
         self.assertEqual((out["head_sha"], out["run_id"], out["job_id"], out["environment"]), ("a" * 40, 77, 158515181630, "v4-gamma"))
 
     def test_the_evidence_passes_the_real_deploy_success_validator_unchanged(self):
@@ -84,7 +84,7 @@ class HappyPath(unittest.TestCase):
     def test_the_longer_name_with_the_same_prefix_is_its_own_function(self):
         out = Fakes().go("enceladus-checkout-service-auto-gamma")
         self.assertEqual(out["lambda_deploy_evidence"]["version"], "12")
-        self.assertEqual(out["lambda_deploy_evidence"]["updated_at"], "2026-12-23T10:46:07.000+00:00")
+        self.assertEqual(out["lambda_deploy_evidence"]["updated_at"], "2026-12-23T10:46:07+00:00")
 
     def test_without_a_lastmodified_line_the_live_lines_timestamp_is_used_in_a_form_the_validator_takes(self):
         log = "2026-12-23T10:46:17.7142218Z   + enceladus-x-gamma \u2192 live:9 (direct)\n"
