@@ -23,7 +23,9 @@
             ],
             "Resource": [
                 "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma",
-                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma:*"
+                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma:*",
+                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read",
+                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read:*"
             ]
         }
     ]
