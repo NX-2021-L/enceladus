@@ -760,6 +760,12 @@ Resources:
           RELATIONSHIPS_TABLE: !Sub "enceladus-relationships${EnvironmentSuffix}"
           DYNAMODB_REGION: !Ref AWS::Region
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-T66-0J: these two had no setting, so the code defaults (production's unsuffixed names) were used on
+          # gamma: the delivery-lease filing read agent-sessions, was denied, and reported a claimed session as
+          # 'not live' (live 2026-12-23 08:44:02Z). Same suffix rule as the settings above; production resolves to the
+          # names the code defaults already give ("agent-sessions", "enceladus-checkout-tokens").
+          AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
+          CHECKOUT_TOKENS_TABLE: !Sub "enceladus-checkout-tokens${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
           APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
@@ -5782,6 +5788,19 @@ Resources:
                     - dynamodb:GetItem
                   Resource:
                     - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker"
+                - !Ref AWS::NoValue
+              # ENC-TSK-T66-0J: the delivery-lease filing and apply read one session record (GetItem), and nothing
+              # else here reads agent-sessions on the grant's behalf. Gamma only, base table only, ONE action: no
+              # UpdateItem (the heartbeat and worklog-mirror writes are older, best-effort and separate), no Query, no
+              # index. Production's equivalent is a separate, unmerged change that waits for io's word.
+              - !If
+                - IsGamma
+                - Sid: AgentSessionsGammaRead
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                  Resource:
+                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
                 - !Ref AWS::NoValue
               - Sid: RelationshipsTableAccess
                 Effect: Allow
