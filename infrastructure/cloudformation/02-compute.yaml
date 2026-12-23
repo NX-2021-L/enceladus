@@ -392,6 +392,20 @@ Parameters:
       Subnet(s) for OpenSearch indexer + graph_query_api Lambda ENIs (must route
       to OpenSearch :9200). Associated with OpenSearchIndexerSubnetRouteTable
       (0.0.0.0/0 via NAT) so in-VPC Lambdas reach Neo4j Aura + Bedrock.
+  # ENC-TSK-T73-0A (E-B1, ENC-PLN-110): one switch over gamma's search network. It governs the
+  # NAT gateway, its address, the route table/association/route, the search security group, both
+  # search Lambdas, and the 9 search feeders (3 event sources, 2 pipes, DLQ, 3 roles). STAGED
+  # DEFAULT "true" in this first deploy so the DeletionPolicy Retain -> Delete change lands with no
+  # resource change (CloudFormation honours the policy of the last DEPLOYED template when a
+  # resource leaves the stack). ENC-TSK-T73-0C flips the default to "false" in the next change;
+  # io then dispatches the compute deploy with acknowledge_replacements to remove the resources.
+  EnableSearchNetwork:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Gamma search network switch (NAT, address, routes, security group, search Lambdas and
+      feeders). Only ever meaningful in a gamma stack; production never creates these.
   OpenSearchNatGatewaySubnetId:
     Type: AWS::EC2::Subnet::Id
     Default: subnet-21fa106b
@@ -421,6 +435,10 @@ Conditions:
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
+  SearchNetworkOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Equals [!Ref EnableSearchNetwork, "true"]
   ResponderEnabled: !Equals [!Ref ResponderEnabled, "true"]
   HasCorsOrigin: !Not [!Equals [!Ref CorsOrigin, ""]]
   # ENC-TSK-R26: effective feed-publisher flags. ENC-TSK-R48 / ruling P100-R30 (io directive
@@ -2373,8 +2391,8 @@ Resources:
   # ENC-TSK-L41 / B67 Search2.0: CDC indexer Lambda (gamma-only until prod OpenSearch).
   OpenSearchIndexerFunction:
     Type: AWS::Lambda::Function
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       # ENC-TSK-O91: structured JSON logging, gamma-only (prod keeps Text).
       LoggingConfig: !If
@@ -2414,8 +2432,8 @@ Resources:
   # ENC-TSK-L42 / B67 Search2.0: full-corpus backfill + reindex job (gamma-only).
   OpenSearchBackfillFunction:
     Type: AWS::Lambda::Function
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       # ENC-TSK-O91: structured JSON logging, gamma-only (prod keeps Text).
       LoggingConfig: !If
@@ -2547,13 +2565,15 @@ Resources:
           CONTENT_BUCKET: !Sub "enceladus-content${EnvironmentSuffix}-${AWS::AccountId}-${AWS::Region}"
           S3_ENV_PREFIX: !Ref S3EnvPrefix
           # ENC-TSK-L43 (B67 Search2.0): OpenSearch keyword arm + within-search facets.
-          OPENSEARCH_ENDPOINT: !If [IsGamma, !Ref OpenSearchHttpsEndpoint, !Ref "AWS::NoValue"]
-          OPENSEARCH_READ_ALIAS: !If [IsGamma, "records_read", !Ref "AWS::NoValue"]
-          OPENSEARCH_SECRET_NAME: !If [IsGamma, !Ref OpenSearchQuerySecretName, !Ref "AWS::NoValue"]
-          OPENSEARCH_USERNAME: !If [IsGamma, !Ref OpenSearchQueryUsername, !Ref "AWS::NoValue"]
+          # ENC-TSK-T73-0A: search arm and VPC attachment follow the switch; off = production's
+          # shape (no endpoint, no VPC), so graph search answers by keyword ranking as in prod.
+          OPENSEARCH_ENDPOINT: !If [SearchNetworkOn, !Ref OpenSearchHttpsEndpoint, !Ref "AWS::NoValue"]
+          OPENSEARCH_READ_ALIAS: !If [SearchNetworkOn, "records_read", !Ref "AWS::NoValue"]
+          OPENSEARCH_SECRET_NAME: !If [SearchNetworkOn, !Ref OpenSearchQuerySecretName, !Ref "AWS::NoValue"]
+          OPENSEARCH_USERNAME: !If [SearchNetworkOn, !Ref OpenSearchQueryUsername, !Ref "AWS::NoValue"]
           FEED_API_BASE: !If [IsGamma, "https://enceladus-gamma.jreese.net/api/v1/feed", !Ref "AWS::NoValue"]
       VpcConfig: !If
-        - IsGamma
+        - SearchNetworkOn
         - SecurityGroupIds:
             - !Ref OpenSearchIndexerSecurityGroup
           SubnetIds: !Ref OpenSearchIndexerSubnetIds
@@ -4327,8 +4347,8 @@ Resources:
   # (Enabled: false) for rollback, not removed.
   SearchIndexSqsTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
         Fn::Sub: ${DataStackName}-SearchIndexQueueArn
@@ -4362,8 +4382,8 @@ Resources:
   # the stream keeps flowing and freshness stays <=15s.
   SearchIndexCdcDlq:
     Type: AWS::SQS::Queue
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       QueueName: !Sub "devops-search-index-cdc-dlq${EnvironmentSuffix}"
       MessageRetentionPeriod: 1209600  # 14 days -- max, for replay forensics
@@ -4373,8 +4393,8 @@ Resources:
 
   SearchIndexTrackerStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
         Fn::Sub: ${DataStackName}-TrackerStreamArn
@@ -4399,8 +4419,8 @@ Resources:
 
   SearchIndexDocumentsStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
         Fn::Sub: ${DataStackName}-DocumentsStreamArn
@@ -4990,8 +5010,8 @@ Resources:
   # pipe-name collision otherwise blocks CREATE on the documents pipe).
   TrackerToSearchIndexPipe:
     Type: AWS::Pipes::Pipe
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       Name: !Sub "devops-tracker-to-search-index-queue${EnvironmentSuffix}"
       RoleArn: !GetAtt SearchIndexPipeRole.Arn
@@ -5014,8 +5034,8 @@ Resources:
 
   DocumentsToSearchIndexPipe:
     Type: AWS::Pipes::Pipe
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       Name: !Sub "devops-documents-to-search-index-queue${EnvironmentSuffix}"
       RoleArn: !GetAtt SearchIndexPipeRole.Arn
@@ -8418,8 +8438,8 @@ Resources:
   # ENC-TSK-L41: EventBridge Pipes role for tracker/documents -> SearchIndexQueue.
   SearchIndexPipeRole:
     Type: AWS::IAM::Role
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-search-index-pipe-role${EnvironmentSuffix}"
       AssumeRolePolicyDocument:
@@ -8475,8 +8495,8 @@ Resources:
   # FaulknerDB cutover when Aura egress is retired.
   OpenSearchIndexerNatGatewayEip:
     Type: AWS::EC2::EIP
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       Domain: vpc
       Tags:
@@ -8489,8 +8509,8 @@ Resources:
 
   OpenSearchIndexerNatGateway:
     Type: AWS::EC2::NatGateway
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       AllocationId: !GetAtt OpenSearchIndexerNatGatewayEip.AllocationId
       SubnetId: !Ref OpenSearchNatGatewaySubnetId
@@ -8504,8 +8524,8 @@ Resources:
 
   OpenSearchIndexerSubnetRouteTable:
     Type: AWS::EC2::RouteTable
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       VpcId: !Ref OpenSearchIndexerVpcId
       Tags:
@@ -8518,7 +8538,7 @@ Resources:
 
   OpenSearchIndexerNatRoute:
     Type: AWS::EC2::Route
-    Condition: IsGamma
+    Condition: SearchNetworkOn
     DependsOn: OpenSearchIndexerNatGateway
     Properties:
       RouteTableId: !Ref OpenSearchIndexerSubnetRouteTable
@@ -8527,15 +8547,15 @@ Resources:
 
   OpenSearchIndexerSubnetRouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: IsGamma
+    Condition: SearchNetworkOn
     Properties:
       SubnetId: !Select [0, !Ref OpenSearchIndexerSubnetIds]
       RouteTableId: !Ref OpenSearchIndexerSubnetRouteTable
 
   OpenSearchIndexerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       GroupDescription: !Sub "OpenSearch CDC indexer Lambda ${EnvironmentSuffix}"
       VpcId: !Ref OpenSearchIndexerVpcId
@@ -8567,7 +8587,7 @@ Resources:
   # without self-ingress on :443, in-VPC Lambdas cannot reach the endpoint.
   OpenSearchIndexerSecurityGroupVpcEndpointIngress:
     Type: AWS::EC2::SecurityGroupIngress
-    Condition: IsGamma
+    Condition: SearchNetworkOn
     Properties:
       GroupId: !Ref OpenSearchIndexerSecurityGroup
       IpProtocol: tcp
@@ -8578,8 +8598,8 @@ Resources:
 
   OpenSearchIndexerRole:
     Type: AWS::IAM::Role
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-opensearch-indexer-lambda-role${EnvironmentSuffix}"
       AssumeRolePolicyDocument:
@@ -8665,8 +8685,8 @@ Resources:
 
   OpenSearchBackfillRole:
     Type: AWS::IAM::Role
-    Condition: IsGamma
-    DeletionPolicy: Retain
+    Condition: SearchNetworkOn
+    DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-opensearch-backfill-lambda-role${EnvironmentSuffix}"
       AssumeRolePolicyDocument:
