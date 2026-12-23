@@ -463,6 +463,49 @@ class RecommitTests(_Base):
         self.assertIn(("commit_complete_id", new_cci), fields)
         self.assertNotIn(("commit_complete_id", ""), fields)
         self.assertNotIn("non_forward", out)
+        # the new CCI reaches the task only after the status move was accepted
+        order = [c.args[2] for c in self.last["set"].call_args_list]
+        self.assertLess(order.index("status"), order.index("commit_complete_id"))
+
+    def test_with_only_a_sha_the_service_gives_the_tracker_its_own_reason(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp, _ = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r"})
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        status_call = [c for c in self.last["set"].call_args_list if c.args[2] == "status"][0]
+        evidence = status_call.kwargs["transition_evidence"]
+        self.assertEqual(evidence["revert_reason"], f"new commit {self.SHA2[:12]} on the open pull request")
+        self.assertEqual(evidence["commit_sha"], self.SHA2)
+
+    def test_a_reason_the_agent_gives_wins(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp, _ = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r", "revert_reason": "review feedback"})
+        status_call = [c for c in self.last["set"].call_args_list if c.args[2] == "status"][0]
+        self.assertEqual(status_call.kwargs["transition_evidence"]["revert_reason"], "review feedback")
+
+    def test_when_the_tracker_refuses_the_task_and_its_token_records_are_unchanged(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        calls = []
+        def set_field(project, task_id, field, value, **kw):
+            calls.append((field, value))
+            return (400, {"error": "tracker says no"}) if field == "status" else (200, {"success": True})
+        stored = []
+        with patch.object(checkout_service, "_validate_commit", return_value=(True, "")), \
+             patch.object(checkout_service, "_get_task", side_effect=[(200, task_)]), \
+             patch.object(checkout_service, "_set_task_field", side_effect=set_field), \
+             patch.object(checkout_service, "_store_token", side_effect=lambda *a, **k: stored.append(a[0])), \
+             patch.object(checkout_service, "_delete_token") as delete_token, \
+             patch.object(checkout_service, "_supersede_token") as supersede, \
+             patch.object(checkout_service, "_log_task", return_value=(200, {})):
+            resp = checkout_service._handle_advance(
+                "enceladus", "ENC-TSK-NF",
+                {"target_status": "committed", "provider": HOLDER, "transition_evidence": {"commit_sha": self.SHA2, "owner": "o", "repo": "r"}},
+            )
+        self.assertEqual(resp["statusCode"], 400)
+        # the task's CCI field was never written, the old record is untouched, the new record is removed again
+        self.assertNotIn("commit_complete_id", [f for f, _ in calls])
+        supersede.assert_not_called()
+        self.assertEqual([c.args[0] for c in delete_token.call_args_list], stored)
+        self.assertNotIn("CCI-1", [c.args[0] for c in delete_token.call_args_list])
 
     def test_the_commit_is_validated_so_a_bad_sha_is_refused(self):
         task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")

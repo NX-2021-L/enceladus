@@ -3785,6 +3785,13 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     recommit = _gaps.is_recommit(nonforward, target_status, transition_evidence)
     if recommit:
         nonforward = None
+        # The tracker wants a revert_reason on every backward move, and lane C's action sends only the commit. So the
+        # service supplies its own reason; one the agent gives still wins.
+        if not _gaps.revert_reason(transition_evidence):
+            transition_evidence = dict(transition_evidence)
+            transition_evidence["revert_reason"] = (
+                f"new commit {str(transition_evidence.get('commit_sha') or '').strip()[:12]} on the open pull request"
+            )
 
     if target_status != "in-progress":
         # in-progress is handled by checkout below; all other statuses are arc-gated
@@ -3963,6 +3970,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
 
     # --- Per-status gate logic ---
     response_extras: dict = {}
+    recommit_pending: Optional[Tuple[str, str]] = None  # (new CCI, old CCI) until the tracker accepts the move
 
     if nonforward is not None:
         # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
@@ -4159,16 +4167,16 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         previous_cci = task.get("commit_complete_id", "")
         cci = _generate_token("CCI")
         _store_token(cci, "CCI", task_id, project_id)
-        # Store on task record
-        _set_task_field(project_id, task_id, "commit_complete_id", cci, provider=provider)
+        if recommit:
+            # ENC-TSK-T66-0P: committing again on an open pull request. The task keeps its earlier CCI until the tracker
+            # has accepted the move; only then is the new one written to the task and the earlier one superseded (kept
+            # on file as this task's, so the commit gate refuses it and its own pull request is still provable).
+            recommit_pending = (cci, previous_cci)
+        else:
+            # Store on task record
+            _set_task_field(project_id, task_id, "commit_complete_id", cci, provider=provider)
         response_extras["commit_complete_id"] = cci
         response_extras["commit_approval_id_consumed"] = cai_on_record
-        if recommit and previous_cci and previous_cci != cci:
-            # ENC-TSK-T66-0P: committing again on an open pull request. The earlier CCI stays on file as this task's,
-            # marked superseded, so the commit gate refuses it and the task's own pull request is still provable.
-            response_extras["commit_complete_id_superseded"] = previous_cci
-            if not _supersede_token(previous_cci, provider or session_id):
-                response_extras["supersede_warning"] = f"{previous_cci} could not be marked superseded"
 
     elif target_status == "pr":
         if not active_session:
@@ -4555,6 +4563,9 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         governance_hash=governance_hash,
     )
     if advance_status not in (200, 201):
+        if recommit_pending:
+            # the tracker refused: the task still carries its earlier CCI, and the new one is not left behind
+            _delete_token(recommit_pending[0])
         return _validation_error(
             advance_status,
             advance_result.get("error", f"Status advance failed (HTTP {advance_status})"),
@@ -4565,6 +4576,18 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             provider=provider or session_id,
             extra_details={"tracker_response": advance_result},
         )
+
+    # --- Post-advance: a re-commit's new CCI goes onto the task, the earlier one is superseded ---
+    if recommit_pending:
+        new_cci, old_cci = recommit_pending
+        ls, _ = _set_task_field(project_id, task_id, "commit_complete_id", new_cci, provider=provider)
+        if ls not in (200, 201):
+            logger.warning("re-commit on %s: the new CCI could not be written to the task (HTTP %s)", task_id, ls)
+            response_extras["commit_complete_id_warning"] = "the new CCI could not be written to the task; advance again"
+        if old_cci and old_cci != new_cci:
+            response_extras["commit_complete_id_superseded"] = old_cci
+            if not _supersede_token(old_cci, provider or session_id):
+                response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"
 
     # --- Post-advance: clear tokens on deploy-success ---
     if target_status == "deploy-success":

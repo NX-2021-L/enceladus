@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.24",
-  "updated_at": "2026-12-23T11:25:16Z",
-  "last_change_summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands.",
+  "version": "2026-12-23.25",
+  "updated_at": "2026-12-23T11:31:57Z",
+  "last_change_summary": "ENC-TSK-T66-0P review fix (coordination session, 2026-12-23): a re-commit on an open pull request (pr -> committed with a commit_sha) now supplies its own revert_reason when the agent gives none, and writes the new CCI to the task and supersedes the earlier one only after the tracker accepted the move; a refused move leaves the task's CCI and token records unchanged. Entity checkout_service.nonforward_moves updated.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11059,7 +11059,7 @@
       "fields": {
         "accepted_moves": {
           "type": "behavior",
-          "definition": "Re-entry: deploy-success -> coding-updates, then coding-updates -> coding-complete (the existing forward arc). Reverts (tracker _REVERT_TRANSITIONS, the move to open stays checkout.release): coding-complete -> in-progress, committed -> coding-complete, pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success. A move is accepted only when the task's transition_type arc lists BOTH statuses (code_only and no_code have no deploy stages, so no re-entry there) and only for exactly these pairs; a skip back (for example merged-main -> committed) is not a revert and meets the ordinary forward gate of its target. Exception (committing again on an open pull request): pr -> committed WITH transition_evidence.commit_sha is not a bare revert. The committed gate runs in full (the commit is validated against GitHub, a new CCI is issued and stored on the task, commit_sha is set), the caller checks of a move back apply (an active checkout held by the caller), and the tracker decides whether its own revert rule wants a revert_reason. The earlier CCI is superseded (see tokens). Without commit_sha it stays a plain revert."
+          "definition": "Re-entry: deploy-success -> coding-updates, then coding-updates -> coding-complete (the existing forward arc). Reverts (tracker _REVERT_TRANSITIONS, the move to open stays checkout.release): coding-complete -> in-progress, committed -> coding-complete, pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success. A move is accepted only when the task's transition_type arc lists BOTH statuses (code_only and no_code have no deploy stages, so no re-entry there) and only for exactly these pairs; a skip back (for example merged-main -> committed) is not a revert and meets the ordinary forward gate of its target. Exception (committing again on an open pull request): pr -> committed WITH transition_evidence.commit_sha is not a bare revert. The committed gate runs in full (the commit is validated against GitHub, a new CCI is issued and stored on the task, commit_sha is set), the caller checks of a move back apply (an active checkout held by the caller), and the tracker decides whether its own revert rule wants a revert_reason. With only a commit_sha (what the commit action sends) the service gives the tracker its own revert_reason, 'new commit <first 12 of the sha> on the open pull request'; a reason the agent gives wins. The new CCI is written to the task, and the earlier one superseded (see tokens), only AFTER the tracker has accepted the move; if the tracker refuses, the task keeps its earlier CCI, the new token record is removed and nothing else changes. Without commit_sha it stays a plain revert."
         },
         "caller_checks": {
           "type": "behavior",
@@ -11089,7 +11089,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands.",
+  "change_summary": "ENC-TSK-T66-0P review fix (coordination session, 2026-12-23): a re-commit on an open pull request (pr -> committed with a commit_sha) now supplies its own revert_reason when the agent gives none, and writes the new CCI to the task and supersedes the earlier one only after the tracker accepted the move; a refused move leaves the task's CCI and token records unchanged. Entity checkout_service.nonforward_moves updated.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12488,6 +12488,11 @@
       "version": "2026-12-23.24",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands."
+    },
+    {
+      "version": "2026-12-23.25",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0P review fix (coordination session, 2026-12-23): a re-commit on an open pull request (pr -> committed with a commit_sha) now supplies its own revert_reason when the agent gives none, and writes the new CCI to the task and supersedes the earlier one only after the tracker accepted the move; a refused move leaves the task's CCI and token records unchanged. Entity checkout_service.nonforward_moves updated."
     }
   ]
 }
