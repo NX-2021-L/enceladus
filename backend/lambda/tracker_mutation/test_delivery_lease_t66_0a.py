@@ -361,8 +361,24 @@ class MergeWhenGreenApplyTests(_Base):
             body = dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": bad})
             resp, written = FilingTests._file(self, body)
             self.assertEqual((resp["statusCode"], written), (400, []), repr(bad))
+        self.entries = [{"repo": REPO, "read_class": "readable", "write": True, "default_ref": "release-branch-x"}]
         resp, written = FilingTests._file(self, dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}))
         self.assertEqual(resp["statusCode"], 201, resp["body"])
+
+    def test_merge_when_green_is_refused_at_filing_on_a_repo_with_no_separate_working_branch(self):
+        # ENC-TSK-T66-0B card change B: no default_ref => the default branch is production => io's merges stay his
+        self.entries = [{"repo": REPO, "read_class": "readable", "write": True}]
+        resp, written = FilingTests._file(self, dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}))
+        self.assertEqual((resp["statusCode"], written), (400, []))
+        self.assertIn("this repo has no separate working branch, so its merges stay io's", resp["body"])
+        # a lease without the word is still fine there, and so is one that says false
+        for payload in ({"repo": REPO, "session_id": SESSION}, {"repo": REPO, "session_id": SESSION, "merge_when_green": False}):
+            resp, written = FilingTests._file(self, dict(FilingTests.BODY, payload=payload))
+            self.assertEqual(resp["statusCode"], 201, resp["body"])
+        # an empty default_ref is not a branch either
+        self.entries = [{"repo": REPO, "read_class": "readable", "write": True, "default_ref": ""}]
+        resp, written = FilingTests._file(self, dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}))
+        self.assertEqual(resp["statusCode"], 400)
 
 
 class ApplyTests(_Base):

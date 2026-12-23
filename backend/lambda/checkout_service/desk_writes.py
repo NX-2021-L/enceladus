@@ -1,0 +1,666 @@
+"""desk_writes.py -- the pull request desk writes: open, merge, update_branch.
+
+ENC-TSK-T66-0B (ENC-PLN-109 W3-B; BRD DOC-DAA271DB76AF 5.5, D-03, D-11, D-13, D-18, D-26, D-28;
+tests T-8, T-9, T-21; design DOC-2C740F24C6C6 and its rulings). The verbs live in checkout_service
+because it already holds the facts every caller check needs and already mints GitHub tokens, so no
+IAM grant, function or table is added.
+
+Every verb answers the same six questions before it touches GitHub, in this order:
+
+1. The caller is a server-minted session (an ENC-SES id) that presents a valid Session Claim ID.
+   There is no pass for older sessions and no pass for human or service callers.
+2. That session holds the active checkout on the task.
+3. The task's repo is registered (the task's github_repo override, or the project's own entry; never a
+   parent or a child project) and carries the write flag.
+4. On a repo that needs the delivery lease (DELIVERY_LEASE_REPOS), the lease read from the coordination
+   route says this session holds a live lease. If the route fails the verb is refused.
+5. A pull request whose actual base is the repo's production branch is io's, never the desk's.
+6. For merge, the repo's merge mark: on io's word, the live lease must say merge_when_green is true.
+
+The GitHub calls go through ``deps.gh(method, path, perms, body)``, which mints one token for the one
+repo with exactly ``perms`` and nothing else. Reads of runs use pull_requests read and actions read; every
+write uses pull_requests write and contents write. ``workflows`` is in neither, so a merge or an update
+that would create or change a workflow file is refused by GitHub (WORKFLOW_CHANGE_NEEDS_HUMAN).
+
+Nothing here returns a pull request title or body, a log, or a credential. Responses carry numbers,
+states, branch names, shas and links, which is also all an excluded-but-writable repo (D-28) may show.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+try:  # vendored to the function root by .build_extras (this function has a layer, but the registry has one source)
+    import code_repos as _code_repos
+except ImportError:  # source tree and tests
+    from enceladus_shared import code_repos as _code_repos  # type: ignore
+
+try:
+    import desk_reads as _desk_reads
+except ImportError:  # source tree and tests: the module lives beside github_integration
+    import importlib.util as _ilu
+    import os as _os
+
+    _spec = _ilu.spec_from_file_location(
+        "desk_reads", _os.path.join(_os.path.dirname(__file__), "..", "github_integration", "desk_reads.py")
+    )
+    _desk_reads = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_desk_reads)  # type: ignore[union-attr]
+
+SESSION_RE = re.compile(r"^ENC-SES-[A-Z0-9]{2,}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+CCI_RE = re.compile(r"CCI-[0-9a-f]{32}")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+#: What each token may do. Two scopes, never more, and ``workflows`` in neither.
+READ_PERMISSIONS: Mapping[str, str] = {"pull_requests": "read", "actions": "read"}
+WRITE_PERMISSIONS: Mapping[str, str] = {"pull_requests": "write", "contents": "write"}
+
+#: A newest run of a workflow that ended any of these way is not green. ``success``, ``neutral`` and
+#: ``skipped`` pass. An unfinished run is refused too.
+NOT_GREEN_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"})
+GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+
+RUNS_PAGE = 100
+RUNS_MAX_PAGES = 5
+
+WRITE_VERB_RULE = (
+    "Write verbs on this repo need the delivery lease (BRD DOC-DAA271DB76AF section 5.5, A-14). io grants "
+    "it to one server-minted session at a time. Ask for it by filing an escalation (mutation_type "
+    "delivery_lease, payload {repo, session_id}) against the task you are delivering; io approves it in "
+    "his queue."
+)
+MERGE_WORD_RULE = (
+    "This repo's merge mark is io's word (BRD D-26). A merge here is allowed only while your delivery lease "
+    "says merge_when_green: true, which io sets on the card he approves. Ask for it by filing a "
+    "delivery_lease escalation with merge_when_green true and say plainly which pull requests you will merge."
+)
+PRODUCTION_RULE = (
+    "A pull request into the production branch is io's: the promotion relay opens it and io decides it. "
+    "The desk never opens, merges or updates one."
+)
+
+
+class DeskWriteError(Exception):
+    """A refusal or failure with a stable code and the HTTP status to return."""
+
+    def __init__(self, status: int, code: str, message: str, **details: Any):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+@dataclass
+class Deps:
+    """Everything a verb touches outside itself. The Lambda builds one; tests build fakes."""
+
+    get_task: Callable[[str, str], Tuple[int, Dict[str, Any]]]
+    strict_claim: Callable[[str, Any], None]  # raises DeskWriteError(403, ...) unless the claim is valid
+    load_registry: Callable[[], Dict[str, Dict[str, Any]]]
+    lease: Callable[[str, str], Dict[str, Any]]  # (repo, session_id) -> coordination route body; raises on failure
+    gh: Callable[[str, str, Mapping[str, str], Optional[Dict[str, Any]]], Tuple[int, Any]]
+    advance: Callable[[str, str, Dict[str, Any]], Tuple[int, Dict[str, Any]]]
+    lease_repos: FrozenSet[str]
+    lease_api_base: str = ""  # the plane's coordination API, from DELIVERY_LEASE_API_BASE alone: no fallback
+
+
+# ---------------------------------------------------------------------------- the caller checks
+
+
+@dataclass
+class Caller:
+    provider: str
+    task: Dict[str, Any]
+    repo: str  # owner/name
+    owner: str
+    name: str
+    entry: Dict[str, Any]
+    lease_body: Optional[Dict[str, Any]]
+    task_project_id: str = ""
+    repo_project_id: str = ""  # the project whose registry record owns the repo
+
+
+def _fail(status: int, code: str, message: str, **details: Any) -> DeskWriteError:
+    return DeskWriteError(status, code, message, **details)
+
+
+def _split(repo: str) -> Tuple[str, str]:
+    owner, _, name = repo.partition("/")
+    return owner, name
+
+
+def _resolve_repo(task: Mapping[str, Any], project_id: str, registry: Mapping[str, Any]) -> str:
+    """The task's repo, from the task's own override or the project's own registry entries.
+
+    A task's github_repo must name a registered repo (D-18). With no override the project must list
+    exactly one writable repo itself: nothing is inherited from a parent or a child.
+    """
+    override = str(task.get("github_repo") or "").strip()
+    if override:
+        override = re.sub(r"^https?://github\.com/", "", override).strip("/").removesuffix(".git")
+        name = _code_repos.normalize_repo(override)
+        if not name:
+            raise _fail(422, "REPO_NOT_REGISTERED", f"the task's github_repo '{override}' is not an owner/name repo")
+        return name
+    own = [
+        v["entry"]["repo"]
+        for v in registry.values()
+        if str(v.get("project_id")) == project_id and v.get("entry", {}).get("write") is True
+    ]
+    if len(own) == 1:
+        return own[0]
+    if not own:
+        raise _fail(
+            404,
+            "REPO_NOT_REGISTERED",
+            f"project {project_id} lists no writable repo and the task has no github_repo; set one on the task",
+        )
+    raise _fail(
+        422,
+        "REPO_AMBIGUOUS",
+        f"project {project_id} lists {len(own)} writable repos; set github_repo on the task to pick one",
+    )
+
+
+def check_caller(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any], *, need_lease_body: bool = False) -> Caller:
+    """The caller checks, in order. Raises DeskWriteError on the first refusal."""
+    provider = str(body.get("provider") or "").strip()
+    if not SESSION_RE.match(provider):
+        raise _fail(
+            403,
+            "CALLER_NOT_A_SESSION",
+            "the desk write verbs are for server-minted sessions: provider must be an ENC-SES id (register and claim a session first)",
+        )
+    deps.strict_claim(provider, body.get("sci"))
+
+    status, task = deps.get_task(project_id, task_id)
+    if status == 404:
+        raise _fail(404, "NOT_FOUND", f"task {task_id} was not found in project {project_id}")
+    if status != 200 or not isinstance(task, dict):
+        raise _fail(502, "UPSTREAM_TRACKER", f"the tracker answered {status} for task {task_id}")
+    if not (task.get("active_agent_session") and str(task.get("active_agent_session_id") or "") == provider):
+        raise _fail(
+            403,
+            "CHECKOUT_REQUIRED",
+            f"session {provider} does not hold the active checkout on {task_id}; the desk acts only for the checkout holder",
+            checkout_holder=str(task.get("active_agent_session_id") or ""),
+        )
+
+    registry = deps.load_registry()
+    repo = _resolve_repo(task, project_id, registry)
+    found = _code_repos.lookup(registry, repo)
+    if not found:
+        raise _fail(404, "REPO_NOT_REGISTERED", _code_repos.unclassified_refusal(repo))
+    entry = found["entry"]
+    if entry.get("write") is not True:
+        raise _fail(403, "REPO_NOT_WRITABLE", f"{entry['repo']} does not carry the desk's write flag in the repo registry")
+    repo = entry["repo"]
+
+    lease_body: Optional[Dict[str, Any]] = None
+    needs_lease = repo.lower() in deps.lease_repos
+    mark = _code_repos.effective_merge_mark(entry)
+    if needs_lease or (need_lease_body and mark == "io_word"):
+        try:
+            lease_body = deps.lease(repo, provider)
+        except Exception as exc:  # noqa: BLE001 - any failure of the route refuses the verb (ruling 2)
+            raise _fail(
+                503,
+                "LEASE_CHECK_FAILED",
+                f"the delivery lease could not be read ({type(exc).__name__}); the verb is refused until it can be",
+            )
+        if needs_lease and not (isinstance(lease_body, dict) and lease_body.get("allowed") is True):
+            reason = (lease_body or {}).get("reason") if isinstance(lease_body, dict) else None
+            raise _fail(
+                403,
+                "WRITE_VERB_NOT_ALLOWED",
+                str((lease_body or {}).get("rule") or WRITE_VERB_RULE) if isinstance(lease_body, dict) else WRITE_VERB_RULE,
+                lease_reason=str(reason or "no_lease"),
+            )
+    owner, name = _split(repo)
+    return Caller(
+        provider=provider, task=task, repo=repo, owner=owner, name=name, entry=entry, lease_body=lease_body,
+        task_project_id=project_id, repo_project_id=str(found.get("project_id") or ""),
+    )
+
+
+# ---------------------------------------------------------------------------- GitHub helpers
+
+
+def _perm(deps: Deps, caller: Caller, perms: Mapping[str, str], method: str, path: str, body: Optional[Dict[str, Any]] = None):
+    status, data = deps.gh(method, path, dict(perms), body)
+    return status, data
+
+
+def _github_text(data: Any) -> str:
+    if isinstance(data, dict):
+        return str(data.get("message") or data.get("error") or "")
+    return ""
+
+
+def _map_github_error(status: int, data: Any, what: str) -> DeskWriteError:
+    text = _github_text(data)
+    if "workflow" in text.lower():
+        return _fail(
+            409,
+            "WORKFLOW_CHANGE_NEEDS_HUMAN",
+            "GitHub refused because the change touches .github/workflows and the desk's token has no workflows "
+            "permission (by design). A human merges or updates this pull request. GitHub said: " + text[:300],
+            upstream_status=status,
+        )
+    if status == 404:
+        return _fail(404, "NOT_FOUND", f"GitHub answered 404 for {what}", upstream_status=status)
+    return _fail(502, "UPSTREAM_GITHUB", f"GitHub answered {status} for {what}", upstream_status=status, upstream_message=text[:300])
+
+
+def _expect_ok(status: int, data: Any, what: str, ok: Tuple[int, ...] = (200,)) -> Any:
+    if status in ok:
+        return data
+    raise _map_github_error(status, data, what)
+
+
+def _touches_workflows(deps: Deps, caller: Caller, number: int) -> bool:
+    """Does the pull request change a file under .github/workflows? Read with the read scope, on demand: only when
+    GitHub has refused a write, to tell the workflow refusal (which GitHub words as a plain 403 'Resource not
+    accessible by integration' for a token without the workflows permission) from any other refusal."""
+    for page in range(1, 4):
+        status, data = _perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}/files?per_page=100&page={page}")
+        if status != 200 or not isinstance(data, list):
+            return False
+        if any(str(f.get("filename") or "").startswith(".github/workflows/") or str(f.get("previous_filename") or "").startswith(".github/workflows/")
+               for f in data if isinstance(f, dict)):
+            return True
+        if len(data) < 100:
+            return False
+    return False
+
+
+def _refused_for_workflows(deps: Deps, caller: Caller, number: int, status: int, data: Any) -> Optional[DeskWriteError]:
+    text = _github_text(data)
+    lowered = text.lower()
+    if status in (403, 404, 422) and ("workflow" in lowered or "not accessible" in lowered) and _touches_workflows(deps, caller, number):
+        return _fail(
+            409,
+            "WORKFLOW_CHANGE_NEEDS_HUMAN",
+            "GitHub refused because this pull request changes a file under .github/workflows and the desk's token has no "
+            "workflows permission (by design). A human merges or updates this pull request. GitHub said: " + text[:300],
+            upstream_status=status,
+        )
+    return None
+
+
+def _repo_default_branch(deps: Deps, caller: Caller, perms: Mapping[str, str]) -> str:
+    data = _expect_ok(*_perm(deps, caller, perms, "GET", f"/repos/{caller.repo}"), f"the repo {caller.repo}")
+    branch = str((data or {}).get("default_branch") or "")
+    if not branch:
+        raise _fail(502, "UPSTREAM_GITHUB", "GitHub did not name the repo's default branch")
+    return branch
+
+
+def is_production_base(entry: Mapping[str, Any], default_branch: str, base: str, *, merging: bool = False) -> bool:
+    """Is ``base`` the repo's production branch?
+
+    The production branch is the default branch when the registry names a different working ref
+    (enceladus: default_ref v4/main, default branch main). For a MERGE there is one more case: a repo whose
+    registry entry has no separate working branch (no default_ref, or one equal to the default branch) deploys
+    production from its default branch, so on a repo whose merge mark is io's word a merge into the default
+    branch is a merge into production, and no lease covers it (card change B). Only a mark of when_green, set
+    by io on the registry, lets a session merge there. Opening and updating a branch stay allowed.
+    """
+    working = str(entry.get("default_ref") or "")
+    if working and working != default_branch and base == default_branch:
+        return True
+    if merging and base == default_branch and working in ("", default_branch):
+        return _code_repos.effective_merge_mark(entry) == "io_word"
+    return False
+
+
+def _base_for(task: Mapping[str, Any], entry: Mapping[str, Any], default_branch: str) -> str:
+    target = str(task.get("deploy_target") or "undeclared").strip().lower()
+    if target == "gamma":
+        return str(entry.get("default_ref") or default_branch)
+    if target == "prod":
+        return default_branch
+    raise _fail(
+        422,
+        "BASE_UNRESOLVED",
+        f"the task's deploy_target is '{target}'; set it to gamma or prod (tracker.set deploy_target) so the desk knows the base",
+    )
+
+
+def _pr_view(pr: Mapping[str, Any]) -> Dict[str, Any]:
+    head = pr.get("head") or {}
+    base = pr.get("base") or {}
+    return {
+        "number": pr.get("number"),
+        "url": pr.get("html_url"),
+        "state": pr.get("state"),
+        "draft": bool(pr.get("draft")),
+        "head": {"ref": head.get("ref"), "sha": head.get("sha")},
+        "base": base.get("ref"),
+        "merged": bool(pr.get("merged")),
+    }
+
+
+def _ok(verb: str, caller: Caller, **extra: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"success": True, "verb": verb, "repo": caller.repo}
+    if caller.repo_project_id and caller.repo_project_id != caller.task_project_id:
+        # D-18 only asks for a registered repo, so a task's github_repo may belong to another project; say so.
+        out["repo_project_id"] = caller.repo_project_id
+    out.update(extra)
+    return out
+
+
+def _body_has_cci(pr: Mapping[str, Any], cci: str) -> bool:
+    return bool(cci) and cci in str(pr.get("body") or "")
+
+
+# ---------------------------------------------------------------------------- open
+
+
+def _pr_body(task_id: str, title: str, cci: str, target: str, provider: str) -> str:
+    return (
+        f"## {task_id}\n\n"
+        f"{title}\n\n"
+        f"Commit-complete: {cci}\n\n"
+        f"Deploy target: {target}\n\n"
+        f"Opened through the Enceladus desk (github.pr.open) by session {provider}.\n"
+    )
+
+
+def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    caller = check_caller(deps, project_id, task_id, body)
+    task = caller.task
+    status_now = str(task.get("status") or "").lower()
+    sha = str(task.get("commit_sha") or "").lower()
+    cci = str(task.get("commit_complete_id") or "")
+    if status_now not in ("committed", "pr") or not SHA_RE.match(sha) or not CCI_RE.fullmatch(cci):
+        raise _fail(
+            409,
+            "NOT_COMMITTED",
+            f"{task_id} is '{status_now}' and has no validated commit and commit-complete id on record; advance it to "
+            "committed with the commit sha first, then open the pull request",
+        )
+
+    default_branch = _repo_default_branch(deps, caller, WRITE_PERMISSIONS)
+    base = _base_for(task, caller.entry, default_branch)
+    if is_production_base(caller.entry, default_branch, base):
+        raise _fail(403, "PRODUCTION_IS_IOS", PRODUCTION_RULE, base=base)
+
+    branches = _expect_ok(
+        *_perm(deps, caller, WRITE_PERMISSIONS, "GET", f"/repos/{caller.repo}/commits/{sha}/branches-where-head"),
+        f"the branches at {sha}",
+    )
+    heads = sorted(str(b.get("name")) for b in (branches or []) if isinstance(b, dict) and b.get("name") and b.get("name") != base)
+    if not heads:
+        raise _fail(
+            409,
+            "NOT_COMMITTED",
+            f"no branch of {caller.repo} has {sha} as its tip. Either the commit is not pushed, or the branch tip has "
+            f"moved past the task's commit {sha[:12]}: open the pull request from a branch that still ends at that "
+            "commit, or advance the task to committed again with the new tip",
+            commit_sha=sha,
+        )
+    if len(heads) > 1:
+        raise _fail(409, "HEAD_AMBIGUOUS", f"{len(heads)} branches end at {sha}: {', '.join(heads)}; keep one", commit_sha=sha)
+    head = heads[0]
+
+    status, data = _perm(
+        deps, caller, WRITE_PERMISSIONS, "GET",
+        f"/repos/{caller.repo}/pulls?head={caller.owner}:{head}&state=open&per_page=10",
+    )
+    existing = _expect_ok(status, data, "the open pull requests on that branch") or []
+    pr: Optional[Mapping[str, Any]] = None
+    created = False
+    if existing:
+        match = existing[0]
+        if not _body_has_cci(match, cci):
+            raise _fail(
+                409, "PR_EXISTS",
+                f"pull request #{match.get('number')} is already open on {head} and does not carry this task's commit-complete id",
+                pr=_pr_view(match),
+            )
+        pr = match
+    elif status_now == "pr":
+        raise _fail(
+            409, "PR_NOT_FOUND",
+            f"{task_id} is already at pr but no open pull request is on {head}; if it was merged or closed, nothing is left to open",
+            commit_sha=sha,
+        )
+    else:
+        title = f"{task_id}: {task.get('title') or ''}".strip()[:200]
+        target = str(task.get("deploy_target") or "").strip().lower()
+        payload = {
+            "title": title, "head": head, "base": base, "draft": bool(body.get("draft")),
+            "body": _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider),
+        }
+        status, data = _perm(deps, caller, WRITE_PERMISSIONS, "POST", f"/repos/{caller.repo}/pulls", payload)
+        if status == 422 and "already exists" in _github_text(data).lower():
+            raise _fail(409, "PR_EXISTS", "a pull request already exists on that branch; retry to resume it")
+        pr = _expect_ok(status, data, "creating the pull request", ok=(201,))
+        created = True
+
+    label_applied = False
+    target = str(task.get("deploy_target") or "").strip().lower()
+    if created and target in ("gamma", "prod"):
+        l_status, _ = _perm(
+            deps, caller, WRITE_PERMISSIONS, "POST", f"/repos/{caller.repo}/issues/{pr['number']}/labels",
+            {"labels": [f"target:{target}"]},
+        )
+        label_applied = l_status in (200, 201)
+
+    task_status = status_now
+    if task_status != "pr":
+        a_status, a_body = deps.advance(
+            project_id,
+            task_id,
+            {
+                "target_status": "pr",
+                "provider": caller.provider,
+                "sci": body.get("sci"),
+                "governance_hash": body.get("governance_hash"),
+                "transition_evidence": {"pr_url": pr.get("html_url"), "pr_id": pr.get("number")},
+            },
+        )
+        if a_status != 200:
+            raise _fail(
+                502,
+                "PR_OPENED_ADVANCE_FAILED",
+                f"pull request #{pr.get('number')} is open but the task could not be advanced to pr; retry the same call, "
+                "which resumes at the advance and creates nothing",
+                pr=_pr_view(pr),
+                advance_status=a_status,
+                advance_error=str((a_body or {}).get("error") or "")[:300],
+            )
+        task_status = "pr"
+    return 200, _ok(
+        "pr_open", caller, pr=_pr_view(pr), created=created, resumed=not created,
+        label_applied=label_applied, task={"id": task_id, "status": task_status},
+    )
+
+
+# ---------------------------------------------------------------------------- merge and update_branch
+
+
+def _pr_number(body: Mapping[str, Any]) -> int:
+    raw = body.get("pr_number")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise _fail(400, "INVALID_INPUT", "pr_number is required and must be a positive integer")
+    return raw
+
+
+def _load_pr(deps: Deps, caller: Caller, number: int, cci: str, *, merging: bool = False) -> Mapping[str, Any]:
+    pr = _expect_ok(
+        *_perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}"), f"pull request #{number}"
+    )
+    if not _body_has_cci(pr, cci):
+        raise _fail(
+            403,
+            "PR_NOT_THIS_TASKS",
+            f"pull request #{number} does not carry this task's commit-complete id; the desk acts only on the task's own pull request",
+        )
+    if str((pr.get("base") or {}).get("repo", {}).get("full_name") or caller.repo).lower() != caller.repo.lower():
+        raise _fail(403, "PR_NOT_THIS_TASKS", f"pull request #{number} is not in {caller.repo}")
+    default_branch = str(((pr.get("base") or {}).get("repo") or {}).get("default_branch") or "")
+    if not default_branch:
+        default_branch = _repo_default_branch(deps, caller, READ_PERMISSIONS)
+    base = str((pr.get("base") or {}).get("ref") or "")
+    if is_production_base(caller.entry, default_branch, base, merging=merging):
+        raise _fail(403, "PRODUCTION_IS_IOS", PRODUCTION_RULE, base=base)
+    return pr
+
+
+def _task_cci(caller: Caller) -> str:
+    cci = str(caller.task.get("commit_complete_id") or "")
+    if not CCI_RE.fullmatch(cci):
+        raise _fail(
+            409, "NOT_COMMITTED",
+            f"{caller.task.get('task_id') or 'the task'} has no commit-complete id on record, so no pull request can be tied to it",
+        )
+    return cci
+
+
+def verdict_for_runs(runs: List[Mapping[str, Any]], total: int) -> Tuple[bool, List[Dict[str, Any]], str]:
+    """(green, per-workflow lines, reason). Only the newest run of each workflow and event counts."""
+    if not runs:
+        return False, [], "no Actions run exists on the head commit yet"
+    if len(runs) < total:
+        return False, [], f"only {len(runs)} of {total} runs were listed; the roll-up is incomplete"
+    newest = _desk_reads.latest_by_workflow(list(runs))
+    lines: List[Dict[str, Any]] = []
+    bad: List[str] = []
+    for run in newest.values():
+        line = {
+            "workflow": run.get("name"), "event": run.get("event"), "status": run.get("status"),
+            "conclusion": run.get("conclusion"), "run_id": run.get("id"), "url": run.get("html_url"),
+        }
+        lines.append(line)
+        if run.get("status") != "completed":
+            bad.append(f"{run.get('name')} ({run.get('event')}) is {run.get('status')}")
+        elif run.get("conclusion") not in GREEN_CONCLUSIONS:
+            bad.append(f"{run.get('name')} ({run.get('event')}) ended {run.get('conclusion')}")
+    if bad:
+        return False, lines, "; ".join(bad)
+    return True, lines, "every workflow's newest run is green"
+
+
+def _runs(deps: Deps, caller: Caller, head_sha: str) -> Tuple[List[Dict[str, Any]], int]:
+    runs: List[Dict[str, Any]] = []
+    total = 0
+    for page in range(1, RUNS_MAX_PAGES + 1):
+        data = _expect_ok(
+            *_perm(
+                deps, caller, READ_PERMISSIONS, "GET",
+                f"/repos/{caller.repo}/actions/runs?head_sha={head_sha}&per_page={RUNS_PAGE}&page={page}",
+            ),
+            "the run list",
+        )
+        total = int((data or {}).get("total_count") or 0)
+        batch = (data or {}).get("workflow_runs") or []
+        runs.extend(batch)
+        if len(runs) >= total or not batch:
+            break
+    return runs, total
+
+
+def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    caller = check_caller(deps, project_id, task_id, body, need_lease_body=True)
+    number = _pr_number(body)
+    cci = _task_cci(caller)
+    pr = _load_pr(deps, caller, number, cci, merging=True)
+    if str(pr.get("state")) != "open" or pr.get("merged"):
+        raise _fail(409, "NOT_MERGEABLE", f"pull request #{number} is not open", pr=_pr_view(pr))
+    if pr.get("draft"):
+        raise _fail(409, "NOT_MERGEABLE", f"pull request #{number} is a draft", pr=_pr_view(pr))
+
+    if _code_repos.effective_merge_mark(caller.entry) == "io_word":
+        lease = (caller.lease_body or {}).get("lease") if isinstance(caller.lease_body, dict) else None
+        allowed = isinstance(caller.lease_body, dict) and caller.lease_body.get("allowed") is True
+        if not (allowed and isinstance(lease, dict) and lease.get("merge_when_green") is True):
+            raise _fail(403, "MERGE_NEEDS_IO_WORD", MERGE_WORD_RULE, merge_mark="io_word")
+
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    if not SHA_RE.match(head_sha):
+        raise _fail(502, "UPSTREAM_GITHUB", "GitHub did not return the pull request's head commit")
+    runs, total = _runs(deps, caller, head_sha)
+    green, lines, reason = verdict_for_runs(runs, total)
+    if not green:
+        raise _fail(409, "CHECKS_NOT_GREEN", f"the merge is refused: {reason}", head_sha=head_sha, runs=lines)
+
+    status, data = _perm(
+        deps, caller, WRITE_PERMISSIONS, "PUT", f"/repos/{caller.repo}/pulls/{number}/merge",
+        {"merge_method": "merge", "sha": head_sha},
+    )
+    if status == 200:
+        merged_at = None
+        g_status, fresh = _perm(deps, caller, WRITE_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}")
+        if g_status == 200 and isinstance(fresh, dict):
+            merged_at = fresh.get("merged_at")
+        return 200, _ok(
+            "pr_merge", caller, pr_number=number, merged=True, merge_sha=(data or {}).get("sha"),
+            head_sha=head_sha, merged_at=merged_at, branch_kept=True,
+        )
+    text = _github_text(data)
+    wf = _refused_for_workflows(deps, caller, number, status, data)
+    if wf:
+        raise wf
+    if status == 409:
+        raise _fail(
+            409, "HEAD_MOVED",
+            f"the pull request's head moved after the run check (it was {head_sha[:12]}); nothing was merged. Retry: the check runs again on the new head",
+            head_sha=head_sha, upstream_message=text[:300],
+        )
+    if status == 405:
+        raise _fail(409, "NOT_MERGEABLE", f"GitHub will not merge it: {text[:300]}", head_sha=head_sha, upstream_status=status)
+    raise _map_github_error(status, data, "merging the pull request")
+
+
+def update_branch(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    caller = check_caller(deps, project_id, task_id, body)
+    number = _pr_number(body)
+    cci = _task_cci(caller)
+    pr = _load_pr(deps, caller, number, cci)
+    if str(pr.get("state")) != "open":
+        raise _fail(409, "NOT_MERGEABLE", f"pull request #{number} is not open", pr=_pr_view(pr))
+    head_sha = str((pr.get("head") or {}).get("sha") or "")
+    status, data = _perm(
+        deps, caller, WRITE_PERMISSIONS, "PUT", f"/repos/{caller.repo}/pulls/{number}/update-branch",
+        {"expected_head_sha": head_sha},
+    )
+    if status == 202:
+        return 200, _ok("pr_update_branch", caller, pr_number=number, updated=True, head_sha_before=head_sha)
+    text = _github_text(data)
+    wf = _refused_for_workflows(deps, caller, number, status, data)
+    if wf:
+        raise wf
+    if status in (409, 422):
+        raise _fail(409, "NOT_MERGEABLE", f"GitHub will not update the branch: {text[:300]}", head_sha=head_sha, upstream_status=status)
+    raise _map_github_error(status, data, "updating the branch")
+
+
+VERBS = {"pr_open": open_pr, "pr_merge": merge_pr, "pr_update_branch": update_branch}
+
+
+def run(verb: str, deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Run one verb; every refusal becomes (status, {success: False, code, message, ...})."""
+    try:
+        # Fail closed (review of PR 2053): Gen2 ships this code before the compute stack sets the two variables. With
+        # either one missing or empty a write on the lease repo would need no lease, or the lease would be read from
+        # the wrong plane, so no verb does anything, and no GitHub call is made.
+        if not deps.lease_repos or not str(deps.lease_api_base or "").strip():
+            missing = [n for n, v in (("DELIVERY_LEASE_REPOS", deps.lease_repos), ("DELIVERY_LEASE_API_BASE", deps.lease_api_base)) if not v or not str(v).strip()]
+            raise _fail(
+                503,
+                "DESK_NOT_CONFIGURED",
+                "the desk write verbs are not configured on this plane (" + ", ".join(missing) + " unset); nothing was done",
+                missing=missing,
+            )
+        return VERBS[verb](deps, project_id, task_id, body or {})
+    except DeskWriteError as exc:
+        out = {"success": False, "verb": verb, "code": exc.code, "message": exc.message}
+        out.update({k: v for k, v in exc.details.items() if v is not None})
+        return exc.status, out

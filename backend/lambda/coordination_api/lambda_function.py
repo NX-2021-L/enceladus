@@ -11377,17 +11377,50 @@ def _render_escalation_diff(
         ttl_raw = payload.get("ttl_days")
         ttl = ttl_raw if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) else _delivery_lease.DEFAULT_TTL_DAYS
         rendered = _gate_now()
+        # The end io is approving is the EARLIER of the ttl and the session's own claim limit: a lease ends with its
+        # session, and a claim (SCI) lasts SCI_TTL_SECONDS from claimed_at. If claimed_at cannot be read the ttl end is
+        # kept and the card says so, never a guess.
+        ttl_end = rendered + dt.timedelta(days=ttl)
+        ends_at = ttl_end
+        end_basis = "the lease's own time limit"
+        claim_note = ""
+        sid = str(payload.get("session_id") or "")
+        claimed_at = None
+        try:
+            node = _agent_id_alloc.get_session(sid) if sid else None
+            raw_claimed = str((node or {}).get("claimed_at") or "").strip()
+            if raw_claimed:
+                claimed_at = dt.datetime.fromisoformat(raw_claimed.replace("Z", "+00:00"))
+                if claimed_at.tzinfo is None:
+                    claimed_at = claimed_at.replace(tzinfo=dt.timezone.utc)
+        except Exception:  # noqa: BLE001 - the card must render even if the session read fails
+            claimed_at = None
+        if claimed_at is not None:
+            claim_end = claimed_at + dt.timedelta(seconds=_agent_id_alloc.SCI_TTL_SECONDS)
+            if claim_end < ttl_end:
+                ends_at = claim_end
+                end_basis = "the session's claim limit"
+        else:
+            claim_note = "The session's claim time could not be read, so this is the lease's own time limit; the session's claim may end it sooner."
+        idle_hours = _agent_id_alloc.AGENT_SESSIONS_IDLE_THRESHOLD_SECONDS / 3600
+        idle_hours_text = str(int(idle_hours)) if float(idle_hours).is_integer() else f"{idle_hours:g}"
         diff["field"] = "delivery_lease"
         diff["current"] = None
         diff["requested"] = {
             "repo": repo,
             "session_id": payload.get("session_id"),
             "ttl_days": ttl,
-            "ends_at_if_approved_now": _gate_fmt(rendered + dt.timedelta(days=ttl)),
+            "ends_at_if_approved_now": _gate_fmt(ends_at),
+            "ends_at_basis": end_basis,
             "counts_from": "your approval, not from when it is applied",
+            "also_ends": f"It also ends if the session is idle for {idle_hours_text} hours or ends.",
         }
+        if claim_note:
+            diff["requested"]["ends_at_note"] = claim_note
         # io's word for merges, in plain words beside the repo and end time. The branch is the repo's
-        # registry entry (default_ref), never a literal; production is never part of it.
+        # registry entry (default_ref), never a literal; production is never part of it. A repo whose entry has no
+        # default_ref has no separate working branch (its default branch is production), so the card never offers
+        # merging there, whatever the payload says.
         mwg = payload.get("merge_when_green") is True
         branch = ""
         try:
@@ -11396,10 +11429,10 @@ def _render_escalation_diff(
             branch = str(((found or {}).get("entry") or {}).get("default_ref") or "")
         except Exception:  # noqa: BLE001 - the card must render even if the registry read fails
             branch = ""
-        target_branch = branch or "the repo's default branch"
+        mwg = mwg and bool(branch)
         diff["requested"]["merge_when_green"] = mwg
         diff["requested"]["merge_permission"] = (
-            f"May merge pull requests into {target_branch} when all checks pass, without asking you each time. "
+            f"May merge pull requests into {branch} when all checks pass, without asking you each time. "
             "Production is never included."
             if mwg else
             "May not merge without asking you. Production is never included."
