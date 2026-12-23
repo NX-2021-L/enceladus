@@ -314,6 +314,11 @@ jobs:
           # The graph plane deploy lane's helper and the static assertions on its job conditions.
           python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
 
+      - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_production_freeze -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
