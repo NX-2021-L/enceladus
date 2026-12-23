@@ -128,3 +128,5 @@ function_name_map:
 # machine-checkable instead, so an OMISSION can no longer masquerade as a DECISION.
 function_name_map_exclusions:
   deploy_capability_auditor: not provisioned in v4-gamma
+  opensearch_backfill: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
+  opensearch_indexer: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
