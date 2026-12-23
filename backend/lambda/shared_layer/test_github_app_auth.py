@@ -6,16 +6,25 @@ the 401/403 re-mint-and-retry with a 60s token-age floor, the expires_at
 -driven cache expiry (with now+3600 fallback), and the structured
 github_validation_fail / mint logging.
 
+ENC-TSK-T63-0B (BRD DOC-DAA271DB76AF 5.1 / D-09) adds the scoped mint: scope
+validation and the fail-closed errors, the request body, the cache key, the log
+line, and ScopeCallSiteGuardTests, which fails the build when a call site added
+by ENC-PLN-109 passes no scope.
+
 Run:
     python3 -m unittest discover -s backend/lambda/shared_layer -p 'test_github_app_auth.py' -v
 """
 
 from __future__ import annotations
 
+import ast
+import io
+import json
 import os
 import sys
 import time
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "python"))
@@ -246,6 +255,432 @@ class GithubRequestRetryTests(unittest.TestCase):
         self.assertEqual(mock_do_request.call_count, 2)
         self.assertEqual(mock_mint.call_count, 2)
         self.assertEqual(mock_log.call_count, 2)  # one log per failed attempt
+
+
+
+# ---------------------------------------------------------------------------
+# ENC-TSK-T63-0B: scoped mint
+# ---------------------------------------------------------------------------
+
+_SECRET_TOKEN = "ghs_THIS_MUST_NEVER_BE_LOGGED"
+_SCOPE = {"repositories": ["enceladus"], "permissions": {"contents": "read"}}
+
+
+def _urlopen_response(payload: dict) -> MagicMock:
+    resp = MagicMock()
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    resp.read.return_value = json.dumps(payload).encode("utf-8")
+    return resp
+
+
+def _mint_payload(**overrides) -> dict:
+    payload = {
+        "token": _SECRET_TOKEN,
+        "expires_at": "2030-01-01T00:00:00Z",
+        "permissions": {"contents": "read", "metadata": "read"},
+        "repository_selection": "selected",
+        "repositories": [{"name": "enceladus"}],
+    }
+    payload.update(overrides)
+    return payload
+
+
+class NormalizeScopeTests(unittest.TestCase):
+    def test_none_stays_none(self):
+        self.assertIsNone(gha.normalize_scope(None))
+
+    def test_normalizes_case_order_and_duplicates(self):
+        a = gha.normalize_scope(
+            {"repositories": ["Finance", "enceladus", "FINANCE"],
+             "permissions": {"Contents": "READ", "issues": "write"}}
+        )
+        b = gha.normalize_scope(
+            {"repositories": ["enceladus", "finance"],
+             "permissions": {"issues": "write", "contents": "read"}}
+        )
+        self.assertEqual(a, b)
+        self.assertEqual(hash(a), hash(b))
+        self.assertEqual(a.repositories, ("enceladus", "finance"))
+        self.assertEqual(a.permissions, (("contents", "read"), ("issues", "write")))
+
+    def test_accepts_an_installation_scope(self):
+        scope = gha.normalize_scope(_SCOPE)
+        self.assertEqual(gha.normalize_scope(scope), scope)
+
+    def test_rejects_empty_or_malformed_repositories(self):
+        for repos in ([], None, "enceladus", ["owner/enceladus"], [""], [3], ["bad name"]):
+            with self.subTest(repos=repos):
+                with self.assertRaises(gha.InvalidScopeError):
+                    gha.normalize_scope({"repositories": repos, "permissions": {"contents": "read"}})
+
+    def test_rejects_empty_or_malformed_permissions(self):
+        for perms in ({}, None, [("contents", "read")], {"contents": "execute"}, {"contents": 1}):
+            with self.subTest(perms=perms):
+                with self.assertRaises(gha.InvalidScopeError):
+                    gha.normalize_scope({"repositories": ["enceladus"], "permissions": perms})
+
+    def test_rejects_non_mapping_scope(self):
+        with self.assertRaises(gha.InvalidScopeError):
+            gha.normalize_scope(["enceladus"])
+
+    def test_permission_outside_the_grid_fails_closed_with_a_named_error(self):
+        for perms in ({"administration": "read"}, {"contents": "admin"}, {"metadata": "write"},
+                      {"contents": "read", "secrets": "read"}):
+            with self.subTest(perms=perms):
+                with self.assertRaises(gha.PermissionOutsideGridError):
+                    gha.normalize_scope({"repositories": ["enceladus"], "permissions": perms})
+
+    def test_every_scope_error_is_a_value_error(self):
+        # Existing callers catch ValueError from the mint; they keep catching it.
+        for exc in (gha.InvalidScopeError, gha.PermissionOutsideGridError,
+                    gha.ScopeNotHonoredError, gha.ScopedMintRefusedError):
+            self.assertTrue(issubclass(exc, gha.GitHubScopeError))
+            self.assertTrue(issubclass(exc, ValueError))
+
+    def test_grid_has_no_administration(self):
+        self.assertNotIn("administration", gha.APP_PERMISSION_GRID)
+        self.assertEqual(gha.APP_PERMISSION_GRID["metadata"], "read")
+
+
+class ScopedMintTests(unittest.TestCase):
+    def setUp(self):
+        gha._token_cache.clear()
+
+    def tearDown(self):
+        gha._token_cache.clear()
+
+    def _mint(self, scope, payload=None):
+        resp = _urlopen_response(payload or _mint_payload())
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=resp) as mock_open, \
+             patch.object(gha, "logger") as mock_logger:
+            entry = gha._mint_installation_token(_config(), gha.normalize_scope(scope))
+        return entry, mock_open, mock_logger
+
+    def test_scoped_mint_posts_the_scope_in_the_body(self):
+        entry, mock_open, _ = self._mint(_SCOPE)
+        self.assertEqual(entry["token"], _SECRET_TOKEN)
+        req = mock_open.call_args[0][0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(
+            json.loads(req.data),
+            {"repositories": ["enceladus"], "permissions": {"contents": "read"}},
+        )
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+
+    def test_unscoped_mint_posts_no_body(self):
+        resp = _urlopen_response(_mint_payload())
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=resp) as mock_open:
+            gha._mint_installation_token(_config())
+        req = mock_open.call_args[0][0]
+        self.assertIsNone(req.data)
+        self.assertIsNone(req.get_header("Content-type"))
+
+    def test_scoped_log_line_has_repo_count_and_permission_keys_and_no_token(self):
+        scope = {"repositories": ["enceladus", "finance"],
+                 "permissions": {"contents": "read", "issues": "write"}}
+        payload = _mint_payload(
+            permissions={"contents": "read", "issues": "write", "metadata": "read"},
+            repositories=[{"name": "enceladus"}, {"name": "finance"}],
+        )
+        _, _, mock_logger = self._mint(scope, payload)
+        info = mock_logger.info.call_args
+        self.assertIn("github_app_token_minted", info[0][0])
+        self.assertIn("repo_count=%d", info[0][0])
+        self.assertEqual(info[0][2], ["contents", "issues", "metadata"])
+        self.assertEqual(info[0][3], 2)
+        self.assertEqual(info[0][4], ["contents", "issues"])
+        for call in mock_logger.method_calls:
+            rendered = " ".join(str(a) for a in call[1])
+            self.assertNotIn(_SECRET_TOKEN, rendered)
+            self.assertNotIn("write", [a for a in call[1] if isinstance(a, str)])
+
+    def test_unscoped_log_line_is_unchanged(self):
+        resp = _urlopen_response(_mint_payload())
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=resp), \
+             patch.object(gha, "logger") as mock_logger:
+            gha._mint_installation_token(_config())
+        info = mock_logger.info.call_args[0]
+        self.assertEqual(info[0], "github_app_token_minted expires_at=%s permission_keys=%s")
+        self.assertEqual(len(info), 3)
+
+    def test_permission_outside_grid_makes_no_network_call(self):
+        with patch.object(gha, "_mint_installation_token") as mock_mint, \
+             patch.object(gha.urllib.request, "urlopen") as mock_open:
+            with self.assertRaises(gha.PermissionOutsideGridError):
+                gha.get_installation_token(
+                    _config(), {"repositories": ["enceladus"], "permissions": {"administration": "write"}}
+                )
+        mock_mint.assert_not_called()
+        mock_open.assert_not_called()
+
+    def test_response_wider_than_scope_is_discarded_and_never_cached(self):
+        wide = _mint_payload(permissions={"contents": "write", "workflows": "write", "metadata": "read"})
+        resp = _urlopen_response(wide)
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=resp), \
+             patch.object(gha, "logger") as mock_logger:
+            with self.assertRaises(gha.ScopeNotHonoredError) as ctx:
+                gha.get_installation_token(_config(), _SCOPE)
+        self.assertEqual(gha._token_cache, {})
+        self.assertNotIn(_SECRET_TOKEN, str(ctx.exception))
+        for call in mock_logger.method_calls:
+            self.assertNotIn(_SECRET_TOKEN, " ".join(str(a) for a in call[1]))
+
+    def test_response_for_all_repositories_is_not_honored(self):
+        for override in ({"repository_selection": "all"}, {"repositories": [{"name": "finance"}]}):
+            with self.subTest(override=override):
+                with self.assertRaises(gha.ScopeNotHonoredError):
+                    self._mint(_SCOPE, _mint_payload(**override))
+
+    def test_metadata_read_is_the_only_unrequested_permission_allowed(self):
+        entry, _, _ = self._mint(_SCOPE)  # payload carries metadata: read
+        self.assertEqual(entry["token"], _SECRET_TOKEN)
+
+    def test_http_422_on_a_scoped_mint_is_a_named_refusal(self):
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 422, "Unprocessable", {}, io.BytesIO(b'{"message":"not found"}')
+        )
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(gha.ScopedMintRefusedError):
+                gha.get_installation_token(_config(), _SCOPE)
+
+    def test_http_error_on_an_unscoped_mint_is_still_a_plain_value_error(self):
+        err = urllib.error.HTTPError(
+            "https://api.github.com/x", 422, "Unprocessable", {}, io.BytesIO(b'{"message":"nope"}')
+        )
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(ValueError) as ctx:
+                gha.get_installation_token(_config())
+        self.assertNotIsInstance(ctx.exception, gha.GitHubScopeError)
+
+
+class ScopedCacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        gha._token_cache.clear()
+
+    def tearDown(self):
+        gha._token_cache.clear()
+
+    def _entry(self, token):
+        now = time.time()
+        return {"token": token, "minted_at": now, "expires_at_epoch": now + 3600.0}
+
+    def test_key_is_app_installation_and_normalized_scope(self):
+        config = _config()
+        scope = gha.normalize_scope(_SCOPE)
+        self.assertEqual(
+            gha._cache_key(config, scope),
+            ("12345", "67890", (("enceladus",), (("contents", "read"),))),
+        )
+        self.assertEqual(gha._cache_key(config), ("12345", "67890", None))
+
+    def test_differently_written_equal_scopes_share_one_entry(self):
+        with patch.object(gha, "_mint_installation_token", return_value=self._entry("t1")) as mock_mint:
+            gha.get_installation_token(_config(), {"repositories": ["Enceladus"], "permissions": {"Contents": "Read"}})
+            gha.get_installation_token(_config(), {"repositories": ["enceladus"], "permissions": {"contents": "read"}})
+        mock_mint.assert_called_once()
+
+    def test_different_scopes_do_not_share_an_entry(self):
+        tokens = iter(["unscoped", "read-enc", "write-enc", "read-fin"])
+        with patch.object(gha, "_mint_installation_token", side_effect=lambda *a: self._entry(next(tokens))) as mock_mint:
+            got = [
+                gha.get_installation_token(_config()),
+                gha.get_installation_token(_config(), {"repositories": ["enceladus"], "permissions": {"contents": "read"}}),
+                gha.get_installation_token(_config(), {"repositories": ["enceladus"], "permissions": {"contents": "write"}}),
+                gha.get_installation_token(_config(), {"repositories": ["finance"], "permissions": {"contents": "read"}}),
+            ]
+        self.assertEqual(got, ["unscoped", "read-enc", "write-enc", "read-fin"])
+        self.assertEqual(mock_mint.call_count, 4)
+        self.assertEqual(len(gha._token_cache), 4)
+
+    def test_a_scoped_token_is_never_served_to_an_unscoped_call(self):
+        with patch.object(gha, "_mint_installation_token", side_effect=[self._entry("scoped"), self._entry("whole")]):
+            self.assertEqual(gha.get_installation_token(_config(), _SCOPE), "scoped")
+            self.assertEqual(gha.get_installation_token(_config()), "whole")
+
+    def test_unscoped_call_passes_only_the_config_to_the_mint(self):
+        # Behaviour with no scope is exactly as before this lane.
+        with patch.object(gha, "_mint_installation_token", return_value=self._entry("t")) as mock_mint:
+            gha.get_installation_token(_config())
+        mock_mint.assert_called_once_with(_config())
+
+    def test_scope_is_positional_second_and_force_refresh_stays_keyword(self):
+        with patch.object(gha, "_mint_installation_token", return_value=self._entry("t")) as mock_mint:
+            gha.get_installation_token(_config(), _SCOPE)
+            gha.get_installation_token(_config(), _SCOPE, force_refresh=True)
+        self.assertEqual(mock_mint.call_count, 2)
+        with self.assertRaises(TypeError):
+            gha.get_installation_token(_config(), _SCOPE, True)  # type: ignore[misc]
+
+    def test_github_request_keeps_its_scope_across_the_remint(self):
+        old = {"token": "old", "minted_at": time.time() - 4000, "expires_at_epoch": time.time() + 3600}
+        new = self._entry("new")
+        with patch.object(gha, "_mint_installation_token", side_effect=[old, new]) as mock_mint, \
+             patch.object(gha, "_do_request", side_effect=[(401, {"message": "x"}), (200, {})]):
+            status, _ = gha.github_request(_config(), "GET", "/repos/o/enceladus", scope=_SCOPE)
+        self.assertEqual(status, 200)
+        for call in mock_mint.call_args_list:
+            self.assertEqual(call[0][1], gha.normalize_scope(_SCOPE))
+
+
+# ---------------------------------------------------------------------------
+# Call-site guard: every call site added by ENC-PLN-109 must pass a scope.
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+_AUTH_MODULE = "enceladus_shared.github_app_auth"
+_AUTH_FILE = os.path.join("backend", "lambda", "shared_layer", "python", "enceladus_shared", "github_app_auth.py")
+_SCAN_ROOTS = ("backend/lambda", "tools")
+_SKIP_DIRS = {"node_modules", ".git", "worktrees", "__pycache__", ".pnpm-store", "site-packages"}
+
+#: The functions that mint or use a token, and how a scope is passed. For
+#: get_installation_token it is the second positional argument or scope=; for
+#: github_request it is scope= only.
+_SCOPED_FUNCTIONS = {"get_installation_token": 2, "github_request": None}
+
+#: Call sites that existed before ENC-PLN-109 and mint the App's whole grid.
+#: This is a ratchet, not a licence: the count is exact. A new unscoped call in
+#: any file fails the build; a lane that scopes or removes one of these lowers
+#: its number here in the same pull request. Folding the other two copies of the
+#: mint (coordination_api, github_integration) into the shared one is W0-C.
+#: ENC-TSK-T62 (ENC-ISS-934) removed auth_refresh's call with the browser token
+#: route, so its entry (1) is gone.
+LEGACY_UNSCOPED_CALL_SITES = {
+    "backend/lambda/checkout_service/lambda_function.py": 2,
+    "backend/lambda/deploy_decide/lambda_function.py": 2,
+}
+
+
+def _unscoped_call_sites(source: str):
+    """Return [(function, lineno)] for each call to the shared mint, under any
+    import alias, that passes no scope (absent, or the literal None)."""
+    tree = ast.parse(source)
+    func_aliases = {}
+    module_aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module == _AUTH_MODULE:
+                for a in node.names:
+                    if a.name in _SCOPED_FUNCTIONS:
+                        func_aliases[a.asname or a.name] = a.name
+            elif node.module == "enceladus_shared":
+                for a in node.names:
+                    if a.name == "github_app_auth":
+                        module_aliases.add(a.asname or a.name)
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == _AUTH_MODULE:
+                    module_aliases.add(a.asname or _AUTH_MODULE)
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = None
+        if isinstance(node.func, ast.Name) and node.func.id in func_aliases:
+            fn = func_aliases[node.func.id]
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in _SCOPED_FUNCTIONS:
+            owner = ast.unparse(node.func.value)
+            if owner in module_aliases:
+                fn = node.func.attr
+        if fn is None:
+            continue
+        positional = _SCOPED_FUNCTIONS[fn]
+        scope_arg = None
+        for kw in node.keywords:
+            if kw.arg == "scope":
+                scope_arg = kw.value
+        if scope_arg is None and positional is not None and len(node.args) >= positional:
+            scope_arg = node.args[positional - 1]
+        is_none = isinstance(scope_arg, ast.Constant) and scope_arg.value is None
+        if scope_arg is None or is_none:
+            found.append((fn, node.lineno))
+    return found
+
+
+def _scan_tree():
+    counts = {}
+    for root in _SCAN_ROOTS:
+        for dirpath, dirnames, filenames in os.walk(os.path.join(_REPO_ROOT, root)):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            for name in filenames:
+                if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+                    continue
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, _REPO_ROOT)
+                if rel == _AUTH_FILE or os.sep + "enceladus_shared" + os.sep in rel:
+                    continue
+                with open(full, encoding="utf-8") as fh:
+                    source = fh.read()
+                if "github_app_auth" not in source:
+                    continue
+                try:
+                    sites = _unscoped_call_sites(source)
+                except SyntaxError:
+                    continue
+                if sites:
+                    counts[rel.replace(os.sep, "/")] = len(sites)
+    return counts
+
+
+class ScopeCallSiteGuardTests(unittest.TestCase):
+    """Fails the build when a call site added by ENC-PLN-109 passes no scope."""
+
+    def test_scanner_flags_an_unscoped_call_under_every_import_style(self):
+        src = (
+            "from enceladus_shared.github_app_auth import get_installation_token as g, github_request as r\n"
+            "from enceladus_shared import github_app_auth as gha\n"
+            "import enceladus_shared.github_app_auth\n"
+            "g(cfg)\n"                                  # 1 unscoped
+            "g(cfg, force_refresh=True)\n"              # 2 unscoped
+            "g(cfg, None)\n"                            # 3 literal None
+            "g(cfg, scope=None)\n"                      # 4 literal None
+            "r(cfg, 'GET', '/x')\n"                     # 5 unscoped
+            "gha.get_installation_token(cfg)\n"         # 6 unscoped via module alias
+            "gha.github_request(cfg, 'GET', '/x')\n"    # 7 unscoped via module alias
+            "enceladus_shared.github_app_auth.get_installation_token(cfg)\n"  # 8 dotted module
+        )
+        self.assertEqual(len(_unscoped_call_sites(src)), 8)
+
+    def test_scanner_passes_a_scoped_call(self):
+        src = (
+            "from enceladus_shared.github_app_auth import get_installation_token, github_request\n"
+            "get_installation_token(cfg, scope)\n"
+            "get_installation_token(cfg, scope=scope)\n"
+            "github_request(cfg, 'GET', '/x', scope=scope)\n"
+        )
+        self.assertEqual(_unscoped_call_sites(src), [])
+
+    def test_scanner_ignores_unrelated_functions_with_the_same_name(self):
+        src = "def get_installation_token(c): ...\nget_installation_token(1)\n"
+        self.assertEqual(_unscoped_call_sites(src), [])
+
+    def test_no_call_site_beyond_the_legacy_allowance_passes_no_scope(self):
+        found = _scan_tree()
+        extra = {
+            path: n for path, n in found.items() if n > LEGACY_UNSCOPED_CALL_SITES.get(path, 0)
+        }
+        self.assertEqual(
+            extra,
+            {},
+            "A call to enceladus_shared.github_app_auth.get_installation_token / github_request "
+            "passes no scope. Every call site added by ENC-PLN-109 must pass a scope "
+            "(repository names + permission map). See BRD DOC-DAA271DB76AF section 5.1.",
+        )
+
+    def test_the_legacy_allowance_is_exact(self):
+        found = _scan_tree()
+        self.assertEqual(
+            found,
+            LEGACY_UNSCOPED_CALL_SITES,
+            "LEGACY_UNSCOPED_CALL_SITES no longer matches the tree. A lane that scoped or "
+            "removed a pre-plan call lowers its count here in the same pull request.",
+        )
 
 
 if __name__ == "__main__":

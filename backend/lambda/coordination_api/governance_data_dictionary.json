@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-22.06",
-  "updated_at": "2026-12-23T01:40:00Z",
+  "version": "2026-12-23.02",
+  "updated_at": "2026-12-23T02:10:00Z",
   "last_change_summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ.",
   "owners": [
     "enceladus-platform"
@@ -6627,19 +6627,6 @@
         }
       }
     },
-    "auth.github_installation_token": {
-      "description": "Response contract for GET /api/v1/auth/github-token — vends a short-lived GitHub App installation access token to authenticated PWA sessions. Token is sourced from RS256 JWT + GitHub App installation token exchange using the devops/github-app/private-key Secrets Manager entry.",
-      "fields": {
-        "token": {
-          "type": "string",
-          "usage_guidance": "GitHub App installation access token. Valid for ~1 hour. Caller should cache and reuse; client-side TTL of 50 minutes is recommended."
-        },
-        "expires_in": {
-          "type": "integer",
-          "usage_guidance": "Nominal expiry in seconds (3600). Use as a hint only; the GitHub-issued token may expire sooner if the installation is revoked."
-        }
-      }
-    },
     "appconfig.feature_flags": {
       "description": "AppConfig-based boolean feature flag contract (ENC-TSK-F63 AC-1). The enceladus_shared.appconfig_flags.flag() helper resolves flags via the AppConfig Lambda extension (localhost:2772, TTL 45 s) with env-var fallback for local dev. Replaces direct ENABLE_* env var reads in coordination_api, mcp-server, and (ENC-TSK-H08) tracker_mutation, which now resolves enable_lesson_primitive via appconfig_flags.flag() instead of a direct os.environ read. Extension layer ARN is arch-specific (x86 / arm64) and attached to all 24 prod Lambdas via HasAppConfigLayer CFN condition; the appconfig_flags submodule is present only in shared layer :10, so consumers must run on :10 (ENC-TSK-H08 AC-3).",
       "fields": {
@@ -11991,8 +11978,13 @@
       "summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26)."
     },
     {
-      "version": "2026-12-22.06",
-      "date": "2026-12-22",
+      "version": "2026-12-23.01",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T62 (ENC-ISS-934; BRD DOC-DAA271DB76AF section 4.1 finding 1, D-19): REMOVED entity auth.github_installation_token. The route it described, GET /api/v1/auth/github-token on auth_refresh, is deleted: the handler returned a full GitHub App installation token to any request carrying a cookie named enceladus_id_token without verifying the cookie, and the gateway route had no authorizer. Removed with it: _handle_github_token and its dispatch, the App config and minting wrappers in auth_refresh/lambda_function.py, RouteAuthGitHubToken in 03-api.yaml and in 03-api-import-escalation-authorizer-p01.yaml, and the legacy frontend/ui caller (api/githubToken.ts). Migration note: no replacement contract; no browser route returns a GitHub credential. CloudWatch showed 0 calls in 30 days on both planes; frontend/ui-v2 never called it. The legacy frontend/ui deployments reader now rejects without a network call. GITHUB_APP_ID, GITHUB_INSTALLATION_ID and GITHUB_PRIVATE_KEY_SECRET on the function, and its role's Secrets Manager grant, are now unused by auth_refresh and are left for a later change."
+    },
+    {
+      "version": "2026-12-23.02",
+      "date": "2026-12-23",
       "summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ."
     }
   ]
