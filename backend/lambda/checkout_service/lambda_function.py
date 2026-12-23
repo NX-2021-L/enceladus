@@ -4582,9 +4582,16 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         new_cci, old_cci = recommit_pending
         ls, _ = _set_task_field(project_id, task_id, "commit_complete_id", new_cci, provider=provider)
         if ls not in (200, 201):
+            # The task still carries its earlier CCI, so that one stays valid: it is superseded only once the task
+            # carries the new one, and the new record is removed. Advance to committed again to retry.
             logger.warning("re-commit on %s: the new CCI could not be written to the task (HTTP %s)", task_id, ls)
-            response_extras["commit_complete_id_warning"] = "the new CCI could not be written to the task; advance again"
-        if old_cci and old_cci != new_cci:
+            _delete_token(new_cci)
+            response_extras.pop("commit_complete_id", None)
+            response_extras["commit_complete_id_warning"] = (
+                "the move to committed was accepted but the new CCI could not be written to the task; "
+                "the earlier CCI is still the task's and is still valid. Advance to committed again to retry."
+            )
+        elif old_cci and old_cci != new_cci:
             response_extras["commit_complete_id_superseded"] = old_cci
             if not _supersede_token(old_cci, provider or session_id):
                 response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"

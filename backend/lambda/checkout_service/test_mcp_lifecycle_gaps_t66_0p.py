@@ -532,6 +532,29 @@ class RecommitTests(_Base):
         resp, _ = self._commit_again(_task("pr", active_agent_session=False, active_agent_session_id=""), {"commit_sha": self.SHA2, "owner": "o", "repo": "r"})
         self.assertEqual(resp["statusCode"], 409)
 
+    def test_when_the_new_cci_cannot_be_written_the_old_one_is_not_superseded(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        def set_field(project, task_id, field, value, **kw):
+            return (500, {"error": "write failed"}) if field == "commit_complete_id" else (200, {"success": True})
+        stored = []
+        with patch.object(checkout_service, "_validate_commit", return_value=(True, "")), \
+             patch.object(checkout_service, "_get_task", side_effect=[(200, task_), (200, task_)]), \
+             patch.object(checkout_service, "_set_task_field", side_effect=set_field), \
+             patch.object(checkout_service, "_store_token", side_effect=lambda *a, **k: stored.append(a[0])), \
+             patch.object(checkout_service, "_delete_token") as delete_token, \
+             patch.object(checkout_service, "_supersede_token") as supersede, \
+             patch.object(checkout_service, "_log_task", return_value=(200, {})):
+            resp = checkout_service._handle_advance(
+                "enceladus", "ENC-TSK-NF",
+                {"target_status": "committed", "provider": HOLDER, "transition_evidence": {"commit_sha": self.SHA2, "owner": "o", "repo": "r"}},
+            )
+        out = self.body(resp)
+        supersede.assert_not_called()
+        self.assertEqual([c.args[0] for c in delete_token.call_args_list], stored)  # the new record is removed again
+        self.assertNotIn("commit_complete_id", out)
+        self.assertNotIn("commit_complete_id_superseded", out)
+        self.assertIn("still the task's", out["commit_complete_id_warning"])
+
     def test_the_round_trip_pr_committed_pr(self):
         task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
         resp, _ = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r", "revert_reason": "again"})
