@@ -19,6 +19,7 @@ This module is intentionally standalone with no dependency on project_json_sync.
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal
 import gzip
 import hashlib
 import json
@@ -156,6 +157,18 @@ class FeedProjectEntry:
 # ---------------------------------------------------------------------------
 
 
+def _json_default(value: Any) -> Any:
+    """json ``default=`` for feed payloads (ENC-TSK-T74). Lessons and plans carry the raw deserialized
+    DynamoDB item, so a numeric attribute arrives as ``Decimal``. Before this, one such attribute made
+    the whole sweep publish raise, no snapshot was ever saved, and every run re-read the tracker in
+    full (gamma, 2026-12-23). Integral Decimals render as int, the rest as float; sets as sorted lists."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (set, frozenset)):
+        return sorted(value, key=str)
+    raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
+
 def write_json(path: Path, payload: Any, minify: bool = False) -> None:
     """Write payload to JSON with deterministic formatting.
 
@@ -165,7 +178,7 @@ def write_json(path: Path, payload: Any, minify: bool = False) -> None:
         path.write_text(dumps_minified(payload), encoding="utf-8")
         return
     with path.open("w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
+        json.dump(payload, fh, indent=2, sort_keys=True, default=_json_default)
         fh.write("\n")
 
 
@@ -174,9 +187,9 @@ def dumps_minified(payload: Any) -> str:
     moved to the very front, so object_content_digest can exclude it with a prefix match instead of
     parsing a 25 MB document inside a 512 MB Lambda."""
     if not isinstance(payload, dict) or "generated_at" not in payload:
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=_json_default)
     rest = {k: v for k, v in payload.items() if k != "generated_at"}
-    body = json.dumps(rest, sort_keys=True, separators=(",", ":"))
+    body = json.dumps(rest, sort_keys=True, separators=(",", ":"), default=_json_default)
     stamp = json.dumps(payload["generated_at"])
     return '{"generated_at":' + stamp + ("," + body[1:] if rest else "}")
 
@@ -1481,7 +1494,7 @@ def object_content_digest(path: Path) -> str:
                 doc = None
             if isinstance(doc, dict):
                 doc.pop("generated_at", None)
-                h.update(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                h.update(json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=_json_default).encode("utf-8"))
                 return h.hexdigest()
     h.update(raw)
     return h.hexdigest()

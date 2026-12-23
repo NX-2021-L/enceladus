@@ -411,6 +411,14 @@ jobs:
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_one_mint_t63_0c.py -q -p no:cacheprovider
 
+      # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
+      # the gate serves one repo. github_integration's registry tests run in the step above.
+      - name: deploy_decide gate repo (ENC-TSK-T64-0B)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          python3 -m pytest backend/lambda/deploy_decide -q -p no:cacheprovider
+
   frontend-ui-tests:
     name: Frontend UI Tests
     runs-on: ubuntu-latest

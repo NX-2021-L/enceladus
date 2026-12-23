@@ -1,0 +1,31 @@
+{
+  "_applied_by": "Applied by hand, not by any pipeline. The github_integration role is Gen2-managed with no CloudFormation resource, and its inline policy used to be applied by deploy.sh, which is now a tombstone. The coordination session reviews and applies the gamma file with the product-lead profile under io's authorization for ENC-PLN-109; the production file is applied only on io's own yes.",
+  "_apply": "jq .PolicyDocument <this file> > /tmp/p.json; aws iam put-role-policy --role-name <RoleName> --policy-name <PolicyName> --policy-document file:///tmp/p.json. The wrapper keys beginning with an underscore are not part of the policy.",
+  "_why": "ENC-TSK-T64-0C (ENC-PLN-109, BRD DOC-DAA271DB76AF 5.3): the snapshot fill reads the repo registry from the projects table (GetItem for one project, Scan for a repo-only lookup) and writes one tarball per commit under the plane's code-snapshots prefix. No s3:ListBucket: a HEAD on a missing key then answers 403 instead of 404, and the code treats that as a miss, so a misconfigured grant fails at the write, not silently. No DeleteObject: expiry is the bucket lifecycle rule. Nothing on App key secrets.",
+  "PlaneName": "gamma",
+  "RoleName": "devops-github-integration-lambda-role-gamma",
+  "PolicyName": "devops-github-integration-code-snapshots",
+  "PolicyDocument": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "CodeSnapshotObjects",
+        "Effect": "Allow",
+        "Action": [
+          "s3:GetObject",
+          "s3:PutObject"
+        ],
+        "Resource": "arn:aws:s3:::jreese-net/gamma/code-snapshots/*"
+      },
+      {
+        "Sid": "ProjectsRegistryRead",
+        "Effect": "Allow",
+        "Action": [
+          "dynamodb:GetItem",
+          "dynamodb:Scan"
+        ],
+        "Resource": "arn:aws:dynamodb:us-west-2:356364570033:table/projects-gamma"
+      }
+    ]
+  }
+}

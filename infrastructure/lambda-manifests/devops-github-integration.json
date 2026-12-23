@@ -13,8 +13,7 @@
       "DYNAMODB_REGION": "us-west-2",
       "GITHUB_APP_ID": "",
       "GITHUB_INSTALLATION_ID": "",
-      "GITHUB_PRIVATE_KEY_SECRET": "devops/github-app/private-key",
-      "ALLOWED_REPOS": "NX-2021-L/enceladus"
+      "GITHUB_PRIVATE_KEY_SECRET": "devops/github-app/private-key"
     },
     "function_arn": "",
     "handler": "lambda_function.lambda_handler",
