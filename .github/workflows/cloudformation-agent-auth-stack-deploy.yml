@@ -1,13 +1,13 @@
 name: CloudFormation Agent Auth Stack Deploy
 
 # ENC-FTR-074 Ph1 / ENC-TSK-I79 — dual-client Cognito M2M agent-auth stack.
-# DEPLOY TARGET: gamma (v4) ONLY. v3-prod is FROZEN (DOC-499FA089EC30). This workflow
+# DEPLOY TARGET: gamma (v4) ONLY. prod is FROZEN (DOC-499FA089EC30). This workflow
 # therefore triggers exclusively on v4/** branches and resolves ENVIRONMENT_SUFFIX to
 # "-gamma"; it must never run against main / the production stack.
 #
 # ENC-TSK-J63 / ENC-FTR-120: plan/apply split (the ENC-TSK-J62 pattern). The
 # stack is gamma-only by construction (guard-gamma-only refuses anything else),
-# so the apply job runs in the v4-gamma environment — no reviewer pause, but
+# so the apply job runs in the gamma environment — no reviewer pause, but
 # the lane is structurally identical to its gated siblings.
 # Change-set creation uses `aws cloudformation deploy --no-execute-changeset`
 # deliberately: it preserves deploy's parameter-override semantics (unlisted
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${ENVIRONMENT_SUFFIX}" != "-gamma" ]; then
-            echo "::error::Agent-auth stack is gamma-only (v3-prod is FROZEN, DOC-499FA089EC30)."
+            echo "::error::Agent-auth stack is gamma-only (prod is FROZEN, DOC-499FA089EC30)."
             exit 1
           fi
           echo "Gamma target confirmed (ENVIRONMENT_SUFFIX=${ENVIRONMENT_SUFFIX})."
@@ -173,7 +173,7 @@ jobs:
     timeout-minutes: 30
     # Gamma-only lane; environment kept for structural parity with the gated
     # CFN siblings (ENC-FTR-120).
-    environment: v4-gamma
+    environment: gamma
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

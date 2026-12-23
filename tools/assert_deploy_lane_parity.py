@@ -7,7 +7,7 @@ lines of diff at incident time) and main kept a pre-ARM64-cutover
 x86_64-py3.11 pin for mcp_code that v4/main had long since dropped. Nothing
 compared the two lanes' definitions of what gets built and what gets shipped.
 
-main is the DISPATCH lane: a v3-prod promote runs main's own copy of these
+main is the DISPATCH lane: a prod promote runs main's own copy of these
 reusable workflows against a *promoted v4/main commit*. v4/main is the gamma
 lane: it runs its own copy of the same-named workflows on push. The two
 files legitimately differ -- different triggers, different checkout shapes

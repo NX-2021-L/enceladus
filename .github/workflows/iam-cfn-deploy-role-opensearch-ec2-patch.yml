@@ -2,7 +2,7 @@ name: IAM CFN Deploy Role — OpenSearch EC2 Patch
 
 # ENC-TSK-L39 / DOC-359655466119 — grant the shared CFN deploy role the minimum EC2
 # permissions to stand up enceladus-opensearch-node-gamma (t4g.small in default VPC).
-# io-gated: environment v3-prod (required reviewer).
+# io-gated: environment prod (required reviewer).
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ permissions:
 jobs:
   patch-role:
     name: Patch CFN deploy role with OpenSearch EC2 permissions
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

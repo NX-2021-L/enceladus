@@ -8,9 +8,9 @@ name: Deploy UI (ui-v2 PWA)
 #
 # Branch-based env routing, mirroring cloudformation-ui-cdn-stack-deploy.yml
 # and _deploy.yml:
-#   push to v4/main -> build + deploy v4-gamma (ungated) — the ONLY gamma publish lane.
+#   push to v4/main -> build + deploy gamma (ungated) — the ONLY gamma publish lane.
 #   push to other v4/** -> build ONLY (ENC-TSK-M89 — no feature-branch gamma races).
-#   push to main   -> environment v3-prod (io required-reviewer) — the deploy
+#   push to main   -> environment prod (io required-reviewer) — the deploy
 #                     PAUSES as a reviewable, rejectable request instead of
 #                     flipping prod directly (the ENC-FTR-120 invariant).
 #
@@ -71,9 +71,9 @@ on:
       # class). Mirrors cloudformation-compute-stack-deploy.yml: empty keeps the
       # historical ref-derived routing (push events never supply it);
       # 'production' deploys prod from a trusted v4 ref, still pausing at the
-      # v3-prod required-reviewer Environment (ENC-FTR-120 invariant intact).
+      # prod required-reviewer Environment (ENC-FTR-120 invariant intact).
       target_environment:
-        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the v3-prod required-reviewer gate before deploying."
+        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the prod required-reviewer gate before deploying."
         type: choice
         required: false
         default: ""
@@ -87,8 +87,8 @@ concurrency:
   # v4/main merges serialize on one gamma lane (last completed wins). A v4/main
   # dispatch with target_environment=production gets its own ref-named group so
   # a prod deploy never serializes with (or is blocked by) the gamma push lane.
-  group: ui-deploy-${{ (github.ref_name == 'v4/main' && github.event.inputs.target_environment != 'production') && 'v4-gamma' || github.ref_name }}
-  # ENC-TSK-R25: the v4-gamma lane cancels a superseded in-flight run (the newest
+  group: ui-deploy-${{ (github.ref_name == 'v4/main' && github.event.inputs.target_environment != 'production') && 'gamma' || github.ref_name }}
+  # ENC-TSK-R25: the gamma lane cancels a superseded in-flight run (the newest
   # merge wins; each run re-syncs the full dist/). Prod (main ref, or a v4/main
   # production dispatch) stays queued so a prod deploy is never cancelled.
   cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && github.event.inputs.target_environment != 'production' }}
@@ -252,21 +252,21 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # DEPLOY — environment-scoped, AWS-mutating. The ONLY gated job.
-  # ENC-FTR-120: v3-prod carries a required-reviewer rule (io); v4-gamma none.
+  # ENC-FTR-120: prod carries a required-reviewer rule (io); gamma none.
   # ENC-TSK-M89: gamma publish is v4/main-only; main retains the io-gated prod lane.
   # ---------------------------------------------------------------------------
   deploy:
     # ENC-TSK-P52: plane resolved from target_environment first, ref second
     # (P40 pattern) — a v4/main dispatch with target_environment=production
-    # deploys prod behind the v3-prod gate instead of silently going to gamma.
-    name: Deploy ui-v2 -> ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && github.ref_name == 'v4/main')) && 'v4-gamma' || 'v3-prod' }}
+    # deploys prod behind the prod gate instead of silently going to gamma.
+    name: Deploy ui-v2 -> ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && github.ref_name == 'v4/main')) && 'gamma' || 'prod' }}
     needs: build
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref_name == 'v4/main' || github.ref_name == 'main'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && github.ref_name == 'v4/main')) && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && github.ref_name == 'v4/main')) && 'gamma' || 'prod' }}
     outputs:
       bucket: ${{ steps.resolve.outputs.bucket }}
       distribution_id: ${{ steps.resolve.outputs.distribution_id }}
@@ -650,8 +650,8 @@ jobs:
           GOVERNANCE_HASH: ${{ steps.govhash.outputs.governance_hash }}
           PR_NUMBER: ${{ steps.pr_info.outputs.pr_number }}
           COMMIT_SHA: ${{ github.sha }}
-          # v4/main -> v4-gamma only (ENC-TSK-M89 — feature branches never record).
-          ENVIRONMENT: v4-gamma
+          # v4/main -> gamma only (ENC-TSK-M89 — feature branches never record).
+          ENVIRONMENT: gamma
           MERGED_AT: ${{ github.event.head_commit.timestamp }}
           DISTRIBUTION_ID: ${{ needs.deploy.outputs.distribution_id }}
           BUCKET: ${{ needs.deploy.outputs.bucket }}

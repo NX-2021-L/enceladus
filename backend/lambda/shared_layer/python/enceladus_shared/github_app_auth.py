@@ -230,6 +230,16 @@ class ScopedMintRefusedError(GitHubScopeError):
     permission the installation does not have)."""
 
 
+#: ENC-TSK-T98: the one listing scope. ``repositories`` is the string "all" and ``permissions`` is
+#: exactly metadata read: a token that can list the repositories the installation covers and read
+#: nothing else. It exists for ONE call site (github_integration's installation repo list); the
+#: call-site guard in test_github_app_auth.py fails the build on a second. Its token is never
+#: cached here. Every other scope still needs a non-empty list of repository names.
+ALL_REPOSITORIES = "all"
+_ALL_MODE_MARKER = ("@all",)  # not a valid repository name, so it cannot collide with a real one
+_ALL_MODE_PERMISSIONS = (("metadata", "read"),)
+
+
 @dataclass(frozen=True)
 class InstallationScope:
     """A normalized scope: sorted, de-duplicated lower-case repository names and
@@ -242,8 +252,22 @@ class InstallationScope:
     def permission_map(self) -> Dict[str, str]:
         return dict(self.permissions)
 
+    @property
+    def is_all_repositories(self) -> bool:
+        return self.repositories == _ALL_MODE_MARKER
+
     def request_body(self) -> Dict[str, Any]:
+        if self.is_all_repositories:
+            # No repositories key: GitHub then covers every repository of the installation, with
+            # only the permissions named here.
+            return {"permissions": self.permission_map()}
         return {"repositories": list(self.repositories), "permissions": self.permission_map()}
+
+
+#: The listing scope, ready to pass: ``get_installation_token(config, scope=LIST_INSTALLATION_SCOPE)``.
+LIST_INSTALLATION_SCOPE: Mapping[str, Any] = MappingProxyType(
+    {"repositories": ALL_REPOSITORIES, "permissions": MappingProxyType({"metadata": "read"})}
+)
 
 
 ScopeLike = Union[InstallationScope, Mapping[str, Any]]
@@ -260,6 +284,10 @@ def normalize_scope(scope: Optional[ScopeLike]) -> Optional[InstallationScope]:
     if scope is None:
         return None
     if isinstance(scope, InstallationScope):
+        if scope.is_all_repositories:
+            if scope.permissions != _ALL_MODE_PERMISSIONS:
+                raise InvalidScopeError("the all-repositories scope carries exactly metadata read")
+            return scope
         raw_repos: Any = scope.repositories
         raw_perms: Any = dict(scope.permissions)
     elif isinstance(scope, Mapping):
@@ -267,6 +295,15 @@ def normalize_scope(scope: Optional[ScopeLike]) -> Optional[InstallationScope]:
         raw_perms = scope.get("permissions")
     else:
         raise InvalidScopeError("scope must be an InstallationScope or a mapping")
+
+    # ENC-TSK-T98: the one all-repositories mode. "all" with exactly {"metadata": "read"} and
+    # nothing else; "all" with any other permission set is refused, never narrowed or widened.
+    if isinstance(raw_repos, str) and raw_repos == ALL_REPOSITORIES:
+        if not isinstance(raw_perms, Mapping) or dict(raw_perms) != {"metadata": "read"}:
+            raise InvalidScopeError(
+                "scope.repositories 'all' is allowed only with exactly the permission metadata read"
+            )
+        return InstallationScope(repositories=_ALL_MODE_MARKER, permissions=_ALL_MODE_PERMISSIONS)
 
     if isinstance(raw_repos, (str, bytes)) or not isinstance(raw_repos, (list, tuple, set, frozenset)):
         raise InvalidScopeError("scope.repositories must be a list of repository names")
@@ -319,6 +356,12 @@ def normalize_scope(scope: Optional[ScopeLike]) -> Optional[InstallationScope]:
 def _response_exceeds_scope(data: Mapping[str, Any], scope: InstallationScope) -> Optional[str]:
     """Return a reason (names only, never a token) when a mint response is wider
     than the scope asked for, else None."""
+    if scope.is_all_repositories:
+        # The listing token: exactly metadata read, whichever repositories it covers.
+        returned = data.get("permissions") or {}
+        if dict(returned) != {"metadata": "read"}:
+            return "permissions other than exactly metadata read"
+        return None
     if data.get("repository_selection") == "all":
         return "repository_selection=all"
     returned_repos = data.get("repositories")
@@ -416,6 +459,13 @@ def _mint_installation_token(
             expires_at_raw or "<unset>",
             sorted(permissions.keys()),
         )
+    elif scope.is_all_repositories:
+        logger.info(
+            "github_app_token_minted expires_at=%s permission_keys=%s "
+            "scoped=true scope=\"all / metadata:read\"",
+            expires_at_raw or "<unset>",
+            sorted(permissions.keys()),
+        )
     else:
         logger.info(
             "github_app_token_minted expires_at=%s permission_keys=%s "
@@ -463,6 +513,8 @@ def _get_token_entry(
     ):
         return entry
     entry = _mint_installation_token(config) if norm is None else _mint_installation_token(config, norm)
+    if norm is not None and norm.is_all_repositories:
+        return entry  # the listing token is never kept here (ENC-TSK-T98)
     _token_cache[key] = entry
     return entry
 
@@ -576,6 +628,10 @@ def github_request(
     of the lambdas' own GitHub request helpers.
     """
     url = f"{config.api_base}{path}"
+    _norm = normalize_scope(scope)
+    if _norm is not None and _norm.is_all_repositories:
+        # The listing token never travels through a shared request helper (ENC-TSK-T98).
+        raise InvalidScopeError("the all-repositories scope is for get_installation_token only")
     entry = _get_token_entry(config, scope=scope)
     status, resp_body = _do_request(
         method, url, token=entry["token"], timeout=timeout, body=body, extra_headers=extra_headers

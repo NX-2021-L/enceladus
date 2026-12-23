@@ -16,8 +16,8 @@ permissions:
 jobs:
   patch-role:
     name: Patch CFN deploy role with AppConfig governance-stack permissions
-    # ENC-TSK-K59 / ENC-FTR-120: live IAM mutation (shared/global role object) — pauses on the v3-prod required-reviewer rule, same as the sibling iam-cfn-deploy-role-*-patch.yml workflows.
-    environment: v3-prod
+    # ENC-TSK-K59 / ENC-FTR-120: live IAM mutation (shared/global role object) — pauses on the prod required-reviewer rule, same as the sibling iam-cfn-deploy-role-*-patch.yml workflows.
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
