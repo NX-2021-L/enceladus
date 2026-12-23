@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.15",
-  "updated_at": "2026-12-23T07:40:00Z",
-  "last_change_summary": "ENC-TSK-T66-0B (ENC-PLN-109 W3-B, BRD DOC-DAA271DB76AF 5.5, design DOC-2C740F24C6C6): checkout_service gains the pull request desk writes POST /api/v1/checkout/{project}/task/{taskId}/pr_open, pr_merge and pr_update_branch (desk_writes.py). Caller checks in order: an ENC-SES provider with a valid Session Claim ID (no pass for older sessions), the active checkout on the task, a registered repo with the write flag, the delivery lease on repos in DELIVERY_LEASE_REPOS (read from the coordination route; a failed read refuses), and never a production base. open finds the head branch by the task's committed sha, writes the CCI into the body, labels target:<deploy_target> and advances to pr; merge is a merge commit pinned to the checked head, refused while the newest run of any workflow and event is not green, and on a repo marked io's word only while the live lease says merge_when_green. Tokens: pull_requests write and contents write, or pull_requests read and actions read; never workflows.",
+  "version": "2026-12-23.17",
+  "updated_at": "2026-12-23T08:20:00Z",
+  "last_change_summary": "ENC-TSK-T66-0B (ENC-PLN-109 W3-B, BRD DOC-DAA271DB76AF 5.5, design DOC-2C740F24C6C6): checkout_service gains the pull request desk writes POST /api/v1/checkout/{project}/task/{taskId}/pr_open, pr_merge and pr_update_branch (desk_writes.py). Caller checks in order: an ENC-SES provider with a valid Session Claim ID (no pass for older sessions), the active checkout on the task, a registered repo with the write flag, the delivery lease on repos in DELIVERY_LEASE_REPOS (read from the coordination route; a failed read refuses), and never a production base. open finds the head branch by the task's committed sha, writes the CCI into the body, labels target:<deploy_target> and advances to pr; merge is a merge commit pinned to the checked head, refused while the newest run of any workflow and event is not green, and on a repo marked io's word only while the live lease says merge_when_green. Tokens: pull_requests write and contents write, or pull_requests read and actions read; never workflows. ENC-ISS-706: the production compute stack also attaches policy AgentSessionsTouchCfn to enceladus-checkout-service-role (dynamodb:UpdateItem on table/agent-sessions only), so the session heartbeat touch stops failing and the idle sweep stops retiring working sessions; applied only by the production compute stack, gamma keeps its own statement.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10638,6 +10638,56 @@
         "ping.list": {
           "type": "search_action",
           "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
+        }
+      }
+    },
+    "delivery_lease": {
+      "description": "ENC-TSK-T66-0A / BRD DOC-DAA271DB76AF 5.5 (D-24, A-14): the delivery lease. io grants one repo to one server-minted session. A session ASKS by filing an ENC-FTR-121 approval card with mutation_type delivery_lease against the task it is delivering (payload {repo, session_id, ttl_days?, merge_when_green?}); filing writes a card and never a lease. Only io's approval creates the lease: the approved card's apply handler (tracker_mutation, via escalation/{id}/apply, which refuses any card that is not approved) writes one item in the existing tracker table, key (project, delivery-lease#<owner/repo lower-cased>). One lease per repo: a new grant replaces the old by a conditional write on lease_seq AND on io's approval time, so an older approved card re-driven after a failure can never replace a newer lease or bring back a revoked one (the revoked item stays in place as a marker); the deadline counts from io's APPROVAL (decision.decidedAt), not from the apply, and a card whose window has already closed grants nothing. It ends on io's revoke, on the session's retirement, or at its deadline (default 7 days, max 14), all read at each call with no scheduler. Apply refuses unless the card names the session that filed it, that session is live, the repo is writable on the project's own registry record, and the approval records io's identity and time. Routes (coordination_api): GET /api/v1/coordination/delivery-leases?repo=owner/name[&session_id=ENC-SES-...] reads the lease or checks one session (allowed, reason, lease); POST /api/v1/coordination/delivery-leases/revoke {repo} is io's human allow-listed principal only. Write verbs refused for want of a lease answer 403 WRITE_VERB_NOT_ALLOWED with the rule and the way to ask (the verbs ship in W3-B). Honest limit: a Session Claim ID is a bearer fact; the lease proves io chose that session, not which process is speaking. Filing refuses at once a card that names another session, a retired session or a repo that is not writable on the project's record. The approval card shows io the exact end time if approved now. The stored item keeps the approver's and revoker's identity; the public read and the apply result name no email (approved_by and revoked_by read io). The item is a write_kind=marker row with a known write_source channel (mutation_api): the feed and graph mappings drop it, the search indexer skips record_type delivery_lease, the governance audit sees a known channel, convergence telemetry finds no taxonomy field, and the unfiltered list and census walks skip it. No generic tracker route can reach it (record types are a closed set; ids hold no # or /). merge_when_green is an optional real boolean (default false; anything else is refused at filing). It records io's word for merges: the card says in plain words either 'May merge pull requests into <the registry entry's default_ref> when all checks pass, without asking you each time' or 'May not merge without asking you', and that production is never included. The lease stores it (BOOL), the read and check return it, and every grant sets it fresh, never inherited from the lease it replaces. It only records the word; the merge verb (W3-B) enforces it together with the production refusal.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name. One lease per repo; the key is lower-cased."
+        },
+        "session_id": {
+          "type": "string",
+          "definition": "The server-minted ENC-SES id that holds the lease. Must equal the session that filed the card."
+        },
+        "granted_by": {
+          "type": "string",
+          "definition": "io's recorded approver identity, taken from the approved card. A grant with none is refused."
+        },
+        "granted_at": {
+          "type": "string",
+          "definition": "UTC timestamp of the grant."
+        },
+        "deadline": {
+          "type": "string",
+          "definition": "granted_at plus ttl_days (default 7, 1 to 30). Read at each call; an unreadable deadline fails closed as expired."
+        },
+        "lease_seq": {
+          "type": "integer",
+          "definition": "Starts at 1; a replacing grant is a conditional write on the prior value."
+        },
+        "principal_kind": {
+          "type": "string",
+          "definition": "Empty for now. The seam for the reopen threshold in BRD 3.2."
+        },
+        "revoked_at": {
+          "type": "string",
+          "definition": "Set by io's revoke; absent while the lease stands."
+        },
+        "check.reason": {
+          "type": "enum",
+          "enum": [
+            "ok",
+            "no_lease",
+            "session_not_holder",
+            "revoked",
+            "expired",
+            "session_retired",
+            "session_unknown"
+          ],
+          "definition": "Why a check refused, or ok."
         }
       }
     },
