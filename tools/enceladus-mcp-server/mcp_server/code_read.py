@@ -55,6 +55,8 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     # The Actions run reads (ENC-TSK-T66-0R).
     "github.run.jobs": ("repo", "run_id", "job_id", "log_tail"),
     "github.run.list": ("repo", "ref", "head_sha", "workflow"),
+    # The Lambda deploy evidence (ENC-TSK-T66-0P).
+    "github.deploy.lambda": ("repo", "job_id", "function_name"),
 }
 # A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
 NEAR_MISSES: Dict[str, str] = {

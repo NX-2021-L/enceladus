@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:25:04Z",
+  "generatedAt": "2026-12-23T11:35:59Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3265,6 +3265,40 @@
       "requiresGovernanceHash": false,
       "via": "execute",
       "dryRun": true
+    },
+    {
+      "name": "github.deploy.lambda",
+      "title": "Lambda deploy evidence of a deploy job",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          },
+          "job_id": {
+            "type": "integer",
+            "description": "The Gen2 deploy job (github.run.list finds the run of the merge commit, github.run.jobs its jobs)."
+          },
+          "function_name": {
+            "type": "string",
+            "description": "The Lambda function the job deployed, in full (for example enceladus-checkout-service-gamma). Returns lambda_deploy_evidence {function_name, version, updated_at, status}, exactly what deploy-success takes."
+          }
+        },
+        "required": [
+          "repo",
+          "job_id",
+          "function_name"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
     },
     {
       "name": "github.deploy.status",

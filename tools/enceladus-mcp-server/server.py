@@ -4146,7 +4146,7 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
                 "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
                 "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), "
-                "Actions runs (github.run.list, github.run.jobs) "
+                "Actions runs (github.run.list, github.run.jobs, github.deploy.lambda for a Lambda deploy's evidence) "
                 "and health lookups. "
                 "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
                 "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
@@ -11640,6 +11640,12 @@ async def _github_run_jobs(args: dict) -> list[TextContent]:
     return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.jobs", passed)))
 
 
+async def _github_deploy_lambda(args: dict) -> list[TextContent]:
+    """github.deploy.lambda (ENC-TSK-T66-0P): the Lambda deploy evidence of a Gen2 deploy job, read from its log."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.lambda", passed)))
+
+
 async def _github_run_list(args: dict) -> list[TextContent]:
     """github.run.list: the Actions runs of a branch or a bare commit, optionally one workflow file."""
     passed = dict(args)
@@ -12124,6 +12130,7 @@ _TOOL_HANDLERS = {
     "github_pr_update_branch": _github_pr_update_branch,
     "github_run_jobs": _github_run_jobs,
     "github_run_list": _github_run_list,
+    "github_deploy_lambda": _github_deploy_lambda,
     "github_run_rerun": _github_run_rerun,
     "github_run_start": _github_run_start,
     "github_run_dispatch": _github_run_dispatch,

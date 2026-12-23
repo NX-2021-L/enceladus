@@ -105,7 +105,7 @@ PASSTHROUGH_TOOLS = frozenset({
     "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",
-    "github_run_jobs", "github_run_list", "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_run_jobs", "github_run_list", "github_deploy_lambda", "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",
 })
 
@@ -763,6 +763,18 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             ),
         },
         anyOf=[{"required": ["repo", "run_id"]}, {"required": ["repo", "job_id"]}],
+    ),
+    # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence of a Gen2 deploy job, read from the job's own log.
+    "github_deploy_lambda": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "job_id": _int("The Gen2 deploy job (github.run.list finds the run of the merge commit, github.run.jobs its jobs)."),
+            "function_name": _str(
+                "The Lambda function the job deployed, in full (for example enceladus-checkout-service-gamma). "
+                "Returns lambda_deploy_evidence {function_name, version, updated_at, status}, exactly what deploy-success takes."
+            ),
+        },
+        ["repo", "job_id", "function_name"],
     ),
     "github_run_list": _schema(
         {

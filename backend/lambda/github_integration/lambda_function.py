@@ -2054,6 +2054,7 @@ _DESK_ROUTES = (
     ("/github/deploy/status", "deploy_status"),
     ("/github/run/jobs", "run_jobs"),  # ENC-TSK-T66-0R
     ("/github/run/list", "run_list"),
+    ("/github/deploy/lambda", "lambda_deploy"),  # ENC-TSK-T66-0P
 )
 
 

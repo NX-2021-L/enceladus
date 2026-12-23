@@ -2387,6 +2387,15 @@ Resources:
       RouteKey: GET /api/v1/github/run/list
       Target: !Sub integrations/${GitHubProxyIntegration}
 
+  # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log.
+  RouteGetGithubDeployLambda:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/deploy/lambda
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
   RoutePostCoordinationAuthCognitoSession:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsProduction

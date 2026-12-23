@@ -48,7 +48,7 @@ import logging
 import re
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -836,7 +836,54 @@ def run_list(desk: Desk, ref: str, head_sha: str, workflow: str) -> Dict[str, An
 # The route entry
 # ---------------------------------------------------------------------------
 
-ROUTES = ("pr_status", "pr_list", "ci_failure", "deploy_status", "run_jobs", "run_list")
+ROUTES = ("pr_status", "pr_list", "ci_failure", "deploy_status", "run_jobs", "run_list", "lambda_deploy")
+
+
+# ---------------------------------------------------------------------------
+# 7. github.deploy.lambda  (ENC-TSK-T66-0P, lane D G1): the Lambda deploy evidence from a Gen2 deploy job's own log.
+# The rules and the parsing are in desk_lambda.py (imported when used: the checkout service vendors this file alone).
+# ---------------------------------------------------------------------------
+
+def _stream_log(desk: Desk, job_id: int) -> Iterator[bytes]:
+    """The job log, streamed in chunks. The token goes to GitHub only; the redirect must point at a GitHub host."""
+    location = _log_location(desk, job_id)
+    status, _hdrs, body = desk.transport.request(location, {"User-Agent": "enceladus-desk-reads", "Accept": "text/plain"}, 25)
+    if status != 200:
+        _read_all(body, 4096)
+        raise _upstream(status, "the job log download")
+    try:
+        while True:
+            chunk = body.read(256 * 1024)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        try:
+            body.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def lambda_deploy_read(desk: Desk, entry: Optional[Mapping[str, Any]], job_id: int, function_name: str) -> Dict[str, Any]:
+    import desk_lambda  # noqa: PLC0415 - see the section comment
+
+    if not desk.content:
+        raise DeskError(
+            403, "CONTENT_WITHHELD",
+            "this repo keeps the desk but not log reads (read-excluded), and the evidence is read from a job log",
+        )
+    default_branch = str(desk.get_json(f"/repos/{desk.repo}", "the repository").get("default_branch") or "")
+    working = str((entry or {}).get("default_ref") or "")
+    branches = [b for b in (working, default_branch) if b]
+    if not branches:
+        raise DeskError(502, "UPSTREAM_GITHUB", "the repository has no working or default branch to read from")
+    try:
+        return desk_lambda.lambda_deploy(
+            repo=desk.repo, job_id=job_id, function_name=function_name, allowed_branches=branches,
+            get_json=desk.get_json, read_log=lambda jid, _fn: _stream_log(desk, jid),
+        )
+    except desk_lambda.LambdaDeployError as exc:
+        raise DeskError(exc.status, exc.code, exc.message, **exc.details) from None
 
 
 def _error_body(exc: DeskError) -> Dict[str, Any]:
@@ -871,6 +918,7 @@ def handle(
     try:
         repo, content = resolve_repo(code_repos, registry, query.get("repo"), gate_repo=gate_repo)
         number = run_id = job_id = None
+        function_name = ""
         ref = head_sha = workflow = ""
         include_body = log_tail = False
         if route == "pr_status":
@@ -899,6 +947,11 @@ def handle(
             ref = str(query.get("ref") or "").strip()
             head_sha = str(query.get("head_sha") or "").strip().lower()
             workflow = str(query.get("workflow") or "").strip()
+        elif route == "lambda_deploy":
+            job_id = _positive_int(query.get("job_id"), "job_id")
+            function_name = str(query.get("function_name") or "").strip()
+            if not function_name:
+                raise DeskError(400, "INVALID_INPUT", "function_name is required (the Lambda function the job deployed)")
         bare = repo.split("/", 1)[1]
         desk = Desk(api_base=api_base, transport=transport, token=mint(bare), repo=repo, content=content)
         deadline = time.time() + budget_seconds if budget_seconds else None
@@ -912,6 +965,9 @@ def handle(
             body = run_jobs(desk, run_id, job_id, log_tail=log_tail, deadline=deadline)
         elif route == "run_list":
             body = run_list(desk, ref, head_sha, workflow)
+        elif route == "lambda_deploy":
+            found = code_repos.lookup(registry, repo) if registry else None
+            body = lambda_deploy_read(desk, (found or {}).get("entry"), job_id, function_name)  # type: ignore[arg-type]
         else:
             body = deploy_status(desk, ref)
         return 200, body
