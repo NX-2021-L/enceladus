@@ -28,6 +28,11 @@ on:
         type: choice
         required: true
         options: [network, image, host, function]
+      plan_only:
+        description: "Run prepare and plan only: print the change set summary, then discard the change set (and a stack left in REVIEW_IN_PROGRESS); apply is skipped"
+        type: boolean
+        required: false
+        default: false
       cost_pr:
         description: "Pull request number carrying io's cost-approved label (required for network and host)"
         type: string
@@ -114,6 +119,8 @@ jobs:
       stack_name: ${{ steps.names.outputs.stack_name }}
       template: ${{ steps.names.outputs.template }}
       environment: ${{ steps.names.outputs.environment }}
+      engine_image_tag: ${{ steps.pin.outputs.engine_image_tag }}
+      image_digest: ${{ steps.pin.outputs.image_digest }}
     env:
       PLANE: ${{ github.event.inputs.plane }}
       PART: ${{ github.event.inputs.part }}
@@ -139,12 +146,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve the engine image pin (inputs override infrastructure/graph-plane/engine-image-pin.json)
+        id: pin
+        run: |
+          set -euo pipefail
+          tag="${ENGINE_IMAGE_TAG}"; digest="${IMAGE_DIGEST}"
+          [ -n "${tag}" ] || tag=$(python3 -c 'import json; print(json.load(open("infrastructure/graph-plane/engine-image-pin.json"))["engine_image_tag"])')
+          [ -n "${digest}" ] || digest=$(python3 -c 'import json; print(json.load(open("infrastructure/graph-plane/engine-image-pin.json"))["arm64_digest"])')
+          echo "engine_image_tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "image_digest=${digest}" >> "${GITHUB_OUTPUT}"
+          echo "engine image pin: tag ${tag}, arm64 digest ${digest}" >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Validate every input
         run: |
           set -euo pipefail
           python3 "${HELPER}" validate --part "${PART}" --plane "${PLANE}" --cost-pr "${COST_PR}" \
-            --engine-image-tag "${ENGINE_IMAGE_TAG}" --image-sha256 "${IMAGE_SHA256}" \
-            --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --image-source "${IMAGE_SOURCE}" --image-digest "${IMAGE_DIGEST}" --asset-name "${ASSET_NAME}" \
+            --engine-image-tag "${{ steps.pin.outputs.engine_image_tag }}" --image-sha256 "${IMAGE_SHA256}" \
+            --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --image-source "${IMAGE_SOURCE}" --image-digest "${{ steps.pin.outputs.image_digest }}" --asset-name "${ASSET_NAME}" \
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
       - name: Require io's cost label for the plane (cost-approved for gamma, cost-approved-prod for production; network and host)
@@ -227,7 +245,7 @@ jobs:
     env:
       PLANE: ${{ github.event.inputs.plane }}
       PART: ${{ github.event.inputs.part }}
-      ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
+      ENGINE_IMAGE_TAG: ${{ needs.prepare.outputs.engine_image_tag }}
       IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
       EXPECTED_IMAGE_ID: ${{ github.event.inputs.expected_image_id }}
       ASSET_NAME: ${{ github.event.inputs.asset_name }}
@@ -237,6 +255,7 @@ jobs:
       CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
       STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
       TEMPLATE: ${{ needs.prepare.outputs.template }}
+      PLAN_ONLY: ${{ github.event.inputs.plan_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -314,10 +333,29 @@ jobs:
             exit 1
           fi
 
+      - name: Discard the change set and any empty stack (plan_only)
+        if: ${{ always() && github.event.inputs.plan_only == 'true' && github.event.inputs.part != 'image' }}
+        run: |
+          set -euo pipefail
+          # plan_only leaves nothing behind: delete this run's change set, then the stack if the plan was a first create
+          # (a stack that has only ever held a change set sits in REVIEW_IN_PROGRESS and holds no resources).
+          arn="${{ steps.cs.outputs.changeset_arn }}"
+          if [ -n "${arn}" ]; then
+            aws cloudformation delete-change-set --region "${AWS_REGION}" --change-set-name "${arn}" || true
+          fi
+          status=$(aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)
+          if [ "${status}" = "REVIEW_IN_PROGRESS" ]; then
+            aws cloudformation delete-stack --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+            aws cloudformation wait stack-delete-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+            echo "plan_only: change set and empty stack ${STACK_NAME} discarded" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "plan_only: change set discarded; stack ${STACK_NAME} is ${status} and untouched" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
   apply:
     name: Apply inside the plane's environment gate
     needs: [prepare, plan]
-    if: needs.plan.outputs.has_changes == 'true'
+    if: needs.plan.outputs.has_changes == 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ github.event.inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
@@ -327,11 +365,11 @@ jobs:
     env:
       PLANE: ${{ github.event.inputs.plane }}
       PART: ${{ github.event.inputs.part }}
-      ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
+      ENGINE_IMAGE_TAG: ${{ needs.prepare.outputs.engine_image_tag }}
       IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
       RELEASE_TAG: ${{ github.event.inputs.release_tag }}
       IMAGE_SOURCE: ${{ github.event.inputs.image_source }}
-      IMAGE_DIGEST: ${{ github.event.inputs.image_digest }}
+      IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
       ASSET_NAME: ${{ github.event.inputs.asset_name }}
       STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
       CHANGESET_ARN: ${{ needs.plan.outputs.changeset_arn }}
@@ -387,29 +425,45 @@ jobs:
           fi
           echo "engine image verified in the plane bucket at ${key}" >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Pull the public engine image by digest, save it and put it in the plane bucket
+      - name: Build the engine image archive from the public image by digest and put it in the plane bucket
         if: github.event.inputs.part == 'image' && github.event.inputs.image_source == 'public'
         env:
           ENGINE_IMAGE_REPO: falkordb/falkordb
         run: |
           set -euo pipefail
-          # No secret and no private repository: the image is public. It is pinned by digest, so a moved tag cannot change it.
-          ref="${ENGINE_IMAGE_REPO}@${IMAGE_DIGEST}"
-          docker pull --platform linux/arm64 "${ref}" > /dev/null
-          docker image inspect --format '{{json .RepoDigests}}' "${ref}" | grep -q "${IMAGE_DIGEST}" \
-            || { echo "::error::pulled image does not carry the pinned digest ${IMAGE_DIGEST}"; exit 1; }
-          arch=$(docker image inspect --format '{{.Architecture}}' "${ref}")
-          [ "${arch}" = "arm64" ] || { echo "::error::image architecture is ${arch}, not arm64"; exit 1; }
-          image_id=$(docker image inspect --format '{{.Id}}' "${ref}")
-          # Tag the image with the pinned release tag so the host's tag check finds it among the image's own repository tags.
-          docker tag "${ref}" "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}"
+          # No secret and no private repository: the image is public and pinned by digest, so a moved tag cannot change it.
+          # The archive is built with skopeo, not with `docker pull` and `docker save`: on an x86 runner the daemon's
+          # containerd image store cannot save a cross-platform (arm64) image and reports no architecture for it.
+          command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          src="docker://${ENGINE_IMAGE_REPO}@${IMAGE_DIGEST}"
+          # The manifest fetched by digest must hash to that digest; fail on any difference.
+          got=$(skopeo inspect --raw "${src}" | skopeo manifest-digest /dev/stdin)
+          [ "${got}" = "${IMAGE_DIGEST}" ] || { echo "::error::manifest digest ${got} differs from the pin ${IMAGE_DIGEST}"; exit 1; }
+          arch=$(skopeo inspect --config --override-arch arm64 --override-os linux "${src}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("architecture",""))')
+          [ "${arch}" = "arm64" ] || { echo "::error::image architecture is '${arch}', not arm64"; exit 1; }
           work="$(mktemp -d)"
-          docker save "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}" | gzip -n > "${work}/${ASSET_NAME}"
-          sha=$(python3 "${HELPER}" sha256 "${work}/${ASSET_NAME}")
+          tarfile="${work}/engine.tar"
+          # The repository tag inside the archive is the pinned engine tag exactly as given: the host checks for it.
+          skopeo copy --override-arch arm64 --override-os linux "${src}" "docker-archive:${tarfile}:${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}"
+          # The image id the host will see is the sha256 of the config blob named in the archive's manifest.json.
+          image_id=$(python3 - "${tarfile}" <<'PY'
+          import json, sys, tarfile
+          with tarfile.open(sys.argv[1]) as t:
+              manifest = json.load(t.extractfile("manifest.json"))
+          print("sha256:" + manifest[0]["Config"].split(".")[0])
+          PY
+          )
+          grep -Eq '^sha256:[0-9a-f]{64}$' <<< "${image_id}" || { echo "::error::could not read the image id from the archive"; exit 1; }
+          # The runner's daemon must accept the archive and report the same id, the way the host's `docker load` will.
+          docker load -i "${tarfile}" > /dev/null
+          loaded=$(docker image inspect --format '{{.Id}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
+          [ "${loaded}" = "${image_id}" ] || { echo "::error::docker load reports ${loaded}, the archive says ${image_id}"; exit 1; }
+          gzip -n "${tarfile}"
+          sha=$(python3 "${HELPER}" sha256 "${tarfile}.gz")
           account="$(aws sts get-caller-identity --query Account --output text)"
           bucket="enceladus-graph-${PLANE}-backup-${account}"
           key="image/falkordb-engine-${ENGINE_IMAGE_TAG#v}-${sha:0:12}-${ASSET_NAME}"
-          aws s3 cp "${work}/${ASSET_NAME}" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
+          aws s3 cp "${tarfile}.gz" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
           back=$(aws s3 cp "s3://${bucket}/${key}" - --only-show-errors | sha256sum | cut -d' ' -f1)
           [ "${back}" = "${sha}" ] || { echo "::error::object in the bucket does not match the sha256 after upload"; exit 1; }
           {
