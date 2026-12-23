@@ -12,6 +12,7 @@ Routes are parsed by `_parse_path` in `lambda_function.py`, under `/api/v1/check
 - `/validate/commit-complete/{cci_id}`: CCI token validation.
 
 `handler_auto_checkout` in the same file is a separate EventBridge entry point.
+Task and plan routes share the same path parser.
 
 ## Tests
 

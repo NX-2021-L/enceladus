@@ -8,10 +8,12 @@ from typing import Any, Dict, List
 from mcp.types import TextContent
 
 from mcp_server.meta_support import (
+    echo_arguments,
     merge_meta_tool_arguments,
     meta_tool_error,
     meta_tool_success,
     raw_call_summary,
+    redact_text,
     result_metadata,
 )
 from mcp_server.runtime import RUNTIME
@@ -81,14 +83,14 @@ async def coordination_meta(args: dict) -> list[TextContent]:
         return meta_tool_error(
             "coordination",
             code="boundary_denied",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
     except Exception as exc:
         return meta_tool_error(
             "coordination",
             code="tool_resolution_failed",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
 
@@ -152,7 +154,7 @@ def _coordination_dry_run(args: dict, action: str, entry: Dict[str, Any], raw_ar
         contract=contract,
         warnings=warnings,
     )
-    summary = {"tool": entry["tool"], "arguments": step_args, "status": "dry_run"}
+    summary = {"tool": entry["tool"], "arguments": echo_arguments(entry["tool"], step_args), "status": "dry_run"}
     return RUNTIME.result_text({
         "success": True,
         "interface_mode": RUNTIME.interface_mode,

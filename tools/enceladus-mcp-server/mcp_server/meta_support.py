@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from mcp.types import TextContent
@@ -104,6 +105,32 @@ def merge_meta_tool_arguments(args: Dict[str, Any], reserved: set[str]) -> Dict[
 REDACTED_SCI = "[redacted]"
 
 
+_SCI_TOKEN_RE = re.compile(r"SCI-[0-9A-Za-z]{8,}")
+
+
+def redact_text(text: Any, arguments: Any = None) -> str:
+    """An exception's text with the caller's sci taken out, for the error paths that must say what failed.
+
+    A handler's exception may carry the arguments it was given. The sci passed in ``arguments`` (top level or inside a nested
+    ``arguments``) is removed wherever it appears, and so is any token shaped like an SCI. The rest of the text is untouched,
+    so what is refused and why does not change."""
+    out = str(text)
+    secrets: List[str] = []
+    stack: List[Any] = [arguments]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            value = item.get("sci")
+            if isinstance(value, str) and len(value) >= 4:
+                secrets.append(value)
+            nested = item.get("arguments")
+            if isinstance(nested, dict):
+                stack.append(nested)
+    for value in secrets:
+        out = out.replace(value, REDACTED_SCI)
+    return _SCI_TOKEN_RE.sub(REDACTED_SCI, out)
+
+
 def echo_arguments(tool: Any, arguments: Any) -> Any:
     """The arguments as they are echoed back in a step's ``resolved_calls`` / ``underlying_calls``.
 
@@ -123,27 +150,55 @@ def echo_arguments(tool: Any, arguments: Any) -> Any:
         out["sci"] = REDACTED_SCI
     if tool != "github_commit_create":
         return out
+    # github_commit_create carries file content and a commit message, and a wrong-shaped call may put them anywhere:
+    # under a misspelled name, as the wrong type, inside a file entry's unknown key. So the echo is an allow-list: a name
+    # the action declares, with a short scalar value, is shown; everything else is shown as its name and kind only.
+    # ENC-TSK-T66-0Y: this closes the holes a marker walk found (files as a string, message as an object, unknown names).
+    declared = {"governance_hash", "record_id", "provider", "branch", "base_sha", "revert_of", "sci"}
+    shown_args: Dict[str, Any] = {}
+    for key, value in out.items():
+        if key == "files":
+            continue
+        if key == "message":
+            shown_args[key] = {"chars": len(value)} if isinstance(value, str) else {"type": _kind(value)}
+        elif key in declared and (value is None or isinstance(value, (bool, int)) or (isinstance(value, str) and len(value) <= 200)):
+            shown_args[key] = value
+        else:
+            shown_args[key] = {"not_echoed": _kind(value)}
     files = out.get("files")
     if isinstance(files, list):
         shown: List[Any] = []
         for f in files:
             if isinstance(f, dict):
-                item: Dict[str, Any] = {"path": f.get("path")}
+                item: Dict[str, Any] = {"path": f.get("path") if isinstance(f.get("path"), str) and len(f["path"]) <= 300 else {"type": _kind(f.get("path"))}}
                 if f.get("delete") is True:
                     item["delete"] = True
                 else:
                     for key in ("content", "content_base64"):
-                        if isinstance(f.get(key), str):
-                            item[key + "_chars"] = len(f[key])
-                if f.get("mode") is not None:
+                        if key in f:
+                            item[key + "_chars"] = len(f[key]) if isinstance(f[key], str) else {"type": _kind(f[key])}
+                if f.get("mode") in ("100644", "100755"):
                     item["mode"] = f.get("mode")
+                extra = sorted(k for k in f if k not in ("path", "content", "content_base64", "delete", "mode"))
+                if extra:
+                    item["other_names"] = [str(k)[:40] for k in extra[:12]]
                 shown.append(item)
             else:
                 shown.append("(not an object)")
-        out["files"] = shown
-    if isinstance(out.get("message"), str):
-        out["message"] = {"chars": len(out["message"])}
-    return out
+        shown_args["files"] = shown
+    elif "files" in out:
+        shown_args["files"] = {"not_echoed": _kind(files)}
+    return shown_args
+
+
+def _kind(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
 
 
 def raw_call_summary(raw_call: Dict[str, Any], *, status_override: str = "") -> Dict[str, Any]:
@@ -201,10 +256,10 @@ async def best_effort_raw_tool(
     try:
         raw_call = await RUNTIME.invoke_raw_tool(tool_name, tool_args)
     except PermissionError as exc:
-        warnings.append(str(exc))
+        warnings.append(redact_text(exc, tool_args))
         return None
     except Exception as exc:
-        warnings.append(f"{warning_label}: {exc}")
+        warnings.append(f"{warning_label}: {redact_text(exc, tool_args)}")
         return None
 
     underlying_calls.append(raw_call_summary(raw_call))

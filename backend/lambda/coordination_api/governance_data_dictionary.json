@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.32",
-  "updated_at": "2026-12-23T15:50:00Z",
-  "last_change_summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check. Everything in dictionary 2026-12-23.31 (lane B) stands.",
+  "version": "2026-12-23.33",
+  "updated_at": "2026-12-23T16:05:00Z",
+  "last_change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11422,9 +11422,30 @@
           "definition": "503, retryable, failure_classification external-dependency. GitHub could not be read well enough to decide (pull request, its commits, a compare or the merge commit answered something other than a clear yes or no). Nothing was written; retry."
         }
       }
+    },
+    "mcp_server.error_detail_no_values": {
+      "description": "ENC-TSK-T66-0Y: what an MCP refusal, dry-run preview or log line may say about the arguments it was given. Reads and wording only: the same calls are accepted and refused as before.",
+      "fields": {
+        "validation_detail": {
+          "type": "behavior",
+          "definition": "problem.errors[].detail from validate_step_arguments (execute steps, execute top level, coordination dry runs) names the field (pointer), the rule (code) and what is expected: the declared type or values, the alternatives' required names for anyOf/oneOf, the unknown names and the accepted names for additionalProperties. It never repeats an argument's value and is at most 300 characters. Pointers and codes are the validator's own."
+        },
+        "echoes": {
+          "type": "behavior",
+          "definition": "Arguments are echoed only through echo_arguments (resolved_calls, underlying_calls, the coordination dry-run summary, resolve_call): the sci is always [redacted]; github.commit.create shows only declared scalar names, sizes of file content and message, and the kind of anything else."
+        },
+        "exceptions_and_logs": {
+          "type": "behavior",
+          "definition": "An exception's text on the execute, coordination and search paths has the caller's sci (and any SCI-shaped token) replaced by [redacted]; logger lines on these paths carry the exception class, not its text, and the audit line carries a hash of the input."
+        },
+        "proof": {
+          "type": "constraint",
+          "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check. Everything in dictionary 2026-12-23.31 (lane B) stands.",
+  "change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12858,6 +12879,11 @@
       "version": "2026-12-23.32",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check. Everything in dictionary 2026-12-23.31 (lane B) stands."
+    },
+    {
+      "version": "2026-12-23.33",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes."
     }
   ]
 }
