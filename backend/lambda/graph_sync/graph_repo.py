@@ -251,6 +251,19 @@ class GraphRepository:
         """Liveness probe: ``{"engine", "healthy", "latency_ms", ["error"]}``; never raises."""
         raise NotImplementedError
 
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        """Auto-commit read returning every record (Record-like: ``rec["x"]`` / ``rec.get``).
+        Same access mode as the pre-seam ``session.run`` call sites, so Aura behaviour is
+        unchanged. Score columns come back on Neo4j's scale (``scores_on_neo4j_scale``): an
+        engine whose native scale differs converts inside its adapter, never at call sites."""
+        raise NotImplementedError
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        """Like ``query`` but returns the single record (``None`` when there is none)."""
+        raise NotImplementedError
+
+    scores_on_neo4j_scale = True
+
     def verify_connectivity(self) -> None:
         raise NotImplementedError
 
@@ -298,6 +311,18 @@ class Neo4jRepository(GraphRepository):
 
         with self._driver.session() as s:
             return s.execute_read(_work)
+
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return list(s.run(query, **params))
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return s.run(query, **params).single()
 
     def verify_connectivity(self) -> None:
         self._driver.verify_connectivity()
@@ -478,6 +503,18 @@ def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
     except ImportError as exc:
         raise GraphEngineUnavailable("falkordb adapter layer (DVP-TSK-M98) is not attached") from exc
     return _open
+
+
+def as_repository(handle: Any) -> GraphRepository:
+    """``handle`` itself when it already is a repository, else a repository bound to it."""
+    if isinstance(handle, GraphRepository):
+        return handle
+    import os
+
+    which = (os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
+    if which != "neo4j":
+        raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
+    return Neo4jRepository(handle)
 
 
 def require_driver(engine: Optional[str] = None) -> None:

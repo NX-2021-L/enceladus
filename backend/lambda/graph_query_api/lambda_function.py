@@ -1480,13 +1480,12 @@ def _normalize_embedding(value: Any) -> Optional[List[float]]:
 def _read_anchor_embedding(driver, project_id: str, anchor_record_id: str):
     """One Cypher read: (stored embedding | None, record-derived query text)."""
     try:
-        with driver.session() as session:
-            rec = session.run(
-                "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
-                "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
-                rid=anchor_record_id,
-                project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
+            "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
+            rid=anchor_record_id,
+            project_id=project_id,
+        )
         if rec is None:
             return None, ""
         title, intent = rec.get("title"), rec.get("intent")
@@ -1563,18 +1562,16 @@ def _hybrid_vector_ranks(
         index_name = LABEL_VECTOR_INDEXES[label]
         rows: List[Any] = []
         try:
-            with driver.session() as session:
-                result = session.run(
-                    cypher,
-                    index_name=index_name,
-                    k=k_per_label,
-                    query_embedding=query_embedding,
-                    project_id=project_id,
-                )
-                for rec in result:
-                    rid = rec.get("rid")
-                    if rid:
-                        rows.append((rid, float(rec.get("score") or 0.0)))
+            for rec in _graph_repo.as_repository(driver).query(
+                cypher,
+                index_name=index_name,
+                k=k_per_label,
+                query_embedding=query_embedding,
+                project_id=project_id,
+            ):
+                rid = rec.get("rid")
+                if rid:
+                    rows.append((rid, float(rec.get("score") or 0.0)))
         except Exception as exc:
             # Index missing or unreachable - log and continue with other labels.
             logger.warning("[WARNING] vector index %s query failed: %s", index_name, exc)
@@ -1786,13 +1783,12 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
     Returns 0 on any failure (treated as a non-hub: the full 3-hop walk)."""
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     try:
-        with driver.session() as session:
-            rec = session.run(
-                f"MATCH (a)-[r:{edge_union}]-() "
-                f"WHERE a.record_id = $rid AND a.project_id = $project_id "
-                f"RETURN count(r) AS degree",
-                rid=anchor_record_id, project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            f"MATCH (a)-[r:{edge_union}]-() "
+            f"WHERE a.record_id = $rid AND a.project_id = $project_id "
+            f"RETURN count(r) AS degree",
+            rid=anchor_record_id, project_id=project_id,
+        )
         return int(rec["degree"]) if rec is not None else 0
     except Exception:
         logger.warning("[WARNING] anchor degree precheck failed for %s", anchor_record_id, exc_info=True)
@@ -1846,19 +1842,18 @@ def _hybrid_graph_ranks_cypher_fallback(
     )
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
-            result = session.run(
-                cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
-            )
-            for idx, rec in enumerate(result, start=1):
-                rid = rec.get("rid")
-                if not rid:
-                    continue
-                ranked.append({
-                    "record_id": rid,
-                    "score": float(rec.get("score") or 0.0),
-                    "rank": idx,
-                })
+        result = _graph_repo.as_repository(driver).query(
+            cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
+        )
+        for idx, rec in enumerate(result, start=1):
+            rid = rec.get("rid")
+            if not rid:
+                continue
+            ranked.append({
+                "record_id": rid,
+                "score": float(rec.get("score") or 0.0),
+                "rank": idx,
+            })
     except Exception:
         logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
         return []
@@ -2324,7 +2319,7 @@ def _hybrid_keyword_ranks(
 
     _kt0 = time.perf_counter()
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             for index_name, ft_query in ft_attempts:
                 try:
                     _rows = _collect(session.run(
@@ -2412,13 +2407,11 @@ def _fetch_nodes_by_record_ids(
     )
     out: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
-            result = session.run(cypher, project_id=project_id, rids=record_ids)
-            for rec in result:
-                nd = _node_to_dict(rec["n"], include_embedding=True)
-                rid = nd.get("record_id")
-                if rid:
-                    out[rid] = nd
+        for rec in _graph_repo.as_repository(driver).query(cypher, project_id=project_id, rids=record_ids):
+            nd = _node_to_dict(rec["n"], include_embedding=True)
+            rid = nd.get("record_id")
+            if rid:
+                out[rid] = nd
     except Exception:
         logger.exception("[ERROR] bulk node fetch failed")
     return out
@@ -2667,11 +2660,9 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             "RETURN edge_id, etype, s, e"
         )
         rows = []
-        with driver.session() as session:
-            res = session.run(cypher, rid=anchor_record_id, pid=project_id,
-                              rids=targets)
-            for r in res:
-                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+        for r in _graph_repo.as_repository(driver).query(cypher, rid=anchor_record_id, pid=project_id,
+                                                         rids=targets):
+            rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
         return rows
 
     _pex = concurrent.futures.ThreadPoolExecutor(max_workers=1)

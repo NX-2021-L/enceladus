@@ -83,3 +83,38 @@ def test_falkordb_slot_refused_until_layer_attached(monkeypatch):
         graph_repo.open_repository({})
     with pytest.raises(graph_repo.GraphEngineUnavailable):
         graph_repo.open_repository({}, engine="mystery")
+
+
+def test_query_and_query_one_use_autocommit_run(monkeypatch):
+    class _R(list):
+        def single(self):
+            return self[0] if self else None
+
+    class _S:
+        def __init__(self, rows):
+            self.rows, self.seen = rows, None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def run(self, q, **p):
+            self.seen = (q, p)
+            return _R(self.rows)
+
+    class _D:
+        def __init__(self, rows):
+            self.s = _S(rows)
+
+        def session(self):
+            return self.s
+
+    monkeypatch.delenv("GRAPH_ENGINE", raising=False)
+    d = _D([{"a": 1}, {"a": 2}])
+    repo = graph_repo.as_repository(d)
+    assert repo.query("Q", {"x": 1}, y=2) == [{"a": 1}, {"a": 2}]
+    assert d.s.seen == ("Q", {"x": 1, "y": 2})
+    assert repo.query_one("Q") == {"a": 1}
+    assert graph_repo.as_repository(repo) is repo and repo.scores_on_neo4j_scale is True
