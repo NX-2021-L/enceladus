@@ -64,15 +64,13 @@ def _load_creds() -> dict:
 
 def _driver(creds: dict):
     """A Bolt driver tuned per DOC-D4CB8048798B (max_connection_lifetime < NAT 350s)."""
-    from neo4j import GraphDatabase  # lazy
-    return GraphDatabase.driver(
-        creds["NEO4J_URI"],
-        auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
+    import graph_repo  # lazy
+    return graph_repo.open_repository(creds, driver_options=dict(
         max_connection_lifetime=300,
         keep_alive=True,
         connection_acquisition_timeout=120,
         max_connection_pool_size=20,
-    )
+    )).driver
 
 
 def _drop(session, name: str) -> None:
