@@ -431,6 +431,7 @@ jobs:
           PYTHONPATH="$PWD/backend/lambda/shared_layer/python" python3 -m pytest backend/lambda/shared_layer/test_delivery_lease.py -q -p no:cacheprovider
           (cd backend/lambda/tracker_mutation && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
           (cd backend/lambda/coordination_api && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
+          python3 -m pytest tests/infrastructure/test_delivery_lease_stream_readers_t66_0a.py -q -p no:cacheprovider
 
       # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
       # the gate serves one repo. github_integration's registry tests run in the step above.

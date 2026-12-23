@@ -5,6 +5,7 @@ No AWS, no network.
 """
 import copy
 import json
+from pathlib import Path
 import os
 import sys
 import unittest
@@ -19,11 +20,12 @@ SESSION = "ENC-SES-1FI"
 PAYLOAD = {"repo": REPO, "session_id": SESSION}
 
 
-def _card(status="approved", payload=None, requested_session=SESSION, approver="io@example.test", mutation_type="delivery_lease"):
+def _card(status="approved", payload=None, requested_session=SESSION, approver="io@example.test",
+          mutation_type="delivery_lease", decided_at="2026-12-23T04:30:00Z", esc_id="ENC-ESC-900"):
     item = {
         "project_id": {"S": "enceladus"},
-        "record_id": {"S": "escalation#ENC-ESC-900"},
-        "item_id": {"S": "ENC-ESC-900"},
+        "record_id": {"S": f"escalation#{esc_id}"},
+        "item_id": {"S": esc_id},
         "record_type": {"S": "escalation"},
         "status": {"S": status},
         "mutation_type": {"S": mutation_type},
@@ -37,6 +39,8 @@ def _card(status="approved", payload=None, requested_session=SESSION, approver="
     }
     if approver:
         item["approved_by"] = {"M": {"email": {"S": approver}, "sub": {"S": "sub-1"}}}
+    if decided_at:
+        item["decision"] = {"M": {"decision": {"S": "approve"}, "decider": {"S": approver or ""}, "decidedAt": {"S": decided_at}}}
     return item
 
 
@@ -86,6 +90,7 @@ class _Base(unittest.TestCase):
             mock.patch.object(lf, "_get_events", return_value=mock.MagicMock()),
             mock.patch.object(lf, "_gate_now", return_value=__import__("datetime").datetime(2026, 12, 23, 5, 0, tzinfo=__import__("datetime").timezone.utc)),
             mock.patch.object(lf, "_get_agent_session", side_effect=lambda sid: self.live if sid == SESSION else None),
+            mock.patch.object(dl, "_now_default", return_value=__import__("datetime").datetime(2026, 12, 23, 5, 0, tzinfo=__import__("datetime").timezone.utc)),
             mock.patch.object(lf, "_delivery_lease_registry_entries", side_effect=lambda pid: self.entries),
         ]
         for p in self._patches:
@@ -120,23 +125,216 @@ class RegistryTests(unittest.TestCase):
         self.assertNotEqual(v({"repo": REPO, "session_id": "root"}, "task"), "")
         self.assertNotEqual(v({"repo": REPO, "session_id": SESSION, "principal_kind": "human"}, "task"), "")
 
-    def test_filing_a_card_writes_no_lease(self):
-        """The request path writes an escalation item and nothing else."""
-        import lambda_function as lf
 
+class FilingTests(_Base):
+    BODY = {"mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A", "payload": dict(PAYLOAD),
+            "justification": "I deliver this task",
+            "requested_by": {"session_id": SESSION, "agent_type_id": "ENC-AGT-00Y", "sci_present": True}}
+
+    def _file(self, body):
         ddb = mock.MagicMock()
         ddb.get_item.return_value = {"Item": TASK}
-        body = {"mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A", "payload": dict(PAYLOAD),
-                "justification": "I deliver this task", "requested_by": {"session_id": SESSION, "agent_type_id": "ENC-AGT-00Y", "sci_present": True}}
-        with mock.patch.object(lf, "ENABLE_ESCALATION_PRIMITIVE", True), mock.patch.object(lf, "_get_ddb", return_value=ddb), \
-             mock.patch.object(lf, "_get_project_prefix", return_value="ENC"), \
-             mock.patch.object(lf, "_next_record_id", return_value="ENC-ESC-901"), \
-             mock.patch.object(lf, "_notify_escalation_event"):
-            resp = lf._handle_escalation_request("enceladus", body)
-        self.assertEqual(resp["statusCode"], 201)
+        with mock.patch.object(self.lf, "_get_ddb", return_value=ddb), \
+             mock.patch.object(self.lf, "_get_project_prefix", return_value="ENC"), \
+             mock.patch.object(self.lf, "_next_record_id", return_value="ENC-ESC-901"), \
+             mock.patch.object(self.lf, "_notify_escalation_event"):
+            resp = self.lf._handle_escalation_request("enceladus", copy.deepcopy(body))
         written = [c.kwargs["Item"]["record_id"]["S"] for c in ddb.put_item.call_args_list]
+        return resp, written
+
+    def test_filing_a_card_writes_a_card_and_never_a_lease(self):
+        resp, written = self._file(self.BODY)
+        self.assertEqual(resp["statusCode"], 201, resp["body"])
         self.assertEqual(written, ["escalation#ENC-ESC-901"])
         self.assertFalse(any(r.startswith("delivery-lease#") for r in written))
+
+    def test_a_card_that_could_only_fail_at_apply_is_refused_at_filing(self):
+        cases = {
+            "another session": dict(self.BODY, payload={"repo": REPO, "session_id": "ENC-SES-OTHER"}),
+            "repo not on the project": dict(self.BODY, payload={"repo": "NX-2021-L/finance", "session_id": SESSION}),
+        }
+        for name, body in cases.items():
+            resp, written = self._file(body)
+            self.assertEqual(resp["statusCode"], 400, name)
+            self.assertEqual(written, [], name)  # nothing reaches io's queue
+        self.entries = [{"repo": REPO, "read_class": "readable", "write": False}]
+        resp, written = self._file(self.BODY)
+        self.assertEqual((resp["statusCode"], written), (400, []))
+        self.entries = []
+        resp, written = self._file(self.BODY)
+        self.assertEqual((resp["statusCode"], written), (400, []))
+        self.live = {"session_id": SESSION, "status": "retired"}
+        self.entries = [{"repo": REPO, "read_class": "readable", "write": True}]
+        resp, written = self._file(self.BODY)
+        self.assertEqual((resp["statusCode"], written), (400, []))
+
+    def test_the_legacy_mutation_types_are_filed_exactly_as_before(self):
+        handler = self.lf._ESCALATION_MUTATION_HANDLERS
+        self.assertNotIn("validate_request", handler["deploy_arc_change"])
+        self.assertNotIn("validate_request", handler["direct_state_override"])
+
+
+class OldCardTests(_Base):
+    """Guard 2 at the handler: an older approved card never beats a newer one, a revoke, or its own clock."""
+
+    def _apply_card(self, ddb, card):
+        ddb.escalation = card
+        with mock.patch.object(self.lf, "_get_ddb", return_value=ddb):
+            return self.lf._handle_escalation_apply("enceladus", card["item_id"]["S"], {"write_source": {"provider": "io:test"}})
+
+    def test_an_old_card_re_driven_after_a_newer_grant_changes_nothing(self):
+        ddb = _Ddb(_card())
+        old = _card(decided_at="2026-12-23T04:10:00Z", esc_id="ENC-ESC-OLD")
+        new = _card(decided_at="2026-12-23T04:40:00Z", esc_id="ENC-ESC-NEW")
+        self.assertEqual(self._apply_card(ddb, new)["statusCode"], 200)
+        resp = self._apply_card(ddb, old)
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn("STALE_APPROVAL", resp["body"])
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["escalation_id"], {"S": "ENC-ESC-NEW"})
+
+    def test_an_old_card_re_driven_after_a_revoke_cannot_bring_the_lease_back(self):
+        ddb = _Ddb(_card())
+        self.assertEqual(self._apply_card(ddb, _card(decided_at="2026-12-23T04:10:00Z", esc_id="ENC-ESC-A"))["statusCode"], 200)
+        ddb.items["delivery-lease#nx-2021-l/enceladus"]["revoked_at"] = {"S": "2026-12-23T04:50:00Z"}
+        resp = self._apply_card(ddb, _card(decided_at="2026-12-23T04:20:00Z", esc_id="ENC-ESC-B"))
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn("STALE_APPROVAL", resp["body"])
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["escalation_id"], {"S": "ENC-ESC-A"})
+
+    def test_a_card_approved_after_the_revoke_does_grant_again(self):
+        ddb = _Ddb(_card())
+        self._apply_card(ddb, _card(decided_at="2026-12-23T04:10:00Z", esc_id="ENC-ESC-A"))
+        ddb.items["delivery-lease#nx-2021-l/enceladus"]["revoked_at"] = {"S": "2026-12-23T04:50:00Z"}
+        resp = self._apply_card(ddb, _card(decided_at="2026-12-23T04:55:00Z", esc_id="ENC-ESC-C"))
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+
+    def test_the_deadline_counts_from_io_s_approval_not_from_the_apply(self):
+        ddb = _Ddb(_card())
+        resp = self._apply_card(ddb, _card(decided_at="2026-12-20T05:00:00Z", payload={"repo": REPO, "session_id": SESSION, "ttl_days": 7}))
+        # approved 3 days before "now" (2026-12-23T05:00Z in these tests): ends 4 days from now, not 7
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["deadline"], {"S": "2026-12-27T05:00:00Z"})
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["approved_at"], {"S": "2026-12-20T05:00:00Z"})
+
+    def test_a_card_whose_window_has_already_closed_grants_nothing(self):
+        ddb = _Ddb(_card())
+        resp = self._apply_card(ddb, _card(decided_at="2026-12-10T05:00:00Z"))
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn("APPROVAL_EXPIRED", resp["body"])
+        self.assertEqual(ddb.puts, [])
+
+    def test_a_card_with_no_approval_time_grants_nothing(self):
+        resp, ddb = self._apply(_card(decided_at=""))
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn("no approval time", resp["body"])
+        self.assertEqual(ddb.puts, [])
+
+    def test_the_repo_and_session_come_from_the_stored_card_never_from_the_apply_call(self):
+        ddb = _Ddb(_card())
+        ddb.escalation = _card()
+        evil = {"write_source": {"provider": "io:test"}, "repo": "NX-2021-L/finance", "session_id": "ENC-SES-EVIL",
+                "payload": {"repo": "NX-2021-L/finance", "session_id": "ENC-SES-EVIL"}, "ttl_days": 14}
+        with mock.patch.object(self.lf, "_get_ddb", return_value=ddb):
+            resp = self.lf._handle_escalation_apply("enceladus", "ENC-ESC-900", evil)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(list(ddb.items), ["delivery-lease#nx-2021-l/enceladus"])
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["session_id"], {"S": SESSION})
+
+    def test_the_apply_result_and_the_card_carry_no_email(self):
+        resp, ddb = self._apply(_card())
+        self.assertNotIn("@", json.dumps(json.loads(resp["body"])["result"]))
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["granted_by"], {"S": "io@example.test"})  # stored only
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["write_source"]["M"]["channel"], {"S": "mutation_api"})
+
+
+class SideDoorTests(_Base):
+    """Guard 5: the generic tracker routes, with or without the internal key, cannot touch a lease item."""
+
+    PATHS = [
+        "/api/v1/tracker/enceladus/delivery-lease/nx-2021-l/enceladus",
+        "/api/v1/tracker/enceladus/delivery_lease/nx-2021-l-enceladus",
+        "/api/v1/tracker/enceladus/delivery-lease",
+        "/api/v1/tracker/enceladus/task/delivery-lease#nx-2021-l/enceladus",
+        "/api/v1/tracker/enceladus/task/delivery-lease%23nx-2021-l%2Fenceladus",
+        "/api/v1/tracker/enceladus/task/nx-2021-l/enceladus",
+        "/api/v1/tracker/delivery-lease%23nx-2021-l%2Fenceladus/task/ENC-TSK-T66-0A",
+        "/api/v1/tracker/enceladus/delivery-lease#nx-2021-l/enceladus/log",
+        "/api/v1/tracker/enceladus/escalation/delivery-lease#nx-2021-l/enceladus",
+    ]
+
+    def _call(self, method, path, internal, body=None):
+        writes = []
+        ddb = mock.MagicMock()
+        ddb.get_item.return_value = {}
+        for name in ("put_item", "update_item", "delete_item", "transact_write_items", "batch_write_item"):
+            getattr(ddb, name).side_effect = lambda *a, _n=name, **k: writes.append((_n, k)) or {}
+        claims = {"auth_mode": "internal-key", "sub": "internal-key"} if internal else None
+        auth = (claims, None) if internal else (None, self.lf._error(401, "Authentication required."))
+        event = {"requestContext": {"http": {"method": method, "path": path}}, "rawPath": path,
+                 "headers": {"x-coordination-internal-key": "k"} if internal else {}, "body": json.dumps(body or {})}
+        with mock.patch.object(self.lf, "_get_ddb", return_value=ddb), mock.patch.object(self.lf, "_authenticate", return_value=auth):
+            resp = self.lf._lambda_handler_inner(event, None)
+        return resp, writes
+
+    def _touches_a_lease(self, writes):
+        text = json.dumps(writes, default=str)
+        return "delivery-lease#" in text
+
+    def test_no_generic_route_creates_sets_patches_or_deletes_a_lease_item(self):
+        for internal in (True, False):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                for path in self.PATHS:
+                    resp, writes = self._call(method, path, internal, {"field": "session_id", "value": "ENC-SES-EVIL",
+                                                                       "title": "x", "record_id": "delivery-lease#nx-2021-l/enceladus"})
+                    self.assertFalse(self._touches_a_lease(writes), (method, path, internal, writes))
+                    self.assertNotIn(resp["statusCode"], (200, 201), (method, path, internal))
+
+    def test_the_generic_record_types_are_a_closed_set_that_has_no_delivery_lease(self):
+        pattern = self.lf._RE_RECORD.pattern
+        self.assertNotIn("delivery", pattern)
+        for forbidden in ("delivery-lease", "delivery_lease"):
+            self.assertIsNone(self.lf._RE_RECORD.match(f"/api/v1/tracker/enceladus/{forbidden}/x"))
+            self.assertIsNone(self.lf._RE_RECORD_SUB.match(f"/api/v1/tracker/enceladus/{forbidden}/x/log"))
+            self.assertIsNone(self.lf._RE_TYPE_COLLECTION.match(f"/api/v1/tracker/enceladus/{forbidden}"))
+
+    def test_a_record_key_the_generic_routes_build_can_never_start_with_the_lease_prefix(self):
+        """A key is <type>#<id>; the type is one of a closed set and the id has no '#' or '/'."""
+        for t in ("task", "issue", "feature", "lesson", "plan", "generation"):
+            for rid in ("delivery-lease", "delivery-lease-x", "nx-2021-l"):
+                m = self.lf._RE_RECORD.match(f"/api/v1/tracker/enceladus/{t}/{rid}")
+                self.assertTrue(m and not f"{m.group('type')}#{m.group('id')}".startswith("delivery-lease#"))
+        for bad in ("delivery-lease#x", "a/b", "a%23b"):
+            self.assertIsNone(self.lf._RE_RECORD.match(f"/api/v1/tracker/enceladus/task/{bad}"), bad)
+
+    def test_an_escalation_card_cannot_name_a_lease_item_as_its_target(self):
+        for target in ("delivery-lease#nx-2021-l/enceladus", "ENC-LSE-001", "NX-2021-L/enceladus"):
+            record_type, sort_key, err = self.lf._parse_escalation_target(target)
+            self.assertTrue(err or not str(sort_key).startswith("delivery-lease#"), target)
+
+
+class ListScanTests(_Base):
+    """Guard 6, the read side: the unfiltered list and census walks never return a lease item."""
+
+    LEASE = {"project_id": {"S": "enceladus"}, "record_id": {"S": "delivery-lease#nx-2021-l/enceladus"},
+             "record_type": {"S": "delivery_lease"}, "item_id": {"S": "delivery-lease#nx-2021-l/enceladus"},
+             "session_id": {"S": "ENC-SES-AAA"}}
+    TASK_ROW = {"project_id": {"S": "enceladus"}, "record_id": {"S": "task#ENC-TSK-001"}, "record_type": {"S": "task"},
+                "item_id": {"S": "ENC-TSK-001"}, "status": {"S": "open"}, "title": {"S": "t"}, "updated_at": {"S": "x"}}
+
+    def test_the_unfiltered_list_walk_drops_the_lease_item(self):
+        ddb = mock.MagicMock()
+        ddb.query.return_value = {"Items": [self.LEASE, self.TASK_ROW]}
+        with mock.patch.object(self.lf, "_get_ddb", return_value=ddb):
+            resp = self.lf._handle_list_records("enceladus", {})
+        body = json.loads(resp["body"])
+        ids = [r.get("record_id") for r in body.get("records", body.get("items", []))]
+        self.assertNotIn("delivery-lease#nx-2021-l/enceladus", ids)
+        self.assertIn("task#ENC-TSK-001", ids)
+
+    def test_the_census_walk_drops_the_lease_item(self):
+        source = (Path(__file__).parent / "lambda_function.py").read_text(encoding="utf-8")
+        walk = source[source.index("# D5: escalations are counted ONLY"):]
+        self.assertIn('item.get("record_type") == "delivery_lease"', walk[:1200])
 
 
 class ApplyTests(_Base):
@@ -205,9 +403,8 @@ class ApplyTests(_Base):
         # a later approved card from a different session on the same repo, same table
         self.live = {"session_id": "ENC-SES-2ND", "status": "claimed"}
         with mock.patch.object(self.lf, "_get_agent_session", side_effect=lambda sid: self.live):
-            second = _card(payload={"repo": REPO, "session_id": "ENC-SES-2ND", "ttl_days": 3}, requested_session="ENC-SES-2ND")
-            second["item_id"] = {"S": "ENC-ESC-901"}
-            second["record_id"] = {"S": "escalation#ENC-ESC-901"}
+            second = _card(payload={"repo": REPO, "session_id": "ENC-SES-2ND", "ttl_days": 3}, requested_session="ENC-SES-2ND",
+                           decided_at="2026-12-23T04:45:00Z", esc_id="ENC-ESC-901")
             ddb.escalation = second
             with mock.patch.object(self.lf, "_get_ddb", return_value=ddb):
                 resp2 = self.lf._handle_escalation_apply("enceladus", "ENC-ESC-901", {"write_source": {"provider": "io:test"}})

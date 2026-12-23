@@ -11370,15 +11370,21 @@ def _render_escalation_diff(
                 for field, requested in field_values.items()
             }
     elif mutation_type == "delivery_lease":
-        # ENC-TSK-T66-0A: io sees who holds the repo now and who would hold it, and until when.
+        # ENC-TSK-T66-0A: io sees who holds the repo now, who would, and the exact end time he would be
+        # approving. The deadline counts from his APPROVAL (not from the apply), so the end shown is the
+        # one that holds if he approves at the rendered time; the card says so in its own line.
         repo = str(payload.get("repo") or "")
-        ttl = payload.get("ttl_days")
+        ttl_raw = payload.get("ttl_days")
+        ttl = ttl_raw if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) else _delivery_lease.DEFAULT_TTL_DAYS
+        rendered = _gate_now()
         diff["field"] = "delivery_lease"
         diff["current"] = None
         diff["requested"] = {
             "repo": repo,
             "session_id": payload.get("session_id"),
-            "ttl_days": ttl if isinstance(ttl, int) else _delivery_lease.DEFAULT_TTL_DAYS,
+            "ttl_days": ttl,
+            "ends_at_if_approved_now": _gate_fmt(rendered + dt.timedelta(days=ttl)),
+            "counts_from": "your approval, not from when it is applied",
         }
         try:
             project = str(escalation.get("project_id") or "")
@@ -17705,9 +17711,27 @@ def _handle_delivery_lease_get(event: Dict[str, Any]) -> Dict[str, Any]:
     return _response(200, {"repo": repo, "lease": _delivery_lease._public_view(lease) if lease else None})
 
 
+def _require_lease_revoker(claims: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """io's revoke: BOTH existing checks, each on its own. The allow-list alone is not enough, because
+    machine users in the human pool carry genuine ID tokens (ENC-TSK-M12); the human-principal check
+    alone is not enough, because any human in the pool is not io. None when the caller may revoke."""
+    if _is_human_cognito_principal(claims) and _is_allowlisted_escalation_decider(claims):
+        return None
+    logger.warning(
+        "delivery lease revoke refused: auth_mode=%r token_use=%r email=%r",
+        (claims or {}).get("auth_mode"), (claims or {}).get("token_use"), (claims or {}).get("email"),
+    )
+    return _error(
+        403,
+        "Ending a delivery lease requires an interactive human Cognito ID token for an identity on the "
+        "approver allowlist. Internal-key, managed-token and machine principals are refused.",
+        code="DELIVERY_LEASE_REVOKER_REQUIRED",
+    )
+
+
 def _handle_delivery_lease_revoke(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """POST /api/v1/coordination/delivery-leases/revoke -- io ends a lease. Human allow-listed principal only."""
-    denied = _require_component_decider(claims)
+    denied = _require_lease_revoker(claims)
     if denied:
         return denied
     try:
@@ -17721,6 +17745,7 @@ def _handle_delivery_lease_revoke(event: Dict[str, Any], claims: Dict[str, Any])
     try:
         lease = _delivery_lease.revoke(
             _get_ddb(), TRACKER_TABLE, project_id=project_id, repo=repo, revoked_by=_code_repos_actor(claims),
+            write_source={"channel": "mutation_api", "provider": "delivery_lease_revoke"},
         )
     except _delivery_lease.LeaseError as exc:
         status = 404 if exc.code == "NO_LEASE" else 409 if exc.code == "LEASE_CONFLICT" else 400

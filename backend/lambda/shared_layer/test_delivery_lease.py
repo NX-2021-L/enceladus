@@ -45,8 +45,16 @@ class FakeDdb:
         if ConditionExpression == "attribute_not_exists(record_id)":
             if cur is not None:
                 raise _CondFail()
-        elif ConditionExpression == "attribute_exists(record_id) AND lease_seq = :prior":
+        elif ConditionExpression == (
+            "attribute_exists(record_id) AND lease_seq = :prior AND approved_at < :approved "
+            "AND (attribute_not_exists(revoked_at) OR revoked_at < :approved)"
+        ):
+            approved = ExpressionAttributeValues[":approved"]["S"]
             if cur is None or cur["lease_seq"]["N"] != ExpressionAttributeValues[":prior"]["N"]:
+                raise _CondFail()
+            if not cur["approved_at"]["S"] < approved:
+                raise _CondFail()
+            if "revoked_at" in cur and not cur["revoked_at"]["S"] < approved:
                 raise _CondFail()
         else:
             raise AssertionError(f"unexpected condition {ConditionExpression}")
@@ -59,11 +67,15 @@ class FakeDdb:
             raise _CondFail()
         cur["revoked_at"] = ExpressionAttributeValues[":at"]
         cur["revoked_by"] = ExpressionAttributeValues[":by"]
+        cur["write_kind"] = ExpressionAttributeValues[":wk"]
+        cur["write_source"] = ExpressionAttributeValues[":ws"]
 
 
-def _grant(ddb, session="ENC-SES-AAA", now=T0, by=IO, **kw):
+def _grant(ddb, session="ENC-SES-AAA", now=T0, by=IO, approved_at=None, **kw):
+    """Approval time defaults to the apply time; tests that matter pass their own."""
     return dl.grant(ddb, "tracker", project_id=PROJECT, repo=REPO, session_id=session,
-                    escalation_id="ENC-ESC-001", granted_by=by, now=now, **kw)
+                    escalation_id="ENC-ESC-001", granted_by=by, now=now,
+                    approved_at=approved_at if approved_at is not None else now, **kw)
 
 
 def _check(ddb, session="ENC-SES-AAA", now=T0 + timedelta(hours=1), status="claimed", repo=REPO):
@@ -74,7 +86,7 @@ def _check(ddb, session="ENC-SES-AAA", now=T0 + timedelta(hours=1), status="clai
 class RequestPayloadTests(unittest.TestCase):
     def test_a_good_request_passes(self):
         self.assertEqual(dl.validate_request_payload({"repo": REPO, "session_id": "ENC-SES-1FI"}), "")
-        self.assertEqual(dl.validate_request_payload({"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": 30}), "")
+        self.assertEqual(dl.validate_request_payload({"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": 14}), "")
 
     def test_every_malformed_request_is_refused(self):
         bad = [
@@ -85,7 +97,7 @@ class RequestPayloadTests(unittest.TestCase):
             {"repo": "../x", "session_id": "ENC-SES-1FI"},
             {"repo": REPO, "session_id": "root"},
             {"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": 0},
-            {"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": 31},
+            {"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": 15},
             {"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": True},
             {"repo": REPO, "session_id": "ENC-SES-1FI", "ttl_days": "7"},
             {"repo": REPO, "session_id": "ENC-SES-1FI", "principal_kind": "human"},
@@ -112,7 +124,7 @@ class GrantTests(unittest.TestCase):
     def test_ttl_is_honoured_within_bounds(self):
         ddb = FakeDdb()
         self.assertEqual(_grant(ddb, ttl_days=2)["deadline"], "2026-12-25T12:00:00Z")
-        for bad in (0, 31, True, "7", 1.5):
+        for bad in (0, 15, 31, True, "7", 1.5):
             with self.assertRaises(dl.LeaseError, msg=str(bad)):
                 _grant(FakeDdb(), ttl_days=bad)
 
@@ -193,7 +205,10 @@ class CheckTests(unittest.TestCase):
         dl.revoke(self.ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by=IO, now=T0 + timedelta(hours=2))
         r = _check(self.ddb, now=T0 + timedelta(hours=3))
         self.assertEqual((r.allowed, r.reason), (False, dl.REVOKED))
-        self.assertEqual(r.lease["revoked_by"], IO)
+        self.assertEqual(r.lease["revoked_by"], "io")  # the public view names no email
+        stored = self.ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]
+        self.assertEqual(stored["revoked_by"], {"S": IO})  # the stored item keeps it
+        self.assertIn(stored["write_kind"], ({"S": "marker"},))
 
     def test_at_and_after_the_deadline_the_lease_is_refused_with_no_scheduler(self):
         just_before = _check(self.ddb, now=T0 + timedelta(days=7) - timedelta(seconds=1))
@@ -247,6 +262,138 @@ class RevokeTests(unittest.TestCase):
         with self.assertRaises(dl.LeaseError) as cm:
             dl.revoke(ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by="")
         self.assertEqual(cm.exception.code, "NO_PRINCIPAL")
+
+
+class ApprovalOrderTests(unittest.TestCase):
+    """Guard 2: an older approved card, re-driven after a failure, never beats a newer one."""
+
+    def test_an_old_card_after_a_newer_grant_is_refused_and_changes_nothing(self):
+        ddb = FakeDdb()
+        _grant(ddb, session="ENC-SES-AAA", approved_at=T0 + timedelta(hours=1), now=T0 + timedelta(hours=1))
+        _grant(ddb, session="ENC-SES-BBB", approved_at=T0 + timedelta(hours=3), now=T0 + timedelta(hours=3))
+        with self.assertRaises(dl.LeaseError) as cm:  # the first card is re-driven later
+            _grant(ddb, session="ENC-SES-AAA", approved_at=T0 + timedelta(hours=1), now=T0 + timedelta(hours=4))
+        self.assertEqual(cm.exception.code, "STALE_APPROVAL")
+        item = ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]
+        self.assertEqual((item["session_id"], item["lease_seq"]), ({"S": "ENC-SES-BBB"}, {"N": "2"}))
+
+    def test_an_old_card_after_a_revoke_cannot_bring_the_lease_back(self):
+        ddb = FakeDdb()
+        _grant(ddb, session="ENC-SES-AAA", approved_at=T0 + timedelta(hours=1), now=T0 + timedelta(hours=1))
+        dl.revoke(ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by=IO, now=T0 + timedelta(hours=5))
+        # a second card, approved before the revoke, is re-driven after it
+        with self.assertRaises(dl.LeaseError) as cm:
+            _grant(ddb, session="ENC-SES-BBB", approved_at=T0 + timedelta(hours=4), now=T0 + timedelta(hours=6))
+        self.assertEqual(cm.exception.code, "STALE_APPROVAL")
+        self.assertEqual(_check(ddb, session="ENC-SES-AAA", now=T0 + timedelta(hours=7)).reason, dl.REVOKED)
+        self.assertFalse(_check(ddb, session="ENC-SES-BBB", now=T0 + timedelta(hours=7)).allowed)
+
+    def test_io_approving_again_after_a_revoke_makes_a_live_lease(self):
+        ddb = FakeDdb()
+        _grant(ddb, session="ENC-SES-AAA", approved_at=T0, now=T0)
+        dl.revoke(ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by=IO, now=T0 + timedelta(hours=2))
+        new = _grant(ddb, session="ENC-SES-BBB", approved_at=T0 + timedelta(hours=3), now=T0 + timedelta(hours=3))
+        self.assertEqual(new["last_revoked_at"], "2026-12-23T14:00:00Z")  # the revoke is remembered
+        self.assertTrue(_check(ddb, session="ENC-SES-BBB", now=T0 + timedelta(hours=4)).allowed)
+
+    def test_the_same_second_is_not_later(self):
+        ddb = FakeDdb()
+        _grant(ddb, approved_at=T0, now=T0)
+        with self.assertRaises(dl.LeaseError) as cm:
+            _grant(ddb, session="ENC-SES-BBB", approved_at=T0, now=T0 + timedelta(minutes=1))
+        self.assertEqual(cm.exception.code, "STALE_APPROVAL")
+
+    def test_the_write_condition_itself_refuses_a_stale_approval_that_slipped_past_the_read(self):
+        ddb = FakeDdb()
+        _grant(ddb, session="ENC-SES-AAA", approved_at=T0, now=T0)
+        real_read = dl.read
+
+        def read_then_newer_grant_lands(*a, **k):
+            lease = real_read(*a, **k)
+            if not getattr(read_then_newer_grant_lands, "done", False):
+                read_then_newer_grant_lands.done = True
+                _grant(ddb, session="ENC-SES-CCC", approved_at=T0 + timedelta(hours=9), now=T0 + timedelta(hours=9))
+            return lease
+
+        dl.read = read_then_newer_grant_lands
+        try:
+            with self.assertRaises(dl.LeaseError) as cm:
+                _grant(ddb, session="ENC-SES-BBB", approved_at=T0 + timedelta(hours=2), now=T0 + timedelta(hours=10))
+        finally:
+            dl.read = real_read
+        self.assertEqual(cm.exception.code, "LEASE_CONFLICT")
+        self.assertEqual(ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]["session_id"], {"S": "ENC-SES-CCC"})
+
+    def test_a_revoke_keeps_the_item_in_place_as_a_marker(self):
+        ddb = FakeDdb()
+        _grant(ddb)
+        dl.revoke(ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by=IO, now=T0 + timedelta(hours=1))
+        item = ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]
+        self.assertIn("revoked_at", item)
+        self.assertEqual(item["session_id"], {"S": "ENC-SES-AAA"})  # still there, never deleted
+
+
+class DeadlineFromApprovalTests(unittest.TestCase):
+    def test_the_deadline_counts_from_io_s_approval_not_from_the_apply(self):
+        ddb = FakeDdb()
+        lease = _grant(ddb, approved_at=T0, now=T0 + timedelta(days=2))  # applied two days after approval
+        self.assertEqual(lease["approved_at"], "2026-12-23T12:00:00Z")
+        self.assertEqual(lease["deadline"], "2026-12-30T12:00:00Z")  # approval + 7 days, not apply + 7 days
+
+    def test_a_card_applied_after_its_window_has_closed_grants_nothing(self):
+        ddb = FakeDdb()
+        with self.assertRaises(dl.LeaseError) as cm:
+            _grant(ddb, approved_at=T0, now=T0 + timedelta(days=7, seconds=1))
+        self.assertEqual(cm.exception.code, "APPROVAL_EXPIRED")
+        self.assertEqual(ddb.items, {})
+
+    def test_a_grant_with_no_approval_time_is_refused(self):
+        for bad in (None, "2026-12-23", datetime(2026, 12, 23, 12, 0, 0)):  # a naive time is not trusted either
+            with self.assertRaises(dl.LeaseError, msg=str(bad)) as cm:
+                dl.grant(FakeDdb(), "tracker", project_id=PROJECT, repo=REPO, session_id="ENC-SES-AAA",
+                         escalation_id="e", granted_by=IO, approved_at=bad, now=T0)
+            self.assertEqual(cm.exception.code, "NO_APPROVAL_TIME")
+
+    def test_the_longest_lease_a_session_may_ask_for_is_fourteen_days(self):
+        self.assertEqual(dl.MAX_TTL_DAYS, 14)
+        self.assertEqual(_grant(FakeDdb(), ttl_days=14)["deadline"], "2027-01-06T12:00:00Z")
+        with self.assertRaises(dl.LeaseError):
+            _grant(FakeDdb(), ttl_days=15)
+
+    def test_timestamps_parse_in_every_form_the_queue_writes(self):
+        for raw in ("2026-12-23T12:00:00Z", "2026-12-23T12:00:00+00:00", "2026-12-23T12:00:00.123456Z", "2026-12-23T04:00:00-08:00"):
+            self.assertEqual(dl.parse_timestamp(raw), T0, raw)
+        for raw in ("", None, "soon", "2026-12-23", "2026-12-23T12:00:00"):
+            self.assertIsNone(dl.parse_timestamp(raw), raw)
+
+
+class WhatIsStoredAndWhatIsShownTests(unittest.TestCase):
+    def test_the_stored_item_has_a_known_write_source_so_the_governance_audit_stays_quiet(self):
+        ddb = FakeDdb()
+        _grant(ddb, write_source={"channel": "mutation_api", "provider": "delivery_lease_apply"})
+        item = ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]
+        self.assertEqual(item["write_source"]["M"]["channel"], {"S": "mutation_api"})
+        # and the default is still a known channel, never empty
+        ddb2 = FakeDdb()
+        _grant(ddb2)
+        self.assertEqual(ddb2.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]["write_source"]["M"]["channel"], {"S": "mutation_api"})
+
+    def test_the_public_view_names_no_email_but_the_stored_item_keeps_it(self):
+        ddb = FakeDdb()
+        _grant(ddb, by=IO)
+        dl.revoke(ddb, "tracker", project_id=PROJECT, repo=REPO, revoked_by="io-revoker@example.test", now=T0 + timedelta(hours=1))
+        stored = ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]
+        self.assertEqual(stored["granted_by"], {"S": IO})
+        view = dl.read(ddb, "tracker", PROJECT, REPO)
+        public = dl._public_view(view)
+        self.assertEqual((public["approved_by"], public["revoked_by"]), ("io", "io"))
+        text = repr(public) + repr(_check(ddb, now=T0 + timedelta(hours=2)).as_dict())
+        self.assertNotIn("@", text)
+        self.assertNotIn("granted_by", public)
+
+    def test_the_grant_result_is_not_a_public_view_but_carries_no_secret(self):
+        lease = _grant(FakeDdb())
+        self.assertNotIn("token", repr(lease).lower())
 
 
 class SurfaceTests(unittest.TestCase):
