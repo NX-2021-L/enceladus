@@ -532,3 +532,76 @@ def test_the_pointer_line_is_present_once_and_names_no_version(relative):
     text = (Path(__file__).resolve().parents[2] / relative).read_text(encoding="utf-8")
     assert text.count(POINTER) == 1
     assert "rule-block v" not in POINTER  # a line with no version never has to be edited again
+
+
+# --------------------------------------------------------------- the installation-repos route (ENC-TSK-T98)
+
+
+def test_installation_call_matches_the_routes_real_answer_and_its_deadline(server, monkeypatch):
+    seen = {}
+
+    def fake(method, path, payload=None, timeout=20):
+        seen.update(method=method, path=path, timeout=timeout)
+        return {"success": True, "repos": ["NX-2021-L/enceladus", "NX-2021-L/stray"], "count": 2}
+
+    monkeypatch.setattr(server, "_github_api_request", fake)
+    out = server._code_installation_call()
+    assert out == {"repos": ["NX-2021-L/enceladus", "NX-2021-L/stray"]}
+    assert (seen["method"], seen["path"]) == ("GET", "/code/installation-repos")
+    # A cold call can take several seconds: more than 5, and short enough to sit beside the registry call.
+    assert 8 <= seen["timeout"] <= 15
+
+
+def test_installation_call_is_none_on_the_routes_errors(server, monkeypatch):
+    for answer in (
+        {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "m"}},
+        {"success": False, "error": {"code": "PERMISSION_DENIED"}},
+        {"error": "Route not found"},
+    ):
+        monkeypatch.setattr(server, "_github_api_request", lambda *a, _r=answer, **k: _r)
+        assert server._code_installation_call() is None
+
+
+def test_a_slow_installation_list_does_not_hold_code_repos_past_its_deadline(fk, monkeypatch):
+    import threading
+    import time
+
+    gate = threading.Event()
+
+    def slow():
+        gate.wait(5)
+        return {"repos": ["NX-2021-L/stray"]}
+
+    monkeypatch.setattr(cr, "REPOS_DEADLINE_SECONDS", 0.3)
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=lambda: fk.registry_answer, installation=slow, clock=time.monotonic
+    )
+    started = time.monotonic()
+    out = client.repos()
+    assert time.monotonic() - started < 2.0
+    assert out["success"] is True and out["counts"]["unclassified"] is None  # unknown, never zero
+    gate.set()
+
+
+def test_the_registry_and_the_installation_list_are_read_at_the_same_time(fk):
+    import threading
+    import time
+
+    started = []
+    barrier = threading.Barrier(2, timeout=3)
+
+    def registry():
+        started.append("registry")
+        barrier.wait()
+        return fk.registry_answer
+
+    def installation():
+        started.append("installation")
+        barrier.wait()
+        return fk.installation_answer
+
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=registry, installation=installation, clock=time.monotonic
+    )
+    out = client.repos()  # a serial implementation would time the barrier out
+    assert out["success"] is True and sorted(started) == ["installation", "registry"]

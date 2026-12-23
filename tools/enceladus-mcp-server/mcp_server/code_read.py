@@ -37,6 +37,9 @@ SNAPSHOT_TIMEOUT_SECONDS = 17.0
 MIN_READ_SECONDS = 6.0
 MIN_SEARCH_READ_SECONDS = 12.0
 
+# code.repos reads the registry and the installation list together; the whole call stays under this.
+REPOS_DEADLINE_SECONDS = 24.0
+
 MAX_GET_LINES = 400
 MAX_TREE_DEPTH = 4
 DEFAULT_MAX_RESULTS = 50
@@ -498,7 +501,33 @@ class CodeReadClient:
     # -- code.repos -----------------------------------------------------------
 
     def repos(self) -> Dict[str, Any]:
-        reg = self.registry()
+        # The registry and the installation list are read at the same time, each under one deadline:
+        # the installation route can take several seconds on a cold call, and the two must not add up
+        # past the 30 s the function has. A list that does not arrive in time leaves the unclassified
+        # count unknown (null); a registry that does not arrive is a retryable error.
+        import concurrent.futures
+
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="code-repos")
+        try:
+            reg_future = pool.submit(self.registry)
+            inst_future = pool.submit(self.installation) if self.installation is not None else None
+            deadline = self.clock() + REPOS_DEADLINE_SECONDS
+            try:
+                reg = reg_future.result(timeout=max(0.1, deadline - self.clock()))
+            except concurrent.futures.TimeoutError:
+                return scrub(error_payload(refusal(
+                    504, "READ_TIMEOUT", "the repo registry did not answer in time.",
+                )))
+            except Exception:  # noqa: BLE001
+                reg = {"success": False, "error": {"message": "the registry call failed"}}
+            installation = None
+            if inst_future is not None:
+                try:
+                    installation = inst_future.result(timeout=max(0.1, deadline - self.clock()))
+                except Exception:  # noqa: BLE001 - a slow or failed probe leaves the count unknown, never zero
+                    installation = None
+        finally:
+            pool.shutdown(wait=False)
         if not isinstance(reg, dict) or reg.get("success") is False or "error" in reg and "entries" not in reg:
             msg = ""
             err = reg.get("error") if isinstance(reg, dict) else None
@@ -520,12 +549,6 @@ class CodeReadClient:
             }
             rows.append(row)
         unclassified: Optional[List[str]] = None
-        installation = None
-        if self.installation is not None:
-            try:
-                installation = self.installation()
-            except Exception:  # noqa: BLE001 - a failed probe leaves the count unknown, never zero
-                installation = None
         if isinstance(installation, dict) and isinstance(installation.get("repos"), list):
             unclassified = sorted({str(r) for r in installation["repos"] if str(r).lower() not in seen})
             for repo in unclassified:

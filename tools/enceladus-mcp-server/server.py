@@ -2448,6 +2448,7 @@ def _github_api_request(
     method: str,
     path: str,
     payload: Optional[Dict[str, Any]] = None,
+    timeout: float = 20,
 ) -> Dict[str, Any]:
     """HTTP request to the GitHub integration API."""
     base = GITHUB_API_BASE.rstrip("/")
@@ -2466,7 +2467,7 @@ def _github_api_request(
         body = None
     req = urllib.request.Request(url=url, method=method.upper(), headers=headers, data=body)
     try:
-        with urllib.request.urlopen(req, timeout=20, context=_SSL_CTX) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
             text = resp.read().decode("utf-8")
             return json.loads(text) if text else {"success": True}
     except urllib.error.HTTPError as exc:
@@ -11398,7 +11399,9 @@ def _code_registry_call() -> Dict[str, Any]:
 
 def _code_installation_call() -> Optional[Dict[str, Any]]:
     """The repos the installation covers, by name only. None when the route is not there yet."""
-    resp = _github_api_request("GET", "/code/installation-repos")
+    # A cold call can take several seconds (it walks every page of the installation's repositories);
+    # 14 s leaves room for the registry call that runs beside it inside the 24 s deadline of code.repos.
+    resp = _github_api_request("GET", "/code/installation-repos", timeout=14)
     if isinstance(resp, dict) and resp.get("success") is not False and isinstance(resp.get("repos"), list):
         return {"repos": [str(r) for r in resp["repos"]]}
     return None
