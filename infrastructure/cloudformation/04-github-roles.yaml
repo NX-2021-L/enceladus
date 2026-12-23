@@ -898,6 +898,14 @@ Resources:
             Condition:
               StringEquals:
                 aws:RequestedRegion: us-west-2
+          # Added live 2026-12-23T03:32Z with io's go (policy version v2): the governed deploy lane
+          # (.github/workflows/graph-plane-deploy.yml, part image) uploads the engine image and re-reads it to verify its sha256.
+          - Sid: GraphPlaneImageObjects
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource: "arn:aws:s3:::enceladus-graph-*/image/*"
           - Sid: GraphPlaneInstanceProfile
             Effect: Allow
             Action:
