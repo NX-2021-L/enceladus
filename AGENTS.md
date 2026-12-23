@@ -59,7 +59,10 @@ Load a skill: `mcp: documents.get(document_id="DOC-...")` — use `full_descript
 - Treat `task.transition_type` as immutable after creation when either the current or proposed value is `no_code` or `code_only`; agents must never change a task into or out of those sealed types post-creation (ENC-FTR-060, ENC-ISS-145).
 - `checkout_task` is required before code changes; never edit from the shared main checkout.
 - `coding-complete` returns `CAI-...`; `committed` requires `commit_sha` and returns `CCI-...`.
-- Put the `CCI-...` token in the PR body before opening or updating the PR.
+- Open the pull request with `github.pr.open` (under `execute`; arguments `record_id`, `provider`, `sci`, `governance_hash`). It reads the task's CCI and writes it into the PR body for you, so the hand-pasted `CCI-...` is gone. Opening a PR by any other route is a refusal, not a fallback.
+- `github.pr.merge` merges the task's PR once its checks are green (merge commit, branch kept) and `github.pr.update_branch` brings its head up to date. Never retry either by hand after a timeout: the error says the outcome is unknown, so read `github.pr.status` first.
+- A refusal names the rule, whose step it is and what to do next. A 403 on a write verb means the repo needs io's delivery lease: file an escalation with `mutation_type` `delivery_lease` and the repo and your session id; do not reach the same end another way.
+- Changes to `.github/workflows` and anything into production are io's. The desk refuses a workflow-file PR and a merge into the production branch, and no agent merges, promotes or approves them.
 - Run `git` / `gh` from the task worktree CWD so branch, PR, and status commands target the right repo state.
 - If GitHub says the branch is behind, merge or rebase `origin/main` in the worktree before merging.
 - Re-running PR workflows after only editing the PR body can use stale payloads; push or update the PR body before assuming the CCI gate saw the change.

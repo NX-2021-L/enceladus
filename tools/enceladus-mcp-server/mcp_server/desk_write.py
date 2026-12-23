@@ -1,0 +1,477 @@
+"""The MCP side of the pull request desk writes (ENC-TSK-T66-0C, BRD DOC-DAA271DB76AF sections 5.5 and 5.8).
+
+Three actions under the execute tool:
+
+    github.pr.open           open the pull request of a committed task, with the task's CCI in its body, and
+                             advance the task to pr in the same call
+    github.pr.merge          merge commit, branch kept
+    github.pr.update_branch  bring the head up to date with its base when there is no conflict
+
+Each is a thin client of one checkout-service route (ENC-TSK-T66-0B, PR 2053):
+``POST /api/v1/checkout/{project}/task/{task}/pr_open | pr_merge | pr_update_branch``. The route does all of
+the work and all of the deciding: it checks the caller (a live server-minted session with a valid Session Claim
+ID that holds the active checkout on the task), the repo's registry entry and write flag, the delivery lease on
+repo enceladus, the production base, the merge mark and the checks, and it mints the one narrowed token
+(pull_requests write and contents write on the one repo; never workflows). This module only:
+
+* refuses an argument the action does not know before any call is spent, with a hint at the likely intended
+  name (the same rule as the code actions, ENC-ISS-940), and checks the few arguments it needs to build the call;
+* passes ``provider``, ``sci`` and ``governance_hash`` through untouched, so the server judges the caller;
+* returns the server's refusal as it is: its code, its message and its details, plus the rule it comes from and
+  whose step is next (surface S4), so a 403 names the rule and how to ask for the lease;
+* never answers with a pull request title or body or a token: those keys are dropped at any depth and token-shaped
+  text is redacted a second time, on success and on every refusal path (T-5);
+* never retries. A merge, an update or an open whose answer did not arrive may have happened: the error says the
+  outcome is unknown and to read github.pr.status first. Repeating a merge blind is the one thing it must not allow.
+
+No network and no AWS here: the transport is passed in, so the tests run with none.
+"""
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+from .code_read import CodeReadError, scrub
+
+DESK_WRITE_ACTIONS: Tuple[str, ...] = ("github.pr.open", "github.pr.merge", "github.pr.update_branch")
+
+VERBS: Dict[str, str] = {
+    "github.pr.open": "pr_open",
+    "github.pr.merge": "pr_merge",
+    "github.pr.update_branch": "pr_update_branch",
+}
+
+ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
+    "github.pr.open": ("record_id", "provider", "sci", "governance_hash", "draft"),
+    "github.pr.merge": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
+    "github.pr.update_branch": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
+}
+
+# A name a caller is likely to try. A hint in the refusal, never an alias: the call is still refused.
+NEAR_MISSES: Dict[str, str] = {
+    "task": "record_id",
+    "task_id": "record_id",
+    "taskid": "record_id",
+    "id": "record_id",
+    "record": "record_id",
+    "pr": "pr_number",
+    "pr_id": "pr_number",
+    "number": "pr_number",
+    "pull": "pr_number",
+    "pull_number": "pr_number",
+    "pull_request": "pr_number",
+    "pull_request_number": "pr_number",
+    "session": "provider",
+    "session_id": "provider",
+    "agent_session_id": "provider",
+    "active_agent_session_id": "provider",
+    "claim": "sci",
+    "claim_id": "sci",
+    "session_claim_id": "sci",
+    "hash": "governance_hash",
+    "is_draft": "draft",
+    "repo": "record_id",
+    "repository": "record_id",
+    "title": "record_id",
+    "body": "record_id",
+    "merge_method": "pr_number",
+    "method": "pr_number",
+    "squash": "pr_number",
+    "branch": "record_id",
+    "head": "record_id",
+    "base": "record_id",
+}
+
+# The route can take a while: caller checks, a run listing, the merge, a re-read. The MCP function has 30 s.
+TIMEOUT_SECONDS: Dict[str, float] = {
+    "github.pr.open": 26.0,
+    "github.pr.merge": 26.0,
+    "github.pr.update_branch": 22.0,
+}
+
+# Keys that never leave this module in a response or a refusal, at any depth (BRD 5.5; T-5).
+FORBIDDEN_KEYS = frozenset({
+    "title", "body", "pr_title", "pr_body", "bodytext", "body_text", "message_body", "commit_message",
+    "token", "access_token", "installation_token", "authorization", "password", "secret", "private_key",
+    "error_envelope",  # the route's envelope repeats what is already lifted into the refusal
+})
+
+
+class WriteOutcomeUnknown(Exception):
+    """The request was sent and no answer came back (a timeout, a dropped connection, a gateway timeout with no
+    body). The write may have happened."""
+
+
+# ---------------------------------------------------------------------------
+# Rules and next steps. A refusal keeps the server's code and message; this adds the rule and whose step is next.
+# ---------------------------------------------------------------------------
+
+_R2 = "GitHub rule 2 (agents.md section github, rule-block v1): a session never asks for, prints or stores a token."
+_R4 = ("GitHub rule 4: agents propose, io approves, GitHub applies. A change reaches a repo only as a commit on a "
+       "checked-out task, in a pull request that carries that task's CCI.")
+_R5 = ("GitHub rule 5: a merge is io's call: his word for that pull request, or his standing word for that repo or "
+       "lane. Merge commits only; the branch is kept.")
+_R6 = ("GitHub rule 6: a merge is not a deploy. On repo enceladus v4/main is gamma and main is production; "
+       "a production promotion is io's.")
+_R7 = ("GitHub rule 7: the gates are io's alone: Environment approvals, branch protection, rulesets, repository "
+       "settings, variables and secrets, and anything under .github/workflows.")
+_R8 = "GitHub rule 8: io's marks bind. A repo io has not marked writable has no write verb."
+_R9 = "GitHub rule 9: a refusal is a signal, not an obstacle. Report it and whose step it is; do not reach the same end another way, and do not retry in a loop."
+
+_LEASE_ASK = (
+    "Ask io for the delivery lease: file an escalation (mutation_type delivery_lease, payload {repo, session_id}) "
+    "against the task you are delivering. io approves it in his queue; a lease names one repo and one session, "
+    "ends when io revokes it, when the session is retired or at its deadline (7 days)."
+)
+
+# code -> (rule, next-step owner, next step)
+_REFUSALS: Dict[str, Tuple[str, str, str]] = {
+    "WRITE_VERB_NOT_ALLOWED": (
+        "Delivery lease (BRD 5.5, D-03, A-14): on repo enceladus the write verbs belong to the one session io has "
+        "granted the lease. A declared agent type, a valid claim id and the checkout do not stand in for it.",
+        "io",
+        _LEASE_ASK,
+    ),
+    "MERGE_NEEDS_IO_WORD": (
+        _R5,
+        "io",
+        "Ask io for a lease that says merge_when_green true: file a delivery_lease escalation with merge_when_green "
+        "true and name the pull requests you will merge. Without it, say the pull request is ready and stop.",
+    ),
+    "PRODUCTION_IS_IOS": (
+        _R6,
+        "io",
+        "Do not open, update or merge a pull request into the production branch. The promotion relay opens it and io "
+        "decides it; report the pull request and stop.",
+    ),
+    "DESK_NOT_CONFIGURED": (
+        _R8,
+        "io",
+        "This repo has no working branch for the desk to open against. Report it; io or the product lead sets the "
+        "repo's working ref in the registry.",
+    ),
+    "REPO_NOT_WRITABLE": (
+        _R8,
+        "io",
+        "The registry entry for this repo does not carry the desk's write flag. Report it; only io sets the flag.",
+    ),
+    "REPO_NOT_REGISTERED": (
+        "Repo registry (BRD 5.2): a repo no project lists is unclassified and fails closed.",
+        "io",
+        "io marks the repo on a project record. Run code.repos to see every state; report the repo as unclassified and stop.",
+    ),
+    "CALLER_NOT_A_SESSION": (
+        _R4,
+        "caller",
+        "The desk's write verbs are for server-minted sessions. Register and claim a session (coordination "
+        "agent.register, then agent.claim), check the task out with it, and pass its id as provider and its Session "
+        "Claim ID as sci.",
+    ),
+    "CHECKOUT_REQUIRED": (
+        _R4,
+        "caller",
+        "Only the session that holds the active checkout on the task may act for it. Check the task out with this "
+        "session (checkout.task) or use the session that holds it.",
+    ),
+    "SCI_REQUIRED": (_R4, "caller", "Pass the Session Claim ID that agent.claim returned for this session, as sci."),
+    "SCI_INVALID": (_R4, "caller", "The Session Claim ID does not belong to this session or has expired. Claim again (agent.claim) and pass the new one."),
+    "PERMISSION_DENIED": (
+        _R4,
+        "caller",
+        "The caller was not accepted. Check provider (an ENC-SES id), sci (its Session Claim ID) and that the session "
+        "is still live: an idle session is retired and must be registered and claimed again.",
+    ),
+    "NOT_COMMITTED": (
+        _R4,
+        "caller",
+        "The task needs a validated commit and its commit-complete id on record before a pull request is opened: push "
+        "the branch, advance the task to committed with the commit sha, then call github.pr.open. If the branch tip "
+        "moved past the task's commit, open from a branch that still ends at that commit or advance to committed again.",
+    ),
+    "PR_EXISTS": (
+        _R4,
+        "caller",
+        "A pull request is already open on that branch. Read it with github.pr.status or github.pr.list; do not open another.",
+    ),
+    "PR_NOT_FOUND": (_R4, "caller", "No open pull request is on the head branch. Read github.pr.list; if it was merged or closed nothing is left to open."),
+    "HEAD_AMBIGUOUS": (_R4, "caller", "More than one branch ends at the task's commit. Delete the extra branches on your own side, or open from the one you mean by moving the others."),
+    "BASE_UNRESOLVED": (_R6, "caller", "Set the task's deploy_target to gamma or prod (tracker.set deploy_target) so the desk knows the base, then call again."),
+    "PR_OPENED_ADVANCE_FAILED": (
+        _R4,
+        "caller",
+        "The pull request is open but the task could not be advanced to pr. Call github.pr.open again with the same "
+        "arguments: it finds the pull request, creates nothing and retries only the advance.",
+    ),
+    "PR_NOT_THIS_TASKS": (_R4, "caller", "That pull request is not this task's: it does not carry this task's CCI or is not in the task's repo. Name the pull request github.pr.open returned."),
+    "CHECKS_NOT_GREEN": (
+        _R5,
+        "caller",
+        "Read github.pr.status and github.ci.failure, fix what failed and push; merge again when every newest run is green.",
+    ),
+    "HEAD_MOVED": (
+        _R5,
+        "caller",
+        "The head moved after the checks were read and nothing was merged. Read github.pr.status for the new head; the "
+        "merge checks the new head's runs when you call it again.",
+    ),
+    "NOT_MERGEABLE": (
+        _R5,
+        "caller",
+        "GitHub will not take it as it is (see its reasons in the message). Fix that, for example with "
+        "github.pr.update_branch or by resolving a conflict, and read github.pr.status before trying again.",
+    ),
+    "WORKFLOW_CHANGE_NEEDS_HUMAN": (
+        _R7,
+        "io",
+        "A pull request that changes .github/workflows cannot be merged or updated through the desk: the desk's token "
+        "has no workflows permission, by design. Say that io merges this one in the browser, and stop.",
+    ),
+    "LEASE_CHECK_FAILED": (
+        _R9,
+        "platform",
+        "The delivery lease could not be read, so the verb was refused. Report it; do not try the write another way.",
+    ),
+    "UPSTREAM_TRACKER": (_R9, "platform", "The tracker did not answer for the task. Report it; read the task before trying again."),
+    "UPSTREAM_GITHUB": (_R9, "platform", "GitHub did not give an answer the desk could use (its status is in the details). Read github.pr.status; a 403 is not an authorization defect until githubstatus.com has been read."),
+    "NOT_FOUND": (_R9, "caller", "The task or pull request was not found. Check record_id and pr_number (github.pr.list lists the open ones)."),
+    "INVALID_INPUT": (_R9, "caller", "Correct the argument named in the message and call again; nothing was written."),
+    "UNKNOWN_ARGUMENT": (_R9, "caller", "Use the accepted argument names listed in the message; nothing was written."),
+    "GOVERNANCE_STALE": (_R9, "caller", "Read a fresh governance hash (search system.connection_health) and call again; nothing was written."),
+    "WRITE_OUTCOME_UNKNOWN": (
+        _R9,
+        "caller",
+        "The call was sent and no answer came back, so it may have happened. Do not repeat it. Read github.pr.status "
+        "for the pull request first, and act on what it says.",
+    ),
+    "DESK_WRITE_ERROR": (_R9, "platform", "Report it. The desk write could not be completed; do not do the write another way."),
+}
+_DEFAULT_REFUSAL = _REFUSALS["DESK_WRITE_ERROR"]
+
+_STATUS_FALLBACK: Dict[str, int] = {
+    "UNKNOWN_ARGUMENT": 400, "INVALID_INPUT": 400, "GOVERNANCE_STALE": 409,
+    "WRITE_OUTCOME_UNKNOWN": 504, "DESK_WRITE_ERROR": 502,
+}
+
+
+def refusal(status: int, code: str, message: str, **details: Any) -> CodeReadError:
+    """Shape a refusal: the message keeps the server's words and gains the rule and the next step."""
+    rule, owner, step = _REFUSALS.get(code, _DEFAULT_REFUSAL)
+    text = f"{message} Rule: {rule} Next step ({owner}): {step}"
+    return CodeReadError(status, code, text, retryable=False, rule=rule, next_step_owner=owner, next_step=step, **details)
+
+
+# ---------------------------------------------------------------------------
+# Cleaning: nothing a session should not see leaves
+# ---------------------------------------------------------------------------
+
+def strip_forbidden(value: Any) -> Any:
+    """Drop FORBIDDEN_KEYS at any depth. Returns a new value."""
+    if isinstance(value, dict):
+        return {k: strip_forbidden(v) for k, v in value.items() if str(k).lower() not in FORBIDDEN_KEYS}
+    if isinstance(value, list):
+        return [strip_forbidden(v) for v in value]
+    return value
+
+
+def clean(value: Any) -> Any:
+    """No title, body or key; token-shaped text redacted (code_read.scrub, the same second scrub as the reads)."""
+    return scrub(strip_forbidden(value))
+
+
+def _details_of(body: Mapping[str, Any]) -> Dict[str, Any]:
+    """The route's details, lifted from its envelope and its top level, without the noise fields."""
+    skip = {"success", "error", "error_envelope", "message", "code", "retryable", "failure_classification",
+            "recommended_next_actions", "details", "correlation_id"}
+    out: Dict[str, Any] = {}
+    env = body.get("error_envelope") if isinstance(body.get("error_envelope"), dict) else {}
+    nested = env.get("details") if isinstance(env.get("details"), dict) else {}
+    for src in (nested, body):
+        for k, v in src.items():
+            if k in skip or k in out:
+                continue
+            out[k] = v
+    return out
+
+
+class RouteRefusal(CodeReadError):
+    """A refusal that also carries the route's nested details (the pull request, the run lines)."""
+
+    def __init__(self, base: CodeReadError, nested: Mapping[str, Any]):
+        super().__init__(base.status, base.code, base.message, retryable=False, **base.details)
+        self.nested = dict(nested)
+
+
+def error_payload(exc: CodeReadError) -> Dict[str, Any]:
+    """The refusal as the session sees it: code, status, message (the server's words plus rule and next step) and
+    details. Scalar details (upstream_status, head_sha, base, lease_reason) and nested ones (the pull request, the run
+    lines) both survive; every value is cleaned."""
+    nested = getattr(exc, "nested", {}) or {}
+    details: Dict[str, Any] = {k: v for k, v in exc.details.items() if isinstance(v, (str, int, bool, float))}
+    for k, v in nested.items():
+        if isinstance(v, (str, int, bool, float, dict, list)) and k not in details:
+            details[k] = v
+    return clean({
+        "success": False,
+        "error": {"code": exc.code, "status": exc.status, "message": exc.message, "retryable": False, "details": details},
+    })
+
+
+# ---------------------------------------------------------------------------
+# The client
+# ---------------------------------------------------------------------------
+
+Post = Callable[[str, Dict[str, Any], float], Tuple[int, Dict[str, Any]]]
+ParseRecordId = Callable[[str], Tuple[str, str, str]]
+
+
+def unknown_arguments(action: str, args: Mapping[str, Any]) -> List[str]:
+    """Names in ``args`` the action does not accept, sorted. A null value on an unknown name is ignored, as in the code actions."""
+    accepted = set(ACCEPTED_ARGS.get(action, ()))
+    return sorted(str(k) for k, v in args.items() if k not in accepted and v is not None)
+
+
+_PLAIN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,31}$")
+_UNNAMED = "(an unrecognised name)"
+
+
+def _echoable(name: str) -> str:
+    """A wrong argument name is echoed back only when it is a short plain word that carries no token.
+
+    A caller can put anything in a key; a pasted title, body or token must never come back in an error."""
+    if _PLAIN_NAME.match(name) and scrub(name) == name and not re.match(r"^(gh[pousr]|AKIA|ASIA|xox)", name):
+        return name
+    return _UNNAMED
+
+
+def unknown_argument_refusal(action: str, unknown: List[str]) -> CodeReadError:
+    accepted = ACCEPTED_ARGS.get(action, ())
+    unknown = [_echoable(n) for n in unknown]
+    parts = []
+    for name in unknown:
+        guess = NEAR_MISSES.get(name.lower())
+        if guess not in accepted:
+            close = difflib.get_close_matches(name, accepted, n=1, cutoff=0.7)
+            guess = close[0] if close else None
+        parts.append(f"'{name}'" + (f" (did you mean '{guess}'?)" if guess else ""))
+    message = (
+        f"{action} does not accept {', '.join(parts)}. Nothing was written. "
+        f"Accepted arguments: {', '.join(accepted)}."
+    )
+    return refusal(400, "UNKNOWN_ARGUMENT", message, action=action, unknown=", ".join(unknown), accepted=", ".join(accepted))
+
+
+def _pass_through(args: Mapping[str, Any], name: str) -> Optional[str]:
+    """provider, sci and governance_hash go to the server as they are: it judges the caller."""
+    value = args.get(name)
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
+
+
+@dataclass
+class DeskWriteClient:
+    post: Post
+    parse_record_id: ParseRecordId
+
+    def write(self, action: str, args: Mapping[str, Any]) -> Dict[str, Any]:
+        try:
+            if action not in VERBS:
+                raise refusal(400, "INVALID_INPUT", f"{action} is not a desk write action.")
+            unknown = unknown_arguments(action, args)
+            if unknown:
+                raise unknown_argument_refusal(action, unknown)
+            path, payload = self._build(action, args)
+            try:
+                status, body = self.post(path, payload, TIMEOUT_SECONDS[action])
+            except WriteOutcomeUnknown:
+                raise refusal(
+                    504, "WRITE_OUTCOME_UNKNOWN",
+                    f"{action} was sent and no answer came back, so the outcome is unknown.",
+                    action=action,
+                ) from None
+            return self._answer(action, status, body)
+        except CodeReadError as exc:
+            return error_payload(exc)
+
+    # -- the request
+
+    def _build(self, action: str, args: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
+        record_id = args.get("record_id")
+        if not isinstance(record_id, str) or not record_id.strip():
+            raise refusal(400, "INVALID_INPUT", "record_id is required: the id of the task you are delivering (for example ENC-TSK-T66-0C). Nothing was written.")
+        try:
+            project_id, record_type, rid = self.parse_record_id(record_id.strip())
+        except ValueError:
+            raise refusal(400, "INVALID_INPUT", "record_id is not a record id. Pass the task id, for example ENC-TSK-T66-0C. Nothing was written.") from None
+        if record_type != "task":
+            raise refusal(400, "INVALID_INPUT", "record_id must be a task: the desk writes for the task you are delivering. Nothing was written.")
+
+        payload: Dict[str, Any] = {}
+        for name in ("provider", "sci", "governance_hash"):
+            value = _pass_through(args, name)
+            if value is not None and value.strip():
+                payload[name] = value.strip()
+
+        # Presence only: whether the id is a live session's and the claim is valid is the server's to judge.
+        for name, hint in (
+            ("provider", "the ENC-SES id of your server-minted session"),
+            ("sci", "its Session Claim ID from agent.claim"),
+        ):
+            if name not in payload:
+                raise refusal(
+                    400, "INVALID_INPUT",
+                    f"{name} is required: {hint}. Register and claim a session (coordination agent.register, "
+                    "agent.claim) and check the task out with it first. Nothing was written.",
+                )
+        if action == "github.pr.open":
+            draft = args.get("draft")
+            if draft is not None:
+                if not isinstance(draft, bool):
+                    raise refusal(400, "INVALID_INPUT", "draft must be true or false. Nothing was written.")
+                payload["draft"] = draft
+        else:
+            number = args.get("pr_number")
+            if isinstance(number, str) and number.strip().isdigit():
+                number = int(number.strip())
+            if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+                raise refusal(400, "INVALID_INPUT", "pr_number is required and must be a positive integer (github.pr.open returned it; github.pr.list lists the open ones). Nothing was written.")
+            payload["pr_number"] = number
+        return f"/{project_id}/{record_type}/{rid}/{VERBS[action]}", payload
+
+    # -- the answer
+
+    def _answer(self, action: str, status: int, body: Any) -> Dict[str, Any]:
+        if isinstance(body, dict) and status == 200 and body.get("success") is True:
+            out = {k: v for k, v in body.items() if k not in ("status", "statusCode")}
+            out["success"] = True
+            return clean(out)
+
+        if not isinstance(body, dict) or not body:
+            # An answer with no body from a 5xx is a gateway or function timeout: the write may have happened.
+            if isinstance(status, int) and status in (502, 503, 504):
+                raise refusal(504, "WRITE_OUTCOME_UNKNOWN", f"{action} was sent and the gateway answered {status} with no body, so the outcome is unknown.", action=action)
+            raise refusal(_status_of("DESK_WRITE_ERROR", status), "DESK_WRITE_ERROR", f"{action} was answered with status {status} and no reason.", action=action)
+
+        env = body.get("error_envelope") if isinstance(body.get("error_envelope"), dict) else {}
+        code = str(env.get("code") or body.get("code") or "").strip().upper() or "DESK_WRITE_ERROR"
+        # Only the route's own structured refusal is worded by the route. A bare string in "error" or "message" could carry
+        # anything the caller or GitHub sent, so it is never repeated: the code and the status say what happened.
+        raw_message = env.get("message") if isinstance(env.get("message"), str) else None
+        message = str(raw_message or f"{action} was refused with status {status}.").strip()
+        details = _details_of(body)
+        exc = refusal(_status_of(code, status), code, message, action=action)
+        raise RouteRefusal(exc, details)
+
+
+def _status_of(code: str, http_status: Any) -> int:
+    if isinstance(http_status, int) and 400 <= http_status < 600:
+        return http_status
+    return _STATUS_FALLBACK.get(code, 500)
+
+
+__all__ = [
+    "ACCEPTED_ARGS", "DESK_WRITE_ACTIONS", "DeskWriteClient", "FORBIDDEN_KEYS", "NEAR_MISSES", "TIMEOUT_SECONDS",
+    "RouteRefusal", "VERBS", "WriteOutcomeUnknown", "clean", "error_payload", "refusal", "strip_forbidden", "unknown_arguments",
+]
