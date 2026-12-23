@@ -963,14 +963,15 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
             "RETURN path"
         )
     else:
-        # ENC-TSK-T83-0D: shortestPath bound in a WITH clause (the form FalkorDB accepts).
+        # ENC-TSK-T83-0D / contract amendment A1: path search on other engines is a bounded
+        # variable-length match with the Project-avoiding predicate in WHERE, shortest first.
+        # Bound = max_depth, the same hop bound as the Neo4j statement (MAX_DEPTH 5).
         cypher = (
-            "MATCH (a), (b) "
+            f"MATCH path = (a)-[*1..{max_depth}]-(b) "
             "WHERE a.record_id = $from_id AND a.project_id = $project_id "
             "AND b.record_id = $to_id AND b.project_id = $project_id "
-            f"WITH a, b, shortestPath((a)-[*..{max_depth}]-(b)) AS path "
-            "WHERE path IS NOT NULL AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
-            "RETURN path"
+            "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
+            "RETURN path ORDER BY length(path) LIMIT 1"
         )
 
     paths = []

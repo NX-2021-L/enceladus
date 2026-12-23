@@ -46,10 +46,12 @@ class RelationalSeam(unittest.TestCase):
         q = self._path("neo4j")
         self.assertIn("path = shortestPath(", q)
 
-    def test_other_engines_bind_shortest_path_in_with(self):
+    def test_other_engines_use_bounded_match_with_predicate_in_where(self):
         q = self._path("falkordb")
-        self.assertIn("WITH a, b, shortestPath(", q)
-        self.assertNotIn("path = shortestPath(", q)
+        self.assertIn("(a)-[*1..5]-(b)", q)
+        self.assertIn("NONE(n IN nodes(path)", q)
+        self.assertIn("ORDER BY length(path) LIMIT 1", q)
+        self.assertNotIn("shortestPath", q)
 
     def test_pathway_statement_is_engine_neutral(self):
         sink = []
