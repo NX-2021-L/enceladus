@@ -15,4 +15,4 @@ Routes are parsed by `_parse_path` in `lambda_function.py`, under `/api/v1/check
 
 ## Tests
 
-The tests sit beside the code, in files named `test_*.py`.
+Tests are the `test_*.py` files in this directory.
