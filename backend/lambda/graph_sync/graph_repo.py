@@ -39,6 +39,13 @@ _RETURN_RE = re.compile(r"(?<![A-Za-z_])RETURN\s+(.*)$", re.S)
 _ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
+# Relationship types the projection writes with a :Project node at one end (graph_sync: BELONGS_TO
+# -> Project, and the recipe-to-project pair). Path search on engines without an in-search path
+# predicate excludes them so no path can cross a Project hub. A test scans graph_sync for new ones
+# and graph_query_api checks the live graph once per container (amendment A2).
+PROJECT_EDGE_TYPES = ("BELONGS_TO", "RECIPE_SERVES_PROJECT", "PROJECT_SERVED_BY_RECIPE")
+
+
 class UnsupportedOnEngine(RuntimeError):
     """The engine refuses this operation (graph data science, fulltext index procedures)."""
 

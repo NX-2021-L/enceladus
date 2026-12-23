@@ -944,6 +944,32 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     }
 
 
+_PATH_ALLOWLIST_CACHE: Dict[str, List[str]] = {}
+
+
+def _path_edge_allowlist(repo) -> List[str]:
+    """Relationship types a Project-avoiding path may use (engines without an in-search path
+    predicate). Cached per container. Raises when the live graph has a Project edge type this
+    code does not know, so a new Project-touching type fails loudly instead of leaking Project
+    hubs into paths (ENC-TSK-T83 contract amendment A2)."""
+    cached = _PATH_ALLOWLIST_CACHE.get(getattr(repo, "engine_name", "?"))
+    if cached is not None:
+        return cached
+    known = list(_graph_repo.PROJECT_EDGE_TYPES)
+    unexpected = [r.get("t") for r in repo.query(
+        "MATCH (:Project)-[r]-() WHERE NOT type(r) IN $known RETURN DISTINCT type(r) AS t LIMIT 5",
+        known=known)]
+    if unexpected:
+        raise RuntimeError(f"relationship types touching Project not in PROJECT_EDGE_TYPES: {unexpected}")
+    types = [r["relationshipType"] for r in repo.query(
+        "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")]
+    allowed = sorted(t for t in types if t not in known)
+    if not allowed:
+        raise RuntimeError("no relationship types available for path search")
+    _PATH_ALLOWLIST_CACHE[getattr(repo, "engine_name", "?")] = allowed
+    return allowed
+
+
 def _query_path(driver, project_id: str, params: Dict) -> Dict:
     """Find shortest path between two record_ids."""
     from_id = params.get("from_record_id", "")
@@ -963,15 +989,21 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
             "RETURN path"
         )
     else:
-        # ENC-TSK-T83-0D / contract amendment A1: path search on other engines is a bounded
-        # variable-length match with the Project-avoiding predicate in WHERE, shortest first.
-        # Bound = max_depth, the same hop bound as the Neo4j statement (MAX_DEPTH 5).
+        # ENC-TSK-T83-0D / contract amendment A2: shortestPath bound in a WITH clause over every
+        # relationship type except those that touch a Project node (exact, ~50 ms on FalkorDB;
+        # shortest-then-filter is wrong on a third of pairs, a bounded variable-length match times out).
+        try:
+            allowed = _path_edge_allowlist(_repo)
+        except RuntimeError as exc:
+            logger.error("[ERROR] path search allowlist: %s", exc)
+            return {"error": f"path search unavailable: {exc}"}
         cypher = (
-            f"MATCH path = (a)-[*1..{max_depth}]-(b) "
+            "MATCH (a), (b) "
             "WHERE a.record_id = $from_id AND a.project_id = $project_id "
             "AND b.record_id = $to_id AND b.project_id = $project_id "
-            "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
-            "RETURN path ORDER BY length(path) LIMIT 1"
+            f"WITH a, b, shortestPath((a)-[:{'|'.join(allowed)}*..{max_depth}]-(b)) AS path "
+            "WHERE path IS NOT NULL "
+            "RETURN path"
         )
 
     paths = []

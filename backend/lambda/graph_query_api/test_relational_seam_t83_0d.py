@@ -32,8 +32,15 @@ class _Repo(graph_repo.GraphRepository):
         return _Session(self.sink)
 
     def query(self, q, parameters=None, **kw):
+        if "db.relationshipTypes" in q:
+            return [{"relationshipType": t} for t in ("RELATED_TO", "BELONGS_TO", "CHILD_OF",
+                                                     "RECIPE_SERVES_PROJECT", "PROJECT_SERVED_BY_RECIPE")]
+        if "(:Project)" in q:
+            return list(self.unexpected)
         self.sink.append(q)
         return []
+
+    unexpected = ()
 
 
 class RelationalSeam(unittest.TestCase):
@@ -46,12 +53,31 @@ class RelationalSeam(unittest.TestCase):
         q = self._path("neo4j")
         self.assertIn("path = shortestPath(", q)
 
-    def test_other_engines_use_bounded_match_with_predicate_in_where(self):
+    def setUp(self):
+        lf._PATH_ALLOWLIST_CACHE.clear()
+
+    def test_other_engines_use_allowlisted_with_bound_shortest_path(self):
         q = self._path("falkordb")
-        self.assertIn("(a)-[*1..5]-(b)", q)
-        self.assertIn("NONE(n IN nodes(path)", q)
-        self.assertIn("ORDER BY length(path) LIMIT 1", q)
-        self.assertNotIn("shortestPath", q)
+        self.assertIn("WITH a, b, shortestPath((a)-[:CHILD_OF|RELATED_TO*..5]-(b)) AS path", q)
+        for t in graph_repo.PROJECT_EDGE_TYPES:
+            self.assertNotIn(t, q)
+
+    def test_new_project_touching_type_fails_loudly(self):
+        sink = []
+        repo = _Repo("falkordb", sink)
+        repo.unexpected = [{"t": "OWNED_BY"}]
+        out = lf._query_path(repo, "enceladus", {"from_record_id": "A", "to_record_id": "B"})
+        self.assertIn("OWNED_BY", out["error"])
+
+    def test_project_edge_types_match_what_graph_sync_writes(self):
+        import re
+        src = open(os.path.join(os.path.dirname(__file__), "..", "graph_sync", "lambda_function.py")).read()
+        found = set()
+        for m in re.finditer(r"\[(?:\w+)?:([A-Z_|]+)[^\]]*\][^\n]*Project|Project[^\n]*\[(?:\w+)?:([A-Z_|]+)", src):
+            for g in m.groups():
+                if g:
+                    found.update(g.split("|"))
+        self.assertTrue(found <= set(graph_repo.PROJECT_EDGE_TYPES) | {"BELONGS_TO"}, found)
 
     def test_pathway_statement_is_engine_neutral(self):
         sink = []
