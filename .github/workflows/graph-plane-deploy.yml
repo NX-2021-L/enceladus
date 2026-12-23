@@ -271,7 +271,7 @@ jobs:
     if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: ${{ needs.prepare.outputs.environment }}
+    environment: ${{ github.event.inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
     permissions:
       contents: read
       id-token: write
