@@ -1579,11 +1579,10 @@ Resources:
         - ApplyOn: PublishedVersions
         - !Ref AWS::NoValue
       Role: !GetAtt AuthRefreshRole.Arn
-      # ENC-TSK-O07 (ENC-ISS-621 C4): SharedLayerArn added so auth_refresh can
-      # import enceladus_shared.github_app_auth (was previously the only one
-      # of the four GitHub-App-minting lambdas without the shared layer).
+      # ENC-TSK-T63-0F: auth_refresh mints no GitHub credential (ENC-TSK-T62 removed
+      # the browser token route) and imports nothing from enceladus_shared, so the
+      # shared layer, the GITHUB_* variables and the App-key grant are gone.
       Layers:
-        - !Ref SharedLayerArn
         - !If
           - HasAppConfigLayer
           - !Ref AppConfigExtensionLayerArnArm64
@@ -1593,9 +1592,6 @@ Resources:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
           COGNITO_CLIENT_ID: !Ref CognitoClientId
           COGNITO_REGION: us-east-1
-          GITHUB_APP_ID: !Ref GitHubAppId
-          GITHUB_INSTALLATION_ID: !Ref GitHubInstallationId
-          GITHUB_PRIVATE_KEY_SECRET: devops/github-app/private-key
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
           APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
@@ -7370,14 +7366,6 @@ Resources:
                 Effect: Allow
                 Action: cognito-idp:InitiateAuth
                 Resource: !Sub "arn:aws:cognito-idp:us-east-1:${AWS::AccountId}:userpool/${CognitoUserPoolId}"
-        - PolicyName: SecretsManagerGitHubApp
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Sid: SecretsManagerAccess
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:devops/github-app/*"
         - PolicyName: AppConfigAccess
           PolicyDocument:
             Version: '2012-10-17'
