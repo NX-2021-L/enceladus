@@ -137,7 +137,7 @@ class PackagedColdStartTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(tmp, "enceladus_shared", "github_app_auth.py")))
             code = (
                 "import enceladus_shared, enceladus_shared.github_app_auth as m, lambda_function, os, sys;"
-                "import enceladus_shared.code_repos, code_snapshot;"  # ENC-TSK-T64-0C: the fill's registry reader
+                "import code_repos, code_snapshot;"  # ENC-TSK-T64-0C: the fill's registry reader
                 "print(os.path.dirname(os.path.abspath(enceladus_shared.__file__)));"
                 "print(hasattr(m, 'get_installation_token'))"
             )

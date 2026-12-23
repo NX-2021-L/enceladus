@@ -440,7 +440,10 @@ def handle(
 
     try:
         if code_repos is None:
-            from enceladus_shared import code_repos as _cr  # vendored beside this module by .build_extras
+            try:
+                import code_repos as _cr  # vendored to the function root by .build_extras (one form, with lambda_function)
+            except ImportError:  # source tree and tests
+                from enceladus_shared import code_repos as _cr
 
             code_repos = _cr
         config = config_from_env(env)
