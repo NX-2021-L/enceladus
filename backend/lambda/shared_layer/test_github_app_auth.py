@@ -549,8 +549,9 @@ _SCOPED_FUNCTIONS = {"get_installation_token": 2, "github_request": None}
 #: any file fails the build; a lane that scopes or removes one of these lowers
 #: its number here in the same pull request. Folding the other two copies of the
 #: mint (coordination_api, github_integration) into the shared one is W0-C.
+#: ENC-TSK-T62 (ENC-ISS-934) removed auth_refresh's call with the browser token
+#: route, so its entry (1) is gone.
 LEGACY_UNSCOPED_CALL_SITES = {
-    "backend/lambda/auth_refresh/lambda_function.py": 1,
     "backend/lambda/checkout_service/lambda_function.py": 2,
     "backend/lambda/deploy_decide/lambda_function.py": 2,
 }
