@@ -147,6 +147,8 @@ def _workflow(body: Mapping[str, Any]) -> str:
 
 def _ref(body: Mapping[str, Any]) -> str:
     text = str(body.get("ref") or "").strip()
+    if text.startswith(("refs/", "heads/", "tags/")):
+        raise _fail(400, "INVALID_INPUT", "give the bare branch or tag name (v4/main, not refs/heads/v4/main or heads/v4/main)")
     if not _REF_RE.match(text) or ".." in text or text.startswith(("/", "-")) or _SHA_RE.match(text):
         raise _fail(400, "INVALID_INPUT", "ref must be a branch or tag name (not a commit sha)")
     return text

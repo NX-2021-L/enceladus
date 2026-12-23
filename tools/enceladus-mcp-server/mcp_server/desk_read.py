@@ -138,6 +138,8 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
         if has_ref == has_sha:
             raise refusal(400, "INVALID_INPUT", "give exactly one of ref (a branch or tag name) or head_sha (a 40-hex commit, for example a merge commit).")
         if has_ref:
+            if isinstance(ref, str) and ref.strip().startswith(("refs/", "heads/", "tags/")):
+                raise refusal(400, "INVALID_INPUT", "ref must be the bare branch or tag name (v4/main, not refs/heads/v4/main).")
             if not isinstance(ref, str) or not _REF_RE.match(ref.strip()) or ".." in ref or ref.strip().startswith(("/", "-")):
                 raise refusal(400, "INVALID_INPUT", "ref is not a plain branch or tag name.")
             query["ref"] = ref.strip()

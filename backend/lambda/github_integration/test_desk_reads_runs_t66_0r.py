@@ -262,3 +262,10 @@ def test_a_job_that_is_not_finished_is_given_as_it_is_and_the_live_validator_ref
     status, body = call("run_jobs", {"run_id": "900"}, gh)
     ok, why = checkout._validate_github_actions_deploy_evidence(body["jobs"][0])
     assert ok is False and "required fields" in why  # the read does not dress an unfinished job up as evidence
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", "heads/main", "tags/v1"])
+def test_run_list_refuses_a_qualified_ref(ref):
+    gh = FakeGitHub()
+    status, body = call("run_list", {"ref": ref}, gh)
+    assert status == 400 and body["error"]["code"] == "INVALID_INPUT" and "bare branch or tag name" in body["error"]["message"] and not gh.calls

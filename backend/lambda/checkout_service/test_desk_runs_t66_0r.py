@@ -668,3 +668,18 @@ def test_the_stale_guard_is_for_push_runs_of_the_working_branch_only():
     finance = Env(task=task(github_repo="NX-2021-L/finance"), run=run_obj(branch="main", event="push", repo="NX-2021-L/finance"), tip=tip)
     st, out = dr.run("run_rerun", finance.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 409 and out["code"] == "STALE_RUN"
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", "heads/main", "tags/v1", "refs/tags/v1", "refs/heads/v4/main"])
+def test_dispatch_refuses_a_qualified_ref_so_the_production_check_cannot_be_walked_round(ref):
+    env = Env()
+    st, out = call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref=ref)
+    assert st == 400 and out["code"] == "INVALID_INPUT" and "bare branch or tag name" in out["message"]
+    assert not env.writes() and not env.log_lines
+
+
+def test_dispatch_on_the_bare_production_name_is_still_the_production_refusal_and_case_is_compared_as_is():
+    st, out = call("run_dispatch", Env(), run_id=None, workflow="deploy.yml", ref="main")
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS"
+    st, out = call("run_dispatch", Env(), run_id=None, workflow="deploy.yml", ref="v4/main")
+    assert st == 200

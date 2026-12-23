@@ -416,3 +416,13 @@ def test_the_schemas_offer_the_two_flags_as_optional_booleans():
     for tool, flag in (("github_pr_status", "include_body"), ("github_run_jobs", "log_tail")):
         schema = ACTION_INPUT_SCHEMAS[tool]
         assert schema["properties"][flag]["type"] == "boolean" and flag not in schema.get("required", [])
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", "heads/main", "tags/v1"])
+def test_a_qualified_ref_is_refused_before_any_call_by_dispatch_and_run_list(ref):
+    post = Post()
+    out = post.client().write("github.run.dispatch", args_for("github.run.dispatch", ref=ref))
+    assert out["error"]["code"] == "INVALID_INPUT" and "bare branch or tag name" in out["error"]["message"] and not post.calls
+    get = Get()
+    out = get.client().read("github.run.list", {"repo": REPO, "ref": ref})
+    assert out["error"]["code"] == "INVALID_INPUT" and "bare branch or tag name" in out["error"]["message"] and not get.calls

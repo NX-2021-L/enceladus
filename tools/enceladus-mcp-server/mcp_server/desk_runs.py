@@ -238,6 +238,8 @@ class RunWriteClient(_dw.DeskWriteClient):
             workflow, ref = args.get("workflow"), args.get("ref")
             if not isinstance(workflow, str) or not _WORKFLOW_RE.match(workflow.strip()):
                 raise refusal(400, "INVALID_INPUT", "workflow is required: a workflow file name such as deploy.yml, or its numeric id (github.run.list shows workflow_file). Nothing was written.")
+            if isinstance(ref, str) and ref.strip().startswith(("refs/", "heads/", "tags/")):
+                raise refusal(400, "INVALID_INPUT", "ref must be the bare branch or tag name (v4/main, not refs/heads/v4/main or heads/v4/main). Nothing was written.")
             if not isinstance(ref, str) or not _REF_RE.match(ref.strip()) or ".." in ref or ref.strip().startswith(("/", "-")) or _SHA_RE.match(ref.strip()):
                 raise refusal(400, "INVALID_INPUT", "ref is required: a branch or tag name (not a commit sha). Nothing was written.")
             payload["workflow"], payload["ref"] = workflow.strip(), ref.strip()

@@ -798,6 +798,8 @@ def run_list(desk: Desk, ref: str, head_sha: str, workflow: str) -> Dict[str, An
     if bool(ref) == bool(head_sha):
         raise DeskError(400, "INVALID_INPUT", "give exactly one of ref (a branch or tag name) or head_sha (a 40-hex commit)")
     if ref:
+        if ref.startswith(("refs/", "heads/", "tags/")):
+            raise DeskError(400, "INVALID_INPUT", "give the bare branch or tag name (v4/main, not refs/heads/v4/main)")
         if not _REF_RE.match(ref) or ".." in ref or ref.startswith(("/", "-")):
             raise DeskError(400, "INVALID_INPUT", "ref is not a plain branch or tag name")
         selector = f"branch={urllib.parse.quote(ref, safe='')}"
