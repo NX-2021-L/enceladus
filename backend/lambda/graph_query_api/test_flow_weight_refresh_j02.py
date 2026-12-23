@@ -137,17 +137,17 @@ class TestListAndAggregate(unittest.TestCase):
     def test_aggregate_sums_hit_traversal_counts_only(self):
         bodies = {
             "o1.jsonl": {"edge_participation": [
-                {"edge_id": "e1", "traversal_count": 3, "retrieval_outcome": "hit"},
-                {"edge_id": "e2", "traversal_count": 5, "retrieval_outcome": "traversed"},
+                {"edge_id": "S1|RELATED_TO|D1", "traversal_count": 3, "retrieval_outcome": "hit"},
+                {"edge_id": "S2|CHILD_OF|D2", "traversal_count": 5, "retrieval_outcome": "traversed"},
             ]},
             "o2.jsonl": {"edge_participation": [
-                {"edge_id": "e1", "traversal_count": 2, "retrieval_outcome": "hit"},
+                {"edge_id": "S1|RELATED_TO|D1", "traversal_count": 2, "retrieval_outcome": "hit"},
             ]},
         }
         s3 = _FakeS3([], bodies)
         objects = [("o1.jsonl", _dt(0)), ("o2.jsonl", _dt(1))]
         flow = fwr._aggregate_hit_flow(s3, "bucket", objects)
-        self.assertEqual(flow, {"e1": 5})  # e2 excluded (not 'hit')
+        self.assertEqual(flow, {"S1|RELATED_TO|D1": 5})  # e2 excluded (not 'hit')
 
     def test_aggregate_skips_malformed_object(self):
         s3 = mock.MagicMock()
@@ -159,24 +159,24 @@ class TestListAndAggregate(unittest.TestCase):
 class TestBatchedWrites(unittest.TestCase):
     def test_reinforcement_is_single_unwind_batch_not_per_edge(self):
         driver = _FakeDriver()
-        touched = fwr._apply_reinforcement(driver, {"e1": 2, "e2": 5}, delta=0.2, mu=0.2)
-        self.assertEqual(set(touched), {"e1", "e2"})
+        touched = fwr._apply_reinforcement(driver, {"S1|RELATED_TO|D1": 2, "S2|CHILD_OF|D2": 5}, delta=0.2, mu=0.2)
+        self.assertEqual(set(touched), {"S1|RELATED_TO|D1", "S2|CHILD_OF|D2"})
         # Exactly one session.run call for the whole (small) batch -- not N.
         run_calls = [c for c in driver.calls if "UNWIND $rows" in c[0]]
         self.assertEqual(len(run_calls), 1)
-        self.assertIn("toString(id(r))", run_calls[0][0])
+        self.assertIn("type(r) = row.rtype", run_calls[0][0])
 
     def test_legacy_element_ids_use_element_id_on_neo4j_only(self):
         driver = _FakeDriver()
-        fwr._apply_reinforcement(driver, {"e1": 2, "4:abc:7": 3}, delta=0.2, mu=0.2)
+        fwr._apply_reinforcement(driver, {"S1|RELATED_TO|D1": 2, "4:abc:7": 3}, delta=0.2, mu=0.2)
         stmts = [c[0] for c in driver.calls if "UNWIND $rows" in c[0]]
         self.assertEqual(len(stmts), 2)
-        self.assertTrue(any("toString(id(r))" in q for q in stmts))
+        self.assertTrue(any("type(r) = row.rtype" in q for q in stmts))
         self.assertTrue(any("elementId(r) = row.edge_id" in q for q in stmts))
 
     def test_reinforcement_chunks_large_batches(self):
         driver = _FakeDriver()
-        flow_by_edge = {f"e{i}": 1 for i in range(1250)}
+        flow_by_edge = {f"S{i}|RELATED_TO|D{i}": 1 for i in range(1250)}
         fwr._apply_reinforcement(driver, flow_by_edge, delta=0.2, mu=0.2, chunk_size=500)
         run_calls = [c for c in driver.calls if "UNWIND $rows" in c[0]]
         self.assertEqual(len(run_calls), 3)  # 500 + 500 + 250
@@ -189,13 +189,13 @@ class TestBatchedWrites(unittest.TestCase):
 
     def test_decay_is_single_statement_excluding_touched(self):
         driver = _FakeDriver()
-        fwr._apply_decay(driver, touched_edge_ids=["e1"], mu=0.2, edge_types=["RELATED_TO", "CHILD_OF"])
+        fwr._apply_decay(driver, touched_edge_ids=["S1|RELATED_TO|D1"], mu=0.2, edge_types=["RELATED_TO", "CHILD_OF"])
         self.assertEqual(len(driver.calls), 1)
         query, kw = driver.calls[0]
         self.assertIn("NOT elementId(r) IN $touched", query)
         self.assertIn("RELATED_TO", query)
         self.assertIn("CHILD_OF", query)
-        self.assertEqual(kw["touched"], ["e1"])
+        self.assertEqual(kw["touched"], ["S1|RELATED_TO|D1"])
         self.assertEqual(kw["mu"], 0.2)
 
     def test_decay_noop_on_no_edge_types(self):
@@ -237,7 +237,7 @@ class TestRunRefreshIdempotency(unittest.TestCase):
             driver = _FakeDriver(watermark_response=None)
             bodies = {
                 "o1.jsonl": {"edge_participation": [
-                    {"edge_id": "e1", "traversal_count": 4, "retrieval_outcome": "hit"},
+                    {"edge_id": "S1|RELATED_TO|D1", "traversal_count": 4, "retrieval_outcome": "hit"},
                 ]},
             }
             s3 = _FakeS3([("o1.jsonl", _dt(10))], bodies)
@@ -290,7 +290,7 @@ class TestDecayConvergence(unittest.TestCase):
 
     def test_reinforcement_cypher_matches_doc88a8_formula(self):
         driver = _FakeDriver()
-        fwr._apply_reinforcement(driver, {"e1": 1}, delta=0.2, mu=0.2)
+        fwr._apply_reinforcement(driver, {"S1|RELATED_TO|D1": 1}, delta=0.2, mu=0.2)
         query, kw = driver.calls[0]
         self.assertIn(
             "SET r.flow_weight = coalesce(r.flow_weight, $default) "

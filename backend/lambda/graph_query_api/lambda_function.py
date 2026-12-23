@@ -154,13 +154,8 @@ GRAPH_FALLBACK_DEFAULT_WEIGHT = 0.40
 
 # Per-label HNSW index name template (matches B90 migration 001).
 LABEL_VECTOR_INDEXES: Dict[str, str] = {
-    "Task": "governed_task_embedding",
-    "Issue": "governed_issue_embedding",
-    "Feature": "governed_feature_embedding",
-    "Plan": "governed_plan_embedding",
-    "Lesson": "governed_lesson_embedding",
-    "Document": "governed_document_embedding",
-}
+    label: name for (label, _prop), name in _graph_repo.VECTOR_INDEXES.items()
+}  # ENC-TSK-T83 amendment A3: the one mapping lives in graph_repo.VECTOR_INDEXES
 
 # FSRS-6 retrieval-invisible threshold for Lesson records (B62 scope item #4).
 # Lessons with stability S < T3 are suppressed from default context unless the
@@ -1014,7 +1009,7 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
             path = rec["path"]
             path_nodes = [_node_to_dict(n) for n in path.nodes]
             path_rels = [
-                {"type": type(r).__name__, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
+                {"type": r.type, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
                 for r in path.relationships
             ]
             paths.append({"nodes": path_nodes, "relationships": path_rels})
@@ -1164,7 +1159,7 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "AND coalesce(b.is_placeholder, false) = false "
         "RETURN DISTINCT b.record_id AS nbr"
     )
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         seed = None
         for rec in session.run(seed_cypher, project_id=project_id):
             seed = rec.get("seed")
@@ -1254,7 +1249,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
         )
         run_params = {"project_id": project_id, "limit": limit}
 
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, **run_params)
         ids = [rec["rid"] for rec in result if rec.get("rid")]
     return {"ids": ids, "query_cypher": cypher, "sampling": "explicit_or_filtered"}
@@ -1324,7 +1319,7 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
         edge_run = {"project_id": project_id, "ids": ids}
 
     pairs: set = set()  # unordered {(i, j) : i < j} — binary, undirected adjacency
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(edge_cypher, **edge_run)
         for rec in result:
             s, t = rec.get("s"), rec.get("t")
@@ -1607,27 +1602,14 @@ def _hybrid_vector_ranks(
     # not thread-safe, the driver is). Results are merged in the original label order, so
     # dedup (highest score wins, first label wins ties) and ranking match the sequential
     # implementation exactly. A failing label degrades only that label.
-    cypher = (
-        "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
-        "YIELD node, score "
-        "WHERE node.project_id = $project_id "
-        # ENC-TSK-I07 (Dedup P3): exclude superseded duplicates from the vector
-        # recall signal so a twin no longer competes with its canonical - the
-        # central precision@1 fix (DOC-DF651F07D5C2 section 3).
-        "AND node.superseded_by IS NULL "
-        "RETURN node.record_id AS rid, score, labels(node) AS labels"
-    )
-
     def _query_label(label: str) -> List[Any]:
         index_name = LABEL_VECTOR_INDEXES[label]
         rows: List[Any] = []
         try:
-            for rec in _graph_repo.as_repository(driver).query(
-                cypher,
-                index_name=index_name,
-                k=k_per_label,
-                query_embedding=query_embedding,
-                project_id=project_id,
+            # ENC-TSK-I07 (Dedup P3): superseded twins are excluded from the vector recall signal.
+            for rec in _graph_repo.as_repository(driver).vector_search(
+                label, "embedding", query_embedding, k_per_label,
+                project_id=project_id, exclude_superseded=True,
             ):
                 rid = rec.get("rid")
                 if rid:
@@ -2691,6 +2673,11 @@ def _derive_intent_signature(query_text: str, anchor_record_id: str,
     return "sha256:" + hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
+def _edge_key(src: Any, rel_type: Any, dst: Any) -> str:
+    """Stable, engine-independent relationship key stored in pathway telemetry."""
+    return f"{src}|{rel_type}|{dst}"
+
+
 def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids):
     """AC-1 (edges_traversed + node_sequence) and AC-10 (edge_participation).
 
@@ -2729,14 +2716,16 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             "WITH anchor, target, "
             f"shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) AS path "
             "UNWIND relationships(path) AS rel "
-            "WITH DISTINCT toString(id(rel)) AS edge_id, type(rel) AS etype, "
+            "WITH DISTINCT type(rel) AS etype, "
             "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
-            "RETURN edge_id, etype, s, e"
+            "RETURN etype, s, e"
         )
         rows = []
         for r in _graph_repo.as_repository(driver).query(cypher, rid=anchor_record_id, pid=project_id,
                                                          rids=targets):
-            rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+            # ENC-TSK-T83-0F: the edge id is the stable triple (source id | type | target id), never
+            # an engine-internal id; flow_weight_refresh matches relationships on the same triple.
+            rows.append((_edge_key(r["s"], r["etype"], r["e"]), r["etype"], r["s"], r["e"]))
         return rows
 
     _pex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -3584,7 +3573,7 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
     edges: List[Dict[str, str]] = []
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         if offset == 0:
             node_count = int(
                 session.run(
@@ -3632,7 +3621,7 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
         result["spurious_attractor_rate"] = _recent_spurious_attractor_rate(project_id)
         try:
             import flow_weight_entropy as _fwe
-            with driver.session() as entropy_session:
+            with _graph_repo.as_repository(driver).session() as entropy_session:
                 entropy_info = _fwe.compute_from_session(entropy_session, project_id)
             result.update(entropy_info)
         except Exception:  # noqa: BLE001 — enrichment must never break adjacency reads
@@ -3694,7 +3683,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
     embedding_dims: List[int] = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         for rec in session.run(node_cypher, **node_params):
             rid = rec.get("record_id")
             if not rid:

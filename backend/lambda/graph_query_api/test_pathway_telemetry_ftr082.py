@@ -145,17 +145,17 @@ class TestReconstructEdges(unittest.TestCase):
 
     def test_edges_and_participation(self):
         rows = [
-            {"edge_id": "e1", "etype": "RELATED_TO", "s": "ENC-A", "e": "ENC-B"},
-            {"edge_id": "e2", "etype": "PLAN_CONTAINS", "s": "ENC-B", "e": "ENC-C"},
+            {"etype": "RELATED_TO", "s": "ENC-A", "e": "ENC-B"},
+            {"etype": "PLAN_CONTAINS", "s": "ENC-B", "e": "ENC-C"},
         ]
         driver = self._mock_driver(rows)
         edges, part, seq = self.lf._reconstruct_pathway_edges(
             driver, "enceladus", "ENC-A", ["ENC-C"])
         self.assertEqual(len(edges), 2)
-        self.assertEqual(edges[0]["edge_id"], "e1")
+        self.assertEqual(edges[0]["edge_id"], "ENC-A|RELATED_TO|ENC-B")  # stable triple (T83-0F)
         outcomes = {p["edge_id"]: p["retrieval_outcome"] for p in part}
-        self.assertEqual(outcomes["e2"], "hit")        # touches result ENC-C
-        self.assertEqual(outcomes["e1"], "traversed")  # intermediate hop
+        self.assertEqual(outcomes["ENC-B|PLAN_CONTAINS|ENC-C"], "hit")        # touches result ENC-C
+        self.assertEqual(outcomes["ENC-A|RELATED_TO|ENC-B"], "traversed")  # intermediate hop
         self.assertEqual(seq[0], "ENC-A")              # node_sequence anchored
         self.assertIn("ENC-C", seq)
 

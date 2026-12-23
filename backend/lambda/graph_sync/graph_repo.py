@@ -39,6 +39,27 @@ _RETURN_RE = re.compile(r"(?<![A-Za-z_])RETURN\s+(.*)$", re.S)
 _ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
+# (label, property) -> Neo4j vector index name. The ONE mapping in Enceladus; the migration
+# tools/neo4j-migrations/001-hnsw-vector-indexes-governed-records.cypher creates these indexes and a
+# unit test fails when the two differ. The Neo4j adapter maps back to the index name; other
+# adapters use label and property directly (contract amendment A3).
+VECTOR_INDEXES = {
+    ("Task", "embedding"): "governed_task_embedding",
+    ("Issue", "embedding"): "governed_issue_embedding",
+    ("Feature", "embedding"): "governed_feature_embedding",
+    ("Plan", "embedding"): "governed_plan_embedding",
+    ("Lesson", "embedding"): "governed_lesson_embedding",
+    ("Document", "embedding"): "governed_document_embedding",
+}
+
+
+def vector_index_name(label: str, prop: str) -> str:
+    try:
+        return VECTOR_INDEXES[(label, prop)]
+    except KeyError:
+        raise ValueError(f"no vector index for label {label!r} property {prop!r}") from None
+
+
 # Relationship types the projection writes with a :Project node at one end (graph_sync: BELONGS_TO
 # -> Project, and the recipe-to-project pair). Path search on engines without an in-search path
 # predicate excludes them so no path can cross a Project hub. A test scans graph_sync for new ones
@@ -273,6 +294,17 @@ class GraphRepository:
         """Like ``query`` but returns the single record (``None`` when there is none)."""
         raise NotImplementedError
 
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        """Nearest nodes of ``label`` by ``prop`` embedding. Rows: rid, score (Neo4j scale), labels."""
+        raise NotImplementedError
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        """Near-duplicate pairs inside one project: for every node of ``label`` with an embedding,
+        its k nearest other nodes with score >= threshold. Rows: a, b, score, a_ts, b_ts."""
+        raise NotImplementedError
+
     scores_on_neo4j_scale = True
     engine_name = "unknown"
     supports_gds = False
@@ -342,6 +374,43 @@ class Neo4jRepository(GraphRepository):
         params.update(kwargs)
         with self._driver.session() as s:
             return list(s.run(query, **params))
+
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        where = []
+        if project_id is not None:
+            where.append("node.project_id = $project_id")
+        if exclude_superseded:
+            where.append("node.superseded_by IS NULL")
+        cypher = (
+            "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
+            "YIELD node, score "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "RETURN node.record_id AS rid, score, labels(node) AS labels"
+        )
+        return self.query(cypher, index_name=index_name, k=k, query_embedding=embedding,
+                          project_id=project_id)
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        cypher = (
+            f"MATCH (n:`{label}`) "
+            "WHERE n.project_id = $project_id "
+            "AND n.superseded_by IS NULL "
+            f"AND n.{prop} IS NOT NULL "
+            f"CALL db.index.vector.queryNodes($index_name, $k, n.{prop}) "
+            "YIELD node AS m, score "
+            "WHERE m.record_id <> n.record_id "
+            "AND m.project_id = $project_id "
+            "AND m.superseded_by IS NULL "
+            "AND score >= $threshold "
+            "RETURN n.record_id AS a, m.record_id AS b, score AS score, "
+            "n.created_at AS a_ts, m.created_at AS b_ts"
+        )
+        return self.query(cypher, project_id=project_id, index_name=index_name, k=int(k),
+                          threshold=float(threshold))
 
     def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
         params = dict(parameters or {})

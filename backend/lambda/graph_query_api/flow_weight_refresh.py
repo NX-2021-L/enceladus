@@ -134,7 +134,7 @@ def _get_watermark(driver) -> int:
     cycle instead of silently reprocessing).
     """
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             rec = session.run(
                 f"MATCH (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) "
                 "RETURN m.last_watermark_epoch_ms AS wm",
@@ -149,7 +149,7 @@ def _get_watermark(driver) -> int:
 
 def _set_watermark(driver, epoch_ms: int) -> None:
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             session.run(
                 f"MERGE (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) "
                 "SET m.last_watermark_epoch_ms = $epoch_ms, "
@@ -273,30 +273,43 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
     edge_ids = list(flow_by_edge.keys())
     if not edge_ids:
         return []
-    # ENC-TSK-T83-0D: edge ids are toString(id(r)) (engine-neutral). Ids minted before this change
-    # are elementId strings (they contain ':'); only Neo4j can still match those, so the legacy
-    # statement runs on Neo4j alone and ages out with the telemetry window.
-    tmpl = (
-        "UNWIND $rows AS row "
-        "MATCH ()-[r]-() WHERE {match} = row.edge_id "
-        "WITH DISTINCT r, row "
+    # ENC-TSK-T83-0F: an edge id is the stable triple "source|TYPE|target" (record ids), the same
+    # on every engine and across reloads. Ids minted before this change are elementId strings (they
+    # contain ':' and no '|'); only Neo4j can still match those, so a second statement runs there
+    # alone and the legacy ids age out with the telemetry window.
+    set_clause = (
         "SET r.flow_weight = coalesce(r.flow_weight, $default) "
         "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
     )
-    cypher = tmpl.format(match="toString(id(r))")
-    legacy_cypher = tmpl.format(match="elementId(r)")
+    cypher = (
+        "UNWIND $rows AS row "
+        "MATCH (a {record_id: row.src})-[r]->(b {record_id: row.dst}) WHERE type(r) = row.rtype "
+        "WITH DISTINCT r, row " + set_clause
+    )
+    legacy_cypher = (
+        "UNWIND $rows AS row "
+        "MATCH ()-[r]-() WHERE elementId(r) = row.edge_id "
+        "WITH DISTINCT r, row " + set_clause
+    )
     repo = _graph_repo.as_repository(driver)
     legacy_ok = getattr(repo, "engine_name", "neo4j") == "neo4j"
+    triples, legacy = [], []
+    for eid in edge_ids:
+        parts = str(eid).split("|")
+        if len(parts) == 3 and all(parts):
+            triples.append((eid, parts))
+        elif ":" in str(eid) and legacy_ok:
+            legacy.append(eid)
     try:
         with repo.session() as session:
-            for stmt, ids in ((cypher, [e for e in edge_ids if ":" not in str(e)]),
-                              (legacy_cypher, [e for e in edge_ids if ":" in str(e)] if legacy_ok else [])):
-                for i in range(0, len(ids), chunk_size):
-                    chunk = ids[i:i + chunk_size]
-                    rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in chunk]
-                    session.run(
-                        stmt, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT,
-                    ).consume()
+            for i in range(0, len(triples), chunk_size):
+                rows = [{"src": p[0], "rtype": p[1], "dst": p[2], "flow": flow_by_edge[eid]}
+                        for eid, p in triples[i:i + chunk_size]]
+                session.run(cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT).consume()
+            for i in range(0, len(legacy), chunk_size):
+                rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in legacy[i:i + chunk_size]]
+                session.run(legacy_cypher, rows=rows, delta=delta, mu=mu,
+                            default=FLOW_WEIGHT_DEFAULT).consume()
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return []
@@ -316,8 +329,9 @@ def _apply_decay(driver, touched_edge_ids: List[str], mu: float, edge_types: Lis
     repo = _graph_repo.as_repository(driver)
     legacy = " AND NOT elementId(r) IN $touched" if getattr(repo, "engine_name", "neo4j") == "neo4j" else ""
     cypher = (
-        f"MATCH ()-[r:{edge_union}]-() "
-        f"WHERE NOT toString(id(r)) IN $touched{legacy} "
+        f"MATCH (s)-[r:{edge_union}]->(d) "
+        "WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched"
+        f"{legacy} "
         "WITH DISTINCT r "
         "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
     )

@@ -125,3 +125,33 @@ class GdsRefusal(unittest.TestCase):
 
     def test_neo4j_repository_allows_gds(self):
         graph_repo.Neo4jRepository(object()).require_gds()
+
+
+class VectorAndEdgeKeys(unittest.TestCase):
+    """ENC-TSK-T83-0F / contract A3: vector index mapping, triple edge keys."""
+
+    def test_vector_indexes_match_migration(self):
+        import re
+        mig = os.path.join(os.path.dirname(__file__), "..", "..", "..", "tools", "neo4j-migrations",
+                           "001-hnsw-vector-indexes-governed-records.cypher")
+        found = {}
+        for m in re.finditer(r"CREATE VECTOR INDEX (\w+) IF NOT EXISTS\s+FOR \(n:(\w+)\) ON n\.(\w+)",
+                             open(mig).read()):
+            found[(m.group(2), m.group(3))] = m.group(1)
+        self.assertEqual(found, graph_repo.VECTOR_INDEXES)
+
+    def test_vector_search_uses_label_and_property(self):
+        calls = []
+
+        class _Drv:
+            def session(self):
+                return _Session(calls)
+
+        rows = graph_repo.Neo4jRepository(_Drv()).vector_search("Task", "embedding", [0.1], 5, project_id="p")
+        self.assertEqual(rows, [])
+        self.assertIn("queryNodes", calls[0])
+        with self.assertRaises(ValueError):
+            graph_repo.Neo4jRepository(_Drv()).vector_search("Task", "nope", [0.1], 5)
+
+    def test_edge_key_is_stable_triple(self):
+        self.assertEqual(lf._edge_key("A", "RELATED_TO", "B"), "A|RELATED_TO|B")
