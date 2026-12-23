@@ -212,8 +212,9 @@ def _get_webhook_secret() -> str:
 # (.build_extras in this directory); the import below is therefore the same as a
 # layer function's.
 
-from enceladus_shared.github_app_auth import GitHubAppConfig, get_installation_token
+from enceladus_shared.github_app_auth import LIST_INSTALLATION_SCOPE, GitHubAppConfig, get_installation_token
 import code_snapshot  # ENC-TSK-T64-0C: the snapshot fill (its own module)
+import installation_repos  # ENC-TSK-T98: the installation repo list (its own module)
 
 _GITHUB_APP_CONFIG = GitHubAppConfig(
     app_id=GITHUB_APP_ID,
@@ -2016,6 +2017,20 @@ def _handle_compare_main(event: Dict, claims: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+def _list_installation_repos() -> List[str]:
+    """The ONE call site of the listing scope (ENC-TSK-T98): metadata read on every repository the
+    installation covers. The token is minted, used for the page walk and dropped inside this
+    function: it is not cached, returned or logged. Only the names leave."""
+    token = get_installation_token(_GITHUB_APP_CONFIG, scope=LIST_INSTALLATION_SCOPE)
+    return installation_repos.list_installation_repos(GITHUB_API_BASE, code_snapshot.UrllibTransport(), token)
+
+
+def _handle_installation_repos(event: Dict, claims: Dict) -> Dict:
+    """GET /api/v1/github/code/installation-repos (ENC-TSK-T98). The work is in installation_repos.py."""
+    status, payload = installation_repos.handle(claims, list_repos=_list_installation_repos)
+    return _response(status, payload)
+
+
 def _handle_code_snapshot(event: Dict, claims: Dict, context: Any) -> Dict:
     """POST /api/v1/github/code/snapshot (ENC-TSK-T64-0C). The work is in code_snapshot.py."""
     remaining = getattr(context, "get_remaining_time_in_millis", None)
@@ -2056,6 +2071,8 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
         return _handle_compare_main(event, claims)
     elif method == "GET" and "/github/commits/validate" in path:
         return _handle_validate_commit(event, claims)
+    elif method == "GET" and "/github/code/installation-repos" in path:
+        return _handle_installation_repos(event, claims)
     elif method == "POST" and "/github/code/snapshot" in path:
         return _handle_code_snapshot(event, claims, context)
     elif method == "POST" and "/github/issues" in path:
