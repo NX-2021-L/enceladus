@@ -32,6 +32,8 @@ PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 TAG_RE = re.compile(r"^v?(6\.(0\.([3-9]|[1-9][0-9]+)|[1-9][0-9]*\.[0-9]+)|[7-9]\.[0-9]+\.[0-9]+)$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+DIGEST_RE = IMAGE_ID_RE
+SOURCES = ("release", "public")
 LAYER_RE = re.compile(r"^arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:layer:[A-Za-z0-9_-]+:[0-9]+$")
 ROLE_RE = re.compile(r"^[A-Za-z0-9+=,.@_-]{1,64}$")
 ASSET_RE = re.compile(r"^[A-Za-z0-9._-]+\.tar\.gz$")
@@ -59,16 +61,22 @@ def validate(a: argparse.Namespace) -> int:
         errs.append("plane must match ^[a-z][a-z0-9-]{1,11}$")
     if a.part in LABELLED_PARTS and not (a.cost_pr or "").isdigit():
         errs.append(f"part {a.part} creates billed resources: cost_pr (the pull request carrying io's cost-approved label) is required")
+    source = a.image_source or "release"
+    if a.part == "image" and source not in SOURCES:
+        errs.append(f"image_source must be one of {SOURCES}")
     if a.part in ("image", "host"):
         if not TAG_RE.match(a.engine_image_tag or ""):
             errs.append("engine_image_tag must be an explicit release at or above 6.0.3 (latest and floating tags are refused)")
-        if not SHA_RE.match(a.image_sha256 or ""):
+        # With the public source the tarball is built by this lane, so its sha256 is an output, not an input.
+        if not (a.part == "image" and source == "public") and not SHA_RE.match(a.image_sha256 or ""):
             errs.append("image_sha256 must be 64 lower-case hex characters")
     if a.part == "image":
-        if not RELEASE_RE.match(a.release_tag or ""):
-            errs.append("release_tag is required for part image")
         if not ASSET_RE.match(a.asset_name or ""):
             errs.append("asset_name must be a .tar.gz file name")
+        if source == "release" and not RELEASE_RE.match(a.release_tag or ""):
+            errs.append("release_tag is required for part image with image_source release")
+        if source == "public" and not DIGEST_RE.match(a.image_digest or ""):
+            errs.append("image_digest must be sha256:<64 hex>, the pinned digest of the public engine image")
     if a.part == "host" and not IMAGE_ID_RE.match(a.expected_image_id or ""):
         errs.append("expected_image_id must be sha256:<64 hex> (docker image inspect --format {{.Id}})")
     if a.part == "function":
@@ -168,6 +176,8 @@ def main() -> int:
         s.add_argument("--image-sha256", dest="image_sha256", default="")
         s.add_argument("--expected-image-id", dest="expected_image_id", default="")
         s.add_argument("--release-tag", dest="release_tag", default="")
+        s.add_argument("--image-source", dest="image_source", default="release")
+        s.add_argument("--image-digest", dest="image_digest", default="")
         s.add_argument("--asset-name", dest="asset_name", default="")
         s.add_argument("--layer-arn", dest="layer_arn", default="")
         s.add_argument("--caller-roles", dest="caller_roles", default="")

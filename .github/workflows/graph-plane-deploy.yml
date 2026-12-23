@@ -45,8 +45,19 @@ on:
         type: string
         required: false
         default: ""
+      image_source:
+        description: "Where part image gets the engine image: public (pull the pinned public image) or release (io-kit release asset)"
+        type: choice
+        required: false
+        default: "public"
+        options: [public, release]
+      image_digest:
+        description: "Pinned digest of the public engine image, sha256:... (image, source public)"
+        type: string
+        required: false
+        default: ""
       release_tag:
-        description: "io-kit release holding the engine image asset, e.g. iokit-graph-v0.3.2 (image)"
+        description: "io-kit release holding the engine image asset, e.g. iokit-graph-v0.3.2 (image, source release)"
         type: string
         required: false
         default: ""
@@ -108,6 +119,8 @@ jobs:
       IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
       EXPECTED_IMAGE_ID: ${{ github.event.inputs.expected_image_id }}
       RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      IMAGE_SOURCE: ${{ github.event.inputs.image_source }}
+      IMAGE_DIGEST: ${{ github.event.inputs.image_digest }}
       ASSET_NAME: ${{ github.event.inputs.asset_name }}
       LAYER_ARN: ${{ github.event.inputs.layer_arn }}
       CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
@@ -128,7 +141,7 @@ jobs:
           set -euo pipefail
           python3 "${HELPER}" validate --part "${PART}" --plane "${PLANE}" --cost-pr "${COST_PR}" \
             --engine-image-tag "${ENGINE_IMAGE_TAG}" --image-sha256 "${IMAGE_SHA256}" \
-            --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --asset-name "${ASSET_NAME}" \
+            --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --image-source "${IMAGE_SOURCE}" --image-digest "${IMAGE_DIGEST}" --asset-name "${ASSET_NAME}" \
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
       - name: Require io's cost-approved label (network and host)
@@ -281,6 +294,8 @@ jobs:
       ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
       IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
       RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      IMAGE_SOURCE: ${{ github.event.inputs.image_source }}
+      IMAGE_DIGEST: ${{ github.event.inputs.image_digest }}
       ASSET_NAME: ${{ github.event.inputs.asset_name }}
       STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
       CHANGESET_ARN: ${{ needs.plan.outputs.changeset_arn }}
@@ -311,8 +326,8 @@ jobs:
           aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" \
             --query 'Stacks[0].{Name:StackName,Status:StackStatus}' --output table
 
-      - name: Copy the engine image into the plane bucket, sha256 checked
-        if: github.event.inputs.part == 'image'
+      - name: Copy the io-kit release asset into the plane bucket, sha256 checked
+        if: github.event.inputs.part == 'image' && github.event.inputs.image_source == 'release'
         env:
           # A read token for the private io-kit repository. This repository has none today; io adds the secret.
           # Without it this step fails closed and nothing is copied.
@@ -335,3 +350,35 @@ jobs:
             echo "::error::object in the bucket does not match the sha256 after upload"; exit 1
           fi
           echo "engine image verified in the plane bucket at ${key}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Pull the public engine image by digest, save it and put it in the plane bucket
+        if: github.event.inputs.part == 'image' && github.event.inputs.image_source == 'public'
+        env:
+          ENGINE_IMAGE_REPO: falkordb/falkordb
+        run: |
+          set -euo pipefail
+          # No secret and no private repository: the image is public. It is pinned by digest, so a moved tag cannot change it.
+          ref="${ENGINE_IMAGE_REPO}@${IMAGE_DIGEST}"
+          docker pull --platform linux/arm64 "${ref}" > /dev/null
+          docker image inspect --format '{{json .RepoDigests}}' "${ref}" | grep -q "${IMAGE_DIGEST}" \
+            || { echo "::error::pulled image does not carry the pinned digest ${IMAGE_DIGEST}"; exit 1; }
+          arch=$(docker image inspect --format '{{.Architecture}}' "${ref}")
+          [ "${arch}" = "arm64" ] || { echo "::error::image architecture is ${arch}, not arm64"; exit 1; }
+          image_id=$(docker image inspect --format '{{.Id}}' "${ref}")
+          # Tag the image with the pinned release tag so the host's tag check finds it among the image's own repository tags.
+          docker tag "${ref}" "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}"
+          work="$(mktemp -d)"
+          docker save "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}" | gzip -n > "${work}/${ASSET_NAME}"
+          sha=$(python3 "${HELPER}" sha256 "${work}/${ASSET_NAME}")
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          bucket="enceladus-graph-${PLANE}-backup-${account}"
+          key="image/falkordb-engine-${ENGINE_IMAGE_TAG#v}-${sha:0:12}-${ASSET_NAME}"
+          aws s3 cp "${work}/${ASSET_NAME}" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
+          back=$(aws s3 cp "s3://${bucket}/${key}" - --only-show-errors | sha256sum | cut -d' ' -f1)
+          [ "${back}" = "${sha}" ] || { echo "::error::object in the bucket does not match the sha256 after upload"; exit 1; }
+          {
+            echo "## engine image in the plane bucket"
+            echo "- key: ${key}"
+            echo "- image_sha256 (give this to the host dispatch): ${sha}"
+            echo "- expected_image_id (give this to the host dispatch): ${image_id}"
+          } >> "${GITHUB_STEP_SUMMARY}"
