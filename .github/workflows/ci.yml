@@ -421,6 +421,18 @@ jobs:
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_one_mint_t63_0c.py -q -p no:cacheprovider
 
+      # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. The module, the
+      # delivery_lease card in the ENC-FTR-121 queue (request writes a card, only io's approved card
+      # writes a lease), and coordination_api's read, check and io-only revoke. No AWS, no network.
+      - name: Delivery lease (ENC-TSK-T66-0A)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          PYTHONPATH="$PWD/backend/lambda/shared_layer/python" python3 -m pytest backend/lambda/shared_layer/test_delivery_lease.py -q -p no:cacheprovider
+          (cd backend/lambda/tracker_mutation && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
+          (cd backend/lambda/coordination_api && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
+          python3 -m pytest tests/infrastructure/test_delivery_lease_stream_readers_t66_0a.py -q -p no:cacheprovider
+
       # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
       # the gate serves one repo. github_integration's registry tests run in the step above.
       - name: deploy_decide gate repo (ENC-TSK-T64-0B)
