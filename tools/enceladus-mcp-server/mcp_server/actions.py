@@ -222,6 +222,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "deploy.trigger": _entry("deploy_trigger", "Trigger deploy pipeline", OVERWRITE),
         "checkout.task": _entry("checkout_task", "Check out task", TRANSITION, gov=True),
         "checkout.release": _entry("release_task", "Release task checkout", TRANSITION, gov=True),
+        # ENC-TSK-T66-0P (lane D, G5): the governed stale-holder recovery route of ENC-TSK-O37, unchanged.
+        "checkout.recover": _entry("checkout_recover", "Recover a dead session's task checkout", TRANSITION, gov=True),
         "checkout.advance": _entry(
             "advance_task_status", "Advance task status", TRANSITION, gov=True,
             output=_minted(

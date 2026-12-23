@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T07:34:54Z",
+  "generatedAt": "2026-12-23T10:58:00Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -514,6 +514,46 @@
           "record_id",
           "description",
           "provider",
+          "governance_hash"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
+      "name": "checkout.recover",
+      "title": "Recover a dead session's task checkout",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "description": "The task record ID whose checkout is stuck."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Your own agent session id (ENC-SES-...)."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Your Session Claim ID returned by agent.claim."
+          },
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash for write authorization."
+          }
+        },
+        "required": [
+          "record_id",
+          "provider",
+          "sci",
           "governance_hash"
         ]
       },

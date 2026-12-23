@@ -111,6 +111,7 @@ from enceladus_shared.github_app_auth import (
 )
 
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
+import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -3641,6 +3642,25 @@ def _invoke_assistant(
         )
 
 
+def _closed_gate_base_branch(task: dict, owner: str, repo: str) -> str:
+    """ENC-TSK-T66-0P (lane D, G7): the branch a code_only close compares its commit with.
+
+    The task's own github_base_branch wins; otherwise a task that deploys to gamma compares with the repo
+    registry's working branch (enceladus: v4/main), and anything else stays on main. The registry is read only
+    when a gamma task needs it, and a registry that cannot be read leaves main (the stricter answer).
+    """
+    entry = None
+    explicit = str(task.get("github_base_branch") or "").strip()
+    if not explicit and str(task.get("deploy_target") or "").strip().lower() == "gamma":
+        try:
+            registry = _desk_writes._code_repos.load_registry(_ddb, PROJECTS_TABLE)
+            found = _desk_writes._code_repos.lookup(registry, f"{owner}/{repo}")
+            entry = found["entry"] if found else None
+        except Exception as exc:  # noqa: BLE001 - any failure leaves main
+            logger.warning("closed gate: the repo registry could not be read (%s); base stays main", type(exc).__name__)
+    return _gaps.closed_base_branch(task, entry)
+
+
 def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     """POST .../advance — Advance status with gate validation + token issuance."""
     target_status = (body.get("target_status") or "").strip().lower()
@@ -3733,10 +3753,14 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             },
         )
 
+    # ENC-TSK-T66-0P (lane D, G4): the one re-entry and the backward moves the tracker's own tables allow.
+    # None for every forward move, so every forward gate below answers exactly as before.
+    nonforward = _gaps.classify(current_status, target_status, transition_type, ALLOWED_TRANSITIONS_BY_TYPE)
+
     if target_status != "in-progress":
         # in-progress is handled by checkout below; all other statuses are arc-gated
         allowed = ALLOWED_TRANSITIONS_BY_TYPE.get(transition_type, [])
-        if target_status not in allowed:
+        if nonforward is None and target_status not in allowed:
             return _validation_error(
                 400,
                 (
@@ -3901,7 +3925,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     # Parent tasks (those with subtask_ids) cannot advance from coding-complete
     # onward unless all direct children have reached at least that same stage.
     # Children with shortened arcs (no_code at 'closed') satisfy any stage.
-    if target_status != "in-progress":
+    if target_status != "in-progress" and nonforward is None:
         subtask_error = _validate_subtask_gate(
             project_id, task_id, task, target_status,
         )
@@ -3911,7 +3935,44 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     # --- Per-status gate logic ---
     response_extras: dict = {}
 
-    if target_status == "in-progress":
+    if nonforward is not None:
+        # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
+        # checks and the arc check ran above); the holder check and the reason are here. Evidence gates apply to
+        # forward moves only, as in the tracker: a revert carries its reason instead.
+        if not active_session:
+            return _validation_error(
+                409,
+                f"Task must be checked out to move from '{current_status}' to '{target_status}'. Use checkout first.",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                example_fix=_example_checkout_fix(task_id),
+            )
+        if provider != session_id:
+            return _validation_error(
+                409,
+                f"Task is checked out by '{session_id}'. Only the holder can move it from "
+                f"'{current_status}' to '{target_status}'; got '{provider}'.",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                extra_details={"checkout_holder": session_id},
+            )
+        nf_reason = _gaps.revert_reason(transition_evidence)
+        if nonforward.needs_reason and not nf_reason:
+            return _validation_error(
+                400,
+                f"Moving {task_id} back from '{current_status}' to '{target_status}' requires "
+                "transition_evidence.revert_reason (a non-empty sentence saying why).",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                required_fields=["transition_evidence.revert_reason"],
+                example_fix=_example_advance_fix(task_id, target_status, provider or session_id or "<provider>", transition_type),
+            )
+        response_extras["non_forward"] = {
+            "kind": nonforward.kind, "from": current_status, "to": target_status,
+            "evidence_of_the_earlier_pass_reset": nonforward.resets_pass,
+        }
+
+    elif target_status == "in-progress":
         # Delegate to checkout handler (checkout + advance); ENC-TSK-S39-0B: reuse the task read above
         return _handle_checkout(project_id, task_id, body, prefetched_task=task)
 
@@ -4091,6 +4152,18 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 provider=provider or session_id,
                 required_fields=["pr_id", "merged_at"],
             )
+        # ENC-TSK-T66-0P (lane D, G4): after the task went back to rework its commit, the pull request of the
+        # earlier pass is stale evidence. Nothing changes for a task that never went back.
+        stale_reason = _gaps.stale_merge_reason(
+            _gaps.reset_time(task.get("history")), task.get("merge_evidence"), pr_id, merged_at,
+        )
+        if stale_reason:
+            return _validation_error(
+                409, stale_reason,
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                required_fields=["pr_id", "merged_at"],
+            )
         owner = transition_evidence.get("owner")
         repo = transition_evidence.get("repo")
         if not owner or not repo:
@@ -4185,6 +4258,16 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                     required_fields=[ev_label],
                 )
         transition_evidence[ev_key] = evidence_obj
+        # ENC-TSK-T66-0P (lane D, G4): a deploy, lambda or web evidence object stamped before the task went back
+        # to rework its commit is the earlier pass's evidence.
+        stale_ev = _gaps.stale_evidence_reason(_gaps.reset_time(task.get("history")), ev_key, evidence_obj)
+        if stale_ev:
+            return _validation_error(
+                409, stale_ev,
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                required_fields=[ev_label],
+            )
         if components:
             try:
                 component_required_policies = (
@@ -4284,7 +4367,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                             provider=provider or session_id,
                             required_fields=["transition_evidence.owner", "transition_evidence.repo"],
                         )
-                    base_branch = (task.get("github_base_branch") or "main").strip() or "main"
+                    base_branch = _closed_gate_base_branch(task, owner, repo)
                     valid, reason = _validate_code_on_main_evidence(
                         owner, repo, evidence_obj, base_branch=base_branch
                     )
@@ -4418,6 +4501,36 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         if cci_on_record:
             _delete_token(cci_on_record)
             _set_task_field(project_id, task_id, "commit_complete_id", "", provider=provider)
+
+    # --- ENC-TSK-T66-0P (lane D, G4): after a move backward, drop the earlier pass's evidence ---
+    if nonforward is not None:
+        cleared: list = []
+        issued: list = []
+        if nonforward.clear_tokens:
+            for field, token_key in (("commit_approval_id", "CAI"), ("commit_complete_id", "CCI")):
+                old_token = task.get(field, "")
+                if old_token:
+                    _delete_token(old_token)
+                    _set_task_field(project_id, task_id, field, "", provider=provider)
+                    cleared.append(token_key)
+        if nonforward.issue_cai and uses_github_pr:
+            new_cai = _generate_token("CAI")
+            _store_token(new_cai, "CAI", task_id, project_id)
+            _set_task_field(project_id, task_id, "commit_approval_id", new_cai, provider=provider)
+            response_extras["commit_approval_id"] = new_cai
+            issued.append("CAI")
+        _log_task(
+            project_id, task_id,
+            _gaps.audit_note(nonforward, provider, nf_reason, cleared, issued),
+            provider=provider, governance_hash=governance_hash,
+        )
+        if nonforward.resets_pass:
+            # a task that went back is not for the arc walker to push forward again on its own
+            ls, _ = _set_task_field(project_id, task_id, "auto_walk_opt_out", True, provider=provider)
+            if ls not in (200, 201):
+                logger.warning("non-forward move on %s: auto_walk_opt_out was not latched (HTTP %s)", task_id, ls)
+        response_extras["non_forward"]["cleared"] = cleared
+        response_extras["non_forward"]["issued"] = issued
 
     # --- Release checkout on close ---
     if target_status == "closed":

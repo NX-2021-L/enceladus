@@ -558,7 +558,7 @@ def _tool_namespace(tool_name: str) -> str:
         return "projects"
     if name.startswith("tracker_"):
         return "tracker"
-    if name in {"checkout_task", "release_task", "advance_task_status", "append_worklog", "validate_commit_complete"}:
+    if name in {"checkout_task", "release_task", "checkout_recover", "advance_task_status", "append_worklog", "validate_commit_complete"}:
         return "checkout"
     if name.startswith("documents_") or name == "check_document_policy":
         return "documents"
@@ -1691,6 +1691,7 @@ CLIENT_AUDIT_HEADERS = {
 WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
+    "checkout_recover",  # ENC-TSK-T66-0P
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
@@ -6241,6 +6242,38 @@ def _raw_tool_definitions() -> list[Tool]:
             },
         ),
         Tool(
+            name="checkout_recover",
+            description=(
+                "Clear a task's checkout that is stuck behind a dead agent session (ENC-TSK-T66-0P). "
+                "Pass your own ENC-SES id as provider and its Session Claim ID as sci. The checkout service clears "
+                "it only when the holder's session is verifiably ended (absent, retired, or past its claim TTL); a live "
+                "holder's checkout is never touched, and a holder that is not an agent session is refused. "
+                "If you hold the checkout yourself this is an ordinary release."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {
+                        "type": "string",
+                        "description": "The task record ID whose checkout is stuck.",
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Your own agent session id (ENC-SES-...).",
+                    },
+                    "sci": {
+                        "type": "string",
+                        "description": "Your Session Claim ID returned by agent.claim.",
+                    },
+                    "governance_hash": {
+                        "type": "string",
+                        "description": "Current governance hash for write authorization.",
+                    },
+                },
+                "required": ["record_id", "provider", "sci", "governance_hash"],
+            },
+        ),
+        Tool(
             name="advance_task_status",
             description=(
                 "Advances a task's status along the lifecycle arc; the only tool that changes task status. "
@@ -10644,6 +10677,40 @@ async def _release_task(args: dict) -> list[TextContent]:
     return _result_text(resp)
 
 
+async def _checkout_recover(args: dict) -> list[TextContent]:
+    """checkout_recover -- clear a checkout stuck behind a dead session (ENC-TSK-T66-0P; the route is ENC-TSK-O37).
+
+    A thin client of POST .../task/{id}/recover. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID; only a verifiably ended holder's checkout is cleared; a live holder is
+    refused with 409."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    record_id = args["record_id"]
+    try:
+        project_id, record_type, rid = _parse_record_id(record_id)
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"checkout.recover only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    if not provider or not sci:
+        return _result_text({
+            "error": "provider (your own ENC-SES id) and sci (your Session Claim ID) are required for checkout.recover",
+            "required_fields": ["provider", "sci"],
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/recover", payload=payload)
+    return _result_text(resp)
+
+
 async def _advance_task_status(args: dict) -> list[TextContent]:
     """advance_task_status — Advance a task's lifecycle status via the checkout service."""
     governance_error = _require_governance_hash(args)
@@ -12013,6 +12080,7 @@ _TOOL_HANDLERS = {
     # ENC-FTR-037: Checkout service tools
     "checkout_task": _checkout_task,
     "release_task": _release_task,
+    "checkout_recover": _checkout_recover,
     "advance_task_status": _advance_task_status,
     "append_worklog": _append_worklog,
     "validate_commit_complete": _validate_commit_complete,
