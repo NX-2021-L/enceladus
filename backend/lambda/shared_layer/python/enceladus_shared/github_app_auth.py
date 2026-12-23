@@ -42,6 +42,29 @@ and build a ``GitHubAppConfig`` once at module load, preserving whatever
 per-lambda defaults they already had. This module reads no environment
 variables and performs no I/O at import time.
 
+Scoped mints (ENC-TSK-T63-0B, BRD DOC-DAA271DB76AF section 5.1 / D-09):
+    ``get_installation_token(config, scope=None)`` accepts a scope, which is
+    repository NAMES plus a permission map, and sends it in the body of the
+    mint request. Without a body GitHub issues a token carrying the App's
+    whole permission grid on every repository of the installation. With one,
+    the token carries only what the scope names.
+
+    - ``scope=None`` is byte-for-byte today's behaviour: no request body, the
+      same cache entry, the same log line. Callers pinned to an older layer
+      version never pass a scope, so they are unaffected.
+    - The token cache key is (App id, installation id, normalized scope).
+    - A scoped mint logs the repository count and the permission KEYS. Never a
+      token, never a permission value.
+    - A scope that asks for a permission the App does not hold, or a higher
+      level than it holds, fails closed with ``PermissionOutsideGridError``
+      BEFORE any network call. A scope that is malformed (no repositories, no
+      permissions, a name that is not a bare repository name) fails closed
+      with ``InvalidScopeError``. A token that comes back wider than the scope
+      asked for is discarded with ``ScopeNotHonoredError``.
+    - Every call site added by ENC-PLN-109 must pass a scope. The unit test
+      ``ScopeCallSiteGuardTests`` (test_github_app_auth.py) scans the tree and
+      fails the build when one does not.
+
 Part of ENC-TSK-O07: extract shared enceladus_shared.github_app_auth
 (ENC-ISS-621 C4).
 """
@@ -50,12 +73,14 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import jwt
@@ -148,6 +173,173 @@ def generate_app_jwt(config: GitHubAppConfig) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Scope: repository names + permission map (ENC-TSK-T63-0B, BRD 5.1 / D-09)
+# ---------------------------------------------------------------------------
+
+#: The permission grid of the ``enceladus-integration`` App installation, as
+#: read live (DOC-6F6EFA297D1E section 1). A scope may ask for any of these at
+#: the level shown or lower; anything else fails closed before a request is
+#: made. ``administration`` is deliberately absent: the App cannot reach
+#: branch protection. When the App's grid changes, this table changes in the
+#: same pull request.
+APP_PERMISSION_GRID: Mapping[str, str] = MappingProxyType(
+    {
+        "actions": "write",
+        "contents": "write",
+        "issues": "write",
+        "metadata": "read",
+        "organization_hooks": "write",
+        "organization_projects": "write",
+        "pull_requests": "write",
+        "repository_hooks": "write",
+        "repository_projects": "write",
+        "workflows": "write",
+    }
+)
+
+_PERMISSION_LEVELS: Mapping[str, int] = MappingProxyType({"read": 1, "write": 2, "admin": 3})
+# GitHub attaches ``metadata: read`` to every installation token. It is the
+# one permission a response may carry that the scope did not ask for.
+_IMPLICIT_PERMISSIONS: Mapping[str, str] = MappingProxyType({"metadata": "read"})
+_REPO_NAME_RE = re.compile(r"^[a-z0-9._-]+$")
+_PERMISSION_NAME_RE = re.compile(r"^[a-z_]+$")
+
+
+class GitHubScopeError(ValueError):
+    """Base class for every scoped-mint refusal. A ValueError, so callers that
+    already catch the mint's ValueError keep catching it."""
+
+
+class InvalidScopeError(GitHubScopeError):
+    """The scope is malformed: no repositories, no permissions, a repository
+    that is not a bare name, or an unknown permission level."""
+
+
+class PermissionOutsideGridError(GitHubScopeError):
+    """The scope asks for a permission the App does not hold, or a higher level
+    than it holds. Raised before any network call."""
+
+
+class ScopeNotHonoredError(GitHubScopeError):
+    """GitHub returned a token wider than the scope asked for. The token is
+    discarded unused and never cached."""
+
+
+class ScopedMintRefusedError(GitHubScopeError):
+    """GitHub refused the scoped mint (for example HTTP 422: a repository or a
+    permission the installation does not have)."""
+
+
+@dataclass(frozen=True)
+class InstallationScope:
+    """A normalized scope: sorted, de-duplicated lower-case repository names and
+    a sorted tuple of (permission, level) pairs. Hashable; build one with
+    ``normalize_scope`` so validation always runs."""
+
+    repositories: Tuple[str, ...]
+    permissions: Tuple[Tuple[str, str], ...]
+
+    def permission_map(self) -> Dict[str, str]:
+        return dict(self.permissions)
+
+    def request_body(self) -> Dict[str, Any]:
+        return {"repositories": list(self.repositories), "permissions": self.permission_map()}
+
+
+ScopeLike = Union[InstallationScope, Mapping[str, Any]]
+
+
+def normalize_scope(scope: Optional[ScopeLike]) -> Optional[InstallationScope]:
+    """Validate and normalize a scope. ``None`` stays ``None`` (unscoped).
+
+    Accepts an ``InstallationScope`` or a mapping with ``repositories`` (bare
+    repository names, not ``owner/name``) and ``permissions`` (name -> level).
+    Fails closed: ``InvalidScopeError`` for a malformed scope,
+    ``PermissionOutsideGridError`` for a permission the App does not hold.
+    """
+    if scope is None:
+        return None
+    if isinstance(scope, InstallationScope):
+        raw_repos: Any = scope.repositories
+        raw_perms: Any = dict(scope.permissions)
+    elif isinstance(scope, Mapping):
+        raw_repos = scope.get("repositories")
+        raw_perms = scope.get("permissions")
+    else:
+        raise InvalidScopeError("scope must be an InstallationScope or a mapping")
+
+    if isinstance(raw_repos, (str, bytes)) or not isinstance(raw_repos, (list, tuple, set, frozenset)):
+        raise InvalidScopeError("scope.repositories must be a list of repository names")
+    repos = set()
+    for name in raw_repos:
+        if not isinstance(name, str):
+            raise InvalidScopeError("scope.repositories holds a non-string entry")
+        norm = name.strip().lower()
+        if "/" in norm:
+            raise InvalidScopeError(
+                "scope.repositories takes bare repository names, not owner/name"
+            )
+        if not _REPO_NAME_RE.match(norm):
+            raise InvalidScopeError("scope.repositories holds a malformed repository name")
+        repos.add(norm)
+    if not repos:
+        raise InvalidScopeError(
+            "scope.repositories is empty; an empty list would widen the token to every repository"
+        )
+
+    if not isinstance(raw_perms, Mapping) or not raw_perms:
+        raise InvalidScopeError("scope.permissions must be a non-empty mapping")
+    perms: Dict[str, str] = {}
+    for name, level in raw_perms.items():
+        if not isinstance(name, str) or not isinstance(level, str):
+            raise InvalidScopeError("scope.permissions holds a non-string entry")
+        pname = name.strip().lower()
+        plevel = level.strip().lower()
+        if not _PERMISSION_NAME_RE.match(pname):
+            raise InvalidScopeError("scope.permissions holds a malformed permission name")
+        if plevel not in _PERMISSION_LEVELS:
+            raise InvalidScopeError(f"scope.permissions[{pname}] is not read, write or admin")
+        granted = APP_PERMISSION_GRID.get(pname)
+        if granted is None:
+            raise PermissionOutsideGridError(
+                f"permission '{pname}' is not in the App's grid"
+            )
+        if _PERMISSION_LEVELS[plevel] > _PERMISSION_LEVELS[granted]:
+            raise PermissionOutsideGridError(
+                f"permission '{pname}' requested at '{plevel}' but the App holds '{granted}'"
+            )
+        perms[pname] = plevel
+
+    return InstallationScope(
+        repositories=tuple(sorted(repos)),
+        permissions=tuple(sorted(perms.items())),
+    )
+
+
+def _response_exceeds_scope(data: Mapping[str, Any], scope: InstallationScope) -> Optional[str]:
+    """Return a reason (names only, never a token) when a mint response is wider
+    than the scope asked for, else None."""
+    if data.get("repository_selection") == "all":
+        return "repository_selection=all"
+    returned_repos = data.get("repositories")
+    if isinstance(returned_repos, list):
+        asked = set(scope.repositories)
+        for entry in returned_repos:
+            name = str(entry.get("name", "")).lower() if isinstance(entry, dict) else ""
+            if name not in asked:
+                return "a repository outside the scope"
+    asked_perms = scope.permission_map()
+    returned_perms = data.get("permissions") or {}
+    for pname, plevel in returned_perms.items():
+        have = asked_perms.get(pname) or _IMPLICIT_PERMISSIONS.get(pname)
+        if have is None:
+            return f"permission '{pname}' outside the scope"
+        if _PERMISSION_LEVELS.get(str(plevel), 99) > _PERMISSION_LEVELS[have]:
+            return f"permission '{pname}' above the scoped level"
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Installation token cache + mint (ENC-TSK-O03 hardened expiry)
 # ---------------------------------------------------------------------------
 
@@ -167,41 +359,72 @@ def _parse_expires_at(raw: Optional[str]) -> float:
     return time.time() + _FALLBACK_TOKEN_TTL_S
 
 
-def _mint_installation_token(config: GitHubAppConfig) -> Dict[str, Any]:
+def _mint_installation_token(
+    config: GitHubAppConfig, scope: Optional[InstallationScope] = None
+) -> Dict[str, Any]:
     """Exchange an App JWT for a fresh installation access token.
 
+    With ``scope=None`` the request has no body (the token carries the App's
+    whole grid, as before) and the log line is unchanged. With a scope the
+    repository names and permission map are sent in the request body, and the
+    response is checked to be no wider than the scope.
+
     Logs the token's expires_at and the sorted permission KEYS (never
-    values) on every successful mint.
+    values) on every successful mint; a scoped mint also logs the repository
+    count and the requested permission keys. Never a token.
     """
     if not config.installation_id:
         raise ValueError("GITHUB_INSTALLATION_ID not configured")
 
     app_jwt = generate_app_jwt(config)
     url = f"{config.api_base}/app/installations/{config.installation_id}/access_tokens"
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {app_jwt}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {app_jwt}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data_bytes = None
+    if scope is not None:
+        data_bytes = json.dumps(scope.request_body()).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data_bytes, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         logger.error("GitHub installation token exchange failed: %s %s", exc.code, body)
+        if scope is not None:
+            raise ScopedMintRefusedError(
+                f"GitHub scoped token exchange failed ({exc.code}): {body}"
+            ) from exc
         raise ValueError(f"GitHub token exchange failed ({exc.code}): {body}") from exc
+
+    if scope is not None:
+        reason = _response_exceeds_scope(data, scope)
+        if reason is not None:
+            # The token in ``data`` is dropped here: not returned, not cached,
+            # not logged.
+            logger.error("github_app_token_scope_not_honored reason=%s", reason)
+            raise ScopeNotHonoredError(f"GitHub returned a token wider than the scope: {reason}")
 
     expires_at_raw = data.get("expires_at")
     permissions = data.get("permissions") or {}
-    logger.info(
-        "github_app_token_minted expires_at=%s permission_keys=%s",
-        expires_at_raw or "<unset>",
-        sorted(permissions.keys()),
-    )
+    if scope is None:
+        logger.info(
+            "github_app_token_minted expires_at=%s permission_keys=%s",
+            expires_at_raw or "<unset>",
+            sorted(permissions.keys()),
+        )
+    else:
+        logger.info(
+            "github_app_token_minted expires_at=%s permission_keys=%s "
+            "scoped=true repo_count=%d requested_permission_keys=%s",
+            expires_at_raw or "<unset>",
+            sorted(permissions.keys()),
+            len(scope.repositories),
+            sorted(name for name, _ in scope.permissions),
+        )
     now = time.time()
     return {
         "token": data["token"],
@@ -210,13 +433,27 @@ def _mint_installation_token(config: GitHubAppConfig) -> Dict[str, Any]:
     }
 
 
-def _cache_key(config: GitHubAppConfig) -> Tuple[str, str]:
-    return (config.app_id, config.installation_id)
+def _cache_key(
+    config: GitHubAppConfig, scope: Optional[InstallationScope] = None
+) -> Tuple[str, str, Optional[Tuple[Tuple[str, ...], Tuple[Tuple[str, str], ...]]]]:
+    """App id, installation id and the normalized scope (None when unscoped).
+
+    Two scopes that differ in any repository, permission or level never share
+    a cache entry, and a scoped token is never served to an unscoped caller
+    or the reverse."""
+    scope_key = None if scope is None else (scope.repositories, scope.permissions)
+    return (config.app_id, config.installation_id, scope_key)
 
 
-def _get_token_entry(config: GitHubAppConfig, *, force_refresh: bool = False) -> Dict[str, Any]:
+def _get_token_entry(
+    config: GitHubAppConfig,
+    *,
+    force_refresh: bool = False,
+    scope: Optional[ScopeLike] = None,
+) -> Dict[str, Any]:
     """Return the cached token entry, minting a fresh one when stale/forced."""
-    key = _cache_key(config)
+    norm = normalize_scope(scope)
+    key = _cache_key(config, norm)
     now = time.time()
     entry = _token_cache.get(key)
     if (
@@ -225,14 +462,25 @@ def _get_token_entry(config: GitHubAppConfig, *, force_refresh: bool = False) ->
         and now < (entry["expires_at_epoch"] - _REFRESH_BUFFER_S)
     ):
         return entry
-    entry = _mint_installation_token(config)
+    entry = _mint_installation_token(config) if norm is None else _mint_installation_token(config, norm)
     _token_cache[key] = entry
     return entry
 
 
-def get_installation_token(config: GitHubAppConfig, *, force_refresh: bool = False) -> str:
-    """Get a cached GitHub App installation token, refreshing when near expiry."""
-    return _get_token_entry(config, force_refresh=force_refresh)["token"]
+def get_installation_token(
+    config: GitHubAppConfig,
+    scope: Optional[ScopeLike] = None,
+    *,
+    force_refresh: bool = False,
+) -> str:
+    """Get a cached GitHub App installation token, refreshing when near expiry.
+
+    ``scope=None`` mints the App's whole grid, exactly as before. Pass a scope
+    (``{"repositories": [...], "permissions": {...}}`` or an
+    ``InstallationScope``) to mint a token narrowed to those repositories and
+    permissions. Every new call site must pass one (BRD DOC-DAA271DB76AF 5.1).
+    """
+    return _get_token_entry(config, force_refresh=force_refresh, scope=scope)["token"]
 
 
 # ---------------------------------------------------------------------------
@@ -311,8 +559,12 @@ def github_request(
     extra_headers: Optional[Dict[str, str]] = None,
     repo: Optional[str] = None,
     sha: Optional[str] = None,
+    scope: Optional[ScopeLike] = None,
 ) -> Tuple[int, Any]:
     """Call the GitHub REST API with installation-token auth.
+
+    ``scope`` narrows the token the call uses (see ``get_installation_token``);
+    the 401/403 re-mint keeps the same scope. ``scope=None`` is unchanged.
 
     On a 401/403, re-mints the installation token and retries ONCE — but
     only if the token in use is at least ``_REMINT_AGE_FLOOR_S`` seconds
@@ -324,7 +576,7 @@ def github_request(
     of the lambdas' own GitHub request helpers.
     """
     url = f"{config.api_base}{path}"
-    entry = _get_token_entry(config)
+    entry = _get_token_entry(config, scope=scope)
     status, resp_body = _do_request(
         method, url, token=entry["token"], timeout=timeout, body=body, extra_headers=extra_headers
     )
@@ -333,7 +585,7 @@ def github_request(
         token_age_s = time.time() - entry["minted_at"]
         _log_validation_fail(path, status, _extract_message(resp_body), token_age_s, repo, sha)
         if token_age_s >= _REMINT_AGE_FLOOR_S:
-            entry = _get_token_entry(config, force_refresh=True)
+            entry = _get_token_entry(config, force_refresh=True, scope=scope)
             status, resp_body = _do_request(
                 method,
                 url,

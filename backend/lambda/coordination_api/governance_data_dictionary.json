@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-22.05",
-  "updated_at": "2026-12-22T22:10:00Z",
-  "last_change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
+  "version": "2026-12-23.03",
+  "updated_at": "2026-12-23T02:40:00Z",
+  "last_change_summary": "ENC-TSK-T63-0C (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.1, D-09): one GitHub App installation-token mint. coordination_api drops its own App JWT and token exchange (ENC-TSK-M27 copy) and calls the shared mint, enceladus_shared.github_app_auth.get_installation_token, with a scope of the one repository it reads and actions read; the paused-approvals reads (GET queue/paused-approvals) return the same shape. github_integration drops its own copy too and calls the shared mint with a scope per call (issues write on the repo for issue creation, contents read on the repo for commits/validate and commits/compare-main, organization_projects read or write plus issues read on the named repo for the Projects v2 calls); its routes, request and response shapes are unchanged. No response schema, route or entity changes. Packaging: github_integration has no layer, so its build vendors enceladus_shared/__init__.py, aws_clients.py and github_app_auth.py from the shared layer source (.build_extras, new 'src => dest' line form in _build.yml); coordination_api runs shared layer 15, which predates the scoped mint, so its build vendors github_app_auth.py to the function root. CI now fails the build when any code file other than the shared mint names the access-token endpoint or a second copy of github_app_auth.py exists.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2702,7 +2702,18 @@
         "tool_search_tool_bm25_20251119": {
           "type": "tool",
           "definition": "BM25 tool search registered in the Anthropic tools array for deferred tool discovery.",
-          "usage_guidance": "Keyword-rich ENCELADUS_MCP_SERVER_INSTRUCTIONS and MCP initialize serverInfo.instructions improve BM25 routing for tracker, docstore, checkout, deploy, and governance queries."
+          "usage_guidance": "ENCELADUS_MCP_SERVER_INSTRUCTIONS, delivered as the top-level instructions member of the MCP initialize result, names the four tools and the lifecycle verbs the BM25 index routes on."
+        },
+        "server_instructions": {
+          "type": "string",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W0 form: what the connector is, the four tools, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request.",
+          "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
+        },
+        "server_instructions_rule_block_version": {
+          "type": "string",
+          "value": "v1",
+          "definition": "Version of the GitHub rule block (agents.md section github, rule-block) that ENCELADUS_MCP_SERVER_INSTRUCTIONS cites as 'rule-block <version>'. Changes only when io changes a rule; the server text, this entry and agents.md carry the same version.",
+          "usage_guidance": "Bump together with GITHUB_RULE_BLOCK_VERSION in tool_defer_loading.py. A unit test fails when the two differ."
         },
         "anthropic_beta_headers": {
           "type": "array",
@@ -6613,19 +6624,6 @@
         "readiness_doc": {
           "type": "object",
           "definition": "Per-PR DOC written as readiness-pr{N}-{sha7}. Patched post-deploy with outcome + sha drift. MCP-searchable for agent session init handoff recovery."
-        }
-      }
-    },
-    "auth.github_installation_token": {
-      "description": "Response contract for GET /api/v1/auth/github-token — vends a short-lived GitHub App installation access token to authenticated PWA sessions. Token is sourced from RS256 JWT + GitHub App installation token exchange using the devops/github-app/private-key Secrets Manager entry.",
-      "fields": {
-        "token": {
-          "type": "string",
-          "usage_guidance": "GitHub App installation access token. Valid for ~1 hour. Caller should cache and reuse; client-side TTL of 50 minutes is recommended."
-        },
-        "expires_in": {
-          "type": "integer",
-          "usage_guidance": "Nominal expiry in seconds (3600). Use as a hint only; the GitHub-issued token may expire sooner if the installation is revoked."
         }
       }
     },
@@ -10644,7 +10642,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
+  "change_summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11978,6 +11976,16 @@
       "version": "2026-12-22.05",
       "date": "2026-12-22",
       "summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26)."
+    },
+    {
+      "version": "2026-12-23.01",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T62 (ENC-ISS-934; BRD DOC-DAA271DB76AF section 4.1 finding 1, D-19): REMOVED entity auth.github_installation_token. The route it described, GET /api/v1/auth/github-token on auth_refresh, is deleted: the handler returned a full GitHub App installation token to any request carrying a cookie named enceladus_id_token without verifying the cookie, and the gateway route had no authorizer. Removed with it: _handle_github_token and its dispatch, the App config and minting wrappers in auth_refresh/lambda_function.py, RouteAuthGitHubToken in 03-api.yaml and in 03-api-import-escalation-authorizer-p01.yaml, and the legacy frontend/ui caller (api/githubToken.ts). Migration note: no replacement contract; no browser route returns a GitHub credential. CloudWatch showed 0 calls in 30 days on both planes; frontend/ui-v2 never called it. The legacy frontend/ui deployments reader now rejects without a network call. GITHUB_APP_ID, GITHUB_INSTALLATION_ID and GITHUB_PRIVATE_KEY_SECRET on the function, and its role's Secrets Manager grant, are now unused by auth_refresh and are left for a later change."
+    },
+    {
+      "version": "2026-12-23.02",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ."
     }
   ]
 }

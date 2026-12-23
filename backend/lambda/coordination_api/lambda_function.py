@@ -1089,44 +1089,42 @@ def _get_cognito():
 # duplicated-and-diverged; no new GitHub credential is minted for this Lambda.
 # ---------------------------------------------------------------------------
 
-_github_installation_token_cache: Optional[str] = None
-_github_installation_token_fetched_at: float = 0.0
-_GITHUB_INSTALLATION_TOKEN_TTL = 8 * 60  # installation tokens live ~1h; refresh well inside that
+# ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1 / D-09): this function no longer carries
+# its own App JWT and installation-token mint. It calls the one shared mint with a
+# scope: the repository it reads and `actions: read`, nothing wider.
+#
+# Packaging (recorded in the pull request): the shared layer this function runs is
+# enceladus-shared:15, published 2026-10-11, which predates the scoped mint. The
+# build therefore vendors the one source file (.build_extras) to the function root
+# as the module `github_app_auth`; it is found ahead of the layer, so the scoped
+# call works without waiting for a new layer version. It imports
+# enceladus_shared.aws_clients from the layer, as the layer's own copy does. When a
+# layer version that carries the scoped mint is pinned, the vendored line goes and
+# the fallback import below takes over. Source tree and tests use the fallback.
+try:
+    from github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from github_app_auth import get_installation_token as _shared_get_installation_token
+except ImportError:  # source tree, tests, or after the layer carries the scoped mint
+    from enceladus_shared.github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from enceladus_shared.github_app_auth import get_installation_token as _shared_get_installation_token
 
 
-def _get_github_private_key() -> str:
-    resp = _get_secretsmanager().get_secret_value(SecretId=GITHUB_PRIVATE_KEY_SECRET)
-    return resp["SecretString"]
-
-
-def _generate_github_app_jwt() -> str:
-    if not _JWT_AVAILABLE:
-        raise ValueError("PyJWT not available in Lambda package (ENC-ISS-198)")
-    now = int(time.time())
-    payload = {"iat": now - 60, "exp": now + (9 * 60), "iss": str(GITHUB_APP_ID)}
-    return jwt.encode(payload, _get_github_private_key(), algorithm="RS256")
+def _github_queue_scope() -> Dict[str, Any]:
+    """Scope of the io-queue reads: the one repository, actions read."""
+    return {
+        "repositories": [GITHUB_QUEUE_REPO.split("/")[-1]],
+        "permissions": {"actions": "read"},
+    }
 
 
 def _get_github_installation_token() -> str:
-    global _github_installation_token_cache, _github_installation_token_fetched_at
-    now = time.time()
-    if (
-        _github_installation_token_cache
-        and (now - _github_installation_token_fetched_at) < _GITHUB_INSTALLATION_TOKEN_TTL
-    ):
-        return _github_installation_token_cache
-    app_jwt = _generate_github_app_jwt()
-    url = f"https://api.github.com/app/installations/{GITHUB_INSTALLATION_ID}/access_tokens"
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        headers={"Authorization": f"Bearer {app_jwt}", "Accept": "application/vnd.github+json"},
+    config = _GitHubAppConfig(
+        app_id=GITHUB_APP_ID,
+        installation_id=GITHUB_INSTALLATION_ID,
+        private_key_secret=GITHUB_PRIVATE_KEY_SECRET,
+        region=SECRETS_REGION,
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode())
-    _github_installation_token_cache = data["token"]
-    _github_installation_token_fetched_at = now
-    return _github_installation_token_cache
+    return _shared_get_installation_token(config, scope=_github_queue_scope())
 
 
 def _github_queue_api_get(path: str) -> Tuple[int, Any]:
@@ -8849,6 +8847,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
             "name": "enceladus",
             "version": "0.4.1",
         }
+        # ENC-TSK-T63-0A: `instructions` is a top-level member of the MCP initialize result.
+        # Clients do not read it inside serverInfo, so it is never nested there.
+        instructions = ""
         try:
             from mcp_integration import _get_defer_loading_policy_summary
 
@@ -8856,11 +8857,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
                 deferred_tool_count=len(_ENCELADUS_ALLOWED_RAW_TOOLS),
             )
             instructions = str(policy.get("server_instructions") or "").strip()
-            if instructions:
-                server_info["instructions"] = instructions
         except Exception as exc:
             logger.warning("MCP initialize: defer-loading server instructions unavailable: %s", exc)
-        return {
+        result: Dict[str, Any] = {
             "protocolVersion": "2024-11-05",
             "serverInfo": server_info,
             "capabilities": {
@@ -8868,6 +8867,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
                 "resources": {"subscribe": False, "listChanged": False},
             },
         }
+        if instructions:
+            result["instructions"] = instructions
+        return result
 
     if method_name in {"initialized", "notifications/initialized", "ping"}:
         return {}

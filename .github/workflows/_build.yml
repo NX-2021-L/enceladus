@@ -268,15 +268,26 @@ jobs:
             # (e.g. graph_sync/mentions_extraction.py -> deploy_parity_validator).
             # The manifest itself is stripped from the build artifact.
             if [ -f "$workdir/.build_extras" ]; then
+              # ENC-TSK-T63-0C: a line may be `<src> => <dest>` to place the file at a path
+              # (directories made) under the function root; a bare path keeps its basename.
               while IFS= read -r extra; do
                 [ -z "$extra" ] && continue
                 case "$extra" in \#*) continue ;; esac
+                dest=""
+                case "$extra" in
+                  *" => "*) dest="${extra#* => }"; extra="${extra%% => *}" ;;
+                esac
                 if [ ! -f "$extra" ]; then
                   echo "ERROR: $fn .build_extras references missing file: $extra" >&2
                   exit 1
                 fi
-                cp "$extra" "$workdir/$(basename "$extra")"
-                echo "  [extras] $fn <- $extra"
+                [ -n "$dest" ] || dest="$(basename "$extra")"
+                case "$dest" in
+                  /*|..|../*|*/..|*/../*) echo "ERROR: $fn .build_extras destination escapes the function root: $dest" >&2; exit 1 ;;
+                esac
+                mkdir -p "$workdir/$(dirname "$dest")"
+                cp "$extra" "$workdir/$dest"
+                echo "  [extras] $fn <- $extra -> $dest"
               done < "$workdir/.build_extras"
               rm -f "$workdir/.build_extras"
             fi

@@ -43,27 +43,31 @@ BM25_REPRESENTATIVE_QUERIES: Tuple[str, ...] = (
     "deploy lambda to gamma environment",
 )
 
-ENCELADUS_MCP_SERVER_INSTRUCTIONS = """
-Enceladus governed MCP server for multi-agent software delivery.
+# ENC-TSK-T63-0A (BRD DOC-DAA271DB76AF section 5.8, surface S1): the text a client reads at
+# initialize. W0 form: what the connector is, the four tools, and the short form of the
+# GitHub rule block. It names no action that is not live; each wave that adds an action
+# edits this text in the same pull request. The block version changes only when io changes a
+# rule, and the governance dictionary carries the same version (a unit test compares them).
+GITHUB_RULE_BLOCK_VERSION = "v1"
+SERVER_INSTRUCTIONS_MAX_CHARS = 1200
 
-Use search for read-only discovery: tracker.get, tracker.list, tracker.graphsearch,
-documents.search, documents.get, deploy.history, governance.dictionary,
-reference.search, system.connection_health, projects.list.
-
-Use get_compact_context for budgeted composite context: record, issue, task, feature,
-project, document, topic modes; hybrid retrieval with vector graph keyword RRF.
-
-Use execute for governed mutations and lifecycle: tracker.set, tracker.set_acceptance_evidence,
-checkout.task, checkout.advance, checkout.release, documents.put, documents.patch,
-deploy.submit, github.create_issue, plan operations.
-
-Use coordination for dispatch plans, capabilities, request inspection, cognito session.
-
-Deferred raw tools include tracker CRUD, docstore read/write, deploy triggers,
-changelog, governance hash, dispatch_plan_generate, github projects, code map,
-architecture excerpts, issue context, component registry, and handoff helpers.
-Search by tool name, record type (task issue feature plan lesson), lifecycle,
-docstore, deploy gamma, governance hash, checkout, tracker mutation.
+ENCELADUS_MCP_SERVER_INSTRUCTIONS = f"""
+Enceladus is io's governed delivery system. Four tools.
+search: read-only. Records (tracker.get, tracker.list), documents (documents.get,
+documents.search), governance (governance.get), deploys and projects.
+action=actions.schemas lists every action.
+get_compact_context: budgeted context for a record, a project or a topic.
+execute: governed writes and lifecycle (tracker.*, checkout.*, documents.put, documents.patch).
+coordination: dispatch plans, capabilities, agent identity.
+Start with search action system.connection_health; it returns the governance hash every
+write needs.
+GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): act on GitHub only as the
+enceladus-integration App, through Enceladus or a delivery host's own mint. No GitHub app,
+no gh login, no personal token; never ask for, print or store a token. Cite path and commit
+for claims about code. A change reaches a repo only as a commit on a checked-out task, in a
+pull request carrying its CCI. A merge needs io's word, and a merge is not a deploy.
+Environment gates, branch protection and repository settings are io's. A refusal is
+reported, not routed around. If no rule clearly allows an action, ask io.
 """.strip()
 
 

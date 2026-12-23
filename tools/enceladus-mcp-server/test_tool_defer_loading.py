@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import re
 import unittest
+from pathlib import Path
 
 from tool_defer_loading import (
     BM25_REPRESENTATIVE_QUERIES,
     EAGER_LOAD_TOOLS,
     ENCELADUS_MCP_SERVER_INSTRUCTIONS,
+    GITHUB_RULE_BLOCK_VERSION,
     OPUS_TOOLSET_CACHE_MIN_TOKENS,
+    SERVER_INSTRUCTIONS_MAX_CHARS,
     SONNET_TOOLSET_CACHE_MIN_TOKENS,
     TOOLSET_CACHE_TTL,
     anthropic_beta_headers,
@@ -64,16 +69,11 @@ class ToolDeferLoadingPolicyTests(unittest.TestCase):
         self.assertTrue(eligibility["meets_sonnet_minimum"])
         self.assertTrue(eligibility["meets_opus_minimum"])
 
-    def test_server_instructions_are_keyword_rich(self):
+    def test_server_instructions_name_the_four_tools_and_the_lifecycle_verbs(self):
         text = ENCELADUS_MCP_SERVER_INSTRUCTIONS.lower()
-        for keyword in (
-            "tracker",
-            "docstore",
-            "checkout",
-            "deploy",
-            "governance",
-            "dispatch",
-        ):
+        for tool in EAGER_LOAD_TOOLS:
+            self.assertIn(f"{tool}:", text)
+        for keyword in ("tracker", "documents", "checkout", "deploy", "governance", "dispatch"):
             self.assertIn(keyword, text)
 
     def test_token_footprint_reduction_exceeds_seventy_percent(self):
@@ -98,6 +98,72 @@ class ToolDeferLoadingPolicyTests(unittest.TestCase):
         model = expected_toolset_cache_hit_rate(total_turns=10)
         self.assertGreaterEqual(model["hit_rate"], 0.6)
         self.assertTrue(model["meets_sixty_percent_ac"])
+
+
+
+_DICTIONARY_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "backend"
+    / "lambda"
+    / "coordination_api"
+    / "governance_data_dictionary.json"
+)
+
+
+def _dictionary_rule_block_version() -> str:
+    entities = json.loads(_DICTIONARY_PATH.read_text(encoding="utf-8"))["entities"]
+    field = entities["mcp_server.deferred_tool_loading"]["fields"]["server_instructions_rule_block_version"]
+    return str(field["value"])
+
+
+class ServerInstructionsT63Tests(unittest.TestCase):
+    """ENC-TSK-T63-0A: the text every client reads at initialize (BRD DOC-DAA271DB76AF 5.8, S1)."""
+
+    def test_rule_block_version_in_text_equals_dictionary_entry(self):
+        # Read the version out of the shipped text, not out of the constant it was built from,
+        # so a hand edit of either side fails here.
+        match = re.search(r"rule-block (v\d+)", ENCELADUS_MCP_SERVER_INSTRUCTIONS)
+        self.assertIsNotNone(match, "server text must cite 'rule-block vN'")
+        self.assertEqual(match.group(1), _dictionary_rule_block_version())
+        self.assertEqual(GITHUB_RULE_BLOCK_VERSION, _dictionary_rule_block_version())
+
+    def test_version_check_fails_when_the_two_differ(self):
+        shifted = ENCELADUS_MCP_SERVER_INSTRUCTIONS.replace(
+            f"rule-block {GITHUB_RULE_BLOCK_VERSION}", "rule-block v999"
+        )
+        match = re.search(r"rule-block (v\d+)", shifted)
+        self.assertNotEqual(match.group(1), _dictionary_rule_block_version())
+
+    def test_text_is_under_the_character_budget(self):
+        self.assertEqual(SERVER_INSTRUCTIONS_MAX_CHARS, 1200)
+        self.assertLess(len(ENCELADUS_MCP_SERVER_INSTRUCTIONS), SERVER_INSTRUCTIONS_MAX_CHARS)
+
+    def test_text_names_no_action_that_is_not_live(self):
+        # W0: no code.* or github.pr.* action, no merge verb. Each wave that makes one live
+        # adds it to the text in its own pull request and removes it from this list.
+        text = ENCELADUS_MCP_SERVER_INSTRUCTIONS
+        for not_live in ("code.repos", "code.tree", "code.search", "code.get", "github.pr", "merge_when_green"):
+            self.assertNotIn(not_live, text)
+
+    def test_text_carries_no_credential_shaped_token(self):
+        self.assertIsNone(re.search(r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}", ENCELADUS_MCP_SERVER_INSTRUCTIONS))
+
+    def test_policy_summary_carries_the_text(self):
+        summary = defer_loading_policy_summary(deferred_tool_count=36)
+        self.assertEqual(summary["server_instructions"], ENCELADUS_MCP_SERVER_INSTRUCTIONS)
+
+    def test_server_constructor_receives_the_text(self):
+        # server.py builds the Server with the text; the SDK puts it in the initialize result.
+        import sys
+
+        shared = Path(__file__).resolve().parents[2] / "backend" / "lambda" / "shared_layer" / "python"
+        if str(shared) not in sys.path:
+            sys.path.append(str(shared))
+        import server
+
+        self.assertEqual(server.app.instructions, ENCELADUS_MCP_SERVER_INSTRUCTIONS)
+        options = server.app.create_initialization_options()
+        self.assertEqual(options.instructions, ENCELADUS_MCP_SERVER_INSTRUCTIONS)
 
 
 if __name__ == "__main__":
