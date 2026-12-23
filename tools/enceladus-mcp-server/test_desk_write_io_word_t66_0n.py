@@ -112,9 +112,18 @@ def test_the_two_merge_refusals_tell_a_session_when_io_word_is_the_way():
 
 
 def test_the_other_refusals_do_not_offer_io_word_as_a_way_round():
-    for code in ("WRITE_VERB_NOT_ALLOWED", "CHECKS_NOT_GREEN", "WORKFLOW_CHANGE_NEEDS_HUMAN", "REPO_NOT_WRITABLE", "CHECKOUT_REQUIRED"):
+    for code in ("WRITE_VERB_NOT_ALLOWED", "CHECKS_NOT_GREEN", "REPO_NOT_WRITABLE", "CHECKOUT_REQUIRED"):
         out = Route(envelope(code, "refused", 403)).client().write(MERGE, merge_args(io_word=True, head_sha=HEAD))
         assert "io_word true" not in out["error"]["message"], code
+
+
+def test_the_workflow_refusal_says_io_word_is_the_way_for_a_merge_and_that_an_update_stays_a_humans():
+    """ENC-TSK-U03: a pull request that changes .github/workflows is merged on io's stated word; the text says so."""
+    out = Route(envelope("WORKFLOW_CHANGE_NEEDS_HUMAN", "refused", 409)).client().write(MERGE, merge_args())
+    msg = out["error"]["message"]
+    assert out["error"]["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN"
+    assert "state io's word (io_word true with head_sha)" in msg
+    assert "update_branch" in msg and "io merges this one in the browser" in msg
 
 
 def test_head_moved_says_a_head_you_have_not_read_is_not_covered_by_io_word():
