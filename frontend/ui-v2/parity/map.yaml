@@ -189,6 +189,9 @@ surfaces:
     "github.deploy.status":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.pr.close":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.list":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
@@ -198,7 +201,13 @@ surfaces:
     "github.pr.open":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.pr.reopen":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.status":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.pr.update":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.update_branch":

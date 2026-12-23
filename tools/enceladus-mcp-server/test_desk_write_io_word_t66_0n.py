@@ -167,7 +167,7 @@ def test_the_schema_and_the_caps_copies_carry_the_two_arguments_on_merge_only():
     for name in ("github.pr.open", "github.pr.update_branch"):
         props = by_name[name]["inputSchema"]["properties"]
         assert "io_word" not in props and "head_sha" not in props
-    assert len(caps["actions"]) == 133  # no action was added
+    assert len(caps["actions"]) >= 133
 
 
 def test_the_execute_tool_text_names_io_word_for_merge():

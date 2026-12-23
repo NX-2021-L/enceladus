@@ -28,6 +28,7 @@ states, branch names, shas and links, which is also all an excluded-but-writable
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 import time
@@ -69,6 +70,18 @@ GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 RUNS_PAGE = 100
 RUNS_MAX_PAGES = 5
+
+#: A merge on io's word with no Actions run at all on the head (a path filter, a repo with no CI) is allowed only when
+#: GitHub says the pull request is clean and nothing has touched it for this long (ENC-TSK-T66-0Q).
+NO_RUNS_QUIET_SECONDS = 180
+
+#: Text the agent may put on its pull request (ENC-TSK-T66-0Q). GitHub allows 256 and 65536 characters; these are well under.
+TITLE_MAX_CHARS = 200
+DESCRIPTION_MAX_CHARS = 20000
+#: The block the desk owns at the top of a pull request body. The agent's text goes below END; the first CCI in the body
+#: (the one the commit gate reads) is always the task's current one.
+BLOCK_BEGIN = "<!-- enceladus-desk:begin -->"
+BLOCK_END = "<!-- enceladus-desk:end -->"
 
 WRITE_VERB_RULE = (
     "Write verbs on this repo need the delivery lease (BRD DOC-DAA271DB76AF section 5.5, A-14). io grants "
@@ -120,6 +133,9 @@ class Deps:
     # (project_id, task_id, description, provider, governance_hash) -> (status, body): the route's own worklog append.
     # Used only by a merge on io's word (ENC-TSK-T66-0N); None means that merge cannot write its audit line and is refused.
     log: Optional[Callable[[str, str, str, Optional[str], Optional[str]], Tuple[int, Dict[str, Any]]]] = None
+    # cci -> the checkout service's own token record ({token_type, task_id, project_id, ...}) or None when it has none.
+    # The only thing that says which task a CCI was issued for (ENC-TSK-T66-0Q). None means no older CCI is ever accepted.
+    lookup_cci: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -403,16 +419,144 @@ def _body_has_cci(pr: Mapping[str, Any], cci: str) -> bool:
     return bool(cci) and cci in str(pr.get("body") or "")
 
 
+def _body_has_any_cci(pr: Mapping[str, Any], ccis: Any) -> bool:
+    text = str(pr.get("body") or "")
+    return any(c and c in text for c in ccis)
+
+
+#: How many CCI-shaped strings from a task's history are checked against the token record, newest first. A worklog can
+#: name any number of them; only the ones the checkout service issued to this task count, and this bounds the reads.
+HISTORY_CCI_CANDIDATES = 20
+
+
+def held_ccis(deps: Deps, project_id: str, task_id: str, task: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """(the task's current CCI, every CCI the checkout service issued to THIS task, oldest first, current last).
+
+    The current one is the task record's own commit_complete_id. Older ones are CCI-shaped strings found in the task's
+    history, but a history line proves nothing: an agent writes worklog lines on its own task that name other tasks' CCIs
+    (hand-offs, reviews), and can write one that copies the service's own sentence. So every candidate is checked against the
+    checkout service's token record, which says which task a CCI was issued for, and counts only when that record is a CCI
+    issued for this project and task. With no lookup, or a lookup that fails, no older CCI counts (fail closed)."""
+    current = str(task.get("commit_complete_id") or "")
+    candidates: List[str] = []
+    for entry in reversed(task.get("history") or []):  # newest first
+        if not isinstance(entry, Mapping):
+            continue
+        for found in CCI_RE.findall(str(entry.get("description") or "")):
+            if found != current and found not in candidates:
+                candidates.append(found)
+    verified: List[str] = []
+    if deps.lookup_cci is not None:
+        for cci in candidates[:HISTORY_CCI_CANDIDATES]:
+            try:
+                record = deps.lookup_cci(cci)
+            except Exception:  # noqa: BLE001 - a failed lookup never widens what counts
+                continue
+            if (
+                isinstance(record, Mapping)
+                and record.get("token_type") == "CCI"
+                and str(record.get("task_id") or "") == task_id
+                and str(record.get("project_id") or "") == project_id
+            ):
+                verified.append(cci)
+    held = list(reversed(verified))  # oldest first
+    if current:
+        held.append(current)
+    return current, held
+
+
+def _replace_ccis(text: str, old: Any, current: str) -> str:
+    for cci in old:
+        if cci and cci != current:
+            text = text.replace(cci, current)
+    return text
+
+
 # ---------------------------------------------------------------------------- open
 
 
-def _pr_body(task_id: str, title: str, cci: str, target: str, provider: str) -> str:
+def _pr_block(task_id: str, title: str, cci: str, target: str, provider: str) -> str:
     return (
+        f"{BLOCK_BEGIN}\n"
         f"## {task_id}\n\n"
         f"{title}\n\n"
         f"Commit-complete: {cci}\n\n"
         f"Deploy target: {target}\n\n"
-        f"Opened through the Enceladus desk (github.pr.open) by session {provider}.\n"
+        f"Written through the Enceladus desk by session {provider}.\n"
+        f"{BLOCK_END}\n"
+    )
+
+
+def _pr_body(task_id: str, title: str, cci: str, target: str, provider: str, text: str = "") -> str:
+    block = _pr_block(task_id, title, cci, target, provider)
+    return block + (f"\n{text.strip()}\n" if text and text.strip() else "")
+
+
+def _strip_old_block(text: str, task_id: str, task_title: str, ccis: Any) -> str:
+    """The agent's text of a body written before the block existed: the old header lines (the task heading, the task's
+    title line, 'Deploy target:', 'Opened through the Enceladus desk', and every line that holds a CCI this task has
+    held) are dropped; everything else stays, so nothing an agent wrote is lost."""
+    held = [c for c in ccis if c]
+    keep: List[str] = []
+    for line in text.splitlines():
+        bare = line.strip()
+        if bare == f"## {task_id}" or (task_title and bare == task_title.strip()):
+            continue
+        if bare.startswith("Deploy target:") or bare.startswith("Opened through the Enceladus desk"):
+            continue
+        if any(c in line for c in held):
+            continue
+        keep.append(line)
+    out = "\n".join(keep)
+    while "\n\n\n" in out:
+        out = out.replace("\n\n\n", "\n\n")
+    return out.strip()
+
+
+def _tail_after_block(body: str) -> Optional[str]:
+    """The agent's text below the desk's block, or None when the body has no block (written before the block existed)."""
+    start = body.find(BLOCK_BEGIN)
+    end = body.find(BLOCK_END, start + 1) if start >= 0 else -1
+    if start < 0 or end < 0:
+        return None
+    return body[end + len(BLOCK_END):].strip()
+
+
+def _check_text(field: str, value: Any, current_cci: str, *, single_line: bool = False) -> str:
+    """One piece of agent text, checked before anything is sent. Errors name the field and never echo the text."""
+    if not isinstance(value, str):
+        raise _fail(400, "INVALID_INPUT", f"{field} must be a string")
+    text = value.strip()
+    if single_line and ("\n" in text or "\r" in text):
+        raise _fail(400, "INVALID_INPUT", f"{field} must be one line")
+    if single_line and not text:
+        raise _fail(400, "INVALID_INPUT", f"{field} must not be empty")
+    limit = TITLE_MAX_CHARS if single_line else DESCRIPTION_MAX_CHARS
+    if len(text) > limit:
+        raise _fail(422, "TEXT_TOO_LONG", f"{field} is {len(text)} characters; the limit is {limit}. Nothing was written", field=field, limit=limit)
+    if _desk_reads.scrub(text) != text:
+        raise _fail(
+            422, "TEXT_LOOKS_LIKE_A_SECRET",
+            f"{field} contains text shaped like a credential, so it was not written. Remove it and call again; nothing was written",
+            field=field,
+        )
+    if any(found != current_cci for found in CCI_RE.findall(text)):
+        raise _fail(
+            422, "TEXT_HAS_OTHER_CCI",
+            f"{field} contains a commit-complete id that is not this task's current one. The desk writes the CCI itself; "
+            "remove it and call again. Nothing was written",
+            field=field,
+        )
+    return text
+
+
+def _text_args(body: Mapping[str, Any], current_cci: str) -> Tuple[Optional[str], Optional[str]]:
+    """(title, description) from a body; None where the key is absent or null."""
+    title = body.get("title")
+    description = body.get("description")
+    return (
+        _check_text("title", title, current_cci, single_line=True) if title is not None else None,
+        _check_text("description", description, current_cci) if description is not None else None,
     )
 
 
@@ -429,6 +573,9 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
             f"{task_id} is '{status_now}' and has no validated commit and commit-complete id on record; advance it to "
             "committed with the commit sha first, then open the pull request",
         )
+
+    new_title, new_description = _text_args(body, cci)  # before any GitHub call: nothing is spent on a bad request
+    _, held = held_ccis(deps, project_id, task_id, task)
 
     default_branch = _repo_default_branch(deps, caller, WRITE_PERMISSIONS)
     base = _base_for(task, caller.entry, default_branch)
@@ -460,15 +607,28 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
     existing = _expect_ok(status, data, "the open pull requests on that branch") or []
     pr: Optional[Mapping[str, Any]] = None
     created = False
+    refreshed = False
+    text_written = False
     if existing:
         match = existing[0]
         if not _body_has_cci(match, cci):
-            raise _fail(
-                409, "PR_EXISTS",
-                f"pull request #{match.get('number')} is already open on {head} and does not carry this task's commit-complete id",
-                pr=_pr_view(match),
+            older = [c for c in held if c != cci]
+            same_repo = (
+                str(((match.get("base") or {}).get("repo") or {}).get("full_name") or caller.repo).lower() == caller.repo.lower()
+                and str(((match.get("head") or {}).get("repo") or {}).get("full_name") or caller.repo).lower() == caller.repo.lower()
             )
+            # The pull request is this task's own when it is in this repo, its head branch tip is the task's validated
+            # commit, and its body carries a CCI this task held before (an agent may have re-validated the commit).
+            if not (same_repo and str((match.get("head") or {}).get("sha") or "").lower() == sha and _body_has_any_cci(match, older)):
+                raise _fail(
+                    409, "PR_EXISTS",
+                    f"pull request #{match.get('number')} is already open on {head} and does not carry this task's commit-complete id",
+                    pr=_pr_view(match),
+                )
+            refreshed = True
         pr = match
+        if refreshed or new_title is not None or new_description is not None:
+            pr, text_written = _write_pr_text(deps, caller, pr, int(match.get("number")), dict(task, task_id=task_id), cci, held, new_title, new_description, cci_only=True)
     elif status_now == "pr":
         raise _fail(
             409, "PR_NOT_FOUND",
@@ -476,11 +636,11 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
             commit_sha=sha,
         )
     else:
-        title = f"{task_id}: {task.get('title') or ''}".strip()[:200]
+        title = new_title if new_title is not None else f"{task_id}: {task.get('title') or ''}".strip()[:200]
         target = str(task.get("deploy_target") or "").strip().lower()
         payload = {
             "title": title, "head": head, "base": base, "draft": bool(body.get("draft")),
-            "body": _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider),
+            "body": _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider, new_description or ""),
         }
         status, data = _perm(deps, caller, WRITE_PERMISSIONS, "POST", f"/repos/{caller.repo}/pulls", payload)
         if status == 422 and "already exists" in _github_text(data).lower():
@@ -524,6 +684,8 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
     return 200, _ok(
         "pr_open", caller, pr=_pr_view(pr), created=created, resumed=not created,
         label_applied=label_applied, task={"id": task_id, "status": task_status},
+        **({"refreshed": True} if refreshed else {}),
+        **({"text_updated": True} if text_written and not created else {}),
     )
 
 
@@ -538,16 +700,20 @@ def _pr_number(body: Mapping[str, Any]) -> int:
 
 
 def _load_pr(
-    deps: Deps, caller: Caller, number: int, cci: str, *, merging: bool = False, on_io_word: bool = False
+    deps: Deps, caller: Caller, number: int, cci: str, *, merging: bool = False, on_io_word: bool = False,
+    accept_ccis: Optional[Any] = None,
 ) -> Mapping[str, Any]:
     """Read the pull request and check it is the caller's to act on.
 
     ``on_io_word`` (a merge only): the pull request need not carry the task's CCI, and a pull request into the
-    production branch is not refused here. The pull request must still be in the caller's repo."""
+    production branch is not refused here. The pull request must still be in the caller's repo.
+
+    ``accept_ccis`` (update, close, reopen): the pull request may carry any CCI this task has held, not only the current one."""
     pr = _expect_ok(
         *_perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}"), f"pull request #{number}"
     )
-    if not on_io_word and not _body_has_cci(pr, cci):
+    own = _body_has_any_cci(pr, accept_ccis) if accept_ccis is not None else _body_has_cci(pr, cci)
+    if not on_io_word and not own:
         raise _fail(
             403,
             "PR_NOT_THIS_TASKS",
@@ -649,12 +815,14 @@ def _io_word_args(body: Mapping[str, Any]) -> Tuple[bool, str]:
 
 def _write_io_word_audit(
     deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any], caller: Caller, number: int, head_sha: str, base: str,
+    checks: str = "",
 ) -> None:
     """The audit line, on the caller's own checked-out task, before the merge. Refuses the merge if it cannot be written."""
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     line = (
         f"[INFO] [IO-WORD-MERGE] session {caller.provider} asked to merge {caller.repo}#{number} on io's word (io_word true, "
         f"as stated by the session, not verified by the desk): head {head_sha}, base {base}, at {stamp}."
+        + (f" checks: {checks}." if checks else "")
     )
     refusal = _fail(
         503, "AUDIT_WRITE_FAILED",
@@ -669,6 +837,34 @@ def _write_io_word_audit(
         raise refusal
     if status not in (200, 201):
         raise refusal
+
+
+def _epoch(stamp: Any) -> Optional[float]:
+    try:
+        return float(calendar.timegm(time.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _no_runs_accepted(pr: Mapping[str, Any]) -> Tuple[bool, str]:
+    """(ok, why not). A pull request with no Actions run is acceptable on io's word when mergeable_state is clean and
+    updated_at is at least NO_RUNS_QUIET_SECONDS old."""
+    state = str(pr.get("mergeable_state") or "unknown")
+    if state != "clean":
+        return False, (
+            f"GitHub's mergeable_state is 'clean' (it is '{state}'" + ("; GitHub may still be computing it, read the pull request again in a minute" if state == "unknown" else "") + ")"
+        )
+    touched = _epoch(pr.get("updated_at"))
+    if touched is None:
+        return False, "the pull request says when it last changed (it did not)"
+    quiet = _now() - touched
+    if quiet < NO_RUNS_QUIET_SECONDS:
+        return False, f"the pull request has been unchanged for at least {NO_RUNS_QUIET_SECONDS} seconds (it was last changed {int(max(quiet, 0))} seconds ago)"
+    return True, ""
 
 
 def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -702,11 +898,23 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
         raise _fail(502, "UPSTREAM_GITHUB", "GitHub did not return the pull request's head commit")
     runs, total = _runs(deps, caller, head_sha)
     green, lines, reason = verdict_for_runs(runs, total)
+    checks_note = ""
+    if not green and on_io_word and not runs and total == 0:
+        # No workflow ran on this head at all. On io's word only, that is accepted when GitHub says the pull request is clean
+        # and nothing has touched it for NO_RUNS_QUIET_SECONDS (a push or any change moves updated_at), so a run that is
+        # merely slow to start is not mistaken for no CI.
+        no_ci_ok, no_ci_reason = _no_runs_accepted(pr)
+        if no_ci_ok:
+            green, checks_note = True, "none"
+        else:
+            reason = f"{reason}; on io's word that is accepted only when {no_ci_reason}"
     if not green:
         raise _fail(409, "CHECKS_NOT_GREEN", f"the merge is refused: {reason}", head_sha=head_sha, runs=lines)
 
     if on_io_word:
-        _write_io_word_audit(deps, project_id, task_id, body, caller, number, head_sha, str((pr.get("base") or {}).get("ref") or ""))
+        _write_io_word_audit(
+            deps, project_id, task_id, body, caller, number, head_sha, str((pr.get("base") or {}).get("ref") or ""), checks=checks_note,
+        )
 
     status, data = _perm(
         deps, caller, WRITE_PERMISSIONS, "PUT", f"/repos/{caller.repo}/pulls/{number}/merge",
@@ -717,7 +925,9 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
         g_status, fresh = _perm(deps, caller, WRITE_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}")
         if g_status == 200 and isinstance(fresh, dict):
             merged_at = fresh.get("merged_at")
-        extra: Dict[str, Any] = {"on_io_word": True} if on_io_word else {}
+        extra: Dict[str, Any] = ({"on_io_word": True} if on_io_word else {})
+        if checks_note:
+            extra["checks"] = checks_note
         return 200, _ok(
             "pr_merge", caller, pr_number=number, merged=True, merge_sha=(data or {}).get("sha"),
             head_sha=head_sha, merged_at=merged_at, branch_kept=True, **extra,
@@ -760,7 +970,111 @@ def update_branch(deps: Deps, project_id: str, task_id: str, body: Mapping[str, 
     raise _map_github_error(status, data, "updating the branch")
 
 
-VERBS = {"pr_open": open_pr, "pr_merge": merge_pr, "pr_update_branch": update_branch}
+def _write_pr_text(
+    deps: Deps, caller: Caller, pr: Mapping[str, Any], number: int, task: Mapping[str, Any], cci: str, held: List[str],
+    title: Optional[str], description: Optional[str], *, cci_only: bool = False,
+) -> Tuple[Mapping[str, Any], bool]:
+    """Set the title and body of the task's own open pull request. Returns (the pull request as it stands, whether
+    anything was written).
+
+    The desk's block is always rewritten with the task's current CCI. With a description the agent's text is the
+    description; without one the existing agent text below the block stays, and a body that has no block (written
+    before the block existed) keeps every line the agent wrote below the new block; only the old header lines and the lines holding
+    one of this task's CCIs are dropped. ``cci_only`` (open's refresh) replaces just the CCI in such a body."""
+    existing = str(pr.get("body") or "")
+    task_id = str(task.get("task_id") or "")
+    target = str(task.get("deploy_target") or "").strip().lower()
+    older = [c for c in held if c != cci]
+    if description is not None:
+        new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider, description)
+    else:
+        tail = _tail_after_block(existing)
+        if tail is None and cci_only:
+            new_body = _replace_ccis(existing, older, cci)  # open's refresh: only the CCI changes
+        elif tail is None:
+            # a body from before the block: the desk's block on top, every line the agent wrote kept below it
+            new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider,
+                                _strip_old_block(existing, task_id, str(task.get("title") or ""), held))
+        else:
+            new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider, _replace_ccis(tail, older, cci))
+    patch: Dict[str, Any] = {}
+    if new_body != existing:
+        patch["body"] = new_body
+    if title is not None and title != str(pr.get("title") or ""):
+        patch["title"] = title
+    if not patch:
+        return pr, False
+    data = _expect_ok(*_perm(deps, caller, WRITE_PERMISSIONS, "PATCH", f"/repos/{caller.repo}/pulls/{number}", patch), f"updating pull request #{number}")
+    return (data if isinstance(data, dict) and data else pr), True
+
+
+def update_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """github.pr.update: the title, the description or both on the task's own open pull request (ENC-TSK-T66-0Q)."""
+    caller = check_caller(deps, project_id, task_id, body)
+    number = _pr_number(body)
+    cci = _task_cci(caller)
+    title, description = _text_args(body, cci)
+    current, held = held_ccis(deps, project_id, task_id, caller.task)
+    pr = _load_pr(deps, caller, number, cci, accept_ccis=held)
+    if str(pr.get("state")) != "open":
+        raise _fail(409, "NOT_OPEN", f"pull request #{number} is not open, so its text cannot be set", pr=_pr_view(pr))
+    had_old = not _body_has_cci(pr, current)
+    _, written = _write_pr_text(deps, caller, pr, number, dict(caller.task, task_id=task_id), current, held, title, description)
+    return 200, _ok(
+        "pr_update", caller, pr_number=number, updated=written, title_set=title is not None,
+        description_set=description is not None, cci_refreshed=bool(written and had_old),
+    )
+
+
+def _own_pr(deps: Deps, caller: Caller, number: int, project_id: str, task_id: str) -> Mapping[str, Any]:
+    cci = _task_cci(caller)
+    _, held = held_ccis(deps, project_id, task_id, caller.task)
+    return _load_pr(deps, caller, number, cci, accept_ccis=held)
+
+
+def close_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """github.pr.close: close the task's own open pull request. The branch is kept."""
+    caller = check_caller(deps, project_id, task_id, body)
+    number = _pr_number(body)
+    pr = _own_pr(deps, caller, number, project_id, task_id)
+    if str(pr.get("state")) != "open":
+        raise _fail(409, "NOT_OPEN", f"pull request #{number} is not open", pr=_pr_view(pr))
+    data = _expect_ok(*_perm(deps, caller, WRITE_PERMISSIONS, "PATCH", f"/repos/{caller.repo}/pulls/{number}", {"state": "closed"}), f"closing pull request #{number}")
+    state = str((data or {}).get("state") or "closed") if isinstance(data, dict) else "closed"
+    return 200, _ok("pr_close", caller, pr_number=number, closed=state == "closed", state=state, branch_kept=True)
+
+
+def reopen_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """github.pr.reopen: reopen the task's own closed pull request. Refused when it was merged or its head branch is gone."""
+    caller = check_caller(deps, project_id, task_id, body)
+    number = _pr_number(body)
+    pr = _own_pr(deps, caller, number, project_id, task_id)
+    if pr.get("merged") or (str(pr.get("state")) != "open" and pr.get("merged_at")):
+        raise _fail(409, "NOT_REOPENABLE", f"pull request #{number} was merged and cannot be reopened", pr=_pr_view(pr))
+    if str(pr.get("state")) == "open":
+        raise _fail(409, "NOT_CLOSED", f"pull request #{number} is already open", pr=_pr_view(pr))
+    status, data = _perm(deps, caller, WRITE_PERMISSIONS, "PATCH", f"/repos/{caller.repo}/pulls/{number}", {"state": "open"})
+    if status == 422:
+        raise _fail(
+            409, "NOT_REOPENABLE",
+            f"GitHub will not reopen pull request #{number}: {_github_text(data)[:300]}. The head branch may have been deleted",
+            pr=_pr_view(pr), upstream_status=status,
+        )
+    data = _expect_ok(status, data, f"reopening pull request #{number}")
+    state = str((data or {}).get("state") or "open") if isinstance(data, dict) else "open"
+    # The merge gates read the live head, so a reopen is not refused when the branch moved on; the answer says so.
+    live = str(((data if isinstance(data, dict) else {}).get("head") or (pr.get("head") or {})).get("sha") or "").lower()
+    validated = str(caller.task.get("commit_sha") or "").lower()
+    extra: Dict[str, Any] = {}
+    if SHA_RE.match(live) and SHA_RE.match(validated) and live != validated:
+        extra = {"head_moved_since_validation": True, "head_sha": live, "validated_commit": validated}
+    return 200, _ok("pr_reopen", caller, pr_number=number, reopened=state == "open", state=state, **extra)
+
+
+VERBS = {
+    "pr_open": open_pr, "pr_merge": merge_pr, "pr_update_branch": update_branch,
+    "pr_update": update_pr, "pr_close": close_pr, "pr_reopen": reopen_pr,
+}
 
 
 def run(verb: str, deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
