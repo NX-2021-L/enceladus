@@ -1,0 +1,30 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "CfnMetricFilterOps",
+            "Effect": "Allow",
+            "Action": [
+                "logs:DescribeMetricFilters",
+                "logs:PutMetricFilter",
+                "logs:DeleteMetricFilter"
+            ],
+            "Resource": "arn:aws:logs:us-west-2:356364570033:log-group:*"
+        },
+        {
+            "Sid": "CodeReadLogGroupLifecycle",
+            "Effect": "Allow",
+            "Action": [
+                "logs:CreateLogGroup",
+                "logs:DeleteLogGroup",
+                "logs:PutRetentionPolicy",
+                "logs:TagResource",
+                "logs:ListTagsForResource"
+            ],
+            "Resource": [
+                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma",
+                "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma:*"
+            ]
+        }
+    ]
+}

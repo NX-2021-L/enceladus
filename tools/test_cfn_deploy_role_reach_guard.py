@@ -235,5 +235,71 @@ class TestRenderingAndConditions(unittest.TestCase):
         self.assertIsNone(guard._dig(props, "DatabaseInput.Missing"))
 
 
+class TestLogGroupReach(unittest.TestCase):
+    """ENC-TSK-T99: the gamma apply of enceladus-code-read failed on logs:CreateLogGroup.
+
+    AWS::Logs::LogGroup was baseline (type only), so no guard had an opinion on the new
+    function's log group name. It is tier 2 now, and the recorded managed policy is a grant source.
+    """
+
+    GROUP = "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read-gamma"
+
+    def test_log_group_is_tier_two(self):
+        spec = json.loads((REPO_ROOT / "tools" / "cfn_deploy_role_reach_map.json").read_text())["types"]["AWS::Logs::LogGroup"]
+        self.assertEqual(spec["reach"], "verified")
+        self.assertEqual(spec["create_actions"], ["logs:CreateLogGroup"])
+        self.assertEqual(spec["name_property"], "LogGroupName")
+        self.assertEqual(spec["arn"].format(region="r", account="a", name="/n"), "arn:aws:logs:r:a:log-group:/n")
+
+    def test_the_recorded_live_policy_is_a_grant_source_and_the_held_one_is_not(self):
+        statements, sources = guard.collect_granted_statements()
+        self.assertTrue(any("enceladus-cfn-deploy-logs-ops.live.policy.json" in s for s in sources), sources)
+        self.assertFalse(any("held-for-io" in s for s in sources), sources)
+        self.assertTrue(guard.action_allowed_on(statements, "logs:CreateLogGroup", self.GROUP))
+        self.assertFalse(guard.action_allowed_on(
+            statements, "logs:CreateLogGroup",
+            "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read"),
+            "production's log group must stay ungranted until io applies the held policy")
+
+    def test_a_new_functions_log_group_with_no_grant_fails_the_guard(self):
+        statements, _ = guard.collect_granted_statements()
+        for name in ("enceladus-brand-new-fn", "enceladus-brand-new-fn-gamma"):
+            arn = f"arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/{name}"
+            self.assertFalse(guard.action_allowed_on(statements, "logs:CreateLogGroup", arn), name)
+
+    def test_recorded_live_policy_is_a_plain_iam_document_without_deny(self):
+        doc = json.loads((REPO_ROOT / "infrastructure/iam/enceladus-cfn-deploy-logs-ops.live.policy.json").read_text())
+        self.assertEqual(set(doc), {"Version", "Statement"})
+        self.assertTrue(all(s["Effect"] == "Allow" for s in doc["Statement"]))
+
+    def test_held_policy_is_the_live_one_plus_production_arns_only(self):
+        live = json.loads((REPO_ROOT / "infrastructure/iam/enceladus-cfn-deploy-logs-ops.live.policy.json").read_text())
+        held = json.loads((REPO_ROOT / "infrastructure/iam/enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json").read_text())
+        self.assertEqual(set(held), {"Version", "Statement"})
+        by_sid = {s["Sid"]: s for s in held["Statement"]}
+        live_by_sid = {s["Sid"]: s for s in live["Statement"]}
+        self.assertEqual(set(by_sid), set(live_by_sid))
+        self.assertEqual(by_sid["CfnMetricFilterOps"], live_by_sid["CfnMetricFilterOps"])
+        lifecycle = by_sid["CodeReadLogGroupLifecycle"]
+        self.assertEqual(lifecycle["Action"], live_by_sid["CodeReadLogGroupLifecycle"]["Action"])
+        self.assertEqual(
+            sorted(set(lifecycle["Resource"]) - set(live_by_sid["CodeReadLogGroupLifecycle"]["Resource"])),
+            ["arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read",
+             "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read:*"])
+
+    def test_the_production_gap_is_a_dated_exception_with_an_owner(self):
+        reach_map = json.loads((REPO_ROOT / "tools" / "cfn_deploy_role_reach_map.json").read_text())
+        found = [e for e in reach_map["exceptions"] if e["logical_id"] == "CodeReadLogGroup"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["plane"], "production")
+        self.assertEqual(found[0]["owner_record"], "ENC-TSK-T99")
+
+    def test_applying_the_held_policy_makes_the_exception_fire(self):
+        """When io applies the held policy the exception must stop being needed -- and say so."""
+        held = json.loads((REPO_ROOT / "infrastructure/iam/enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json").read_text())
+        arn = "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read"
+        self.assertTrue(guard.action_allowed_on(held["Statement"], "logs:CreateLogGroup", arn))
+
+
 if __name__ == "__main__":
     unittest.main()
