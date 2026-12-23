@@ -254,13 +254,57 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# ensure_pointer_line FILE -- surface S6 (ENC-TSK-T64-0K, BRD DOC-DAA271DB76AF 5.8).
+#
+# A bootstrap file that is current but customized must never be regenerated just to gain the
+# pointer line (the regenerate branch below is `cat >`, which replaces the whole file). So a
+# current file that lacks the line gets exactly two lines inserted, after the "Remote URL:" line
+# (else after the first heading, else at the end), and every other byte stays as it is. A dated
+# copy is saved beside the file first. A file that already has the line is not touched and no
+# copy is made, so a second run changes nothing. A new file gets the line from its heredoc.
+# ---------------------------------------------------------------------------
+ensure_pointer_line() {
+    local file="$1"
+    [ -f "${file}" ] || return 0
+    if grep -q "Code and GitHub: use the Enceladus connector" "${file}" 2>/dev/null; then
+        return 0
+    fi
+    local backup
+    backup="${file}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "${file}" "${backup}"
+    "${PYTHON_BIN}" - "${file}" <<'POINTER_PY'
+import sys
+
+path = sys.argv[1]
+LINES = [
+    b"Code and GitHub: use the Enceladus connector and follow its instructions and agents.md\n",
+    "\u00a7github. Read code before describing it. Never use a GitHub app, a gh login or a token.\n".encode("utf-8"),
+]
+data = open(path, "rb").read()
+lines = data.splitlines(keepends=True)
+at = next((i for i, l in enumerate(lines) if l.startswith(b"Remote URL:")), None)
+if at is None:
+    at = next((i for i, l in enumerate(lines) if l.startswith(b"# ")), None)
+if at is None:
+    if lines and not lines[-1].endswith(b"\n"):
+        lines[-1] += b"\n"
+    out = lines + [b"\n"] + LINES
+else:
+    nxt = lines[at + 1] if at + 1 < len(lines) else b""
+    after = [] if nxt.strip() == b"" and nxt != b"" else [b"\n"]
+    out = lines[: at + 1] + [b"\n"] + LINES + after + lines[at + 1 :]
+open(path, "wb").write(b"".join(out))
+POINTER_PY
+    echo "[SUCCESS] Pointer line added to ${file}; previous copy saved as ${backup}"
+}
+
+# ---------------------------------------------------------------------------
 # Write global ~/.codex/AGENTS.md (Codex bootstrap) if missing or outdated.
 # ---------------------------------------------------------------------------
 CODEX_GLOBAL_AGENTS_MD="${CODEX_SETTINGS_DIR}/AGENTS.md"
 if [ ! -f "${CODEX_GLOBAL_AGENTS_MD}" ] \
     || ! grep -q "bootstrap-template" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
-    || ! grep -q "Code and GitHub: use the Enceladus connector" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || grep -q "enceladus-local" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null; then
     cat > "${CODEX_GLOBAL_AGENTS_MD}" << 'GLOBAL_AGENTS_EOF'
@@ -297,6 +341,7 @@ GLOBAL_AGENTS_EOF
     echo "[SUCCESS] Global Codex AGENTS.md written to ${CODEX_GLOBAL_AGENTS_MD}"
 else
     echo "[INFO] Global Codex AGENTS.md already present at ${CODEX_GLOBAL_AGENTS_MD}"
+    ensure_pointer_line "${CODEX_GLOBAL_AGENTS_MD}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -306,7 +351,6 @@ WORKSPACE_AGENTS_MD="${WORKSPACE_ROOT}/AGENTS.md"
 if [ ! -f "${WORKSPACE_AGENTS_MD}" ] \
     || ! grep -q "bootstrap-template" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
-    || ! grep -q "Code and GitHub: use the Enceladus connector" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || grep -q "enceladus-local" "${WORKSPACE_AGENTS_MD}" 2>/dev/null; then
     cat > "${WORKSPACE_AGENTS_MD}" << 'AGENTS_EOF'
@@ -361,6 +405,7 @@ AGENTS_EOF
     echo "[SUCCESS] Workspace AGENTS.md written to ${WORKSPACE_AGENTS_MD}"
 else
     echo "[INFO] Workspace AGENTS.md already present at ${WORKSPACE_AGENTS_MD}"
+    ensure_pointer_line "${WORKSPACE_AGENTS_MD}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -371,7 +416,6 @@ CLAUDE_GLOBAL_MD="${CLAUDE_SETTINGS_DIR}/CLAUDE.md"
 if [ ! -f "${CLAUDE_GLOBAL_MD}" ] \
     || ! grep -q "ENCELADUS_GIT_LIFECYCLE_QUICK_REFERENCE" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
-    || ! grep -q "Code and GitHub: use the Enceladus connector" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${CLAUDE_GLOBAL_MD}" 2>/dev/null; then
     cat > "${CLAUDE_GLOBAL_MD}" << 'CLAUDE_EOF'
 # Enceladus Claude Bootstrap
@@ -409,6 +453,7 @@ CLAUDE_EOF
     echo "[SUCCESS] Global Claude bootstrap written to ${CLAUDE_GLOBAL_MD}"
 else
     echo "[INFO] Global Claude bootstrap already present at ${CLAUDE_GLOBAL_MD}"
+    ensure_pointer_line "${CLAUDE_GLOBAL_MD}"
 fi
 
 # ---------------------------------------------------------------------------

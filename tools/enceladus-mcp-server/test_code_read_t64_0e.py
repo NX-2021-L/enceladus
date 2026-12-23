@@ -742,9 +742,81 @@ def test_each_rendered_bootstrap_carries_the_pointer_line_once(eof):
 
 
 @pytest.mark.parametrize("variable", ["CODEX_GLOBAL_AGENTS_MD", "WORKSPACE_AGENTS_MD", "CLAUDE_GLOBAL_MD"])
-def test_a_host_with_a_current_file_is_regenerated_once_to_pick_the_line_up(variable):
+def test_a_current_file_is_never_regenerated_just_to_gain_the_line(variable):
+    # The regenerate branch is `cat >`: it replaces the whole file. The pointer line must not be a reason to take it.
     text = INSTALL.read_text(encoding="utf-8")
-    assert f'! grep -q "{_POINTER_CHECK}" "${{{variable}}}"' in text
+    start = text.index(f'if [ ! -f "${{{variable}}}" ]')
+    condition = text[start : text.index("; then", start)]
+    assert _POINTER_CHECK not in condition
+    assert f'ensure_pointer_line "${{{variable}}}"' in text  # the current-file branch inserts it instead
+
+
+def _run_ensure(path):
+    import re
+    import subprocess
+
+    text = INSTALL.read_text(encoding="utf-8")
+    func = re.search(r"^ensure_pointer_line\(\) \{.*?^\}\n", text, re.S | re.M).group(0)
+    return subprocess.run(
+        ["bash", "-c", func + '\nensure_pointer_line "$1"', "bash", str(path)],
+        env={"PATH": "/usr/bin:/bin", "PYTHON_BIN": "", "HOME": str(path.parent)} | {"PYTHON_BIN": sys.executable},
+        capture_output=True, text=True, timeout=30,
+    )
+
+
+def _prep(tmp_path, name, body):
+    path = tmp_path / name
+    path.write_bytes(body.encode("utf-8"))
+    return path
+
+
+CUSTOM = (
+    "# Enceladus Claude Bootstrap\n\nSource: `governance://agents/bootstrap-template.md`\nManaged MCP profile: remote HTTP\n"
+    "Remote URL: `https://mcp.example.net`\n\n## Session Init\n\n1. `connection_health()`\n\n"
+    "## Documents and handoffs (io's own section)\n\n- Save every brief with documents.put.\n- Never paste a table.\n"
+)
+
+
+def test_a_current_customized_file_keeps_every_other_byte_and_gains_the_line(tmp_path):
+    path = _prep(tmp_path, "CLAUDE.md", CUSTOM)
+    original = path.read_bytes()
+    done = _run_ensure(path)
+    assert done.returncode == 0, done.stderr
+    after = path.read_bytes().decode("utf-8")
+    assert POINTER in after and after.count(POINTER) == 1
+    # Removing exactly the inserted lines gives back the original, byte for byte.
+    assert after.replace("\n" + POINTER + "\n", "", 1).encode("utf-8") == original
+    assert "io's own section" in after and "https://mcp.example.net" in after  # the section and the URL survive
+    backups = sorted(tmp_path.glob("CLAUDE.md.bak-*"))
+    assert len(backups) == 1 and backups[0].read_bytes() == original  # a dated copy of the file as it was
+
+
+def test_a_second_run_changes_nothing_and_makes_no_new_copy(tmp_path):
+    path = _prep(tmp_path, "AGENTS.md", CUSTOM)
+    _run_ensure(path)
+    once = path.read_bytes()
+    backups = sorted(p.name for p in tmp_path.glob("AGENTS.md.bak-*"))
+    done = _run_ensure(path)
+    assert done.returncode == 0 and path.read_bytes() == once
+    assert sorted(p.name for p in tmp_path.glob("AGENTS.md.bak-*")) == backups
+
+
+def test_a_file_that_has_the_line_is_not_touched_and_a_missing_file_is_ignored(tmp_path):
+    path = _prep(tmp_path, "CLAUDE.md", CUSTOM.replace("\n## Session Init", "\n" + POINTER + "\n\n## Session Init"))
+    before = path.read_bytes()
+    assert _run_ensure(path).returncode == 0
+    assert path.read_bytes() == before and not list(tmp_path.glob("*.bak-*"))
+    assert _run_ensure(tmp_path / "absent.md").returncode == 0 and not (tmp_path / "absent.md").exists()
+
+
+def test_a_file_without_a_remote_url_line_gets_the_line_after_its_heading_or_at_the_end(tmp_path):
+    with_heading = _prep(tmp_path, "a.md", "# Title\n\nbody\n")
+    _run_ensure(with_heading)
+    assert with_heading.read_text(encoding="utf-8").startswith("# Title\n\n" + POINTER + "\n")
+    no_heading = _prep(tmp_path, "b.md", "plain text without newline at the end")
+    _run_ensure(no_heading)
+    text = no_heading.read_text(encoding="utf-8")
+    assert text.startswith("plain text without newline at the end\n") and text.endswith(POINTER + "\n")
 
 
 def test_the_briefing_pack_copies_are_wrappers_around_the_canonical_script():
@@ -875,3 +947,47 @@ def test_actions_schemas_can_already_be_narrowed_by_names_or_by_via(server):
     assert one["count"] == 1 and one["actions"][0]["name"] == "code.get"
     assert 0 < call(via="search")["count"] < everything["count"]
     assert len(json.dumps(one)) < len(json.dumps(everything)) / 20
+
+
+def test_a_null_on_an_accepted_name_is_read_as_absent_as_before(fk):
+    out = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "ref": None, "line_start": None, "line_end": None})
+    assert out["success"] is True
+    assert fk.invokes[-1][0]["args"]["line_start"] == 1  # the default, as if it had not been sent
+    out = fk.client().read("code.tree", {"repo": REPO, "path": None, "depth": None})
+    assert out["success"] is True
+
+
+def test_a_null_on_an_unknown_name_is_ignored_as_before_but_a_value_is_refused(fk):
+    ok = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": None, "end_line": None})
+    assert ok["success"] is True  # nothing was asked for, so nothing can be misread
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": None, "end_line": 12})["error"]
+    assert err["code"] == "UNKNOWN_ARGUMENT" and "'end_line'" in err["message"] and "'start_line'" not in err["message"].split("Accepted")[0]
+    assert fk.client().repos({"x": None})["success"] is True
+
+
+def test_the_dispatcher_adds_no_key_to_a_code_actions_arguments(server, monkeypatch):
+    import asyncio
+
+    from mcp_server.runtime import bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE, invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed, result_text=server._result_text,
+        error_payload=server._error_payload, action_catalog=server._action_catalog,
+    )
+    seen = []
+
+    class FakeClient:
+        def read(self, action, args):
+            seen.append(dict(args))
+            return {"success": True}
+
+        def repos(self, args=None):
+            seen.append(dict(args or {}))
+            return {"success": True}
+
+    monkeypatch.setattr(server, "_code_read_client", lambda: FakeClient())
+    asyncio.run(server.search({"action": "code.get", "arguments": {"repo": REPO, "path": "a"}}))
+    asyncio.run(server.search({"action": "code.tree", "repo": REPO}))  # top-level form
+    asyncio.run(server.search({"action": "code.repos", "arguments": {}}))
+    assert seen == [{"repo": REPO, "path": "a"}, {"repo": REPO}, {}]

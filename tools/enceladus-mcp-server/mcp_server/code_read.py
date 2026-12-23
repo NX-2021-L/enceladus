@@ -437,9 +437,13 @@ def build_read_args(action: str, args: Mapping[str, Any]) -> Tuple[Dict[str, str
 
 
 def unknown_arguments(action: str, args: Mapping[str, Any]) -> List[str]:
-    """The names in ``args`` that ``action`` does not accept, sorted."""
+    """The names in ``args`` that ``action`` does not accept, sorted.
+
+    A null-valued unknown name carries nothing a session could misread (it asked for no range, no depth), and
+    clients that fill every field of a form send nulls, so it is ignored, as before; a null on an accepted name
+    is read as absent. Any unknown name with a value is refused."""
     accepted = set(ACCEPTED_ARGS.get(action, ()))
-    return sorted(str(k) for k in args if k not in accepted)
+    return sorted(str(k) for k, v in args.items() if k not in accepted and v is not None)
 
 
 def unknown_argument_refusal(action: str, unknown: List[str]) -> CodeReadError:
