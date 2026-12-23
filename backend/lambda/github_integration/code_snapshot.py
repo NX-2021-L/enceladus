@@ -241,14 +241,21 @@ def resolve_commit(config: FillConfig, transport: Any, token: str, repo: str, re
 
 
 def _exists(s3: Any, bucket: str, key: str) -> Optional[int]:
+    """Size of the object at ``key``, or None when it is not there.
+
+    The grant gives no s3:ListBucket on purpose, so a HEAD on a missing key answers 403, not 404.
+    Both are a miss here. A 403 is logged by name, so a store that never hits is visible; a real
+    denial then fails at the write, and the route reports that as SNAPSHOT_STORE_ERROR.
+    """
     try:
         head = s3.head_object(Bucket=bucket, Key=key)
         return int(head.get("ContentLength", 0))
     except Exception as exc:  # noqa: BLE001 - botocore ClientError without importing botocore here
         code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
-        # Without s3:ListBucket (the grant gives none, on purpose) a HEAD on a missing key
-        # answers 403, not 404. Both are a miss here; a real denial then fails at the write.
-        if code in ("404", "NoSuchKey", "NotFound", "403", "AccessDenied", "Forbidden"):
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        if code in ("403", "AccessDenied", "Forbidden"):
+            logger.warning("code_snapshot head_denied_treated_as_miss code=%s", code)
             return None
         raise
 
@@ -268,7 +275,8 @@ def _download_tarball(
         _read_small(body)
         location = hdrs.get("location", "")
         parsed = urllib.parse.urlparse(location)
-        if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith("github.com"):
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not (host == "github.com" or host.endswith(".github.com")):
             raise FillError(502, "UPSTREAM_GITHUB", "the tarball redirect did not point at a GitHub host")
         # The signed location needs no credential: it is fetched WITHOUT the Authorization header.
         status, hdrs, body = transport.request(

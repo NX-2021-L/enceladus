@@ -279,6 +279,42 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, "UPSTREAM_GITHUB")
         self.assertFalse(any("evil.example.com" in u for u, _ in deps.transport.calls))
 
+    def test_lookalike_redirect_hosts_are_refused(self):
+        for loc in (
+            "https://evilgithub.com/x.tar.gz",
+            "https://github.com.evil.example/x.tar.gz",
+            "https://notgithub.com/x.tar.gz",
+            "http://codeload.github.com/x.tar.gz",
+            "https://codeload.github.com.evil.example/x",
+        ):
+            class Lookalike(FakeTransport):
+                def request(self, url, headers, timeout, _loc=loc):
+                    if "/tarball/" in url:
+                        self.calls.append((url, dict(headers)))
+                        return 302, {"location": _loc}, FakeBody(b"")
+                    return super().request(url, headers, timeout)
+
+            deps, _ = _deps(ENC, transport=Lookalike())
+            with self.assertRaises(cs.FillError, msg=loc) as cm:
+                cs.fill(deps, repo="NX-2021-L/enceladus")
+            self.assertEqual(cm.exception.code, "UPSTREAM_GITHUB", loc)
+            self.assertEqual(deps.s3.uploads, [])
+
+    def test_the_github_and_codeload_hosts_are_accepted(self):
+        for host in ("codeload.github.com", "github.com"):
+            class Ok(FakeTransport):
+                def request(self, url, headers, timeout, _h=host):
+                    if "/tarball/" in url:
+                        self.calls.append((url, dict(headers)))
+                        return 302, {"location": f"https://{_h}/o/r/legacy.tar.gz/{SHA}"}, FakeBody(b"")
+                    if url.startswith(f"https://{_h}/o/r/legacy"):
+                        self.calls.append((url, dict(headers)))
+                        return 200, {}, FakeBody(self.tar_bytes)
+                    return super().request(url, headers, timeout)
+
+            deps, _ = _deps(ENC, transport=Ok())
+            self.assertTrue(cs.fill(deps, repo="NX-2021-L/enceladus")["snapshot"]["filled"])
+
     def test_the_temp_file_is_removed_on_success_and_on_failure(self):
         import glob
 
@@ -299,8 +335,30 @@ class GrantShapeTests(unittest.TestCase):
                 raise err
 
         deps, _ = _deps(ENC, s3=NoList())
-        out = cs.fill(deps, repo="NX-2021-L/enceladus")
+        with self.assertLogs(cs.logger, level=logging.WARNING) as logs:
+            out = cs.fill(deps, repo="NX-2021-L/enceladus")
         self.assertTrue(out["snapshot"]["filled"])
+        # the denial is logged by name, so a store that never hits is visible
+        self.assertTrue(any("head_denied_treated_as_miss" in line for line in logs.output))
+
+    def test_a_real_denial_at_the_write_is_a_500_store_error(self):
+        class NoWrite(FakeS3):
+            def upload_file(self, *a, **k):
+                err = Exception("denied")
+                err.response = {"Error": {"Code": "AccessDenied"}}
+                raise err
+
+        status, payload = cs.handle(
+            {"repo": "NX-2021-L/enceladus"},
+            {"auth_mode": "internal-key"},
+            mint=lambda r, p: TOKEN,
+            env={"AWS_LAMBDA_FUNCTION_NAME": "devops-github-integration-gamma"},
+            ddb=object(),
+            s3=NoWrite(),
+            transport=FakeTransport(),
+            code_repos=_RegistryModule(ENC),
+        )
+        self.assertEqual((status, payload["error"]["code"]), (500, "SNAPSHOT_STORE_ERROR"))
 
     def test_the_policy_files_grant_only_what_the_fill_uses(self):
         import json
