@@ -287,6 +287,10 @@ class TestHybridEnergyWiring(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._emit_patch.stop)
+        # ENC-TSK-S19: every test's pathway record ships on the background emitter.
+        # Drain it while the mock is still patched (cleanups run last-in first), so a
+        # record from one test is never counted in the next (ENC-ISS-958).
+        self.addCleanup(lf._flush_async_emits, 5.0)
 
     def test_graph_algorithm_is_gds_pagerank(self):
         result = lf._query_hybrid(
