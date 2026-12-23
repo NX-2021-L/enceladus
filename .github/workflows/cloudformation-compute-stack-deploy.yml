@@ -509,6 +509,11 @@ jobs:
             --s3-prefix 02-compute/ \
             --parameter-overrides \
               DataStackName="${{ steps.params.outputs.data_stack_name }}" \
+              FeedIncremental="auto" \
+              FeedContentDiff="auto" \
+              FeedGzip="auto" \
+              FeedPublishMode="auto" \
+              FeedInvalidate="auto" \
               CoordinationInternalApiKey="${{ secrets.COORDINATION_INTERNAL_API_KEY }}" \
               AppConfigApplicationId="${APPCFG_APP}" \
               AppConfigEnvironmentId="${APPCFG_ENV}" \
