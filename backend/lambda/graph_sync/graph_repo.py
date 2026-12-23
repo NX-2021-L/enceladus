@@ -219,7 +219,7 @@ class GraphRepository:
 
     batching = False
 
-    def session(self) -> Any:  # non-batched access; flushes the pending batch first
+    def session(self, **kwargs: Any) -> Any:  # non-batched access; flushes the pending batch first
         raise NotImplementedError
 
     def prefetch_node_state(self, keys: Iterable[NodeKey]) -> None:
@@ -238,6 +238,29 @@ class GraphRepository:
         raise NotImplementedError
 
     def flush(self) -> None:
+        raise NotImplementedError
+
+    # ---- read surface + lifecycle (ENC-TSK-T83-0A) -------------------------------------
+    engine = "unknown"
+
+    def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        """Run one read statement in a read transaction; rows come back as plain dicts."""
+        raise NotImplementedError
+
+    def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Liveness probe: ``{"engine", "healthy", "latency_ms", ["error"]}``; never raises."""
+        raise NotImplementedError
+
+    def verify_connectivity(self) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    @property
+    def driver(self) -> Any:
+        """Underlying engine handle. Transitional: call sites move onto read()/session() in
+        ENC-TSK-T83-0B..0G; after ENC-TSK-T83-0H nothing outside this module touches it."""
         raise NotImplementedError
 
 
@@ -259,10 +282,43 @@ class Neo4jRepository(GraphRepository):
         self._state: Dict[NodeKey, Dict[str, Any]] = {}
         self._carry_ms = 0.0  # node-state reads, folded into the next batch's per-record share
 
+    engine = "neo4j"
+
+    @property
+    def driver(self) -> Any:
+        return self._driver
+
+    # ---- read surface + lifecycle (ENC-TSK-T83-0A) -------------------------------------
+    def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+
+        def _work(tx: Any) -> List[Dict[str, Any]]:
+            return [_row_dict(r) or {} for r in tx.run(query, **params)]
+
+        with self._driver.session() as s:
+            return s.execute_read(_work)
+
+    def verify_connectivity(self) -> None:
+        self._driver.verify_connectivity()
+
+    def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            self._driver.verify_connectivity()
+            return {"engine": self.engine, "healthy": True,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+        except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
+            return {"engine": self.engine, "healthy": False,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(exc)}
+
+    def close(self) -> None:
+        self._driver.close()
+
     # ---- non-batched path --------------------------------------------------------------
-    def session(self) -> Any:
+    def session(self, **kwargs: Any) -> Any:
         self.flush()
-        return self._wrap(self._driver.session())
+        return self._wrap(self._driver.session(**kwargs))
 
     # ---- node state (version_seq idempotence + embedding hash) -------------------------
     def _read_state(self, keys: Iterable[NodeKey]) -> None:
@@ -404,3 +460,56 @@ def _run_waves(tx: Any, waves: List[List[_Group]]) -> None:
             for row in res or []:
                 d = _row_dict(row) or {}
                 g.members[int(d.pop("__i"))].deferred.row = d
+
+
+# ---------------------------------------------------------------------------------------
+# Adapter factory (ENC-TSK-T83-0A). Every Lambda and tool opens its graph handle here; no
+# other module imports a graph driver. GRAPH_ENGINE selects the adapter (default neo4j).
+# ---------------------------------------------------------------------------------------
+class GraphEngineUnavailable(RuntimeError):
+    """The requested engine has no adapter in this package."""
+
+
+def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
+    """Slot for the FalkorDB adapter. It arrives as a shared Lambda layer built by io-kit's CI
+    (DVP-TSK-M98); until that layer is attached the import fails and the engine is refused."""
+    try:
+        from falkordb_graph_adapter import open_repository as _open  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise GraphEngineUnavailable("falkordb adapter layer (DVP-TSK-M98) is not attached") from exc
+    return _open
+
+
+def require_driver(engine: Optional[str] = None) -> None:
+    """Raise ImportError when the engine's driver package is missing (callers keep their own
+    "driver not installed" log line and fallback)."""
+    import os
+
+    if (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower() == "neo4j":
+        import neo4j  # noqa: F401
+
+
+def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
+                    driver_options: Optional[Dict[str, Any]] = None,
+                    **repo_options: Any) -> GraphRepository:
+    """Open the graph repository for ``engine`` (arg, else $GRAPH_ENGINE, else ``neo4j``).
+
+    ``creds`` is the secret payload (NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD).
+    ``driver_options`` pass through to the engine driver unchanged, so each caller keeps its
+    existing pool and timeout tuning. ``repo_options`` go to the repository constructor.
+    """
+    import os
+
+    which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
+    if which == "neo4j":
+        from neo4j import GraphDatabase  # lazy: tests and non-graph paths need no driver package
+
+        driver = GraphDatabase.driver(
+            creds["NEO4J_URI"],
+            auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
+            **(driver_options or {}),
+        )
+        return Neo4jRepository(driver, **repo_options)
+    if which == "falkordb":
+        return _falkordb_adapter_factory()(creds, driver_options=driver_options, **repo_options)
+    raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

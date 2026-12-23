@@ -210,15 +210,12 @@ def check_neo4j(secret_name: str) -> Dict[str, Any]:
     if not secret_name:
         return {"service": "neo4j", "healthy": False, "error": "NEO4J_SECRET_NAME not configured"}
     try:
-        from neo4j import GraphDatabase
+        import graph_repo
 
         resp = _get_secrets().get_secret_value(SecretId=secret_name)
         creds = json.loads(resp["SecretString"])
-        driver = GraphDatabase.driver(
-            creds["NEO4J_URI"],
-            auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
-            connection_acquisition_timeout=10,
-        )
+        driver = graph_repo.open_repository(
+            creds, driver_options={"connection_acquisition_timeout": 10}).driver
         try:
             driver.verify_connectivity()
             return {"service": "neo4j", "healthy": True}
