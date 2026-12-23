@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.10",
-  "updated_at": "2026-12-23T05:10:00Z",
-  "last_change_summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged.",
+  "version": "2026-12-23.11",
+  "updated_at": "2026-12-23T05:40:00Z",
+  "last_change_summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens, phrase handling for punctuated tokens) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12021,6 +12021,11 @@
       "version": "2026-12-23.10",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.11",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens, phrase handling for punctuated tokens) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged."
     }
   ]
 }

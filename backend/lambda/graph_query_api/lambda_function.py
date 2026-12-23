@@ -45,6 +45,7 @@ from urllib.parse import parse_qs
 
 import corroboration
 import graph_repo as _graph_repo  # ENC-TSK-T83-0A: the one graph adapter factory
+import keyword_scorer as _keyword_scorer  # ENC-TSK-T83-0I: in-process BM25F for engines without fulltext
 import dedup_convergence
 import energy_function
 import inproc_ppr
@@ -2273,6 +2274,66 @@ def _lucene_escape(token: str) -> str:
     return esc.lower()
 
 
+_KW_LOCK = threading.Lock()
+_KW_STATE: Dict[str, Any] = {"index": None, "checked_at": 0.0}
+_KW_REFRESH_S = max(60, int(os.environ.get("KEYWORD_INDEX_REFRESH_S", "300")))
+_KW_LOAD_CYPHER = (
+    "MATCH (n) WHERE n.record_id IS NOT NULL AND ("
+    + " OR ".join(f"n:{lb}" for lb in _keyword_scorer.INDEXED_LABELS) + ") "
+    "{since}"
+    "RETURN n.record_id AS rid, n.project_id AS project_id, labels(n) AS labels, "
+    "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at"
+)
+
+
+def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
+    """The in-memory keyword term index (ENC-TSK-T83-0I): built at cold start from the records the
+    function already reads, then refreshed at most every KEYWORD_INDEX_REFRESH_S seconds by
+    re-reading only nodes whose updated_at is newer than the newest one indexed. Deleted nodes
+    leave the index at the next cold start. No table, bucket or schedule is added."""
+    now = time.time()
+    idx = _KW_STATE["index"]
+    if idx is not None and (now - _KW_STATE["checked_at"]) < _KW_REFRESH_S:
+        return idx
+    with _KW_LOCK:
+        idx = _KW_STATE["index"]
+        if idx is not None and (time.time() - _KW_STATE["checked_at"]) < _KW_REFRESH_S:
+            return idx
+        if idx is None:
+            rows = repo.query(_KW_LOAD_CYPHER.format(since=""))
+            base: Dict[str, Any] = {}
+        else:
+            since = idx.max_updated_at
+            rows = repo.query(_KW_LOAD_CYPHER.format(since="AND n.updated_at > $since "), since=since) if since else []
+            base = dict(idx.rows)
+        changed = 0
+        for r in rows:
+            rid = r.get("rid")
+            if rid:
+                base[rid] = {k: r.get(k) for k in ("project_id", "labels", "title", "intent", "description",
+                                                  "updated_at")}
+                changed += 1
+        if idx is None or changed:
+            idx = _keyword_scorer.KeywordIndex(base)
+            _KW_STATE["index"] = idx
+        _KW_STATE["checked_at"] = time.time()
+        return idx
+
+
+def _keyword_ranks_inprocess(repo, project_id: str, query_text: str, top_n: int,
+                             label: str, timings: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    t0 = time.perf_counter()
+    try:
+        hits = _keyword_index(repo).search(query_text, project_id, label=label or None, limit=top_n)
+    except Exception:
+        logger.exception("[ERROR] in-process keyword scoring failed")
+        return []
+    out = [{"record_id": rid, "score": float(sc), "rank": i} for i, (rid, sc) in enumerate(hits, start=1)]
+    if timings is not None:
+        timings.update(keyword_fulltext_ms=_ms_since(t0), keyword_fallback_ms=0, keyword_rows=len(out))
+    return out
+
+
 def _hybrid_keyword_ranks(
     driver,
     project_id: str,
@@ -2329,6 +2390,11 @@ def _hybrid_keyword_ranks(
         tokens.append(_tok)
     if not tokens:
         return []
+
+    # ENC-TSK-T83-0I: engines without a native fulltext index rank on our side (BM25F, DOC-137DC2ABDA6F).
+    _repo = _graph_repo.as_repository(driver)
+    if getattr(_repo, "engine_name", "neo4j") != "neo4j":
+        return _keyword_ranks_inprocess(_repo, project_id, query_text, top_n, label, timings)
 
     ft_plain = " OR ".join(_lucene_escape(t) for t in tokens)
     ft_boosted = " OR ".join(f"{field}:({ft_plain})^{boost}" for field, boost in KEYWORD_FIELD_BOOSTS)
