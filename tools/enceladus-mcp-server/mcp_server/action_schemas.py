@@ -99,7 +99,9 @@ _PAGE = _int("Maximum records per page.")
 
 # Tools whose handler forwards the caller's whole argument dict to the backend; the
 # introspection test only checks that every handler-read key is declared for these.
-PASSTHROUGH_TOOLS = frozenset({"documents_patch_section"})
+# ENC-ISS-940: the four code actions forward the whole dict to the client, which refuses every name the action
+# does not accept; a handler that picked known names would drop the rest silently.
+PASSTHROUGH_TOOLS = frozenset({"documents_patch_section", "code_repos", "code_tree", "code_get", "code_search"})
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.

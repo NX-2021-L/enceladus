@@ -4142,7 +4142,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
                 "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
                 "and health lookups. "
-                "action=actions.schemas lists every action's schemas and annotations."
+                "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
+                "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
             ),
             inputSchema={
                 "type": "object",
@@ -8433,6 +8434,10 @@ async def _reference_search(args: dict) -> list[TextContent]:
     # Fetch reference document (ENC-ISS-108: document store first, S3 fallback)
     content, source_info, error = _fetch_reference_content(project_id)
     if error:
+        if isinstance(error, dict):
+            from mcp_server.code_read import CODE_NEXT_STEP
+
+            error = {**error, "next_step": f"The reference document could not be read. {CODE_NEXT_STEP}"}
         return _result_text(error)
 
     lines = content.splitlines()
@@ -8503,7 +8508,7 @@ async def _reference_search(args: dict) -> list[TextContent]:
         if len(snippets) >= max_results:
             break
 
-    return _result_text({
+    response: Dict[str, Any] = {
         "success": True,
         "project_id": project_id,
         "query": query,
@@ -8514,7 +8519,14 @@ async def _reference_search(args: dict) -> list[TextContent]:
             "total_lines": total_lines,
             **source_info,
         },
-    })
+    }
+    if not snippets:
+        # ENC-TSK-T64-0K: this searches a project reference document, not source code. A session that
+        # asked for a function name and got nothing is told where code is read (additive field).
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        response["next_step"] = f"This searches the project reference document, not source code. {CODE_NEXT_STEP}"
+    return _result_text(response)
 
 
 # --- Code Navigation (ENC-TSK-805) ---
@@ -8577,6 +8589,11 @@ async def _get_code_map(args: dict) -> list[TextContent]:
             entry["architecture_sections"] = source_paths["architecture_sections"]
         result["components"].append(entry)
 
+    if not result["components"]:
+        # ENC-TSK-T64-0K: an empty map is not an empty repo. Additive field.
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        result["next_step"] = f"No components with source paths were found for this project. {CODE_NEXT_STEP}"
     return _result_text(result)
 
 
@@ -11420,49 +11437,32 @@ def _code_read_client():
 
 async def _code_repos(args: dict) -> list[TextContent]:
     """code.repos: every repo the installation covers with its state (readable, excluded or unclassified)."""
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos()))
-
-
-def _code_tree_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "depth"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_get_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "line_start", "line_end"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_search_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
+    passed = dict(args)  # code.repos takes no arguments: the client refuses any it is given (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos(passed)))
 
 
 async def _code_tree(args: dict) -> list[TextContent]:
     """code.tree: names, types and sizes under a path at a ref's commit."""
-    picked = _code_tree_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", passed)))
 
 
 async def _code_get(args: dict) -> list[TextContent]:
     """code.get: a line range of one file at a ref's commit (at most 400 lines or 64 KB)."""
-    picked = _code_get_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", passed)))
 
 
 async def _code_search(args: dict) -> list[TextContent]:
     """code.search: matches for a literal or regex pattern at a ref's commit."""
-    picked = _code_search_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", passed)))
 
 
 def _code_unclassified_count() -> Optional[int]:
