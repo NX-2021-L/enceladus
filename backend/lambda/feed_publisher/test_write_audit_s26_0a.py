@@ -46,11 +46,12 @@ class FeedPublisherWriteAuditTests(unittest.TestCase):
                           line["attempt"], line["projection_phase"]),
                          ("feed_publisher", "corr-f", "ENC-TSK-2", 5, 2, "projected"))
         self.assertEqual(line["governed_lag_ms"], line["t_projection_done"] - line["t_ack"])
-        self.assertEqual(len(emf), 1)
-        self.assertEqual(emf[0]["governed_lag_ms"], line["governed_lag_ms"])
-        self.assertEqual((line["tool"], emf[0]["tool"]), ("tracker.create", "tracker.create"))
+        # ENC-TSK-T75-0A: the value lives only in the log line; no EMF envelope is emitted.
+        self.assertEqual(emf, [])
+        self.assertEqual(line["tool"], "tracker.create")
+        self.assertIsNotNone(line["governed_lag_ms"])
         lines, emf = self._run("per_batch", {"batchItemFailures": []}, [_record(write_tool=None)])
-        self.assertEqual((lines[0]["tool"], emf[0]["tool"]), ("unknown", "unknown"))
+        self.assertEqual((lines[0]["tool"], emf), ("unknown", []))
 
     def test_failed_record_error_and_coalesced_mark_has_no_metric(self):
         lines, emf = self._run("per_batch", {"batchItemFailures": [{"itemIdentifier": "m1"}]}, [_record()])

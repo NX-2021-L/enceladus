@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.05",
-  "updated_at": "2026-12-23T03:20:00Z",
-  "last_change_summary": "ENC-TSK-T83-0B (ENC-PLN-111 W2.1): graph_sync's per-invocation repository is built through graph_repo.bind_repository(handle, ...) instead of naming Neo4jRepository; every graph_sync write already runs through the repository contract (captured tx.run statements on the batched path, repository session on the fallback path). No query or behaviour change on Aura.",
+  "version": "2026-12-23.06",
+  "updated_at": "2026-12-23T03:21:19Z",
+  "last_change_summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11996,6 +11996,11 @@
       "version": "2026-12-23.05",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0B (ENC-PLN-111 W2.1): graph_sync's per-invocation repository is built through graph_repo.bind_repository(handle, ...) instead of naming Neo4jRepository; every graph_sync write already runs through the repository contract (captured tx.run statements on the batched path, repository session on the fallback path). No query or behaviour change on Aura."
+    },
+    {
+      "version": "2026-12-23.06",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
     }
   ]
 }
