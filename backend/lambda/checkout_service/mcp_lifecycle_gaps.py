@@ -216,8 +216,28 @@ def audit_note(move: NonForward, provider: str, reason: str, cleared: Iterable[s
     if issued:
         parts.append("issued: " + ", ".join(issued) + ".")
     if move.resets_pass:
-        parts.append(f"{RESET_MARKER} evidence of the earlier pass no longer satisfies the later gates.")
+        # the marker itself is written BEFORE the move (reset_marker_note); this line only says what followed
+        parts.append("evidence of the earlier pass no longer satisfies the later gates.")
     return " ".join(parts)
+
+
+def reset_marker_note(move: NonForward, provider: str, reason: str) -> str:
+    """The worklog line that carries RESET_MARKER. Written before the status moves, so that a failed write refuses the
+    move: a marker without a move only makes the later gates stricter, a move without a marker would let the earlier
+    pass's evidence satisfy them again."""
+    parts = [f"{RESET_MARKER} {move.kind} {move.current} -> {move.target} by {provider}."]
+    if reason:
+        parts.append(f"reason: {reason[:500]}")
+    parts.append("evidence of the earlier pass no longer satisfies the later gates.")
+    return " ".join(parts)
+
+
+def is_recommit(move: Optional[NonForward], target: str, transition_evidence: Any) -> bool:
+    """pr -> committed WITH a commit_sha is the normal way to commit again on an open pull request. It is not a plain
+    revert: the committed gate runs in full (the commit is validated, a new CCI is issued, the old one is superseded)."""
+    if move is None or move.kind != "revert" or move.current != "pr" or target != "committed":
+        return False
+    return isinstance(transition_evidence, Mapping) and bool(str(transition_evidence.get("commit_sha") or "").strip())
 
 
 def closed_base_branch(task: Mapping[str, Any], registry_entry: Optional[Mapping[str, Any]]) -> str:

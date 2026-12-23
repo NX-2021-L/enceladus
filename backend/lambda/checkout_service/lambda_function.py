@@ -1436,10 +1436,34 @@ def _lookup_token(token_id: str) -> Optional[dict]:
             "task_id": item.get("task_id", {}).get("S"),
             "project_id": item.get("project_id", {}).get("S"),
             "created_at": item.get("created_at", {}).get("S"),
+            # ENC-TSK-T66-0P: a CCI a task moved back past is kept, marked superseded, so a pull request of the
+            # earlier pass can still be shown to belong to the task; the commit gate refuses it (status != active)
+            "status": item.get("status", {}).get("S") or "active",
+            "superseded_at": item.get("superseded_at", {}).get("S"),
+            "superseded_by": item.get("superseded_by", {}).get("S"),
         }
     except ClientError as exc:
         logger.warning("Token lookup failed for %s: %s", token_id, exc)
         return None
+
+
+def _supersede_token(token_id: str, by: str) -> bool:
+    """Write a token record back marked superseded, every other attribute kept (ENC-TSK-T66-0P). Uses the
+    function's existing GetItem and PutItem on the table; no new grant. True when the record is now superseded."""
+    try:
+        resp = _ddb.get_item(TableName=CHECKOUT_TOKENS_TABLE, Key={"pk": {"S": token_id}})
+        item = resp.get("Item")
+        if not item:
+            return False
+        item = dict(item)
+        item["status"] = {"S": "superseded"}
+        item["superseded_at"] = {"S": datetime.now(timezone.utc).isoformat()}
+        item["superseded_by"] = {"S": str(by or "")}
+        _ddb.put_item(TableName=CHECKOUT_TOKENS_TABLE, Item=item)
+        return True
+    except ClientError as exc:
+        logger.warning("Token supersede failed for %s: %s", token_id, exc)
+        return False
 
 
 def _delete_token(token_id: str) -> None:
@@ -3756,6 +3780,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     # ENC-TSK-T66-0P (lane D, G4): the one re-entry and the backward moves the tracker's own tables allow.
     # None for every forward move, so every forward gate below answers exactly as before.
     nonforward = _gaps.classify(current_status, target_status, transition_type, ALLOWED_TRANSITIONS_BY_TYPE)
+    # pr -> committed with a new commit_sha is a commit, not a bare revert: the committed gate below runs in full
+    # (validate, new CCI, commit_sha set); the tracker still decides whether its own revert rule wants a reason.
+    recommit = _gaps.is_recommit(nonforward, target_status, transition_evidence)
+    if recommit:
+        nonforward = None
 
     if target_status != "in-progress":
         # in-progress is handled by checkout below; all other statuses are arc-gated
@@ -3967,6 +3996,27 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 required_fields=["transition_evidence.revert_reason"],
                 example_fix=_example_advance_fix(task_id, target_status, provider or session_id or "<provider>", transition_type),
             )
+        if nonforward.resets_pass:
+            # The reset marker is written BEFORE the move, and the move is refused if it cannot be written: a marker
+            # without a move only makes the later gates stricter, a move without a marker would let the earlier
+            # pass's merge and deploy evidence satisfy them again.
+            try:
+                mark_status, _mark = _log_task(
+                    project_id, task_id,
+                    _gaps.reset_marker_note(nonforward, provider, nf_reason),
+                    provider=provider, governance_hash=governance_hash,
+                )
+            except Exception as exc:  # noqa: BLE001 - typed refusal below, nothing was moved
+                logger.warning("non-forward move on %s: reset marker write raised %s", task_id, type(exc).__name__)
+                mark_status = 0
+            if mark_status not in (200, 201):
+                return _validation_error(
+                    503,
+                    f"The reset marker for moving {task_id} back from '{current_status}' to '{target_status}' could not "
+                    "be written, so the task was not moved. Nothing changed; retry.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                )
         response_extras["non_forward"] = {
             "kind": nonforward.kind, "from": current_status, "to": target_status,
             "evidence_of_the_earlier_pass_reset": nonforward.resets_pass,
@@ -3999,6 +4049,24 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
 
     elif target_status == "committed":
         # Unreachable for no_code (blocked by ALLOWED_TRANSITIONS_BY_TYPE above)
+        if recommit:
+            # ENC-TSK-T66-0P: committing again from pr is a move back, so it keeps the move-back caller checks
+            if not active_session:
+                return _validation_error(
+                    409,
+                    f"Task must be checked out to move from '{current_status}' to 'committed'. Use checkout first.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                    example_fix=_example_checkout_fix(task_id),
+                )
+            if provider != session_id:
+                return _validation_error(
+                    409,
+                    f"Task is checked out by '{session_id}'. Only the holder can commit again from 'pr'; got '{provider}'.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                    extra_details={"checkout_holder": session_id},
+                )
         commit_sha = (transition_evidence.get("commit_sha") or "").strip()
         if not commit_sha:
             return _validation_error(
@@ -4088,12 +4156,19 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             )
 
         # Generate + store Commit Complete ID
+        previous_cci = task.get("commit_complete_id", "")
         cci = _generate_token("CCI")
         _store_token(cci, "CCI", task_id, project_id)
         # Store on task record
         _set_task_field(project_id, task_id, "commit_complete_id", cci, provider=provider)
         response_extras["commit_complete_id"] = cci
         response_extras["commit_approval_id_consumed"] = cai_on_record
+        if recommit and previous_cci and previous_cci != cci:
+            # ENC-TSK-T66-0P: committing again on an open pull request. The earlier CCI stays on file as this task's,
+            # marked superseded, so the commit gate refuses it and the task's own pull request is still provable.
+            response_extras["commit_complete_id_superseded"] = previous_cci
+            if not _supersede_token(previous_cci, provider or session_id):
+                response_extras["supersede_warning"] = f"{previous_cci} could not be marked superseded"
 
     elif target_status == "pr":
         if not active_session:
@@ -4510,7 +4585,15 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             for field, token_key in (("commit_approval_id", "CAI"), ("commit_complete_id", "CCI")):
                 old_token = task.get(field, "")
                 if old_token:
-                    _delete_token(old_token)
+                    if token_key == "CCI":
+                        # kept on file, marked superseded: lane A's held_ccis proves from this record that the task's
+                        # earlier pull request is its own, and the commit gate refuses a superseded CCI
+                        if not _supersede_token(old_token, provider or session_id):
+                            response_extras.setdefault("non_forward", {})["supersede_warning"] = (
+                                f"{old_token} could not be marked superseded"
+                            )
+                    else:
+                        _delete_token(old_token)
                     _set_task_field(project_id, task_id, field, "", provider=provider)
                     cleared.append(token_key)
         if nonforward.issue_cai and uses_github_pr:
@@ -4627,6 +4710,15 @@ def _handle_validate_cci(cci_id: str) -> dict:
             "valid": False,
             "token_id": cci_id,
             "reason": "commit-complete-id not recognized by checkout service",
+        })
+
+    if token_record.get("status") == "superseded":
+        # the task moved back past this commit; its work is not what the pull request now carries
+        return _response(409, {
+            "valid": False,
+            "token_id": cci_id,
+            "reason": "commit-complete-id was superseded: the task went back and was committed again",
+            "superseded_at": token_record.get("superseded_at"),
         })
 
     return _response(200, {

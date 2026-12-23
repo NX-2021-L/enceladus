@@ -192,6 +192,8 @@ _COMPONENT_PATCHES = (
 
 
 class _Base(unittest.TestCase):
+    log_status = 200
+
     def setUp(self):
         for p in _COMPONENT_PATCHES:
             p.start()
@@ -205,10 +207,11 @@ class _Base(unittest.TestCase):
         with patch.object(checkout_service, "_get_task", side_effect=[(200, task), (200, updated or {**task, "status": target})]), \
              patch.object(checkout_service, "_set_task_field", return_value=(200, {"success": True})) as set_field, \
              patch.object(checkout_service, "_delete_token") as delete_token, \
+             patch.object(checkout_service, "_supersede_token", return_value=True) as supersede, \
              patch.object(checkout_service, "_store_token") as store_token, \
-             patch.object(checkout_service, "_log_task", return_value=(200, {"success": True})) as log_task:
+             patch.object(checkout_service, "_log_task", return_value=(self.log_status, {"success": True})) as log_task:
             resp = checkout_service._handle_advance("enceladus", "ENC-TSK-NF", body)
-        self.last = {"set": set_field, "delete": delete_token, "store": store_token, "log": log_task}
+        self.last = {"set": set_field, "delete": delete_token, "store": store_token, "log": log_task, "supersede": supersede}
         return resp
 
     def body(self, resp):
@@ -225,10 +228,14 @@ class ReEntryTests(_Base):
         self.assertIn(("status", "coding-updates"), set_calls)
         self.assertIn(("commit_approval_id", ""), set_calls)
         self.assertIn(("commit_complete_id", ""), set_calls)
-        self.assertEqual({c.args[0] for c in self.last["delete"].call_args_list}, {"CAI-old", "CCI-old"})
-        note = self.last["log"].call_args.args[2]
-        self.assertIn(gaps.RESET_MARKER, note)
-        self.assertIn("reentry", note)
+        self.assertEqual({c.args[0] for c in self.last["delete"].call_args_list}, {"CAI-old"})
+        # the CCI record is kept, marked superseded (lane A's held_ccis proves ownership from it)
+        self.assertEqual([c.args[0] for c in self.last["supersede"].call_args_list], ["CCI-old"])
+        marker, audit = (c.args[2] for c in self.last["log"].call_args_list)
+        self.assertIn(gaps.RESET_MARKER, marker)
+        self.assertIn("reentry", marker)
+        self.assertNotIn(gaps.RESET_MARKER, audit)
+        self.assertIn("reentry", audit)
         info = self.body(resp)["non_forward"]
         self.assertEqual((info["kind"], info["evidence_of_the_earlier_pass_reset"]), ("reentry", True))
         self.assertEqual(sorted(info["cleared"]), ["CAI", "CCI"])
@@ -294,19 +301,22 @@ class RevertTests(_Base):
         resp = self.advance(task, "committed", {"revert_reason": "wrong base branch"})
         self.assertEqual(resp["statusCode"], 200, resp["body"])
         self.last["delete"].assert_not_called()
+        self.last["supersede"].assert_not_called()
         self.assertEqual(self.body(resp)["non_forward"]["evidence_of_the_earlier_pass_reset"], False)
         self.assertNotIn(("auto_walk_opt_out", True), [c.args[2:4] for c in self.last["set"].call_args_list])
-        self.assertNotIn(gaps.RESET_MARKER, self.last["log"].call_args.args[2])
+        for call in self.last["log"].call_args_list:
+            self.assertNotIn(gaps.RESET_MARKER, call.args[2])
 
     def test_a_revert_to_coding_complete_clears_the_cci_and_issues_a_new_cai(self):
         task = _task("committed", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
         resp = self.advance(task, "coding-complete", {"revert_reason": "the commit has to change"})
         self.assertEqual(resp["statusCode"], 200, resp["body"])
-        self.assertEqual({c.args[0] for c in self.last["delete"].call_args_list}, {"CAI-1", "CCI-1"})
+        self.assertEqual({c.args[0] for c in self.last["delete"].call_args_list}, {"CAI-1"})
+        self.assertEqual([c.args[0] for c in self.last["supersede"].call_args_list], ["CCI-1"])
         new_cai = self.body(resp)["commit_approval_id"]
         self.assertTrue(new_cai.startswith("CAI-") and new_cai != "CAI-1")
         self.last["store"].assert_called_once()
-        self.assertIn(gaps.RESET_MARKER, self.last["log"].call_args.args[2])
+        self.assertIn(gaps.RESET_MARKER, self.last["log"].call_args_list[0].args[2])
 
     def test_the_reason_reaches_the_tracker_which_validates_it(self):
         resp = self.advance(_task("merged-main"), "pr", {"revert_reason": "merged the wrong pull request"})
@@ -319,14 +329,18 @@ class RevertTests(_Base):
         with patch.object(checkout_service, "_get_task", side_effect=[(200, task)]), \
              patch.object(checkout_service, "_set_task_field", return_value=(400, {"error": "no"})) as set_field, \
              patch.object(checkout_service, "_delete_token") as delete_token, \
-             patch.object(checkout_service, "_log_task") as log_task:
+             patch.object(checkout_service, "_supersede_token") as supersede, \
+             patch.object(checkout_service, "_log_task", return_value=(200, {})) as log_task:
             resp = checkout_service._handle_advance(
                 "enceladus", "ENC-TSK-NF",
                 {"target_status": "coding-complete", "provider": HOLDER, "transition_evidence": {"revert_reason": "x"}},
             )
         self.assertEqual(resp["statusCode"], 400)
         delete_token.assert_not_called()
-        log_task.assert_not_called()
+        supersede.assert_not_called()
+        # only the marker was written, before the move: a marker without a move only makes the later gates stricter
+        self.assertEqual(log_task.call_count, 1)
+        self.assertIn(gaps.RESET_MARKER, log_task.call_args.args[2])
         self.assertEqual(set_field.call_count, 1)
 
     def test_a_skip_back_is_not_a_revert_and_meets_the_forward_gate(self):
@@ -340,6 +354,149 @@ class RevertTests(_Base):
     def test_the_arc_must_have_both_statuses(self):
         resp = self.advance(_task("merged-main", "no_code"), "pr", {"revert_reason": "x"})
         self.assertEqual(resp["statusCode"], 400)
+
+
+class MarkerFirstTests(_Base):
+    def test_a_marker_that_cannot_be_written_refuses_the_move_and_changes_nothing(self):
+        for status in (500, 503, 0):
+            self.log_status = status
+            task = _task("deploy-success", commit_approval_id="CAI-old", commit_complete_id="CCI-old")
+            resp = self.advance(task, "coding-updates")
+            self.assertEqual(resp["statusCode"], 503, status)
+            self.last["set"].assert_not_called()
+            self.last["delete"].assert_not_called()
+            self.last["supersede"].assert_not_called()
+            self.assertEqual(self.last["log"].call_count, 1)
+
+    def test_the_marker_is_written_before_the_status_moves(self):
+        order = []
+        task = _task("deploy-success", commit_complete_id="CCI-old")
+        body = {"target_status": "coding-updates", "provider": HOLDER}
+        def log(project, task_id, description, provider=None, governance_hash=None):
+            order.append(("log", gaps.RESET_MARKER in description))
+            return 200, {}
+        def set_field(project, task_id, field, value, **kw):
+            order.append(("set", field))
+            return 200, {"success": True}
+        with patch.object(checkout_service, "_get_task", side_effect=[(200, task), (200, task)]), \
+             patch.object(checkout_service, "_set_task_field", side_effect=set_field), \
+             patch.object(checkout_service, "_supersede_token", return_value=True), \
+             patch.object(checkout_service, "_delete_token"), \
+             patch.object(checkout_service, "_log_task", side_effect=log):
+            resp = checkout_service._handle_advance("enceladus", "ENC-TSK-NF", body)
+        self.assertEqual(resp["statusCode"], 200)
+        self.assertEqual(order[0], ("log", True))
+        self.assertLess(order.index(("log", True)), order.index(("set", "status")))
+
+    def test_a_move_that_keeps_the_commit_writes_no_marker(self):
+        resp = self.advance(_task("merged-main"), "pr", {"revert_reason": "wrong pull request"})
+        self.assertEqual(resp["statusCode"], 200)
+        for call in self.last["log"].call_args_list:
+            self.assertNotIn(gaps.RESET_MARKER, call.args[2])
+
+
+class SupersededTokenTests(unittest.TestCase):
+    def test_supersede_rewrites_the_record_keeping_its_other_attributes(self):
+        stored = {}
+        class Ddb:
+            def get_item(self, **kw):
+                return {"Item": {"pk": {"S": "CCI-1"}, "token_type": {"S": "CCI"}, "task_id": {"S": "ENC-TSK-1"},
+                                 "project_id": {"S": "enceladus"}, "created_at": {"S": "x"}, "ttl": {"N": "9"}}}
+            def put_item(self, **kw):
+                stored.update(kw["Item"])
+        with patch.object(checkout_service, "_ddb", Ddb()):
+            self.assertTrue(checkout_service._supersede_token("CCI-1", "ENC-SES-1"))
+        self.assertEqual(stored["status"], {"S": "superseded"})
+        self.assertEqual(stored["superseded_by"], {"S": "ENC-SES-1"})
+        self.assertEqual((stored["task_id"], stored["ttl"], stored["token_type"]), ({"S": "ENC-TSK-1"}, {"N": "9"}, {"S": "CCI"}))
+        self.assertIn("superseded_at", stored)
+
+    def test_a_missing_record_is_not_created(self):
+        class Ddb:
+            def get_item(self, **kw):
+                return {}
+            def put_item(self, **kw):
+                raise AssertionError("must not write")
+        with patch.object(checkout_service, "_ddb", Ddb()):
+            self.assertFalse(checkout_service._supersede_token("CCI-gone", "ENC-SES-1"))
+
+    def test_lookup_reports_the_status_and_the_validate_route_refuses_a_superseded_cci(self):
+        cci = "CCI-" + "a" * 32
+        class Ddb:
+            def __init__(self, status):
+                self.status = status
+            def get_item(self, **kw):
+                item = {"pk": {"S": cci}, "token_type": {"S": "CCI"}, "task_id": {"S": "ENC-TSK-1"}, "project_id": {"S": "enceladus"}}
+                if self.status:
+                    item["status"] = {"S": self.status}
+                return {"Item": item}
+        with patch.object(checkout_service, "_ddb", Ddb(None)):
+            self.assertEqual(checkout_service._lookup_token(cci)["status"], "active")
+            self.assertEqual(checkout_service._handle_validate_cci(cci)["statusCode"], 200)
+        with patch.object(checkout_service, "_ddb", Ddb("superseded")):
+            self.assertEqual(checkout_service._lookup_token(cci)["status"], "superseded")
+            resp = checkout_service._handle_validate_cci(cci)
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn('"valid": false', resp["body"].lower().replace("false", "false"))
+
+
+class RecommitTests(_Base):
+    SHA2 = "b" * 40
+
+    def _commit_again(self, task_, evidence, **kw):
+        with patch.object(checkout_service, "_validate_commit", return_value=(True, "")) as validate:
+            resp = self.advance(task_, "committed", evidence, **kw)
+        return resp, validate
+
+    def test_pr_to_committed_with_a_new_sha_runs_the_committed_gate_in_full(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp, validate = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r", "revert_reason": "review change"})
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        validate.assert_called_once_with("o", "r", self.SHA2)
+        out = self.body(resp)
+        new_cci = out["commit_complete_id"]
+        self.assertTrue(new_cci.startswith("CCI-") and new_cci != "CCI-1")
+        self.assertEqual(out["commit_complete_id_superseded"], "CCI-1")
+        self.assertEqual([c.args[0] for c in self.last["supersede"].call_args_list], ["CCI-1"])
+        self.last["delete"].assert_not_called()
+        fields = [c.args[2:4] for c in self.last["set"].call_args_list]
+        self.assertIn(("commit_complete_id", new_cci), fields)
+        self.assertNotIn(("commit_complete_id", ""), fields)
+        self.assertNotIn("non_forward", out)
+
+    def test_the_commit_is_validated_so_a_bad_sha_is_refused(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        with patch.object(checkout_service, "_validate_commit", return_value=(False, "no such commit")):
+            resp = self.advance(task_, "committed", {"commit_sha": self.SHA2, "owner": "o", "repo": "r"})
+        self.assertEqual(resp["statusCode"], 400)
+        self.assertIn("commit validation failed", resp["body"])
+        self.last["supersede"].assert_not_called()
+        self.last["set"].assert_not_called()
+        resp = self.advance(task_, "committed", {"commit_sha": "not-a-sha", "owner": "o", "repo": "r"})
+        self.assertEqual(resp["statusCode"], 400)
+
+    def test_without_a_sha_it_is_still_a_plain_revert(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp = self.advance(task_, "committed", {"revert_reason": "the branch was wrong"})
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(self.body(resp)["non_forward"]["kind"], "revert")
+        self.last["supersede"].assert_not_called()
+
+    def test_the_holder_checks_still_apply(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp, _ = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r"}, provider="someone-else")
+        self.assertEqual(resp["statusCode"], 409)
+        resp, _ = self._commit_again(_task("pr", active_agent_session=False, active_agent_session_id=""), {"commit_sha": self.SHA2, "owner": "o", "repo": "r"})
+        self.assertEqual(resp["statusCode"], 409)
+
+    def test_the_round_trip_pr_committed_pr(self):
+        task_ = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
+        resp, _ = self._commit_again(task_, {"commit_sha": self.SHA2, "owner": "o", "repo": "r", "revert_reason": "again"})
+        self.assertEqual(resp["statusCode"], 200)
+        new_cci = self.body(resp)["commit_complete_id"]
+        back = _task("committed", commit_approval_id="CAI-1", commit_complete_id=new_cci)
+        resp = self.advance(back, "pr", {"pr_url": "https://example.test/pr/1"})
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
 
 
 class StaleGateTests(_Base):

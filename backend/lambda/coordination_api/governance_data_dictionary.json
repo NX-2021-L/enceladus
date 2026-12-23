@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.23",
-  "updated_at": "2026-12-23T11:05:25Z",
-  "last_change_summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main).",
+  "version": "2026-12-23.24",
+  "updated_at": "2026-12-23T11:25:16Z",
+  "last_change_summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11059,7 +11059,7 @@
       "fields": {
         "accepted_moves": {
           "type": "behavior",
-          "definition": "Re-entry: deploy-success -> coding-updates, then coding-updates -> coding-complete (the existing forward arc). Reverts (tracker _REVERT_TRANSITIONS, the move to open stays checkout.release): coding-complete -> in-progress, committed -> coding-complete, pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success. A move is accepted only when the task's transition_type arc lists BOTH statuses (code_only and no_code have no deploy stages, so no re-entry there) and only for exactly these pairs; a skip back (for example merged-main -> committed) is not a revert and meets the ordinary forward gate of its target."
+          "definition": "Re-entry: deploy-success -> coding-updates, then coding-updates -> coding-complete (the existing forward arc). Reverts (tracker _REVERT_TRANSITIONS, the move to open stays checkout.release): coding-complete -> in-progress, committed -> coding-complete, pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success. A move is accepted only when the task's transition_type arc lists BOTH statuses (code_only and no_code have no deploy stages, so no re-entry there) and only for exactly these pairs; a skip back (for example merged-main -> committed) is not a revert and meets the ordinary forward gate of its target. Exception (committing again on an open pull request): pr -> committed WITH transition_evidence.commit_sha is not a bare revert. The committed gate runs in full (the commit is validated against GitHub, a new CCI is issued and stored on the task, commit_sha is set), the caller checks of a move back apply (an active checkout held by the caller), and the tracker decides whether its own revert rule wants a revert_reason. The earlier CCI is superseded (see tokens). Without commit_sha it stays a plain revert."
         },
         "caller_checks": {
           "type": "behavior",
@@ -11067,11 +11067,11 @@
         },
         "stale_evidence": {
           "type": "behavior",
-          "definition": "A move that resets the pass (any move to in-progress, coding-complete or coding-updates) appends a worklog carrying the marker [NON-FORWARD-RESET]. After it, merged-main refuses (409) a pr_id equal to the earlier pass's merge evidence, or a merged_at at or before the reset; deploy-success refuses (409) deploy_evidence whose completed_at, lambda_deploy_evidence whose updated_at, or web_deploy_evidence whose checked_at is at or before the reset. A task that never went back is not touched."
+          "definition": "A move that resets the pass (any move to in-progress, coding-complete or coding-updates) writes a worklog carrying the marker [NON-FORWARD-RESET] BEFORE the status moves, and the move is refused (503, nothing changed) if the marker cannot be written; a marker without a move only makes the later gates stricter. After it, merged-main refuses (409) a pr_id equal to the earlier pass's merge evidence, or a merged_at at or before the reset; deploy-success refuses (409) deploy_evidence whose completed_at, lambda_deploy_evidence whose updated_at, or web_deploy_evidence whose checked_at is at or before the reset. A task that never went back is not touched."
         },
         "tokens": {
           "type": "behavior",
-          "definition": "A move that resets the pass deletes and clears the task's CAI and CCI. The move to coding-complete issues a fresh CAI (github_pr_deploy arcs), returned as commit_approval_id. Moves that keep the commit (pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success) leave both tokens in place. The response carries non_forward {kind, from, to, evidence_of_the_earlier_pass_reset, cleared, issued}; every non-forward move appends an audit worklog naming the caller, the move and the reason."
+          "definition": "A move that resets the pass clears the task's own commit_approval_id and commit_complete_id fields and deletes the CAI token record. The CCI token record is NOT deleted: it is written back with status 'superseded', superseded_at and superseded_by (the moving ENC-SES), every other attribute kept (the function's existing GetItem and PutItem; no new grant), so the task's own earlier pull request can still be shown to be its own, while the commit gate (GET /validate/commit-complete/{cci}) answers 409 valid:false for a superseded CCI. The move to coding-complete issues a fresh CAI (github_pr_deploy arcs), returned as commit_approval_id. Moves that keep the commit (pr -> committed without a sha, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success) leave both tokens in place. The response carries non_forward {kind, from, to, evidence_of_the_earlier_pass_reset, cleared, issued}; every non-forward move appends an audit worklog naming the caller, the move and the reason."
         },
         "auto_walk_opt_out": {
           "type": "behavior",
@@ -11089,7 +11089,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main).",
+  "change_summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12483,6 +12483,11 @@
       "version": "2026-12-23.23",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main)."
+    },
+    {
+      "version": "2026-12-23.24",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0P review fixes (coordination session, 2026-12-23): pr -> committed with a commit_sha runs the committed gate in full and supersedes the earlier CCI (a plain revert without a sha is unchanged); a CCI token record a task moves back past is written back marked superseded instead of being deleted, and the commit gate refuses a superseded CCI; the reset marker is written before the status moves and the move is refused if it cannot be written. Entity checkout_service.nonforward_moves updated; the G4, G5, G7 text of the previous revision stands."
     }
   ]
 }
