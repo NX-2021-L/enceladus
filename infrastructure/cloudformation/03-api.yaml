@@ -3137,6 +3137,53 @@ Resources:
       RouteKey: "POST /api/v1/coordination/pings/{pingId}/cancel"
       Target: !Sub integrations/${CoordinationApiIntegration}
 
+  # ENC-TSK-T64-0H / ENC-TSK-T64-0A (BRD DOC-DAA271DB76AF 5.2, D-17, D-27): the repo registry on
+  # project records. coordination_api handles these four paths; the gateway had no route for them.
+  # Same integration and the coordination_api's own auth (the registry write is io only, the one-time
+  # seed needs an authenticated admin principal); no gateway authorizer. Both lanes, like the pings routes.
+  # OPTIONS follows the projects neighbours, which have it.
+  RouteCodeReposGet:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /api/v1/coordination/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteCodeReposSeed:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/code-repos/seed"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteCodeReposByProjectIdGet:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /api/v1/coordination/projects/{projectId}/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteCodeReposByProjectIdPut:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "PUT /api/v1/coordination/projects/{projectId}/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptCodeRepos:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptCodeReposByProjectId:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/projects/{projectId}/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
   # ENC-TSK-Q83 notify v2: per-device routes (v1 unsubscribe/preferences routes removed).
   RouteNotificationsDevices:
     Type: AWS::ApiGatewayV2::Route
