@@ -2013,16 +2013,11 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
       Target: !Sub integrations/${CheckoutApiIntegration}
 
-  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
   RoutePostCheckoutByProjectTaskByTaskIdPrUpdate:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
     Properties:
       ApiId: !Ref HttpApi
-      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
-      Target: !Sub integrations/${CheckoutApiIntegration}
-
-  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
       RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update
       Target: !Sub integrations/${CheckoutApiIntegration}
 
@@ -2031,9 +2026,6 @@ Resources:
     DeletionPolicy: Retain
     Properties:
       ApiId: !Ref HttpApi
-      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
-      Target: !Sub integrations/${CheckoutApiIntegration}
-
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update
       Target: !Sub integrations/${CheckoutApiIntegration}
 
@@ -2117,6 +2109,22 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_dispatch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
       Target: !Sub integrations/${CheckoutApiIntegration}
 
   RouteGetGithubRunJobs:
