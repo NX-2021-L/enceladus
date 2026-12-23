@@ -489,9 +489,25 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     "escalation_request": _governed(
         {
             "project_id": _PROJECT,
-            "target_record_id": _str("Record the escalation targets.", backend=True),
-            "mutation_type": _str("Lifecycle-forbidden mutation being proposed.", backend=True),
-            "payload": _obj("Mutation payload, validated by the backend mutation-handler registry.", backend=True),
+            "target_record_id": _str(
+                "Record the escalation targets. For delivery_lease: the TASK you are delivering (its id, for example ENC-TSK-123); "
+                "the card is filed against that task, and a record that is not a task is refused.",
+                backend=True,
+            ),
+            "mutation_type": _str(
+                "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease "
+                "(the live registry; any other value is refused with the allowed list).",
+                backend=True,
+            ),
+            "payload": _obj(
+                "Mutation payload, validated by the backend mutation-handler registry at request time. "
+                "deploy_arc_change: {new_deploy_arc_type}. direct_state_override: {target_status, field_values?}. "
+                "delivery_lease (a request for the repo's delivery lease, which io approves in his queue): "
+                "{repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), "
+                "ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. "
+                "Filing writes a card, never a lease.",
+                backend=True,
+            ),
             "justification": _str("Why io should approve.", backend=True),
             "expected_version": _int(
                 "Target record sync_version (from tracker.get) the mutation was computed against. "

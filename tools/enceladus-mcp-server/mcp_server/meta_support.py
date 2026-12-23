@@ -101,15 +101,28 @@ def merge_meta_tool_arguments(args: Dict[str, Any], reserved: set[str]) -> Dict[
     return merged
 
 
+REDACTED_SCI = "[redacted]"
+
+
 def echo_arguments(tool: Any, arguments: Any) -> Any:
     """The arguments as they are echoed back in a step's ``resolved_calls`` / ``underlying_calls``.
 
-    Almost every tool echoes its arguments whole. github_commit_create (ENC-TSK-T66-0O) carries file content and a commit
+    Almost every tool echoes its arguments whole, except that a ``sci`` is shown as "[redacted]" for every tool
+    (the call itself is untouched). github_commit_create (ENC-TSK-T66-0O) carries file content and a commit
     message: echoing them would double the caller's context for nothing and put content in a place it need not be, so the
     echo keeps the names and the sizes only. The call itself is untouched."""
-    if tool != "github_commit_create" or not isinstance(arguments, dict):
+    if not isinstance(arguments, dict):
         return arguments
+    has_sci = arguments.get("sci") not in (None, "")
+    if tool != "github_commit_create" and not has_sci:
+        return arguments  # echoed exactly as before: the same object
     out = dict(arguments)
+    # A Session Claim ID is a bearer secret of the calling session: it goes to the backend as given and never comes
+    # back in the echo (ENC-TSK-T66-0P). The governance hash and every other argument are echoed unchanged.
+    if has_sci:
+        out["sci"] = REDACTED_SCI
+    if tool != "github_commit_create":
+        return out
     files = out.get("files")
     if isinstance(files, list):
         shown: List[Any] = []

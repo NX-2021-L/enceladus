@@ -148,3 +148,35 @@ def test_the_route_is_in_the_handlers_route_table():
     assert "lambda_deploy" in dr.ROUTES
     text = open(os.path.join(HERE, "lambda_function.py"), encoding="utf-8").read()
     assert '("/github/deploy/lambda", "lambda_deploy")' in text
+
+
+def test_desk_lambda_is_in_the_function_package_which_imports_it_lazily():
+    """desk_reads imports desk_lambda inside the read, so a package without the file would fail only at the first
+    call. The build copies the function directory whole (rsync, minus caches) plus .build_extras: assemble that
+    package the same way, without the tests, and import from it."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    extras = open(os.path.join(HERE, ".build_extras"), encoding="utf-8").read()
+    assert "desk_lambda" not in extras  # not needed there: the directory is copied whole
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in os.listdir(HERE):
+            src = os.path.join(HERE, name)
+            if os.path.isfile(src) and name.endswith(".py") and not name.startswith("test_"):
+                shutil.copy(src, tmp)
+        assert os.path.exists(os.path.join(tmp, "desk_lambda.py"))
+        shared = os.path.join(HERE, "..", "shared_layer", "python", "enceladus_shared")
+        os.makedirs(os.path.join(tmp, "enceladus_shared"))
+        for name in ("__init__.py", "aws_clients.py", "github_app_auth.py", "code_repos.py"):
+            shutil.copy(os.path.join(shared, name), os.path.join(tmp, "enceladus_shared", name))
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1])\n"
+            "import desk_reads, desk_lambda\n"
+            "assert 'lambda_deploy' in desk_reads.ROUTES\n"
+            "print(desk_lambda.environment_of('x-gamma'))\n"
+        )
+        done = subprocess.run([sys.executable, "-I", "-c", code, tmp], cwd=tmp, capture_output=True, text=True,
+                              env={"PATH": os.environ.get("PATH", "")})
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.strip() == "v4-gamma"

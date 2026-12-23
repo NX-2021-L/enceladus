@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.26",
-  "updated_at": "2026-12-23T11:39:17Z",
-  "last_change_summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions).",
+  "version": "2026-12-23.27",
+  "updated_at": "2026-12-23T11:56:49Z",
+  "last_change_summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands.",
   "owners": [
     "enceladus-platform"
   ],
@@ -7614,14 +7614,15 @@
           "type": "enum",
           "enum": [
             "deploy_arc_change",
-            "direct_state_override"
+            "direct_state_override",
+            "delivery_lease"
           ],
           "constraints": {
             "required": true,
             "immutable": true
           },
           "definition": "Registry-resolved mutation handler key (§5.3 of DOC-5B888FCA43B8).",
-          "usage_guidance": "deploy_arc_change: payload carries new_deploy_arc_type (dictionary-legal transition type; target must be a task); the active checkout survives application. direct_state_override: payload carries target_status plus optional field_values; status legality IS validated per record type, path legality deliberately is NOT — the path is what io approval overrides. Adding a mutation type is a registry entry plus handler, not an architectural change."
+          "usage_guidance": "deploy_arc_change: payload carries new_deploy_arc_type (dictionary-legal transition type; target must be a task); the active checkout survives application. direct_state_override: payload carries target_status plus optional field_values; status legality IS validated per record type, path legality deliberately is NOT — the path is what io approval overrides. Adding a mutation type is a registry entry plus handler, not an architectural change. delivery_lease (ENC-TSK-T66-0A, BRD DOC-DAA271DB76AF 5.5): a session asks for the repo delivery lease by filing this card against the TASK it is delivering (target_record_id is that task; a record that is not a task is refused). payload {repo 'owner/name', session_id the filing session's own ENC-SES id, ttl_days optional integer 1 to 14 (default 7), merge_when_green optional boolean (default false)}; no other payload field is accepted. Filing writes a card, never a lease; the lease is written only when io approves the card, for the session that filed it, if it is still live and the repo is on this project's registry record with the write flag. The live registry (tracker_mutation _ESCALATION_MUTATION_HANDLERS) holds exactly these three types."
         },
         "payload": {
           "type": "object",
@@ -11337,9 +11338,18 @@
           "definition": "execute(web.verify, {record_id, url, provider, sci, governance_hash}) -> {url, http_status, checked_at} as checkout_service.web_verify. record_id must be a task. provider (your own ENC-SES id), sci and url are required here as at the service; governance_hash is validated before any call. Nothing else the caller passes (headers, method, redirect settings) reaches the service. The service's refusals come back in its own words."
         }
       }
+    },
+    "mcp_server.execute_echo": {
+      "description": "ENC-TSK-T66-0P (coordination session request, 2026-12-23): what execute echoes of the arguments it ran.",
+      "fields": {
+        "sci": {
+          "type": "behavior",
+          "definition": "A Session Claim ID is a bearer secret of the calling session. execute shows it as the string '[redacted]' in every echo of the arguments (a step's resolved_calls, the top-level underlying_calls and the dry-run resolved_call), for every action, on a dry run, on a real call and on a refused one. The call itself carries the real value and the governance hash is echoed as given. Implemented in mcp_server/meta_support.py echo_arguments. github.commit.create keeps its own echo (names and sizes of files, size of the message)."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions).",
+  "change_summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12748,6 +12758,11 @@
       "version": "2026-12-23.26",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions)."
+    },
+    {
+      "version": "2026-12-23.27",
+      "date": "2026-12-23",
+      "summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands."
     }
   ]
 }
