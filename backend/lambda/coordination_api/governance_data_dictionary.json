@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.27",
-  "updated_at": "2026-12-23T11:56:49Z",
-  "last_change_summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands.",
+  "version": "2026-12-23.28",
+  "updated_at": "2026-12-23T12:20:06Z",
+  "last_change_summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated.",
   "owners": [
     "enceladus-platform"
   ],
@@ -7981,6 +7981,10 @@
         "_session_terminal_state": {
           "type": "function",
           "definition": "checkout_service.lambda_function pure helper (session_dict) -> (is_terminal: bool, reason: str). Reused nowhere else yet; intentionally duplicates agent_id_alloc._idle_reference's last_activity_at/claimed_at/created_at precedence and the 86400s SCI TTL literal (coordination_api and checkout_service are separate Lambda packages, so this is a deliberate literal duplication, not a shared import -- keep in sync if agent_id_alloc.SCI_TTL_SECONDS changes)."
+        },
+        "release_answer": {
+          "type": "behavior",
+          "definition": "ENC-TSK-T66-0U: POST .../recover answers {success, task_id, released: true, recovered, reason, message}. released is true whenever the checkout was cleared. recovered is true only when another session's checkout was cleared (prior_holder and the terminality reason come with it); for the caller's own checkout recovered is false, reason is self_release, and the message says it was released as an ordinary release and nothing was recovered from another session."
         }
       }
     },
@@ -11018,6 +11022,10 @@
         "github.deploy.lambda": {
           "type": "search_action",
           "definition": "search(github.deploy.lambda, {repo, job_id, function_name}) -> the answer of github.desk_reads.deploy_lambda. repo owner/name, job_id the Gen2 deploy job (github.run.list finds the run of a merge commit, github.run.jobs its jobs), function_name the function in full. Read-only; the route's refusals come back with their own codes."
+        },
+        "error_codes": {
+          "type": "behavior",
+          "definition": "ENC-TSK-T66-0U: a code the desk read routes (desk_reads.py, desk_lambda.py) raise reaches the agent under its own name with a rule and a next step; none comes out as INTERNAL_ERROR. The table is mcp_server.code_read._REFUSALS; test_desk_error_codes_t66_0u.py lists every code in the desk modules and fails when one is missing. FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and that a Gen2 deploy job's name starts with Deploy (github.run.jobs {repo, run_id} lists the jobs of a run). The write side (desk_write._REFUSALS) gains CLAIM_CHECK_UNAVAILABLE, REGISTRY_UNAVAILABLE and TRACKER_UNAVAILABLE."
         }
       }
     },
@@ -11289,6 +11297,10 @@
         "auto_walk_opt_out": {
           "type": "behavior",
           "definition": "A move that resets the pass also sets auto_walk_opt_out on the task (ENC-FTR-111 / ENC-ISS-142 H83: a walk the arc walker did not make must not be undone by it). A failure to set it is a warning, not a refusal."
+        },
+        "refusal_example": {
+          "type": "behavior",
+          "definition": "ENC-TSK-T66-0U: the 400 for a move back without transition_evidence.revert_reason carries example_fix with transition_evidence.revert_reason in it (and required_fields [transition_evidence.revert_reason])."
         }
       }
     },
@@ -11327,6 +11339,10 @@
         "answer": {
           "type": "behavior",
           "definition": "200 {success, verb: web_verify, url, http_status, checked_at}. checked_at is UTC, YYYY-MM-DDTHH:MM:SSZ. Nothing else about the response comes back (no header, body or certificate detail). The agent passes url, http_status and checked_at as transition_evidence.web_deploy_evidence at deploy-success."
+        },
+        "registry_table": {
+          "type": "behavior",
+          "definition": "ENC-TSK-T66-0U: the verb reads each of the task's components through the coordination API, not from a table: GET {DELIVERY_LEASE_API_BASE}/components/{id} with the internal key, the way the desk reads the lease. That variable names each plane's own coordination API (gamma's host on gamma, production's on production), so the same code reads each plane's own registry and no table, IAM statement or environment variable is added. Rules: an unset base or key, a failed or slow read (5 s a call, 12 s in all) is 503 REGISTRY_UNAVAILABLE; a 404 leaves the component out; a proposal is not a component and is left out; only component_address and component_address_class are kept; the key is sent as a header and never appears in an answer, an exception or a log line. The component gates (FTR-041, FTR-076, F50) read the registry table directly and are not touched: on gamma they still fail open (the function cannot read component-registry-gamma), and turning them on needs required_transition_type on 27 gamma rows."
         }
       }
     },
@@ -11349,7 +11365,7 @@
       }
     }
   },
-  "change_summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands.",
+  "change_summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12763,6 +12779,11 @@
       "version": "2026-12-23.27",
       "date": "2026-12-23",
       "summary": "Coordination session request (2026-12-23), added to the combined lane D change: (1) escalation.request now says in its schema and in tracker.escalation.mutation_type that the live registry holds three mutation types, deploy_arc_change, direct_state_override and delivery_lease, and gives the delivery_lease payload {repo, session_id, ttl_days?, merge_when_green?} and that it is filed against the task being delivered; (2) execute shows a Session Claim ID as '[redacted]' in every echoed argument list (new entity mcp_server.execute_echo). Everything in dictionary 2026-12-23.26 stands."
+    },
+    {
+      "version": "2026-12-23.28",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated."
     }
   ]
 }

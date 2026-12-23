@@ -296,6 +296,15 @@ class RevertTests(_Base):
             self.assertIn("revert_reason", resp["body"])
             self.last["set"].assert_not_called()
 
+    def test_the_refusal_example_carries_the_revert_reason(self):
+        resp = self.advance(_task("pr", commit_complete_id="CCI-1"), "committed", {})
+        self.assertEqual(resp["statusCode"], 400)
+        env = self.body(resp)["error_envelope"]["details"]
+        example = env["example_fix"]["arguments"]
+        self.assertIn("revert_reason", example["transition_evidence"])
+        self.assertEqual(example["target_status"], "committed")
+        self.assertEqual(env["required_fields"], ["transition_evidence.revert_reason"])
+
     def test_a_revert_that_keeps_the_commit_keeps_the_tokens(self):
         task = _task("pr", commit_approval_id="CAI-1", commit_complete_id="CCI-1")
         resp = self.advance(task, "committed", {"revert_reason": "wrong base branch"})

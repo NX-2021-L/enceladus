@@ -258,6 +258,10 @@ class HandleReleaseRecoverTests(RecoveryBase):
         body = json.loads(resp["body"])
         self.assertFalse(body["recovered"])
         self.assertEqual(body["reason"], "self_release")
+        # ENC-TSK-T66-0U: it did release the task, and the answer says so plainly
+        self.assertIs(body["released"], True)
+        self.assertIn("was released", body["message"])
+        self.assertIn("nothing was recovered from another session", body["message"])
         # _get_agent_session is called exactly once (the SCI gate's mandatory
         # lookup of the caller's own session) — no SEPARATE holder-terminality
         # lookup runs, since holder == caller short-circuits before that check.
