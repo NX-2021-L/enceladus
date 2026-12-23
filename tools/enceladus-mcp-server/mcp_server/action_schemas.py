@@ -105,11 +105,12 @@ PASSTHROUGH_TOOLS = frozenset({
     "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",
+    "github_run_jobs", "github_run_list", "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
 })
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure"})
+ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_run_jobs", "github_run_list"})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -739,6 +740,54 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "sci": _SCI,
         },
         ["record_id", "pr_number", "provider", "sci"],
+    ),
+    # ENC-TSK-T66-0R: the Actions run reads and writes (BRD DOC-DAA271DB76AF 5.4 and 5.5).
+    "github_run_jobs": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "run_id": _int("Actions run id (github.run.list lists them). Give run_id or job_id, not both."),
+            "job_id": _int("One job's id. Give run_id or job_id, not both."),
+        },
+        anyOf=[{"required": ["repo", "run_id"]}, {"required": ["repo", "job_id"]}],
+    ),
+    "github_run_list": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "ref": _str("Branch or tag name, for example v4/main. Give ref or head_sha, not both."),
+            "head_sha": _str("A commit (40 hex), for example a merge commit. Give ref or head_sha, not both."),
+            "workflow": _str("Only the runs of this workflow file (for example deploy.yml) or its numeric id."),
+        },
+        anyOf=[{"required": ["repo", "ref"]}, {"required": ["repo", "head_sha"]}],
+    ),
+    "github_run_rerun": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "run_id": _int("The finished run to re-run (github.run.list lists them)."),
+            "failed_only": _bool("true (default) re-runs only the failed jobs; false runs the whole run again."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "run_id", "provider", "sci"],
+    ),
+    "github_run_start": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "run_id": _int("A run GitHub holds as action_required. A run waiting at an Environment gate is io's and is refused."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "run_id", "provider", "sci"],
+    ),
+    "github_run_dispatch": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "workflow": _str("Workflow file name such as deploy.yml, or its numeric id (github.run.list shows workflow_file). It needs a workflow_dispatch trigger."),
+            "ref": _str("Branch or tag to run it on, not a commit sha. The production branch is io's and is refused."),
+            "inputs": _obj("Workflow inputs: a flat object of names to string, number or true/false values (at most 25)."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "workflow", "ref", "provider", "sci"],
     ),
     "code_search": _schema(
         {

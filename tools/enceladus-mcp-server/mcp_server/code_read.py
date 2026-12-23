@@ -52,6 +52,9 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     "github.pr.list": ("repo",),
     "github.ci.failure": ("repo", "number", "run_id"),
     "github.deploy.status": ("repo", "ref"),
+    # The Actions run reads (ENC-TSK-T66-0R).
+    "github.run.jobs": ("repo", "run_id", "job_id"),
+    "github.run.list": ("repo", "ref", "head_sha", "workflow"),
 }
 # A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
 NEAR_MISSES: Dict[str, str] = {
@@ -77,6 +80,14 @@ NEAR_MISSES: Dict[str, str] = {
     "runid": "run_id",
     "repository": "repo",
     "tag": "ref",
+    "job": "job_id",
+    "jobid": "job_id",
+    "sha": "head_sha",
+    "commit": "head_sha",
+    "commit_sha": "head_sha",
+    "headsha": "head_sha",
+    "workflow_file": "workflow",
+    "workflow_name": "workflow",
 }
 
 # The next step a session is told when a document or map search finds nothing about code (ENC-TSK-T64-0K).

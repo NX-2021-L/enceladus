@@ -210,6 +210,21 @@ surfaces:
     "github.projects_sync":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.run.dispatch":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.run.jobs":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.run.list":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.run.rerun":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.run.start":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "governance.dictionary":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"

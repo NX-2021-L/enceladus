@@ -459,6 +459,14 @@ jobs:
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
           AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+      # ENC-TSK-T66-0R: the Actions run desk (rerun, start, dispatch) and the run reads. Fakes only; no AWS or GitHub call.
+      - name: Actions run desk (ENC-TSK-T66-0R)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
+          (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
 
   frontend-ui-tests:
     name: Frontend UI Tests

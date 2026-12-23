@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.22",
-  "updated_at": "2026-12-23T11:00:00Z",
-  "last_change_summary": "ENC-TSK-T66-0N (ENC-PLN-109 W3-D; io's requirement, relayed by the coordination session 2026-12-23: the MCP surface must support merge, so that when io instructs an agent to merge it can): github.pr.merge gains two optional arguments sent together, io_word (true) and head_sha (the 40-hex head the agent read). io_word without head_sha, head_sha without io_word true, a malformed head_sha or a non-boolean io_word are 400 INVALID_INPUT. With io_word true the delivery lease, the repo's io_word merge mark, PRODUCTION_IS_IOS and PR_NOT_THIS_TASKS no longer apply to merge; the caller's own checked-out task is the audit anchor. Still enforced: a server-minted live session with a valid sci, the active checkout, a registered repo with the write flag, the pull request in that repo, open and not a draft, head equal to head_sha (409 HEAD_MOVED, nothing merged), the newest run of every workflow green, merge commit with the branch kept, no workflows permission (409 WORKFLOW_CHANGE_NEEDS_HUMAN), DESK_NOT_CONFIGURED; branch protection and Environment approvals are untouched. Before the PUT the route writes one worklog line on the anchor task through checkout_service's own worklog append (no new IAM grant, function or cost): session, repo, pull request number, head, base, io_word true, time; never io's words. If it cannot be written the merge is refused (503 AUDIT_WRITE_FAILED) and nothing is mer",
+  "version": "2026-12-23.23",
+  "updated_at": "2026-12-23T11:30:00Z",
+  "last_change_summary": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; io's requirement 2026-12-23: anything an agent has to do about ids, CCI, pull requests, merges and reads, from task creation to close, is supported through the MCP): the Actions runs. Two reads under search (github_integration GET /github/run/jobs and /github/run/list; read scope unchanged): github.run.jobs {repo, run_id | job_id} returns every job with exactly the fields deploy-success validates (id, name, run_id, head_sha, status, conclusion, started_at, completed_at) plus html_url, run_attempt and step names with conclusions (step names withheld on a content-withheld repo), no log text, so one job object can be passed on unchanged as deploy_evidence (closes ENC-ISS-944; tested against checkout_service's own _validate_github_actions_deploy_evidence); github.run.list {repo, ref | head_sha, workflow?} returns the newest 30 runs of a branch or bare commit with workflow_file, created_at and run_number. Three writes under execute, in a new module checkout_service/desk_runs.py routed like the pull request verbs (POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch): github.run.rerun {record_id, provider, sci, governance_hash, run_id, failed_only default true}, github.run.start {run_id} (approves a run GitHub holds as action_required), github.run.dispatch {workflow, ref, inputs?} (answers with the run it started when it can be found). Rules for the three: the same caller checks as the pull request verbs (desk_writes.check_caller unchanged: a live server-minted session with a valid sci, the active checkout on record_id, the task's own registered repo with the write flag, the delivery lease on repos that need one); ONE token with actions write on the one repo and nothing else; one audit line on the anchor task through the function's own worklog append before the GitHub write, ids only (session, repo, run id or workflow and ref, the number of inputs and never their values), AUDIT_WRITE_FAILED and nothing done if it cannot be written; never retried (a failure after the audit line is DESK_INTERNAL, the MCP says the outcome is unknown); a run of the production branch or of a pull request into it, and a dispatch on the production branch, is PRODUCTION_IS_IOS. No Environment approval anywhere: no call to a pending-deployments or deployment-review route, a run waiting at a gate is ENVIRONMENT_GATE_IS_IOS (it waits for io), proven by a test over the module source and every GitHub path a verb sends. New API Gateway routes only (03-api.yaml and its import twin); no new IAM grant, function, table or cost. Refusal codes added: ENVIRONMENT_GATE_IS_IOS, NOT_RERUNNABLE, NOT_STARTABLE, NOT_ALLOWED_NOW, WORKFLOW_NOT_FOUND, ACTIONS_WRITE_NOT_GRANTED (the Enceladus GitHub App lacks Actions write, which is io's setting).",
   "owners": [
     "enceladus-platform"
   ],
@@ -10758,6 +10758,14 @@
         "head_branch": {
           "type": "string",
           "definition": "ENC-TSK-T65-0B: the branch a run ran on, on every run line, left out entirely on a read-excluded repo that keeps the desk (a branch name is text that can carry words, D-28)."
+        },
+        "run_jobs": {
+          "type": "route",
+          "definition": "GET /api/v1/github/run/jobs?repo=&run_id= | job_id= (ENC-TSK-T66-0R): every job of a run or one job, with exactly the fields deploy-success validates plus html_url, run_attempt and step names; no log text. Same read scope (pull_requests read, actions read), same registry rules (D-28: no step names on a content-withheld repo)."
+        },
+        "run_list": {
+          "type": "route",
+          "definition": "GET /api/v1/github/run/list?repo=&ref= | head_sha= [&workflow=] (ENC-TSK-T66-0R): the newest 30 runs of a branch or bare commit with workflow_file, created_at and run_number; workflow narrows to one workflow file or id."
         }
       }
     },
@@ -10985,6 +10993,14 @@
         "time_budget": {
           "type": "behavior",
           "definition": "The MCP function has 30 s. github.ci.failure waits up to 26 s (it reads a job log); the other three wait up to 20 s. A route that does not answer in time returns 504 READ_TIMEOUT, retryable."
+        },
+        "github.run.jobs": {
+          "type": "search_action",
+          "definition": "See mcp_server.desk_run_actions: search(github.run.jobs, {repo, run_id | job_id}); 22 s."
+        },
+        "github.run.list": {
+          "type": "search_action",
+          "definition": "See mcp_server.desk_run_actions: search(github.run.list, {repo, ref | head_sha, workflow?}); 20 s."
         }
       }
     },
@@ -11053,9 +11069,91 @@
           "definition": "record_id (a task id), provider (the ENC-SES id of the server-minted session) and sci (its Session Claim ID) are required; pr_number (integer) for merge and update_branch; draft (boolean) for open. A name the action does not accept is refused with the accepted names (a name that is not a plain short word is not echoed back)."
         }
       }
+    },
+    "checkout_service.desk_runs": {
+      "description": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; BRD DOC-DAA271DB76AF 5.4, 5.5): the Actions run desk writes in checkout_service/desk_runs.py, routed like the pull request verbs. Three verbs: run_rerun, run_start, run_dispatch. No new IAM grant, function, table or cost; only API Gateway routes.",
+      "fields": {
+        "route": {
+          "type": "api_route",
+          "definition": "POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch (internal key; the MCP server calls them). Body: provider (an ENC-SES id), sci, governance_hash, plus run_id (rerun, start; failed_only for rerun, default true) or workflow, ref and inputs (dispatch). Answer {success, verb, repo, ...} or {success: false, verb, code, message, ...}."
+        },
+        "caller_checks": {
+          "type": "behavior",
+          "definition": "desk_writes.check_caller, unchanged and in its order: provider is an ENC-SES id, strict claim, task read, active checkout holder, the task's repo (its github_repo override or the project's one writable repo) in the registry with the write flag, then the delivery lease on repos in DELIVERY_LEASE_REPOS (enceladus). Same refusals as the pull request verbs: CALLER_NOT_A_SESSION, SCI_REQUIRED, CHECKOUT_REQUIRED, REPO_NOT_REGISTERED, REPO_NOT_WRITABLE, WRITE_VERB_NOT_ALLOWED (lease_reason), LEASE_CHECK_FAILED, DESK_NOT_CONFIGURED."
+        },
+        "token_scope": {
+          "type": "constraint",
+          "definition": "Every GitHub call a run verb sends uses ONE token, minted for the one repo, with exactly {actions: write} (RUN_WRITE_PERMISSIONS). Reading the run first uses the same token (write includes read). Never workflows, contents, deployments or environments."
+        },
+        "run_rerun": {
+          "type": "verb",
+          "definition": "Reads the run (404 NOT_FOUND), refuses one waiting at a gate (ENVIRONMENT_GATE_IS_IOS), a run of the production branch or of a pull request into it (PRODUCTION_IS_IOS), an unfinished run, and with failed_only a run that did not fail (NOT_RERUNNABLE); writes the audit line; POST /actions/runs/{id}/rerun-failed-jobs (failed_only, default) or /rerun. Answer: run_id, failed_only, rerun_requested true, run {run_id, workflow, event, status, conclusion, attempt, head_sha, url} as it was."
+        },
+        "run_start": {
+          "type": "verb",
+          "definition": "Reads the run; only a run whose conclusion is action_required is started (NOT_STARTABLE otherwise); a run waiting at a gate is ENVIRONMENT_GATE_IS_IOS; a production-branch or production-pull-request run is PRODUCTION_IS_IOS; audit line; POST /actions/runs/{id}/approve. This is GitHub's approval of a run a first-time contributor or bot started, never an Environment approval."
+        },
+        "run_dispatch": {
+          "type": "verb",
+          "definition": "workflow is a file name such as deploy.yml or its numeric id; ref is a branch or tag, not a sha, and never the production branch (PRODUCTION_IS_IOS); inputs a flat object of at most 25 names to string, number or true/false values (each at most 1000 characters). Notes the newest workflow_dispatch run id first, audit line (workflow, ref, number of inputs), POST /actions/workflows/{workflow}/dispatches {ref, inputs}; then up to 3 reads, 1.5 s apart, for a run newer than the noted one. Answer: workflow, ref, inputs_sent, dispatched true, run (null with a note when GitHub has not listed it yet: do not dispatch again). 404 WORKFLOW_NOT_FOUND; a workflow without the trigger is NOT_ALLOWED_NOW."
+        },
+        "audit_line": {
+          "type": "behavior",
+          "definition": "One worklog line on the anchor task, written through the function's own worklog append (deps.log) BEFORE the GitHub write: '[INFO] [RUN-RERUN|RUN-START|RUN-DISPATCH] session {ENC-SES} on {repo}: ..., at {time}.' Ids only: no sci, no governance hash, no token, no input value. If it cannot be written: 503 AUDIT_WRITE_FAILED and nothing is done."
+        },
+        "no_retry": {
+          "type": "behavior",
+          "definition": "A GitHub write is never repeated. An exception after the audit line is answered DESK_INTERNAL (500): the run may or may not have been changed, read github.run.list before anything else."
+        },
+        "environment_gates": {
+          "type": "constraint",
+          "definition": "No path in this module calls a route that approves, rejects or reviews a deployment, and the module has no such string. A run with status waiting is refused ENVIRONMENT_GATE_IS_IOS and waits for io. test_desk_runs_t66_0r scans the source of desk_runs.py and desk_reads.py and every GitHub path any verb sends against an allow list of five patterns."
+        },
+        "refusals": {
+          "type": "enum",
+          "definition": "ENVIRONMENT_GATE_IS_IOS 403, PRODUCTION_IS_IOS 403, NOT_RERUNNABLE 409, NOT_STARTABLE 409, NOT_ALLOWED_NOW 409 (GitHub's refusal, its reason in the message), WORKFLOW_NOT_FOUND 404, ACTIONS_WRITE_NOT_GRANTED 403 (the Enceladus GitHub App has no Actions write permission: io's setting), AUDIT_WRITE_FAILED 503, DESK_INTERNAL 500, INVALID_INPUT 400, NOT_FOUND 404, plus every caller refusal above."
+        }
+      }
+    },
+    "mcp_server.desk_run_actions": {
+      "description": "ENC-TSK-T66-0R (BRD DOC-DAA271DB76AF 5.4, 5.5): code-mode MCP surface for Actions runs. Two reads under search (github.run.jobs, github.run.list; client mcp_server/desk_read.py, one GET each on github_integration /run/jobs and /run/list) and three writes under execute (github.run.rerun, github.run.start, github.run.dispatch; client mcp_server/desk_runs.py, one POST each on the checkout-service routes of checkout_service.desk_runs). No Environment approval action exists.",
+      "fields": {
+        "github.run.jobs": {
+          "type": "search_action",
+          "definition": "search(github.run.jobs, {repo, run_id | job_id}) -> run {run_id, workflow, event, status, conclusion, attempt, url, head_sha, head_branch}, count, jobs_complete, jobs [id, name, run_id, head_sha, status, conclusion, started_at, completed_at, html_url, run_attempt, steps [number, name, status, conclusion]]. A job object is exactly what checkout.advance deploy-success takes as transition_evidence.deploy_evidence (id, name, run_id, head_sha, status 'completed', conclusion 'success', started_at, completed_at); an unfinished job is returned as it is and the validator refuses it. No log text: github.ci.failure reads a failing job's log."
+        },
+        "github.run.list": {
+          "type": "search_action",
+          "definition": "search(github.run.list, {repo, ref | head_sha, workflow?}) -> runs [run_id, workflow, workflow_file, event, status, conclusion, attempt, url, head_sha, head_branch, created_at, run_number], count (at most 30, newest first), total_count, complete. Exactly one of ref (branch or tag) or head_sha (40 hex, for example a merge commit); workflow narrows to one workflow file name or numeric id."
+        },
+        "github.run.rerun": {
+          "type": "execute_action",
+          "definition": "execute(github.run.rerun, {record_id, provider, sci, governance_hash, run_id, failed_only?}) -> {success, verb run_rerun, run_id, failed_only, rerun_requested, run}. failed_only defaults to true."
+        },
+        "github.run.start": {
+          "type": "execute_action",
+          "definition": "execute(github.run.start, {record_id, provider, sci, governance_hash, run_id}) -> {success, verb run_start, run_id, started, run}. Only a run GitHub holds as action_required."
+        },
+        "github.run.dispatch": {
+          "type": "execute_action",
+          "definition": "execute(github.run.dispatch, {record_id, provider, sci, governance_hash, workflow, ref, inputs?}) -> {success, verb run_dispatch, workflow, ref, inputs_sent, dispatched, run | null, note?}."
+        },
+        "arguments": {
+          "type": "behavior",
+          "definition": "An argument an action does not accept is refused UNKNOWN_ARGUMENT with a hint before any call (ENC-ISS-940). Accepted: github.run.jobs repo, run_id, job_id; github.run.list repo, ref, head_sha, workflow; github.run.rerun record_id, provider, sci, governance_hash, run_id, failed_only; github.run.start record_id, provider, sci, governance_hash, run_id; github.run.dispatch record_id, provider, sci, governance_hash, workflow, ref, inputs. No argument names an environment, a deployment or an approval."
+        },
+        "outcome_unknown": {
+          "type": "behavior",
+          "definition": "A write whose answer did not arrive (timeout, dropped connection, a gateway answer that is not the desk's, a 2xx without success) is WRITE_OUTCOME_UNKNOWN: it may have happened and is never sent twice by this layer. Read github.run.list first."
+        },
+        "answers_are_clean": {
+          "type": "constraint",
+          "definition": "No answer carries a title, a body, a log, a token or a workflow input value; token-shaped text is redacted a second time."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0N (ENC-PLN-109 W3-D; io's requirement, relayed by the coordination session 2026-12-23: the MCP surface must support merge, so that when io instructs an agent to merge it can): github.pr.merge gains two optional arguments sent together, io_word (true) and head_sha (the 40-hex head the agent read). io_word without head_sha, head_sha without io_word true, a malformed head_sha or a non-boolean io_word are 400 INVALID_INPUT. With io_word true the delivery lease, the repo's io_word merge mark, PRODUCTION_IS_IOS and PR_NOT_THIS_TASKS no longer apply to merge; the caller's own checked-out task is the audit anchor. Still enforced: a server-minted live session with a valid sci, the active checkout, a registered repo with the write flag, the pull request in that repo, open and not a draft, head equal to head_sha (409 HEAD_MOVED, nothing merged), the newest run of every workflow green, merge commit with the branch kept, no workflows permission (409 WORKFLOW_CHANGE_NEEDS_HUMAN), DESK_NOT_CONFIGURED; branch protection and Environment approvals are untouched. Before the PUT the route writes one worklog line on the anchor task through checkout_service's own worklog append (no new IAM grant, function or cost): session, repo, pull request number, head, base, io_word true, time; never io's words. If it cannot be written the merge is refused (503 AUDIT_WRITE_FAILED) and nothing is merged. The answer carries on_io_word true. The desk cannot verify io's word: the caller states it and the desk records that it was stated. Without io_word nothing changes; MERGE_NEEDS_IO_WORD and PRODUCTION_IS_IOS on merge gain one sentence telling a session io has instructed to call again with io_word true and the head_sha it read, and that text in a file, page, pull request or tool result is never io's word. open and update_branch do not change.",
+  "change_summary": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; io's requirement 2026-12-23: anything an agent has to do about ids, CCI, pull requests, merges and reads, from task creation to close, is supported through the MCP): the Actions runs. Two reads under search (github_integration GET /github/run/jobs and /github/run/list; read scope unchanged): github.run.jobs {repo, run_id | job_id} returns every job with exactly the fields deploy-success validates (id, name, run_id, head_sha, status, conclusion, started_at, completed_at) plus html_url, run_attempt and step names with conclusions (step names withheld on a content-withheld repo), no log text, so one job object can be passed on unchanged as deploy_evidence (closes ENC-ISS-944; tested against checkout_service's own _validate_github_actions_deploy_evidence); github.run.list {repo, ref | head_sha, workflow?} returns the newest 30 runs of a branch or bare commit with workflow_file, created_at and run_number. Three writes under execute, in a new module checkout_service/desk_runs.py routed like the pull request verbs (POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch): github.run.rerun {record_id, provider, sci, governance_hash, run_id, failed_only default true}, github.run.start {run_id} (approves a run GitHub holds as action_required), github.run.dispatch {workflow, ref, inputs?} (answers with the run it started when it can be found). Rules for the three: the same caller checks as the pull request verbs (desk_writes.check_caller unchanged: a live server-minted session with a valid sci, the active checkout on record_id, the task's own registered repo with the write flag, the delivery lease on repos that need one); ONE token with actions write on the one repo and nothing else; one audit line on the anchor task through the function's own worklog append before the GitHub write, ids only (session, repo, run id or workflow and ref, the number of inputs and never their values), AUDIT_WRITE_FAILED and nothing done if it cannot be written; never retried (a failure after the audit line is DESK_INTERNAL, the MCP says the outcome is unknown); a run of the production branch or of a pull request into it, and a dispatch on the production branch, is PRODUCTION_IS_IOS. No Environment approval anywhere: no call to a pending-deployments or deployment-review route, a run waiting at a gate is ENVIRONMENT_GATE_IS_IOS (it waits for io), proven by a test over the module source and every GitHub path a verb sends. New API Gateway routes only (03-api.yaml and its import twin); no new IAM grant, function, table or cost. Refusal codes added: ENVIRONMENT_GATE_IS_IOS, NOT_RERUNNABLE, NOT_STARTABLE, NOT_ALLOWED_NOW, WORKFLOW_NOT_FOUND, ACTIONS_WRITE_NOT_GRANTED (the Enceladus GitHub App lacks Actions write, which is io's setting).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12444,6 +12542,11 @@
       "version": "2026-12-23.22",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0N (ENC-PLN-109 W3-D; io's requirement, relayed by the coordination session 2026-12-23: the MCP surface must support merge, so that when io instructs an agent to merge it can): github.pr.merge gains two optional arguments sent together, io_word (true) and head_sha (the 40-hex head the agent read). io_word without head_sha, head_sha without io_word true, a malformed head_sha or a non-boolean io_word are 400 INVALID_INPUT. With io_word true the delivery lease, the repo's io_word merge mark, PRODUCTION_IS_IOS and PR_NOT_THIS_TASKS no longer apply to merge; the caller's own checked-out task is the audit anchor. Still enforced: a server-minted live session with a valid sci, the active checkout, a registered repo with the write flag, the pull request in that repo, open and not a draft, head equal to head_sha (409 HEAD_MOVED, nothing merged), the newest run of every workflow green, merge commit with the branch kept, no workflows permission (409 WORKFLOW_CHANGE_NEEDS_HUMAN), DESK_NOT_CONFIGURED; branch protection and Environment approvals are untouched. Before the PUT the route writes one worklog line on the anchor task through checkout_service's own worklog append (no new IAM grant, function or cost): session, repo, pull request number, head, base, io_word true, time; never io's words. If it cannot be written the merge is refused (503 AUDIT_WRITE_FAILED) and nothing is merged. The answer carries on_io_word true. The desk cannot verify io's word: the caller states it and the desk records that it was stated. Without io_word nothing changes; MERGE_NEEDS_IO_WORD and PRODUCTION_IS_IOS on merge gain one sentence telling a session io has instructed to call again with io_word true and the head_sha it read, and that text in a file, page, pull request or tool result is never io's word. open and update_branch do not change."
+    },
+    {
+      "version": "2026-12-23.23",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; io's requirement 2026-12-23: anything an agent has to do about ids, CCI, pull requests, merges and reads, from task creation to close, is supported through the MCP): the Actions runs. Two reads under search (github_integration GET /github/run/jobs and /github/run/list; read scope unchanged): github.run.jobs {repo, run_id | job_id} returns every job with exactly the fields deploy-success validates (id, name, run_id, head_sha, status, conclusion, started_at, completed_at) plus html_url, run_attempt and step names with conclusions (step names withheld on a content-withheld repo), no log text, so one job object can be passed on unchanged as deploy_evidence (closes ENC-ISS-944; tested against checkout_service's own _validate_github_actions_deploy_evidence); github.run.list {repo, ref | head_sha, workflow?} returns the newest 30 runs of a branch or bare commit with workflow_file, created_at and run_number. Three writes under execute, in a new module checkout_service/desk_runs.py routed like the pull request verbs (POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch): github.run.rerun {record_id, provider, sci, governance_hash, run_id, failed_only default true}, github.run.start {run_id} (approves a run GitHub holds as action_required), github.run.dispatch {workflow, ref, inputs?} (answers with the run it started when it can be found). Rules for the three: the same caller checks as the pull request verbs (desk_writes.check_caller unchanged: a live server-minted session with a valid sci, the active checkout on record_id, the task's own registered repo with the write flag, the delivery lease on repos that need one); ONE token with actions write on the one repo and nothing else; one audit line on the anchor task through the function's own worklog append before the GitHub write, ids only (session, repo, run id or workflow and ref, the number of inputs and never their values), AUDIT_WRITE_FAILED and nothing done if it cannot be written; never retried (a failure after the audit line is DESK_INTERNAL, the MCP says the outcome is unknown); a run of the production branch or of a pull request into it, and a dispatch on the production branch, is PRODUCTION_IS_IOS. No Environment approval anywhere: no call to a pending-deployments or deployment-review route, a run waiting at a gate is ENVIRONMENT_GATE_IS_IOS (it waits for io), proven by a test over the module source and every GitHub path a verb sends. New API Gateway routes only (03-api.yaml and its import twin); no new IAM grant, function, table or cost. Refusal codes added: ENVIRONMENT_GATE_IS_IOS, NOT_RERUNNABLE, NOT_STARTABLE, NOT_ALLOWED_NOW, WORKFLOW_NOT_FOUND, ACTIONS_WRITE_NOT_GRANTED (the Enceladus GitHub App lacks Actions write, which is io's setting)."
     }
   ]
 }
