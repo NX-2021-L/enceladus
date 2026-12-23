@@ -2223,6 +2223,212 @@ Resources:
       RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/log
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-T66-0B (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes, in checkout_service. Gen2 deploys code,
+  # not routes, so the three verbs and their preflight rows are declared here. Each verb checks its caller itself.
+  RoutePostCheckoutByProjectTaskByTaskIdPrOpen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_open
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrOpen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_open
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrMerge:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_merge
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrMerge:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_merge
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrUpdateBranch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrUpdateBranch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrUpdate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrUpdate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrClose:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_close
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrClose:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_close
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrReopen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_reopen
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrReopen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_reopen
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  # ENC-TSK-T66-0R (BRD DOC-DAA271DB76AF): the Actions run desk writes, in checkout_service (desk_runs.py). Routes only: no
+  # new function, grant or table. Each verb checks its caller itself.
+  RoutePostCheckoutByProjectTaskByTaskIdRunRerun:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_rerun
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunRerun:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_rerun
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdRunStart:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_start
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunStart:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_start
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdRunDispatch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_dispatch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunDispatch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_dispatch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteGetGithubRunJobs:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/run/jobs
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubRunList:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/run/list
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
+  RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log.
+  RouteGetGithubDeployLambda:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/deploy/lambda
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
   RoutePostCoordinationAuthCognitoSession:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsProduction
@@ -2313,6 +2519,40 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: POST /api/v1/github/code/snapshot
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  # ENC-TSK-T65-0A (BRD DOC-DAA271DB76AF 5.4): the four pull request desk reads. Internal-key callers
+  # only; the handler refuses any other auth mode. Same proxy integration as the other /github routes.
+  RouteGetGithubPrStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/status
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubPrList:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/list
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubCiFailure:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/ci/failure
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubDeployStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/deploy/status
       Target: !Sub integrations/${GitHubProxyIntegration}
 
   RoutePostGithubDeployGammaSuccessByPrnumber:
@@ -3202,6 +3442,37 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: "OPTIONS /api/v1/coordination/projects/{projectId}/code-repos"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. coordination_api handles
+  # both paths with its own auth: the read needs an authenticated caller, the revoke is io's human
+  # allow-listed principal only. No route here creates a lease; only io's approval of a delivery_lease card does.
+  RouteDeliveryLeasesGet:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /api/v1/coordination/delivery-leases"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteDeliveryLeasesRevoke:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/delivery-leases/revoke"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptDeliveryLeases:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/delivery-leases"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptDeliveryLeasesRevoke:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/delivery-leases/revoke"
       Target: !Sub integrations/${CoordinationApiIntegration}
 
   # ENC-TSK-Q83 notify v2: per-device routes (v1 unsubscribe/preferences routes removed).

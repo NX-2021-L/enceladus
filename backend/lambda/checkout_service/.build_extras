@@ -1,0 +1,11 @@
+# ENC-TSK-T66-0B (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes in checkout_service.
+# Two files are vendored to the function root from their one source each:
+#   code_repos.py  the repo registry's one resolver (it imports nothing from AWS). The attached layer predates it.
+#   desk_reads.py  the run roll-up (latest_by_workflow: the newest run of each workflow AND event), shared by
+#                  the desk reads in github_integration and the merge check here. It imports only the standard library.
+# No partial enceladus_shared package is vendored: the layer's own complete one stays in use for github_app_auth.
+#
+# Line forms (honored by .github/workflows/_build.yml):
+#   <repo-relative path>               copied to the function root, same file name
+backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
+backend/lambda/github_integration/desk_reads.py

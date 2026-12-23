@@ -40,6 +40,65 @@ MIN_SEARCH_READ_SECONDS = 12.0
 # code.repos reads the registry and the installation list together; the whole call stays under this.
 REPOS_DEADLINE_SECONDS = 24.0
 
+# The argument names each action accepts. An argument outside this list is refused before any call is
+# spent: dropping it silently once made code.get answer from line 1 when asked for start_line (ENC-ISS-940).
+ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
+    "code.repos": (),
+    "code.tree": ("repo", "project_id", "ref", "path", "depth"),
+    "code.get": ("repo", "project_id", "ref", "path", "line_start", "line_end"),
+    "code.search": ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"),
+    # The pull request desk reads (ENC-TSK-T65-0B): same rule, same list.
+    "github.pr.status": ("repo", "number", "include_body"),
+    "github.pr.list": ("repo",),
+    "github.ci.failure": ("repo", "number", "run_id"),
+    "github.deploy.status": ("repo", "ref"),
+    # The Actions run reads (ENC-TSK-T66-0R).
+    "github.run.jobs": ("repo", "run_id", "job_id", "log_tail"),
+    "github.run.list": ("repo", "ref", "head_sha", "workflow"),
+    # The Lambda deploy evidence (ENC-TSK-T66-0P).
+    "github.deploy.lambda": ("repo", "job_id", "function_name"),
+}
+# A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
+NEAR_MISSES: Dict[str, str] = {
+    "start_line": "line_start",
+    "end_line": "line_end",
+    "startline": "line_start",
+    "endline": "line_end",
+    "line_from": "line_start",
+    "line_to": "line_end",
+    "query": "pattern",
+    "glob": "path_glob",
+    "limit": "max_results",
+    "context": "context_lines",
+    "branch": "ref",
+    "directory": "path",
+    "file": "path",
+    "file_path": "path",
+    "pr": "number",
+    "pr_number": "number",
+    "pull_request": "number",
+    "pull_number": "number",
+    "run": "run_id",
+    "runid": "run_id",
+    "repository": "repo",
+    "tag": "ref",
+    "job": "job_id",
+    "jobid": "job_id",
+    "sha": "head_sha",
+    "commit": "head_sha",
+    "commit_sha": "head_sha",
+    "headsha": "head_sha",
+    "workflow_file": "workflow",
+    "workflow_name": "workflow",
+}
+
+# The next step a session is told when a document or map search finds nothing about code (ENC-TSK-T64-0K).
+# Additive text on responses that already exist; it names only actions that are live.
+CODE_NEXT_STEP = (
+    "To read or search source code, call the search tool with action code.search "
+    "(arguments: repo or project_id, and pattern); code.repos lists the repos."
+)
+
 MAX_GET_LINES = 400
 MAX_TREE_DEPTH = 4
 DEFAULT_MAX_RESULTS = 50
@@ -119,6 +178,12 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         _RULE_3,
         "caller",
         "Fix the arguments named in the message and call again.",
+    ),
+    "UNKNOWN_ARGUMENT": (
+        "Code read surface (BRD 5.3): an argument the action does not know is refused, never dropped, so a "
+        "session never reads the wrong lines without knowing it.",
+        "caller",
+        "Call again with only the accepted argument names listed in this message.",
     ),
     "REF_NOT_FOUND": (
         _RULE_3,
@@ -208,6 +273,23 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "Report it. A credential or resource policy between this server and the snapshot route or the read "
         "function was refused; that is the platform's step, not the session's.",
     ),
+    "NOT_FOUND": (
+        _RULE_3,
+        "caller",
+        "Check the number or run id (github.pr.list lists the open pull requests) and ask again; do not describe a "
+        "pull request or run that was not found.",
+    ),
+    "LOG_NOT_AVAILABLE": (
+        _RULE_3,
+        "caller",
+        "The log of that job is gone or has expired; the failing job and step names are still the answer. "
+        "Say that no log was available.",
+    ),
+    "DESK_READ_ERROR": (
+        _RULE_9,
+        "platform",
+        "Report it. The desk read could not be completed; do not read the pull request another way.",
+    ),
     "READ_UNAVAILABLE": (
         _RULE_9,
         "platform",
@@ -217,6 +299,72 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         _RULE_9,
         "caller",
         "Call again; if it repeats, narrow the request and report it.",
+    ),
+    # ENC-TSK-T66-0U: every code the Lambda deploy read (desk_lambda.py) and the run reads can raise, so that none of them
+    # reaches the agent as INTERNAL_ERROR. test_desk_error_codes_t66_0u.py lists every code in the modules and checks it is here.
+    "FUNCTION_NOT_IN_DEPLOY": (
+        _RULE_3,
+        "caller",
+        "The job log has no deploy line for that function. The job may be the wrong one: the deploy job of a Gen2 run has a name "
+        "that starts with \"Deploy\"; github.run.list {repo, head_sha: the merge commit} finds the run and github.run.jobs {repo, run_id} "
+        "lists its jobs. Check function_name is the full name. If the function was not part of that deploy, say so; do not guess a version.",
+    ),
+    "JOB_NOT_GREEN": (
+        _RULE_3,
+        "caller",
+        "The job is not finished and successful. Read it again with github.run.jobs when it has completed; a failed job is not evidence.",
+    ),
+    "JOB_NOT_FINISHED": (
+        _RULE_3,
+        "caller",
+        "A log tail is read from a finished job. Read it again with github.run.jobs when the job has completed.",
+    ),
+    "NO_LAMBDA_SOURCE": (
+        _RULE_3,
+        "caller",
+        "That job is not a run of the Gen2 Lambda deploy workflow (.github/workflows/_deploy.yml). github.run.list {repo, head_sha: the merge "
+        "commit} finds the deploy run; its job whose name starts with \"Deploy\" is the source.",
+    ),
+    "BRANCH_NOT_ALLOWED": (
+        _RULE_3,
+        "caller",
+        "Only a run on the repo's working branch or its production branch counts as a source of deploy evidence. Use the deploy run of the merge commit.",
+    ),
+    "RUN_FROM_A_FORK": (
+        _RULE_3,
+        "caller",
+        "A run from a fork is never a source of deploy evidence. Use the deploy run of the merge commit.",
+    ),
+    "RUN_EVENT_NOT_ALLOWED": (
+        _RULE_3,
+        "caller",
+        "Only a run started by a push or a dispatch of the deploy workflow counts. Use the deploy run of the merge commit.",
+    ),
+    "AMBIGUOUS_VERSION": (
+        _RULE_9,
+        "platform",
+        "The job printed more than one version line for that function, so none is returned. Report it; do not choose one.",
+    ),
+    "NO_VERSION_IN_LOG": (
+        _RULE_3,
+        "caller",
+        "That deploy went through CodeDeploy, whose log line prints no version. Nothing is guessed. A task in that position uses the "
+        "github_pr_deploy arc, with the job object from github.run.jobs as its deploy evidence.",
+    ),
+    "NO_TIMESTAMP_IN_LOG": (
+        _RULE_9,
+        "platform",
+        "The log printed the version with no time. Report it; do not supply a time yourself.",
+    ),
+    "LOG_READ_INCOMPLETE": (
+        _RULE_9,
+        "platform",
+        "The job log is larger than the desk reads, so the version cannot be proved from a part of it. Report it.",
+    ),
+    "CONTENT_WITHHELD": (
+        _RULE_8,
+        "io",
+        "This repo keeps the desk but not log reads, and this read comes from a job log. Say that it is withheld; do not read it another way.",
     ),
     "INTERNAL_ERROR": (
         _RULE_9,
@@ -397,6 +545,35 @@ def build_read_args(action: str, args: Mapping[str, Any]) -> Tuple[Dict[str, str
     raise refusal(400, "INVALID_INPUT", f"{action} is not a code read action.")
 
 
+def unknown_arguments(action: str, args: Mapping[str, Any]) -> List[str]:
+    """The names in ``args`` that ``action`` does not accept, sorted.
+
+    A null-valued unknown name carries nothing a session could misread (it asked for no range, no depth), and
+    clients that fill every field of a form send nulls, so it is ignored, as before; a null on an accepted name
+    is read as absent. Any unknown name with a value is refused."""
+    accepted = set(ACCEPTED_ARGS.get(action, ()))
+    return sorted(str(k) for k, v in args.items() if k not in accepted and v is not None)
+
+
+def unknown_argument_refusal(action: str, unknown: List[str]) -> CodeReadError:
+    """Name every unknown argument, hint at a likely intended one, and list the accepted names."""
+    import difflib
+
+    accepted = ACCEPTED_ARGS.get(action, ())
+    parts = []
+    for name in unknown:
+        guess = NEAR_MISSES.get(name.lower())
+        if guess not in accepted:
+            close = difflib.get_close_matches(name, accepted, n=1, cutoff=0.7)
+            guess = close[0] if close else None
+        parts.append(f"'{name}'" + (f" (did you mean '{guess}'?)" if guess else ""))
+    listed = ", ".join(accepted) if accepted else "none (it takes no arguments)"
+    message = (
+        f"{action} does not accept {', '.join(parts)}. Nothing was read. Accepted arguments: {listed}."
+    )
+    return refusal(400, "UNKNOWN_ARGUMENT", message, action=action, unknown=", ".join(unknown), accepted=", ".join(accepted))
+
+
 # ---------------------------------------------------------------------------
 # The client
 # ---------------------------------------------------------------------------
@@ -420,6 +597,9 @@ class CodeReadClient:
         started = self.clock()
         min_read = MIN_SEARCH_READ_SECONDS if action == "code.search" else MIN_READ_SECONDS
         try:
+            unknown = unknown_arguments(action, args)
+            if unknown:
+                raise unknown_argument_refusal(action, unknown)
             target, read_args, notes = build_read_args(action, args)
             repo, ref, commit = self._snapshot(target, started, min_read)
             raw = None
@@ -500,7 +680,10 @@ class CodeReadClient:
 
     # -- code.repos -----------------------------------------------------------
 
-    def repos(self) -> Dict[str, Any]:
+    def repos(self, args: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        unknown = unknown_arguments("code.repos", args or {})
+        if unknown:
+            return scrub(error_payload(unknown_argument_refusal("code.repos", unknown)))
         # The registry and the installation list are read at the same time, each under one deadline:
         # the installation route can take several seconds on a cold call, and the two must not add up
         # past the 30 s the function has. A list that does not arrive in time leaves the unclassified
@@ -591,6 +774,9 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "SNAPSHOT_TOO_LARGE": 413,
         "FILL_TIMEOUT": 504,
         "SNAPSHOT_NOT_FOUND": 404,
+        "NOT_FOUND": 404,
+        "LOG_NOT_AVAILABLE": 404,
+        "DESK_READ_ERROR": 500,
         "SNAPSHOT_REJECTED": 422,
         "LINK_NOT_READABLE": 422,
         "PLANE_UNKNOWN": 500,
@@ -600,6 +786,7 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "PERMISSION_DENIED": 403,
         "REPO_REQUIRED": 400,
         "INVALID_INPUT": 400,
+        "UNKNOWN_ARGUMENT": 400,
     }
     if code in table:
         return table[code]
