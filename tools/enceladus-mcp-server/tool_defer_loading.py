@@ -41,6 +41,8 @@ BM25_REPRESENTATIVE_QUERIES: Tuple[str, ...] = (
     "advance checkout task lifecycle status",
     "list open tasks for project",
     "deploy lambda to gamma environment",
+    "read a function's source code in a repo at a branch",
+    "search the enceladus repo for where a name is defined",
 )
 
 # ENC-TSK-T63-0A (BRD DOC-DAA271DB76AF section 5.8, surface S1): the text a client reads at
@@ -54,20 +56,20 @@ SERVER_INSTRUCTIONS_MAX_CHARS = 1200
 ENCELADUS_MCP_SERVER_INSTRUCTIONS = f"""
 Enceladus is io's governed delivery system. Four tools.
 search: read-only. Records (tracker.get, tracker.list), documents (documents.get,
-documents.search), governance (governance.get), deploys and projects.
-action=actions.schemas lists every action.
-get_compact_context: budgeted context for a record, a project or a topic.
-execute: governed writes and lifecycle (tracker.*, checkout.*, documents.put, documents.patch).
+documents.search), governance, deploys, and source code: code.repos, code.tree,
+code.search, code.get read registered repos at any ref.
+actions.schemas lists every action.
+get_compact_context: context for a record, project or topic.
+execute: governed writes (tracker.*, checkout.*, documents.put, documents.patch).
 coordination: dispatch plans, capabilities, agent identity.
-Start with search action system.connection_health; it returns the governance hash every
-write needs.
+Start with search action system.connection_health: it returns the governance hash writes need.
 GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): act on GitHub only as the
-enceladus-integration App, through Enceladus or a delivery host's own mint. No GitHub app,
-no gh login, no personal token; never ask for, print or store a token. Cite path and commit
-for claims about code. A change reaches a repo only as a commit on a checked-out task, in a
-pull request carrying its CCI. A merge needs io's word, and a merge is not a deploy.
-Environment gates, branch protection and repository settings are io's. A refusal is
-reported, not routed around. If no rule clearly allows an action, ask io.
+enceladus-integration App, via Enceladus or a delivery host's own mint. No GitHub app, gh
+login or token; never ask for, print or store one. Before saying a repo cannot be read, call
+code.repos. Cite path and commit for claims about code. Changes reach a repo only as a commit
+on a checked-out task, in a pull request with its CCI. A merge needs io's word and is not a
+deploy. Gates, branch protection and repo settings are io's. Report a refusal; never route
+around it. If no rule clearly allows it, ask io.
 """.strip()
 
 

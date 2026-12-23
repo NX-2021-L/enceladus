@@ -21,6 +21,7 @@ Related: DVP-TSK-245, DVP-TSK-252, DVP-FTR-023, DVP-TSK-248
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import base64
 import contextvars
 import hashlib
@@ -4138,7 +4139,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
             description=(
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
-                "governance, reference, and health lookups. "
+                "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
+                "and health lookups. "
                 "action=actions.schemas lists every action's schemas and annotations."
             ),
             inputSchema={
@@ -4150,7 +4152,7 @@ def _code_mode_tool_catalog() -> list[Tool]:
                             "Read action identifier such as projects.list, tracker.get, "
                             "tracker.graphsearch, tracker.sheaf_cohomology, documents.search, "
                             "deploy.history, changelog.version, governance.dictionary, "
-                            "reference.search, or system.connection_health."
+                            "reference.search, code.get, or system.connection_health."
                         ),
                     },
                     "arguments": {
@@ -10273,6 +10275,8 @@ async def _connection_health(args: dict) -> list[TextContent]:
         "history": "documents.history" in _SEARCH_ACTIONS,
         "prefix_map": "projects.prefix_map" in _SEARCH_ACTIONS,
     }
+    # ENC-TSK-T64-0E (T-20): the code actions present, the unclassified repo count and the rule block version.
+    resp["code_capabilities"] = await asyncio.to_thread(_code_capabilities)
     # ENC-TSK-R32 (C2.8): compact cost digest from S3 (cached 1h per container); never a Cost Explorer call.
     resp["cost_digest"] = _get_cost_digest()
     return _result_text(resp)
@@ -11276,6 +11280,235 @@ async def _ping_list(args: dict) -> list[TextContent]:
     return _result_text(_coordination_api_request("GET", "/pings", query=query))
 
 
+# ============================================================================
+# ENC-FTR-155 / ENC-TSK-T64-0E: the code read surface (BRD DOC-DAA271DB76AF 5.3).
+# code.repos, code.tree, code.get and code.search under the search tool. The logic is in
+# mcp_server/code_read.py; these are the transports: the snapshot route of github_integration
+# (internal key), the read function (boto3 invoke) and the registry route of coordination_api.
+# ============================================================================
+
+_CODE_READ_FUNCTION_DEFAULT = "enceladus-code-read"
+_code_read_lambda_clients: Dict[int, Any] = {}
+_code_capabilities_cache: Dict[str, Any] = {}
+_code_capabilities_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="code-caps")
+_CODE_CAPABILITIES_TTL_SECONDS = 300.0
+
+
+def _code_read_function_name() -> str:
+    configured = os.environ.get("ENCELADUS_CODE_READ_FUNCTION", "").strip()
+    return configured or f"{_CODE_READ_FUNCTION_DEFAULT}{'-gamma' if _is_gamma_environment() else ''}"
+
+
+def _code_snapshot_request(body: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """POST /code/snapshot on the github_integration API. Raises SnapshotTimeout when it does not answer in time:
+    the fill keeps running in that function, so the caller's next call finds the snapshot."""
+    from mcp_server.code_read import SnapshotTimeout
+
+    url = f"{GITHUB_API_BASE.rstrip('/')}/code/snapshot"
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": HTTP_USER_AGENT}
+    if GITHUB_API_INTERNAL_API_KEY:
+        headers["X-Coordination-Internal-Key"] = GITHUB_API_INTERNAL_API_KEY
+    req = urllib.request.Request(url=url, method="POST", headers=headers, data=json.dumps(body).encode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, (json.loads(text) if text else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        if exc.code in (502, 503, 504) and not parsed:
+            # An API Gateway or Lambda timeout answers with no body: the fill is still running.
+            raise SnapshotTimeout() from None
+        return exc.code, parsed if isinstance(parsed, dict) else {}
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise SnapshotTimeout() from None
+        return 502, {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "the snapshot route was unreachable"}}
+
+
+def _get_code_read_lambda_client(read_timeout: int):
+    client = _code_read_lambda_clients.get(read_timeout)
+    if client is None:
+        if not _BOTO_AVAILABLE:
+            raise RuntimeError("boto3 is not installed")
+        client = boto3.client(
+            "lambda",
+            region_name=AWS_REGION,
+            # A read: no SDK retries keep the 30 s budget honest.
+            config=Config(retries={"max_attempts": 1, "mode": "standard"}, connect_timeout=3, read_timeout=read_timeout),
+        )
+        _code_read_lambda_clients[read_timeout] = client
+    return client
+
+
+def _code_read_invoke(payload: Dict[str, Any], remaining: float) -> Dict[str, Any]:
+    """RequestResponse invoke of the read function. Returns its parsed answer; raises ReadUnavailable when it
+    cannot be reached or is not permitted. A function that ran and failed is reported, never retried."""
+    from mcp_server.code_read import ReadUnavailable
+
+    read_timeout = max(3, min(24, int(remaining) - 1))
+    kwargs: Dict[str, Any] = {
+        "FunctionName": _code_read_function_name(),
+        "InvocationType": "RequestResponse",
+        "Payload": json.dumps(payload).encode("utf-8"),
+    }
+    qualifier = os.environ.get("ENCELADUS_CODE_READ_QUALIFIER", "").strip()
+    if qualifier:
+        kwargs["Qualifier"] = qualifier
+    try:
+        resp = _get_code_read_lambda_client(read_timeout).invoke(**kwargs)
+    except Exception as exc:  # noqa: BLE001
+        name = type(exc).__name__
+        if _BOTO_AVAILABLE and isinstance(exc, ClientError):
+            code = str((exc.response or {}).get("Error", {}).get("Code", ""))
+            if code in ("ResourceNotFoundException", "AccessDeniedException", "AccessDenied", "TooManyRequestsException"):
+                raise ReadUnavailable(code) from None
+        if name in ("ReadTimeoutError", "ReadTimeout"):
+            return {"success": False, "error": {"code": "READ_TIMEOUT", "message": "the read function did not answer in time."}}
+        if name in ("EndpointConnectionError", "ConnectTimeoutError", "NoCredentialsError", "RuntimeError"):
+            raise ReadUnavailable(name) from None
+        raise
+    stream = resp.get("Payload")
+    raw = stream.read() if hasattr(stream, "read") else (stream or b"")
+    if resp.get("FunctionError"):
+        return {"success": False, "error": {"code": "INTERNAL_ERROR", "message": "the read function failed."}}
+    try:
+        parsed = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+    except (ValueError, UnicodeDecodeError):
+        return {"success": False, "error": {"code": "INTERNAL_ERROR", "message": "the read function answered with text that is not JSON."}}
+    # A function behind a URL may wrap its answer as {statusCode, body}; accept both shapes.
+    if isinstance(parsed, dict) and "statusCode" in parsed and isinstance(parsed.get("body"), str):
+        try:
+            inner = json.loads(parsed["body"])
+        except ValueError:
+            inner = {}
+        if isinstance(inner, dict):
+            inner.setdefault("statusCode", parsed.get("statusCode"))
+            return inner
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _code_registry_call() -> Dict[str, Any]:
+    return _coordination_api_request("GET", "/code-repos")
+
+
+def _code_installation_call() -> Optional[Dict[str, Any]]:
+    """The repos the installation covers, by name only. None when the route is not there yet."""
+    resp = _github_api_request("GET", "/code/installation-repos")
+    if isinstance(resp, dict) and resp.get("success") is not False and isinstance(resp.get("repos"), list):
+        return {"repos": [str(r) for r in resp["repos"]]}
+    return None
+
+
+def _code_read_client():
+    from mcp_server.code_read import CodeReadClient
+
+    return CodeReadClient(
+        snapshot=_code_snapshot_request,
+        invoke=_code_read_invoke,
+        registry=_code_registry_call,
+        installation=_code_installation_call,
+    )
+
+
+async def _code_repos(args: dict) -> list[TextContent]:
+    """code.repos: every repo the installation covers with its state (readable, excluded or unclassified)."""
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos()))
+
+
+def _code_tree_args(args: dict) -> Dict[str, Any]:
+    picked: Dict[str, Any] = {}
+    for key in ("repo", "project_id", "ref", "path", "depth"):
+        if args.get(key) is not None:
+            picked[key] = args.get(key)
+    return picked
+
+
+def _code_get_args(args: dict) -> Dict[str, Any]:
+    picked: Dict[str, Any] = {}
+    for key in ("repo", "project_id", "ref", "path", "line_start", "line_end"):
+        if args.get(key) is not None:
+            picked[key] = args.get(key)
+    return picked
+
+
+def _code_search_args(args: dict) -> Dict[str, Any]:
+    picked: Dict[str, Any] = {}
+    for key in ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"):
+        if args.get(key) is not None:
+            picked[key] = args.get(key)
+    return picked
+
+
+async def _code_tree(args: dict) -> list[TextContent]:
+    """code.tree: names, types and sizes under a path at a ref's commit."""
+    picked = _code_tree_args(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", picked)))
+
+
+async def _code_get(args: dict) -> list[TextContent]:
+    """code.get: a line range of one file at a ref's commit (at most 400 lines or 64 KB)."""
+    picked = _code_get_args(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", picked)))
+
+
+async def _code_search(args: dict) -> list[TextContent]:
+    """code.search: matches for a literal or regex pattern at a ref's commit."""
+    picked = _code_search_args(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", picked)))
+
+
+def _code_unclassified_count() -> Optional[int]:
+    """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
+    summary = _code_read_client().repos()
+    counts = summary.get("counts") if isinstance(summary, dict) else None
+    value = counts.get("unclassified") if isinstance(counts, dict) else None
+    return value if isinstance(value, int) else None
+
+
+def _code_capabilities() -> Dict[str, Any]:
+    """code_capabilities for connection health: the actions present, the unclassified repo count and the
+    rule block version. The count is cached per container for 5 minutes. Health waits at most 2.5 s for it;
+    a slower answer is reported as None (unknown) and lands in the cache for the next call."""
+    import concurrent.futures
+
+    now = time.monotonic()
+    try:
+        from tool_defer_loading import GITHUB_RULE_BLOCK_VERSION as rule_block_version
+    except Exception:  # noqa: BLE001
+        rule_block_version = None
+    count: Optional[int] = None
+    if now < _code_capabilities_cache.get("expires", 0.0):
+        count = _code_capabilities_cache.get("count")
+    else:
+        pending = _code_capabilities_cache.get("future")
+        if pending is None or pending.done():
+            pending = _code_capabilities_executor.submit(_code_unclassified_count)
+            _code_capabilities_cache["future"] = pending
+
+            def _store(fut: Any) -> None:
+                try:
+                    _code_capabilities_cache["count"] = fut.result()
+                except Exception:  # noqa: BLE001
+                    _code_capabilities_cache["count"] = None
+                _code_capabilities_cache["expires"] = time.monotonic() + _CODE_CAPABILITIES_TTL_SECONDS
+
+            pending.add_done_callback(_store)
+        try:
+            count = pending.result(timeout=2.5)
+        except (concurrent.futures.TimeoutError, Exception):  # noqa: BLE001 - never fail health on this block
+            count = None
+    return {
+        "actions": sorted(a for a in _SEARCH_ACTIONS if a.startswith("code.")),
+        "unclassified_repo_count": count,
+        "rule_block_version": rule_block_version,
+    }
+
+
 async def _component_propose(args: dict) -> list[TextContent]:
     """Propose a new component record (ENC-FTR-076 / ENC-TSK-E08).
 
@@ -11648,6 +11881,10 @@ _TOOL_HANDLERS = {
     "ping_fire": _ping_fire,
     "ping_cancel": _ping_cancel,
     "ping_list": _ping_list,
+    "code_repos": _code_repos,
+    "code_tree": _code_tree,
+    "code_get": _code_get,
+    "code_search": _code_search,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,
