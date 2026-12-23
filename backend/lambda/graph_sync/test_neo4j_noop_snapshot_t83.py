@@ -42,9 +42,12 @@ def test_snapshot_covers_the_changed_surfaces():
     for needed in ("gqa._reconstruct_pathway_edges", "fwr._apply_reinforcement[legacy ids]", "fwr._apply_decay",
                    "gqa._hybrid_vector_ranks", "dedup.compute_graph_signals", "gqa._query_path",
                    "gqa._hybrid_keyword_ranks", "backup.collect_schema", "ghm._compute_metrics",
-                   "gs._reconcile_edges", "titan._coverage_for_label"):
+                   "gs._reconcile_edges", "titan._coverage_for_label",
+                   "gqa._hybrid_keyword_ranks[fulltext fails -> token fallback]", "gqa._query_traversal[both]",
+                   "gs.batched_repository_flush", "gs.batched_repository_flush[batch fails -> per record]",
+                   "backfill.report_counts", "backup.export_nodes", "gs._project_recipe_head"):
         assert needed in calls, needed
-    assert sum(len(c["statements"]) for c in golden) > 80
+    assert len(golden) >= 83 and sum(len(c["statements"]) for c in golden) >= 190
 
 
 def test_negative_control_the_comparison_notices_a_changed_statement():

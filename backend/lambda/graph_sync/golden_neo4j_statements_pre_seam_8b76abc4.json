@@ -233,6 +233,141 @@
   ]
  },
  {
+  "call": "gqa._query_traversal[up]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "project_id",
+     "record_id"
+    ],
+    "text": "MATCH path = (start)-[:RELATED_TO*1..2]->(ancestor) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n"
+   }
+  ]
+ },
+ {
+  "call": "gqa._query_traversal[down]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "project_id",
+     "record_id"
+    ],
+    "text": "MATCH path = (child)-[:RELATED_TO*1..2]->(start) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n"
+   }
+  ]
+ },
+ {
+  "call": "gqa._query_traversal[both]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "project_id",
+     "record_id"
+    ],
+    "text": "MATCH path = (start)-[:RELATED_TO*1..2]-(related) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n"
+   }
+  ]
+ },
+ {
+  "call": "gqa._query_path[depth 9]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "from_id",
+     "project_id",
+     "to_id"
+    ],
+    "text": "MATCH (a), (b), path = shortestPath((a)-[*..5]-(b)) WHERE a.record_id = $from_id AND a.project_id = $project_id AND b.record_id = $to_id AND b.project_id = $project_id AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) RETURN path"
+   }
+  ]
+ },
+ {
+  "call": "gqa._query_keyword[no type]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "limit",
+     "project_id",
+     "search_query"
+    ],
+    "text": "MATCH (n) WHERE n.project_id = $project_id AND (toLower(n.title) CONTAINS toLower($search_query) OR n.record_id CONTAINS toUpper($search_query)) OPTIONAL MATCH (n)-[r]-(neighbor) WHERE neighbor.project_id = $project_id RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors LIMIT $limit"
+   }
+  ]
+ },
+ {
+  "call": "gqa._hybrid_keyword_ranks[fulltext fails -> token fallback]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "ft_query",
+     "index_name",
+     "label",
+     "limit",
+     "project_id"
+    ],
+    "text": "CALL db.index.fulltext.queryNodes($index_name, $ft_query) YIELD node, score WHERE node.project_id = $project_id AND ($label IS NULL OR $label IN labels(node)) RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   },
+   {
+    "params": [
+     "ft_query",
+     "index_name",
+     "label",
+     "limit",
+     "project_id"
+    ],
+    "text": "CALL db.index.fulltext.queryNodes($index_name, $ft_query) YIELD node, score WHERE node.project_id = $project_id AND ($label IS NULL OR $label IN labels(node)) RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   },
+   {
+    "params": [
+     "limit",
+     "project_id",
+     "tokens"
+    ],
+    "text": "MATCH (n) WHERE n.project_id = $project_id AND ANY(t IN $tokens WHERE toLower(coalesce(n.title, '')) CONTAINS t) WITH n, reduce(s = 0.0, t IN $tokens | s   + (CASE WHEN toLower(coalesce(n.title, '')) CONTAINS t THEN 3.0 ELSE 0.0 END) ) AS score WHERE score > 0.0 RETURN n.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   }
+  ]
+ },
+ {
+  "call": "gqa._hybrid_keyword_ranks[fulltext fails, label]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "ft_query",
+     "index_name",
+     "label",
+     "limit",
+     "project_id"
+    ],
+    "text": "CALL db.index.fulltext.queryNodes($index_name, $ft_query) YIELD node, score WHERE node.project_id = $project_id AND ($label IS NULL OR $label IN labels(node)) RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   },
+   {
+    "params": [
+     "ft_query",
+     "index_name",
+     "label",
+     "limit",
+     "project_id"
+    ],
+    "text": "CALL db.index.fulltext.queryNodes($index_name, $ft_query) YIELD node, score WHERE node.project_id = $project_id AND ($label IS NULL OR $label IN labels(node)) RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   },
+   {
+    "params": [
+     "limit",
+     "project_id",
+     "tokens"
+    ],
+    "text": "MATCH (n:Issue) WHERE n.project_id = $project_id AND ANY(t IN $tokens WHERE toLower(coalesce(n.title, '')) CONTAINS t) WITH n, reduce(s = 0.0, t IN $tokens | s   + (CASE WHEN toLower(coalesce(n.title, '')) CONTAINS t THEN 3.0 ELSE 0.0 END) ) AS score WHERE score > 0.0 RETURN n.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+   }
+  ]
+ },
+ {
   "call": "gqa._read_anchor_embedding",
   "error": null,
   "statements": [
@@ -459,17 +594,59 @@
  {
   "call": "gqa._hybrid_graph_ranks_gds_warm",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "name"
+    ],
+    "text": "CALL gds.graph.exists($name) YIELD exists RETURN exists"
+   }
+  ]
  },
  {
   "call": "gqa._refresh_standing_projection",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "name"
+    ],
+    "text": "CALL gds.graph.exists($name) YIELD exists WITH exists WHERE exists CALL gds.graph.drop($name) YIELD graphName RETURN graphName"
+   },
+   {
+    "params": [
+     "memory",
+     "name",
+     "project_id"
+    ],
+    "text": "\n                MATCH (src) WHERE src.project_id = $project_id AND NOT src:GdsProjectionMeta\n                OPTIONAL MATCH (src)-[r:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO]->(tgt)\n                WHERE tgt IS NOT NULL AND tgt.project_id = $project_id\n                WITH gds.graph.project(\n                    $name,\n                    src,\n                    tgt,\n                    {relationshipProperties: {weight: CASE type(r) WHEN 'IMPLEMENTS' THEN 1.0 WHEN 'ADDRESSES' THEN 0.9 WHEN 'INVESTIGATES' THEN 0.85 WHEN 'INVESTIGATED_BY' THEN 0.85 WHEN 'RELATED_TO' THEN 0.75 WHEN 'LEARNED_FROM' THEN 0.7 WHEN 'HANDS_OFF' THEN 0.65 WHEN 'CHILD_OF' THEN 0.6 WHEN 'PLAN_CONTAINS' THEN 0.55 WHEN 'TRACKS_WAVE_OF' THEN 0.5 WHEN 'HAS_WAVE_DOC' THEN 0.5 WHEN 'BELONGS_TO' THEN 0.3 ELSE 0.4 END, flow_weight: coalesce(r.flow_weight, 1.0)}},\n                    {memory: $memory}\n                ) AS g\n                RETURN g.graphName AS graphName, g.nodeCount AS nodeCount, g.relationshipCount AS relationshipCount\n                "
+   },
+   {
+    "params": [
+     "name",
+     "weight_prop"
+    ],
+    "text": "MERGE (m:GdsProjectionMeta {name: $name}) SET m.last_refresh = datetime(), m.last_refresh_epoch_ms = timestamp(), m.weight_property = $weight_prop"
+   }
+  ]
  },
  {
   "call": "gqa._standing_projection_status",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "name"
+    ],
+    "text": "CALL gds.graph.exists($name) YIELD exists RETURN exists"
+   },
+   {
+    "params": [
+     "name"
+    ],
+    "text": "MATCH (m:GdsProjectionMeta {name: $name}) RETURN m.last_refresh AS last_refresh, m.last_refresh_epoch_ms AS lr_ms, timestamp() AS now_ms"
+   }
+  ]
  },
  {
   "call": "gqa._check_gds_available",
@@ -763,12 +940,33 @@
  {
   "call": "gs._purge_orphan_placeholders",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH (n:Issue {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
+   },
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH (n:Task {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
+   }
+  ]
  },
  {
   "call": "gs._delete_relationship_edge",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "source_id",
+     "target_id"
+    ],
+    "text": "MATCH (s {record_id: $source_id})-[r:ADVANCES_GENERATION {source_id: $source_id, target_id: $target_id}]->(t {record_id: $target_id}) DELETE r"
+   }
+  ]
  },
  {
   "call": "gs._read_node_version_seq",
@@ -911,7 +1109,32 @@
  {
   "call": "gs._upsert_relationship_edge",
   "error": null,
-  "statements": []
+  "statements": [
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "props",
+     "source_id",
+     "target_id"
+    ],
+    "text": "MATCH (s {record_id: $source_id}), (t {record_id: $target_id}) MERGE (s)-[r:ADVANCES_GENERATION {source_id: $source_id, target_id: $target_id}]->(t) SET r += $props RETURN count(*) AS n"
+   }
+  ]
  },
  {
   "call": "gs._delete_node",
@@ -1022,5 +1245,583 @@
   "call": "gs._reconcile_agent_edges",
   "error": null,
   "statements": []
+ },
+ {
+  "call": "titan._write_embedding",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "h",
+     "project_id",
+     "record_id",
+     "vec"
+    ],
+    "text": "MATCH (n:Task {record_id: $record_id, project_id: $project_id}) SET n.embedding = $vec,     n.embedding_text_hash = $h RETURN count(n) AS updated"
+   }
+  ]
+ },
+ {
+  "call": "ghm._compute_dedup_signals",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Task`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   },
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Issue`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   },
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Feature`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   },
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Plan`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   },
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Lesson`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   },
+   {
+    "params": [
+     "project_id"
+    ],
+    "text": "MATCH (n:`Document`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid"
+   }
+  ]
+ },
+ {
+  "call": "backup.export_nodes",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "after",
+     "page"
+    ],
+    "text": "MATCH (n) WHERE elementId(n) > $after RETURN elementId(n) AS eid, labels(n) AS labels, properties(n) AS props ORDER BY eid LIMIT $page"
+   }
+  ]
+ },
+ {
+  "call": "backup.export_relationships",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "after",
+     "page"
+    ],
+    "text": "MATCH (a)-[r]->(b) WHERE elementId(r) > $after RETURN elementId(r) AS eid, type(r) AS type, properties(r) AS props, elementId(a) AS start_eid, elementId(b) AS end_eid, labels(a) AS start_labels, labels(b) AS end_labels, coalesce(a.record_id, a.doc_id, a.id, a.item_id, a.project_id) AS start_key, coalesce(b.record_id, b.doc_id, b.id, b.item_id, b.project_id) AS end_key ORDER BY eid LIMIT $page"
+   }
+  ]
+ },
+ {
+  "call": "backfill._wipe_graph",
+  "error": null,
+  "statements": [
+   {
+    "params": [],
+    "text": "MATCH (n) DETACH DELETE n"
+   }
+  ]
+ },
+ {
+  "call": "backfill.report_counts",
+  "error": null,
+  "statements": [
+   {
+    "params": [],
+    "text": "MATCH (n) RETURN count(n) AS cnt"
+   },
+   {
+    "params": [],
+    "text": "MATCH ()-[r]->() RETURN count(r) AS cnt"
+   }
+  ]
+ },
+ {
+  "call": "backfill.show_vector_indexes",
+  "error": null,
+  "statements": [
+   {
+    "params": [],
+    "text": "SHOW VECTOR INDEXES YIELD name, state, labelsOrTypes, properties, options"
+   }
+  ]
+ },
+ {
+  "call": "backfill.edge_type_counts",
+  "error": null,
+  "statements": [
+   {
+    "params": [],
+    "text": "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS total, sum(CASE WHEN r.source_id IS NOT NULL THEN 1 ELSE 0 END) AS source_id, sum(CASE WHEN r.source_id IS NULL AND r.source IS NOT NULL THEN 1 ELSE 0 END) AS marked, sum(CASE WHEN r.source_id IS NULL AND r.source IS NULL THEN 1 ELSE 0 END) AS unmarked"
+   },
+   {
+    "params": [],
+    "text": "MATCH (a)-[r]->(b) WITH type(r) AS t, a, b, count(*) AS c WHERE c > 1 RETURN t, count(*) AS shared_triples"
+   }
+  ]
+ },
+ {
+  "call": "backfill.run_nodes_only",
+  "error": null,
+  "statements": []
+ },
+ {
+  "call": "backfill.run_nodes_only[records]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "pid"
+    ],
+    "text": "MERGE (p:Project {project_id: $pid})"
+   },
+   {
+    "params": [
+     "props",
+     "record_id"
+    ],
+    "text": "MERGE (n:Task {record_id: $record_id}) SET n += $props SET n.is_placeholder = false"
+   }
+  ]
+ },
+ {
+  "call": "gs._project_recipe_head",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "props",
+     "rid"
+    ],
+    "text": "MERGE (n:Recipe {record_id: $rid}) SET n += $props SET n.is_placeholder = false"
+   },
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH (n:Recipe {record_id: $rid})-[r:RECIPE_SERVES_PROJECT|RECIPE_IMPLEMENTS_FEATURE]->() DELETE r"
+   },
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH ()-[r:PROJECT_SERVED_BY_RECIPE|IMPLEMENTED_BY_RECIPE]->(n:Recipe {record_id: $rid}) DELETE r"
+   }
+  ]
+ },
+ {
+  "call": "gs._project_recipe_version",
+  "error": null,
+  "statements": []
+ },
+ {
+  "call": "gs._project_recipe_run",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "gesc",
+     "gstep",
+     "props",
+     "rid"
+    ],
+    "text": "MERGE (n:RecipeRun {record_id: $rid}) SET n += $props SET n.is_placeholder = false, n.gate_escalation_id = $gesc, n.gate_step_id = $gstep"
+   }
+  ]
+ },
+ {
+  "call": "gs._merge_mutated_edge",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:AgentSession {record_id: $rid}) WITH count(x) AS existed MERGE (n:AgentSession {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "rid",
+     "sid"
+    ],
+    "text": "MATCH (s:AgentSession {record_id: $sid}), (t:Task {record_id: $rid}) MERGE (s)-[:MUTATED]->(t)"
+   }
+  ]
+ },
+ {
+  "call": "gs._reconcile_mentions_edges",
+  "error": null,
+  "statements": []
+ },
+ {
+  "call": "gs._project_mutated_edge",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:AgentSession {record_id: $rid}) WITH count(x) AS existed MERGE (n:AgentSession {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "rid",
+     "sid"
+    ],
+    "text": "MATCH (s:AgentSession {record_id: $sid}), (t:Task {record_id: $rid}) MERGE (s)-[:MUTATED]->(t)"
+   }
+  ]
+ },
+ {
+  "call": "gs._project_recipe_record",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "props",
+     "rid"
+    ],
+    "text": "MERGE (n:Recipe {record_id: $rid}) SET n += $props SET n.is_placeholder = false"
+   },
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH (n:Recipe {record_id: $rid})-[r:RECIPE_SERVES_PROJECT|RECIPE_IMPLEMENTS_FEATURE]->() DELETE r"
+   },
+   {
+    "params": [
+     "rid"
+    ],
+    "text": "MATCH ()-[r:PROJECT_SERVED_BY_RECIPE|IMPLEMENTED_BY_RECIPE]->(n:Recipe {record_id: $rid}) DELETE r"
+   }
+  ]
+ },
+ {
+  "call": "gs.batched_repository_flush",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "rids"
+    ],
+    "text": "UNWIND $rids AS rid MATCH (n:Task {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h"
+   },
+   {
+    "params": [
+     "rids"
+    ],
+    "text": "UNWIND $rids AS rid MATCH (n:Issue {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MERGE (n:Task {record_id: __row.record_id}) SET n += __row.props SET n.is_placeholder = false SET n.status = __row.status_val } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (n:Task {record_id: __row.rid})-[r]->() WHERE type(r) IN __row.start_owned AND type(r) <> 'SUPERSEDED_BY' AND r.source_id IS NULL DELETE r } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (n:Task), (p:Project) WHERE n.record_id = __row.rid AND p.project_id = __row.pid MERGE (n)-[:BELONGS_TO {source: 'field'}]->(p) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (child:Task), (parent:Task) WHERE child.record_id = __row.child_id AND parent.record_id = __row.parent_id MERGE (child)-[:CHILD_OF {source: 'field'}]->(parent) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row OPTIONAL MATCH (x:Task {record_id: __row.rid}) WITH __row, count(x) AS existed MERGE (n:Task {record_id: __row.rid}) ON CREATE SET n.is_placeholder = true, n.project_id = __row.project_id, n.placeholder_created_at = __row.now RETURN existed = 0 AS created } RETURN __row.__i AS __i, created"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (a:Task) WHERE a.record_id = __row.aid MATCH (b:Task) WHERE b.record_id = __row.bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH __row, a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row OPTIONAL MATCH (x:Issue {record_id: __row.rid}) WITH __row, count(x) AS existed MERGE (n:Issue {record_id: __row.rid}) ON CREATE SET n.is_placeholder = true, n.project_id = __row.project_id, n.placeholder_created_at = __row.now RETURN existed = 0 AS created } RETURN __row.__i AS __i, created"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (a:Task) WHERE a.record_id = __row.aid MATCH (b:Issue) WHERE b.record_id = __row.bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH __row, a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (t:Task) WHERE t.record_id = __row.tid MATCH (i:Issue) WHERE i.record_id = __row.iid OPTIONAL MATCH (i)-[:SUPERSEDED_BY]->(canon) WITH __row, t, coalesce(canon, i) AS tgt WHERE tgt.record_id <> t.record_id MERGE (t)-[:ADDRESSES {source: 'field'}]->(tgt) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row OPTIONAL MATCH (x:Feature {record_id: __row.rid}) WITH __row, count(x) AS existed MERGE (n:Feature {record_id: __row.rid}) ON CREATE SET n.is_placeholder = true, n.project_id = __row.project_id, n.placeholder_created_at = __row.now RETURN existed = 0 AS created } RETURN __row.__i AS __i, created"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (a:Task), (b:Feature) WHERE a.record_id = __row.aid AND b.record_id = __row.bid MERGE (a)-[:RELATED_TO {source: 'field'}]->(b) } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MATCH (t:Task), (f:Feature) WHERE t.record_id = __row.tid AND f.record_id = __row.fid MERGE (t)-[:IMPLEMENTS {source: 'field'}]->(f) } RETURN count(*) AS __n"
+   }
+  ]
+ },
+ {
+  "call": "gs.batched_repository_flush[batch fails -> per record]",
+  "error": null,
+  "statements": [
+   {
+    "params": [
+     "rids"
+    ],
+    "text": "UNWIND $rids AS rid MATCH (n:Task {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h"
+   },
+   {
+    "params": [
+     "rids"
+    ],
+    "text": "UNWIND $rids AS rid MATCH (n:Issue {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h"
+   },
+   {
+    "params": [
+     "__rows"
+    ],
+    "text": "UNWIND $__rows AS __row CALL { WITH __row MERGE (n:Task {record_id: __row.record_id}) SET n += __row.props SET n.is_placeholder = false SET n.status = __row.status_val } RETURN count(*) AS __n"
+   },
+   {
+    "params": [
+     "props",
+     "record_id",
+     "status_val"
+    ],
+    "text": "MERGE (n:Task {record_id: $record_id}) SET n += $props SET n.is_placeholder = false SET n.status = $status_val"
+   },
+   {
+    "params": [
+     "rid",
+     "start_owned"
+    ],
+    "text": "MATCH (n:Task {record_id: $rid})-[r]->() WHERE type(r) IN $start_owned AND type(r) <> 'SUPERSEDED_BY' AND r.source_id IS NULL DELETE r"
+   },
+   {
+    "params": [
+     "pid",
+     "rid"
+    ],
+    "text": "MATCH (n:Task), (p:Project) WHERE n.record_id = $rid AND p.project_id = $pid MERGE (n)-[:BELONGS_TO {source: 'field'}]->(p)"
+   },
+   {
+    "params": [
+     "child_id",
+     "parent_id"
+    ],
+    "text": "MATCH (child:Task), (parent:Task) WHERE child.record_id = $child_id AND parent.record_id = $parent_id MERGE (child)-[:CHILD_OF {source: 'field'}]->(parent)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task) WHERE a.record_id = $aid MATCH (b:Task) WHERE b.record_id = $bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Issue {record_id: $rid}) WITH count(x) AS existed MERGE (n:Issue {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task) WHERE a.record_id = $aid MATCH (b:Issue) WHERE b.record_id = $bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "iid",
+     "tid"
+    ],
+    "text": "MATCH (t:Task) WHERE t.record_id = $tid MATCH (i:Issue) WHERE i.record_id = $iid OPTIONAL MATCH (i)-[:SUPERSEDED_BY]->(canon) WITH t, coalesce(canon, i) AS tgt WHERE tgt.record_id <> t.record_id MERGE (t)-[:ADDRESSES {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Feature {record_id: $rid}) WITH count(x) AS existed MERGE (n:Feature {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task), (b:Feature) WHERE a.record_id = $aid AND b.record_id = $bid MERGE (a)-[:RELATED_TO {source: 'field'}]->(b)"
+   },
+   {
+    "params": [
+     "fid",
+     "tid"
+    ],
+    "text": "MATCH (t:Task), (f:Feature) WHERE t.record_id = $tid AND f.record_id = $fid MERGE (t)-[:IMPLEMENTS {source: 'field'}]->(f)"
+   },
+   {
+    "params": [
+     "props",
+     "record_id",
+     "status_val"
+    ],
+    "text": "MERGE (n:Task {record_id: $record_id}) SET n += $props SET n.is_placeholder = false SET n.status = $status_val"
+   },
+   {
+    "params": [
+     "rid",
+     "start_owned"
+    ],
+    "text": "MATCH (n:Task {record_id: $rid})-[r]->() WHERE type(r) IN $start_owned AND type(r) <> 'SUPERSEDED_BY' AND r.source_id IS NULL DELETE r"
+   },
+   {
+    "params": [
+     "pid",
+     "rid"
+    ],
+    "text": "MATCH (n:Task), (p:Project) WHERE n.record_id = $rid AND p.project_id = $pid MERGE (n)-[:BELONGS_TO {source: 'field'}]->(p)"
+   },
+   {
+    "params": [
+     "child_id",
+     "parent_id"
+    ],
+    "text": "MATCH (child:Task), (parent:Task) WHERE child.record_id = $child_id AND parent.record_id = $parent_id MERGE (child)-[:CHILD_OF {source: 'field'}]->(parent)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Task {record_id: $rid}) WITH count(x) AS existed MERGE (n:Task {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task) WHERE a.record_id = $aid MATCH (b:Task) WHERE b.record_id = $bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Issue {record_id: $rid}) WITH count(x) AS existed MERGE (n:Issue {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task) WHERE a.record_id = $aid MATCH (b:Issue) WHERE b.record_id = $bid OPTIONAL MATCH (b)-[:SUPERSEDED_BY]->(canon) WITH a, coalesce(canon, b) AS tgt WHERE tgt.record_id <> a.record_id MERGE (a)-[:RELATED_TO {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "iid",
+     "tid"
+    ],
+    "text": "MATCH (t:Task) WHERE t.record_id = $tid MATCH (i:Issue) WHERE i.record_id = $iid OPTIONAL MATCH (i)-[:SUPERSEDED_BY]->(canon) WITH t, coalesce(canon, i) AS tgt WHERE tgt.record_id <> t.record_id MERGE (t)-[:ADDRESSES {source: 'field'}]->(tgt)"
+   },
+   {
+    "params": [
+     "now",
+     "project_id",
+     "rid"
+    ],
+    "text": "OPTIONAL MATCH (x:Feature {record_id: $rid}) WITH count(x) AS existed MERGE (n:Feature {record_id: $rid}) ON CREATE SET n.is_placeholder = true, n.project_id = $project_id, n.placeholder_created_at = $now RETURN existed = 0 AS created"
+   },
+   {
+    "params": [
+     "aid",
+     "bid"
+    ],
+    "text": "MATCH (a:Task), (b:Feature) WHERE a.record_id = $aid AND b.record_id = $bid MERGE (a)-[:RELATED_TO {source: 'field'}]->(b)"
+   },
+   {
+    "params": [
+     "fid",
+     "tid"
+    ],
+    "text": "MATCH (t:Task), (f:Feature) WHERE t.record_id = $tid AND f.record_id = $fid MERGE (t)-[:IMPLEMENTS {source: 'field'}]->(f)"
+   }
+  ]
  }
 ]

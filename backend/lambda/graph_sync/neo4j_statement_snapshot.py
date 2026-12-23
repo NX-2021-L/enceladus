@@ -16,6 +16,7 @@ import os
 import sys
 
 REC = []
+FAIL = []  # substrings: a statement containing one is recorded, then raises (exercises fallback chains)
 
 
 class _Row(dict):
@@ -36,7 +37,11 @@ class _Result:
         return _Row()
 
     def consume(self):
-        return type("S", (), {"counters": type("C", (), {})()})()
+        class _Counters:
+            def __getattr__(self, name):
+                return 0
+
+        return type("S", (), {"counters": _Counters()})()
 
     def data(self):
         return []
@@ -47,6 +52,8 @@ class _Tx:
         params = dict(parameters or {})
         params.update(kw)
         REC.append({"text": str(query), "params": sorted(params)})
+        if any(f in str(query) for f in FAIL):
+            raise RuntimeError("injected failure")
         return _Result()
 
 
@@ -98,20 +105,21 @@ def _load(root, rel, name):
     return mod
 
 
-def _call(out, label, fn, *a, **k):
+def _call(out, _call_label, fn, *a, **k):
     start = len(REC)
     err = None
     try:
         fn(*a, **k)
     except BaseException as exc:  # noqa: BLE001 - a raised error is part of the snapshot
         err = type(exc).__name__
-    out.append({"call": label, "statements": REC[start:], "error": err})
+    out.append({"call": _call_label, "statements": REC[start:], "error": err})
     del REC[start:]
 
 
 def run(root):
     os.environ.pop("GRAPH_ENGINE", None)
     os.environ.setdefault("AWS_DEFAULT_REGION", "us-west-2")
+    os.environ["GDS_STANDING_PROJECTION_PREFIX"] = "sp"
     out = []
     drv = _Driver()
     L = os.path.join(root, "backend", "lambda")
@@ -123,6 +131,17 @@ def run(root):
         _call(out, f"gqa.{name}", getattr(gqa, name), drv, "enceladus", dict(P))
         _call(out, f"gqa.{name}[explicit ids]", getattr(gqa, name), drv, "enceladus",
               {**P, "record_ids": "ENC-TSK-1,ENC-TSK-2", "ids": "ENC-TSK-1,ENC-TSK-2"})
+    for direction in ("up", "down", "both"):
+        _call(out, f"gqa._query_traversal[{direction}]", gqa._query_traversal, drv, "enceladus",
+              {**P, "direction": direction, "min_weight": "0.5", "edge_type": "RELATED_TO"})
+    _call(out, "gqa._query_path[depth 9]", gqa._query_path, drv, "enceladus", {**P, "depth": 9})
+    _call(out, "gqa._query_keyword[no type]", gqa._query_keyword, drv, "enceladus", {"query": "graph seam"})
+    FAIL[:] = ["db.index.fulltext.queryNodes"]
+    _call(out, "gqa._hybrid_keyword_ranks[fulltext fails -> token fallback]", gqa._hybrid_keyword_ranks, drv,
+          "enceladus", "graph seam", 25)
+    _call(out, "gqa._hybrid_keyword_ranks[fulltext fails, label]", gqa._hybrid_keyword_ranks, drv, "enceladus",
+          "graph seam", 25, "issue")
+    FAIL[:] = []
     _call(out, "gqa._read_anchor_embedding", gqa._read_anchor_embedding, drv, "enceladus", "ENC-TSK-1")
     _call(out, "gqa._hybrid_vector_ranks", gqa._hybrid_vector_ranks, drv, "enceladus", [0.1] * 4, 25)
     _call(out, "gqa._hybrid_vector_ranks[task]", gqa._hybrid_vector_ranks, drv, "enceladus", [0.1] * 4, 25, "task")
@@ -171,13 +190,14 @@ def run(root):
                     os.path.join(root, "backend/lambda/prod_health_monitor/lambda_function.py")).read()})
 
     gs = _load(root, "backend/lambda/graph_sync/lambda_function.py", "snap_gs")
+    REL = sorted(gs.RELATIONSHIP_TYPE_TO_EDGE_LABEL)[0] if getattr(gs, "RELATIONSHIP_TYPE_TO_EDGE_LABEL", None) else "x"
     rec = {"record_id": "ENC-TSK-1", "record_type": "task", "project_id": "enceladus", "title": "t",
            "status": "open", "parent": "ENC-PLN-1", "related_task_ids": ["ENC-TSK-2"], "related_issue_ids": ["ENC-ISS-1"],
            "related_feature_ids": ["ENC-FTR-1"], "components": ["comp-a"], "history": [], "source_id": "ENC-TSK-1",
-           "target_id": "ENC-TSK-2", "relationship_type": "related-to", "status_rel": "active"}
+           "target_id": "ENC-TSK-2", "relationship_type": REL, "status_rel": "active"}
     tx = _Tx()
-    for name, args in (("_upsert_project_node", ("enceladus",)), ("_purge_orphan_placeholders", (set(),)),
-                       ("_delete_relationship_edge", ("rel#a#b#c",)), ("_read_node_version_seq", ("Task", "ENC-TSK-1")),
+    for name, args in (("_upsert_project_node", ("enceladus",)), ("_purge_orphan_placeholders", ({("Task", "ENC-TSK-9"), ("Issue", "ENC-ISS-9")},)),
+                       ("_delete_relationship_edge", ("rel#ENC-TSK-1#%s#ENC-TSK-2" % REL,)), ("_read_node_version_seq", ("Task", "ENC-TSK-1")),
                        ("_read_existing_embedding_hash", ("Task", "ENC-TSK-1")),
                        ("_write_embedding", ("Task", "ENC-TSK-1", {"embedding": [0.1], "embedding_text_hash": "h"})),
                        ("_upsert_node", (rec,)), ("_reconcile_edges", (rec,)),
@@ -188,6 +208,57 @@ def run(root):
         fn = getattr(gs, name, None)
         if fn is not None:
             _call(out, f"gs.{name}", fn, tx, *args)
+    _call(out, "titan._write_embedding", tb._write_embedding, drv, record_id="ENC-TSK-1", label="Task",
+          project_id="enceladus", embedding=[0.1], embedding_hash="h")
+    _call(out, "ghm._compute_dedup_signals", ghm._compute_dedup_signals, drv)
+    _call(out, "backup.export_nodes", nb.export_nodes, drv, lambda r: None, 10, None, 1)
+    _call(out, "backup.export_relationships", nb.export_relationships, drv, lambda r: None, 10, None, 1)
+
+    bf = _load(root, "tools/backfill_graph.py", "snap_backfill")
+    for name, args in (("_wipe_graph", (drv,)), ("report_counts", (drv,)), ("show_vector_indexes", (drv,)),
+                       ("edge_type_counts", (drv,)), ("run_nodes_only", (drv, [])),
+                       ("run_nodes_only[records]", (drv, [{"record_id": "ENC-TSK-1", "record_type": "task",
+                                                          "project_id": "enceladus", "title": "t"}]))):
+        fn = getattr(bf, name.split("[")[0], None)
+        if fn is not None:
+            _call(out, f"backfill.{name}", fn, *args)
+
+    for name, args in (("_project_recipe_head", ({"record_id": "recipe#r1", "record_kind": "head", "name": "r",
+                                                  "version": 1, "project_id": "enceladus"},)),
+                       ("_project_recipe_version", ({"record_id": "recipe#r1#v1", "record_kind": "version",
+                                                     "recipe_id": "recipe#r1", "project_id": "enceladus"},)),
+                       ("_project_recipe_run", ({"record_id": "recipe_run#x", "record_type": "recipe_run",
+                                                 "recipe_id": "recipe#r1", "project_id": "enceladus"},)),
+                       ("_merge_mutated_edge", ("ENC-SES-1", "Task", "ENC-TSK-1")),
+                       ("_reconcile_mentions_edges", ("task", "Task", "ENC-TSK-1",
+                                                      {"record_id": "ENC-TSK-1", "record_type": "task",
+                                                       "project_id": "enceladus", "description": "see ENC-TSK-2"}))):
+        fn = getattr(gs, name, None)
+        if fn is not None:
+            _call(out, f"gs.{name}", fn, tx, *args)
+    _call(out, "gs._project_mutated_edge", gs._project_mutated_edge, _Session({}),
+          {"record_id": "ENC-TSK-1", "record_type": "task", "write_source": {"provider": "ENC-SES-1"}})
+    _call(out, "gs._project_recipe_record", gs._project_recipe_record, drv,
+          {"record_id": "recipe#r1", "record_kind": "head", "name": "r", "version": 1, "project_id": "enceladus"})
+
+    # the batched write path (graph_repo.Neo4jRepository: UNWIND rewrite, node-state prefetch)
+    grp = sys.modules.get("graph_repo")
+    if grp is not None:
+        def _batch():
+            repo = grp.Neo4jRepository(drv)
+            repo.prefetch_node_state([("Task", "ENC-TSK-1"), ("Issue", "ENC-ISS-1")])
+            for rid in ("ENC-TSK-1", "ENC-TSK-3"):
+                srec = repo.begin_record(("Task", rid))
+                ctx = srec.capture()
+                gs._upsert_node(ctx, {**rec, "record_id": rid})
+                gs._reconcile_edges(ctx, {**rec, "record_id": rid})
+                repo.stage(srec, version_seq=1, embedding_hash="h")
+            repo.flush()
+        _call(out, "gs.batched_repository_flush", _batch)
+        # the same flush when the batch transaction fails: per-record fallback statements
+        FAIL[:] = ["UNWIND $__rows"]
+        _call(out, "gs.batched_repository_flush[batch fails -> per record]", _batch)
+        FAIL[:] = []
     return out
 
 
