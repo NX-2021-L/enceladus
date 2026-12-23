@@ -10989,7 +10989,7 @@
       }
     },
     "checkout_service.desk_writes": {
-      "description": "ENC-TSK-T66-0B / BRD DOC-DAA271DB76AF 5.5 (D-03, D-11, D-13, D-18, D-26, D-28; T-8, T-9, T-21): the pull request desk writes in checkout_service. No new function, table or IAM grant. Responses carry numbers, states, branch names, shas and links; never a title, a body, a log or a credential.",
+      "description": "ENC-TSK-T66-0B / BRD DOC-DAA271DB76AF 5.5 (D-03, D-11, D-13, D-18, D-26, D-28; T-8, T-9, T-21): the pull request desk writes in checkout_service. No new function or table. One production IAM grant (ENC-ISS-706, io's yes recorded on the task): policy AgentSessionsTouchCfn on enceladus-checkout-service-role, dynamodb:UpdateItem on table agent-sessions only, so the session heartbeat touch stops failing; applied only by the production compute stack, gamma has its own statement. Responses carry numbers, states, branch names, shas and links; never a title, a body, a log or a credential.",
       "fields": {
         "route": {
           "type": "string",
@@ -10997,7 +10997,7 @@
         },
         "caller_checks": {
           "type": "array",
-          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo or the project's own single writable entry, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
+          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo or the project's own single writable entry, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
         },
         "pr_open": {
           "type": "object",
@@ -11013,11 +11013,11 @@
         },
         "token_scope": {
           "type": "object",
-          "definition": "One token per call, for the one repo, with exactly pull_requests write and contents write (every write and the head lookups) or pull_requests read and actions read (run lists and pull request reads). Never workflows. A merge or update that changes a .github/workflows file is refused by GitHub and answered 409 WORKFLOW_CHANGE_NEEDS_HUMAN; a human merges those."
+          "definition": "One token per call, for the one repo, with exactly pull_requests write and contents write (every write and the head lookups) or pull_requests read and actions read (run lists and pull request reads). Never workflows. A write of a .github/workflows file with this token is refused by GitHub with a plain 403 'Resource not accessible by integration' (probed on a scratch branch). A merge or update that GitHub refuses is checked against the pull request's files and, when one is under .github/workflows, answered 409 WORKFLOW_CHANGE_NEEDS_HUMAN; a human merges those. What GitHub does to a merge carrying a workflow change is not yet observed."
         },
         "config": {
           "type": "object",
-          "definition": "Environment on the checkout function: DELIVERY_LEASE_REPOS (comma list of owner/name that need a lease) and DELIVERY_LEASE_API_BASE (the plane's coordination API base for the lease read; defaults to COORDINATION_API_BASE)."
+          "definition": "Environment on the checkout function, both required, set by the compute stack: DELIVERY_LEASE_REPOS (comma list of owner/name that need a lease) and DELIVERY_LEASE_API_BASE (the plane's coordination API base for the lease read). Neither has a default: if either is missing or empty every verb answers 503 DESK_NOT_CONFIGURED before any claim check or GitHub call. There is no fallback to COORDINATION_API_BASE, whose code default is the production host, even on gamma."
         }
       }
     }
