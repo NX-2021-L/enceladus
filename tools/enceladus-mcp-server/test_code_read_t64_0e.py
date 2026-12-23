@@ -1,0 +1,607 @@
+"""ENC-TSK-T64-0E: the code read actions on the MCP server (BRD DOC-DAA271DB76AF 5.3 and 5.8).
+
+No network, no AWS, no credential: the snapshot route, the read function and the registry are fakes.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import sys
+import urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SHARED = Path(__file__).resolve().parents[2] / "backend" / "lambda" / "shared_layer" / "python"
+if str(SHARED) not in sys.path:
+    sys.path.append(str(SHARED))
+
+from mcp_server import code_read as cr  # noqa: E402
+
+COMMIT = "a" * 40
+LOCATION_KEYS = {"snapshot", "bucket", "key", "s3_key", "location"}
+
+
+def _walk(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from _walk(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _walk(v)
+
+
+class Fakes:
+    def __init__(self):
+        self.snapshot_calls = []
+        self.invokes = []
+        self.snapshot_answer = (
+            200,
+            {
+                "success": True,
+                "repo": "NX-2021-L/enceladus",
+                "ref": "v4/main",
+                "commit": COMMIT,
+                "snapshot": {"bucket": "b", "key": "gamma/code-snapshots/NX-2021-L/enceladus/x.tar.gz", "bytes": 1, "filled": False},
+            },
+        )
+        self.read_answer = {"status": 200, "success": True, "entries": [{"path": "README.md", "name": "README.md", "type": "file", "size": 10}]}
+        self.registry_answer = {
+            "entries": [
+                {"repo": "NX-2021-L/enceladus", "read_class": "readable", "default_ref": "v4/main", "project_id": "enceladus"},
+                {"repo": "NX-2021-L/nana", "read_class": "excluded", "project_id": "nana"},
+            ]
+        }
+        self.installation_answer = {"repos": ["NX-2021-L/enceladus", "NX-2021-L/nana", "NX-2021-L/stray"]}
+        self.now = 0.0
+
+    def snapshot(self, body, timeout):
+        self.snapshot_calls.append((dict(body), timeout))
+        if isinstance(self.snapshot_answer, Exception):
+            raise self.snapshot_answer
+        return self.snapshot_answer
+
+    def invoke(self, payload, remaining):
+        self.invokes.append((payload, remaining))
+        if isinstance(self.read_answer, Exception):
+            raise self.read_answer
+        return self.read_answer
+
+    def client(self, installation=True):
+        return cr.CodeReadClient(
+            snapshot=self.snapshot,
+            invoke=self.invoke,
+            registry=lambda: self.registry_answer,
+            installation=(lambda: self.installation_answer) if installation else None,
+            clock=lambda: self.now,
+        )
+
+
+@pytest.fixture
+def fk():
+    return Fakes()
+
+
+# --------------------------------------------------------------- happy paths
+
+
+def test_tree_get_and_search_carry_repo_ref_commit_and_no_snapshot_location(fk):
+    client = fk.client()
+    for action, args, answer in (
+        ("code.tree", {"repo": "NX-2021-L/enceladus", "path": "tools"}, {"entries": []}),
+        ("code.get", {"repo": "NX-2021-L/enceladus", "path": "README.md", "line_start": 1, "line_end": 5}, {"text": "hi", "total_lines": 1}),
+        ("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "def main"}, {"matches": [], "count": 0, "truncated": False}),
+    ):
+        fk.read_answer = {"status": 200, "success": True, **answer}
+        out = client.read(action, args)
+        assert out["success"] is True
+        assert (out["repo"], out["ref"], out["commit"]) == ("NX-2021-L/enceladus", "v4/main", COMMIT)
+        assert not (set(_walk(out)) & LOCATION_KEYS), action
+    # What was sent to the read function carries the commit and no snapshot location.
+    for payload, _ in fk.invokes:
+        assert set(payload) == {"action", "repo", "ref", "commit", "args"}
+        assert payload["commit"] == COMMIT
+        assert not (set(_walk(payload)) & LOCATION_KEYS)
+    assert [p["action"] for p, _ in fk.invokes] == ["tree", "get", "search"]
+
+
+def test_project_id_alone_is_enough(fk):
+    out = fk.client().read("code.tree", {"project_id": "enceladus"})
+    assert out["success"] is True
+    assert fk.snapshot_calls[0][0] == {"project_id": "enceladus"}
+
+
+def test_second_call_after_a_slow_first_fill_succeeds(fk):
+    fk.snapshot_answer = cr.SnapshotTimeout()
+    client = fk.client()
+    first = client.read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert first["success"] is False
+    err = first["error"]
+    assert err["code"] == "SNAPSHOT_PREPARING" and err["retryable"] is True
+    assert "being prepared" in err["message"] and "again" in err["message"]
+    assert fk.invokes == []  # nothing was read from a snapshot that is not there yet
+    fk.snapshot_answer = (200, {"success": True, "repo": "NX-2021-L/enceladus", "ref": "v4/main", "commit": COMMIT})
+    second = client.read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert second["success"] is True
+
+
+def test_the_snapshot_call_is_bounded_below_the_function_timeout(fk):
+    fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert fk.snapshot_calls[0][1] <= cr.SNAPSHOT_TIMEOUT_SECONDS < 30
+
+
+def test_too_little_time_left_after_the_snapshot_is_a_retryable_timeout(fk):
+    client = fk.client()
+
+    def slow_snapshot(body, timeout):
+        fk.now += 25.0
+        return fk.snapshot_answer
+
+    client.snapshot = slow_snapshot
+    out = client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "README.md"})
+    assert out["error"]["code"] == "READ_TIMEOUT" and out["error"]["retryable"] is True
+    assert fk.invokes == []
+
+
+# --------------------------------------------------------------- tokens (T-5, second half)
+
+
+def test_token_shaped_text_in_a_file_is_redacted(fk):
+    secret = "ghs_" + "A1b2C3d4" * 5
+    fk.read_answer = {"status": 200, "success": True, "text": f"token = '{secret}'\nAKIA{'B' * 16}\n", "total_lines": 2}
+    out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "x.py"})
+    blob = json.dumps(out)
+    assert secret not in blob and "AKIA" + "B" * 16 not in blob
+    assert cr.REDACTED in out["text"]
+    assert out["redacted_token_matches"] == 2
+
+
+def test_a_read_function_that_returns_a_location_or_token_key_is_stripped(fk):
+    fk.read_answer = {"status": 200, "success": True, "entries": [], "token": "x", "location": "s3://b/k", "bucket": "b"}
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert not (set(_walk(out)) & (LOCATION_KEYS | {"token"}))
+
+
+# --------------------------------------------------------------- refusals name the rule and whose step is next
+
+
+@pytest.mark.parametrize(
+    "status,code,owner,needle",
+    [
+        (404, "REPO_NOT_REGISTERED", "io", "unclassified"),
+        (403, "REPO_EXCLUDED", "io", "excluded"),
+        (404, "REF_NOT_FOUND", "caller", "branch, tag or commit"),
+        (502, "UPSTREAM_GITHUB", "caller", "githubstatus.com"),
+        (413, "SNAPSHOT_TOO_LARGE", "platform", "limit"),
+        (504, "FILL_TIMEOUT", "caller", "time bound"),
+    ],
+)
+def test_snapshot_refusals_name_the_rule_and_the_next_step(fk, status, code, owner, needle):
+    fk.snapshot_answer = (status, {"success": False, "error": {"code": code, "message": f"{code} happened."}})
+    out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a"})
+    err = out["error"]
+    assert err["code"] == code and err["status"] == status
+    assert "Rule:" in err["message"] and f"Next step ({owner})" in err["message"]
+    assert needle in err["message"]
+    assert err["details"]["next_step_owner"] == owner and err["details"]["rule"]
+    assert fk.invokes == []
+
+
+def test_excluded_refusal_says_io_marked_it_and_tells_the_session_not_to_route_around(fk):
+    fk.snapshot_answer = (403, {"success": False, "error": {"code": "REPO_EXCLUDED", "message": "NX-2021-L/nana is excluded by io's rule."}})
+    msg = fk.client().read("code.tree", {"repo": "NX-2021-L/nana"})["error"]["message"]
+    assert "excluded by io's rule" in msg
+    assert "Do not read the repo another way" in msg
+
+
+def test_upstream_status_is_carried_and_is_not_called_an_authorization_defect(fk):
+    fk.snapshot_answer = (502, {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "GitHub answered 403.", "upstream_status": 403}})
+    err = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})["error"]
+    assert err["details"]["upstream_status"] == 403
+    assert "authorization defect" in err["message"]
+
+
+def test_read_function_errors(fk):
+    client = fk.client()
+    fk.read_answer = {"status": 404, "success": False, "error": {"code": "PATH_NOT_FOUND", "message": "no such path."}}
+    assert client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "nope"})["error"]["status"] == 404
+    fk.read_answer = {"status": 415, "success": False, "error": {"code": "BINARY_FILE", "message": "binary.", "type": "image/png", "size": 12}}
+    err = client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a.png"})["error"]
+    assert err["status"] == 415 and err["details"]["type"] == "image/png" and err["details"]["size"] == 12
+    fk.read_answer = {"status": 422, "success": False, "error": {"code": "PATTERN_INVALID", "message": "bad."}}
+    assert client.read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "(", "regex": True})["error"]["status"] == 422
+
+
+def test_search_timeout_returns_partial_matches_with_truncated_true(fk):
+    fk.read_answer = {
+        "status": 504,
+        "success": False,
+        "error": {"code": "SEARCH_TIMEOUT", "message": "time bound."},
+        "matches": [{"path": "a.py", "line": 1, "text": "x", "before": [], "after": []}],
+        "count": 1,
+        "count_exact": False,
+        "truncated": True,
+        "files_scanned": 40,
+    }
+    out = fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    assert out["success"] is True and out["truncated"] is True and out["matches"][0]["path"] == "a.py"
+    assert out["count_exact"] is False and out["files_scanned"] == 40
+    assert "Next step" in out["notice"]
+    assert "status" not in out
+
+
+def test_unreachable_read_function_is_reported_not_replaced(fk):
+    fk.read_answer = cr.ReadUnavailable("AccessDeniedException")
+    err = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})["error"]
+    assert err["code"] == "READ_UNAVAILABLE" and "another way" in err["message"]
+
+
+def test_a_success_is_flat_and_keeps_the_functions_own_fields(fk):
+    fk.read_answer = {
+        "status": 200, "success": True, "repo": "x/y", "ref": "r", "commit": COMMIT, "links_skipped": 2,
+        "path": "a.py", "text": "t", "line_start": 1, "line_end": 1, "total_lines": 1, "blob_id": "b", "size": 1,
+        "truncated": False,
+    }
+    out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a.py"})
+    assert out["links_skipped"] == 2 and out["blob_id"] == "b" and "status" not in out
+    # repo, ref and commit are the fill's, whatever the function echoes
+    assert (out["repo"], out["ref"], out["commit"]) == ("NX-2021-L/enceladus", "v4/main", COMMIT)
+
+
+def test_snapshot_not_found_after_a_fill_is_retried_once_then_succeeds(fk):
+    answers = [
+        {"status": 404, "success": False, "error": {"code": "SNAPSHOT_NOT_FOUND", "message": "none."}},
+        {"status": 200, "success": True, "entries": []},
+    ]
+    fk.invoke = lambda payload, remaining: (fk.invokes.append((payload, remaining)), answers.pop(0))[1]
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert out["success"] is True
+    assert len(fk.snapshot_calls) == 2 and len(fk.invokes) == 2
+
+
+def test_snapshot_not_found_twice_is_a_clear_retryable_error(fk):
+    fk.read_answer = {"status": 404, "success": False, "error": {"code": "SNAPSHOT_NOT_FOUND", "message": "none."}}
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    err = out["error"]
+    assert err["code"] == "SNAPSHOT_NOT_FOUND" and err["retryable"] is True
+    assert len(fk.snapshot_calls) == 2 and len(fk.invokes) == 2  # one retry of the fill, no loop
+
+
+@pytest.mark.parametrize(
+    "status,code,owner",
+    [
+        (422, "SNAPSHOT_REJECTED", "platform"),
+        (422, "LINK_NOT_READABLE", "caller"),
+        (500, "PLANE_UNKNOWN", "platform"),
+        (500, "PLANE_PREFIX_MISMATCH", "platform"),
+        (403, "PERMISSION_DENIED", "platform"),
+        (413, "SNAPSHOT_TOO_LARGE", "platform"),
+        (413, "RANGE_TOO_LARGE", "caller"),
+        (400, "INVALID_INPUT", "caller"),
+    ],
+)
+def test_read_function_refusals_name_the_rule_and_the_next_step(fk, status, code, owner):
+    fk.read_answer = {"status": status, "success": False, "error": {"code": code, "message": "m.", "reason": "unsafe path"}}
+    err = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a"})["error"]
+    assert err["code"] == code and err["status"] == status
+    assert "Rule:" in err["message"] and f"Next step ({owner})" in err["message"]
+
+
+def test_snapshot_rejected_carries_its_reason(fk):
+    fk.read_answer = {"status": 422, "success": False, "error": {"code": "SNAPSHOT_REJECTED", "message": "m.", "reason": "unsafe path"}}
+    err = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})["error"]
+    assert err["details"]["reason"] == "unsafe path"
+
+
+def test_a_search_needs_more_time_after_the_fill_than_a_get(fk):
+    # 17 s spent on the fill leaves 10 s: enough to read a file, not enough for an 8 s search plus unpack.
+    def snap(body, timeout):
+        fk.now += 17.0
+        return fk.snapshot_answer
+
+    client = fk.client()
+    client.snapshot = snap
+    assert client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a"})["success"] is True
+    fk.now = 0.0
+    out = client.read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    assert out["error"]["code"] == "READ_TIMEOUT"
+
+
+def test_the_fill_budget_leaves_room_for_a_search(fk):
+    fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    assert fk.snapshot_calls[0][1] <= cr.TOTAL_BUDGET_SECONDS - cr.MIN_SEARCH_READ_SECONDS
+
+
+# --------------------------------------------------------------- arguments are checked before anything is spent
+
+
+@pytest.mark.parametrize(
+    "action,args",
+    [
+        ("code.tree", {}),
+        ("code.tree", {"repo": "not-a-repo"}),
+        ("code.tree", {"repo": "NX-2021-L/enceladus", "ref": "../x"}),
+        ("code.tree", {"repo": "NX-2021-L/enceladus", "path": "../etc"}),
+        ("code.get", {"repo": "NX-2021-L/enceladus"}),
+        ("code.get", {"repo": "NX-2021-L/enceladus", "path": "/abs"}),
+        ("code.get", {"repo": "NX-2021-L/enceladus", "path": "a", "line_start": 10, "line_end": 2}),
+        ("code.search", {"repo": "NX-2021-L/enceladus"}),
+        ("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x", "context_lines": 9}),
+        ("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x", "path_glob": "../*"}),
+    ],
+)
+def test_bad_arguments_are_refused_with_no_snapshot_call(fk, action, args):
+    out = fk.client().read(action, args)
+    assert out["success"] is False and out["error"]["status"] in (400, 413, 422)
+    assert fk.snapshot_calls == [] and fk.invokes == []
+
+
+def test_more_than_400_lines_is_range_too_large(fk):
+    out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a", "line_start": 1, "line_end": 401})
+    assert out["error"]["code"] == "RANGE_TOO_LARGE" and out["error"]["status"] == 413
+    assert fk.snapshot_calls == []
+
+
+def test_caps_are_applied_and_said(fk):
+    out = fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x", "max_results": 900})
+    assert out["max_results_applied"] == 200
+    assert fk.invokes[-1][0]["args"]["max_results"] == 200
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus", "depth": 9})
+    assert out["depth_applied"] == 4
+
+
+def test_search_defaults(fk):
+    fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    args = fk.invokes[-1][0]["args"]
+    assert args == {"pattern": "x", "regex": False, "context_lines": 0, "max_results": 50}
+
+
+# --------------------------------------------------------------- code.repos
+
+
+def test_repos_lists_readable_excluded_and_unclassified(fk):
+    out = fk.client().repos()
+    states = {r["repo"]: r["state"] for r in out["repos"]}
+    assert states == {"NX-2021-L/enceladus": "readable", "NX-2021-L/nana": "excluded", "NX-2021-L/stray": "unclassified"}
+    assert out["counts"] == {"readable": 1, "excluded": 1, "unclassified": 1}
+    assert out["unclassified_known"] is True
+
+
+def test_repos_without_an_installation_list_says_the_unclassified_count_is_unknown(fk):
+    out = fk.client(installation=False).repos()
+    assert out["counts"]["unclassified"] is None and out["unclassified_known"] is False
+    out = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=lambda: fk.registry_answer, installation=lambda: None
+    ).repos()
+    assert out["counts"]["unclassified"] is None  # unknown is never reported as zero
+
+
+def test_repos_registry_failure_is_an_error_not_an_empty_list(fk):
+    fk.registry_answer = {"success": False, "error": {"message": "boom"}}
+    out = fk.client().repos()
+    assert out["success"] is False
+
+
+# --------------------------------------------------------------- the server wiring (no network)
+
+
+@pytest.fixture
+def server():
+    import server as srv
+
+    return srv
+
+
+def test_the_four_actions_are_registered_under_search(server):
+    for name in cr.CODE_ACTIONS:
+        entry = server._SEARCH_ACTIONS[name]
+        assert entry["annotations"]["readOnlyHint"] is True
+        assert entry["tool"] in server._TOOL_HANDLERS
+    assert not any(n.startswith("code.") for n in server._EXECUTE_ACTIONS)
+
+
+def test_connection_health_carries_code_capabilities(server, monkeypatch):
+    monkeypatch.setattr(server, "_health_api_request", lambda: {"dynamodb": "ok"})
+    monkeypatch.setattr(server, "_graph_health_check", lambda: {})
+    monkeypatch.setattr(server, "_get_cost_digest", lambda: {})
+    monkeypatch.setattr(server, "_code_unclassified_count", lambda: 3)
+    server._code_capabilities_cache.clear()
+    import asyncio
+
+    out = json.loads(asyncio.run(server._connection_health({}))[0].text)
+    caps = out["code_capabilities"]
+    assert caps["actions"] == ["code.get", "code.repos", "code.search", "code.tree"]
+    assert caps["unclassified_repo_count"] == 3
+    from tool_defer_loading import GITHUB_RULE_BLOCK_VERSION
+
+    assert caps["rule_block_version"] == GITHUB_RULE_BLOCK_VERSION
+    server._code_capabilities_cache.clear()
+
+
+def test_connection_health_does_not_wait_on_a_slow_count(server, monkeypatch):
+    import threading
+    import time
+
+    gate = threading.Event()
+    monkeypatch.setattr(server, "_code_unclassified_count", lambda: (gate.wait(10), 1)[1])
+    server._code_capabilities_cache.clear()
+    started = time.monotonic()
+    caps = server._code_capabilities()
+    assert time.monotonic() - started < 4.0
+    assert caps["unclassified_repo_count"] is None  # unknown, not zero
+    gate.set()
+    server._code_capabilities_cache.clear()
+
+
+def test_function_name_follows_the_plane(server, monkeypatch):
+    monkeypatch.delenv("ENCELADUS_CODE_READ_FUNCTION", raising=False)
+    monkeypatch.setenv("ENVIRONMENT_SUFFIX", "gamma")
+    assert server._code_read_function_name() == "enceladus-code-read-gamma"
+    monkeypatch.setenv("ENVIRONMENT_SUFFIX", "")
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "enceladus-mcp-code")
+    assert server._code_read_function_name() == "enceladus-code-read"
+
+
+def test_snapshot_request_maps_a_timeout_to_snapshot_timeout(server, monkeypatch):
+    def boom(*_a, **_k):
+        raise urllib.error.URLError(socket.timeout("timed out"))
+
+    monkeypatch.setattr(server.urllib.request, "urlopen", boom)
+    with pytest.raises(cr.SnapshotTimeout):
+        server._code_snapshot_request({"repo": "NX-2021-L/enceladus"}, 1.0)
+
+
+def test_snapshot_request_maps_an_empty_gateway_504_to_snapshot_timeout(server, monkeypatch):
+    def gateway(*_a, **_k):
+        raise urllib.error.HTTPError("u", 504, "Gateway Timeout", {}, None)
+
+    monkeypatch.setattr(server.urllib.request, "urlopen", gateway)
+    with pytest.raises(cr.SnapshotTimeout):
+        server._code_snapshot_request({"repo": "NX-2021-L/enceladus"}, 1.0)
+
+
+def test_invoke_maps_function_error_and_missing_function(server, monkeypatch):
+    class Body:
+        def __init__(self, data):
+            self._d = data
+
+        def read(self):
+            return self._d
+
+    class Lambda:
+        def __init__(self, resp=None, exc=None):
+            self.resp, self.exc, self.kwargs = resp, exc, None
+
+        def invoke(self, **kwargs):
+            self.kwargs = kwargs
+            if self.exc:
+                raise self.exc
+            return self.resp
+
+    ok = Lambda({"Payload": Body(b'{"success": true, "result": {"entries": []}}')})
+    monkeypatch.setattr(server, "_get_code_read_lambda_client", lambda _t: ok)
+    assert server._code_read_invoke({"action": "tree"}, 20.0)["success"] is True
+    assert ok.kwargs["InvocationType"] == "RequestResponse"
+
+    failed = Lambda({"FunctionError": "Unhandled", "Payload": Body(b'{"errorMessage": "x"}')})
+    monkeypatch.setattr(server, "_get_code_read_lambda_client", lambda _t: failed)
+    out = server._code_read_invoke({"action": "tree"}, 20.0)
+    assert out["error"]["code"] == "INTERNAL_ERROR" and "x" not in json.dumps(out)  # no internals leak
+
+    class NotFound(Exception):
+        pass
+
+    from botocore.exceptions import ClientError
+
+    gone = Lambda(exc=ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "m"}}, "Invoke"))
+    monkeypatch.setattr(server, "_get_code_read_lambda_client", lambda _t: gone)
+    with pytest.raises(cr.ReadUnavailable):
+        server._code_read_invoke({"action": "tree"}, 20.0)
+
+
+def test_handlers_run_end_to_end_with_fakes(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_code_snapshot_request", lambda body, t: (200, {"success": True, "repo": "NX-2021-L/enceladus", "ref": "v4/main", "commit": COMMIT, "snapshot": {"key": "k"}}))
+    monkeypatch.setattr(server, "_code_read_invoke", lambda payload, remaining: {"status": 200, "success": True, "text": "x", "total_lines": 1})
+    out = json.loads(asyncio.run(server._code_get({"repo": "NX-2021-L/enceladus", "path": "README.md"}))[0].text)
+    assert out["success"] is True and out["commit"] == COMMIT and "snapshot" not in out
+
+
+# --------------------------------------------------------------- the pointer line (S6, T-20)
+
+POINTER = (
+    "Code and GitHub: use the Enceladus connector and follow its instructions and agents.md\n"
+    "§github. Read code before describing it. Never use a GitHub app, a gh login or a token."
+)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "AGENTS.md",
+        "tools/enceladus-mcp-server/briefings/cursor-cloud-agent-briefing/CURSOR_CLOUD_SETUP.md",
+        "tools/enceladus-mcp-server/briefings/native-desktop-mcp-briefing/README.md",
+        "tools/enceladus-mcp-server/briefings/native-desktop-mcp-briefing-extras/README.md",
+        "tools/enceladus-mcp-server/briefings/native-terminal-mcp-briefing/README.md",
+    ],
+)
+def test_the_pointer_line_is_present_once_and_names_no_version(relative):
+    text = (Path(__file__).resolve().parents[2] / relative).read_text(encoding="utf-8")
+    assert text.count(POINTER) == 1
+    assert "rule-block v" not in POINTER  # a line with no version never has to be edited again
+
+
+# --------------------------------------------------------------- the installation-repos route (ENC-TSK-T98)
+
+
+def test_installation_call_matches_the_routes_real_answer_and_its_deadline(server, monkeypatch):
+    seen = {}
+
+    def fake(method, path, payload=None, timeout=20):
+        seen.update(method=method, path=path, timeout=timeout)
+        return {"success": True, "repos": ["NX-2021-L/enceladus", "NX-2021-L/stray"], "count": 2}
+
+    monkeypatch.setattr(server, "_github_api_request", fake)
+    out = server._code_installation_call()
+    assert out == {"repos": ["NX-2021-L/enceladus", "NX-2021-L/stray"]}
+    assert (seen["method"], seen["path"]) == ("GET", "/code/installation-repos")
+    # A cold call can take several seconds: more than 5, and short enough to sit beside the registry call.
+    assert 8 <= seen["timeout"] <= 15
+
+
+def test_installation_call_is_none_on_the_routes_errors(server, monkeypatch):
+    for answer in (
+        {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "m"}},
+        {"success": False, "error": {"code": "PERMISSION_DENIED"}},
+        {"error": "Route not found"},
+    ):
+        monkeypatch.setattr(server, "_github_api_request", lambda *a, _r=answer, **k: _r)
+        assert server._code_installation_call() is None
+
+
+def test_a_slow_installation_list_does_not_hold_code_repos_past_its_deadline(fk, monkeypatch):
+    import threading
+    import time
+
+    gate = threading.Event()
+
+    def slow():
+        gate.wait(5)
+        return {"repos": ["NX-2021-L/stray"]}
+
+    monkeypatch.setattr(cr, "REPOS_DEADLINE_SECONDS", 0.3)
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=lambda: fk.registry_answer, installation=slow, clock=time.monotonic
+    )
+    started = time.monotonic()
+    out = client.repos()
+    assert time.monotonic() - started < 2.0
+    assert out["success"] is True and out["counts"]["unclassified"] is None  # unknown, never zero
+    gate.set()
+
+
+def test_the_registry_and_the_installation_list_are_read_at_the_same_time(fk):
+    import threading
+    import time
+
+    started = []
+    barrier = threading.Barrier(2, timeout=3)
+
+    def registry():
+        started.append("registry")
+        barrier.wait()
+        return fk.registry_answer
+
+    def installation():
+        started.append("installation")
+        barrier.wait()
+        return fk.installation_answer
+
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=registry, installation=installation, clock=time.monotonic
+    )
+    out = client.repos()  # a serial implementation would time the barrier out
+    assert out["success"] is True and sorted(started) == ["installation", "registry"]

@@ -103,7 +103,7 @@ PASSTHROUGH_TOOLS = frozenset({"documents_patch_section"})
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank"})
+ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search"})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -648,6 +648,42 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "project_id": _PROJECT,
             "state": _str("Filter by state.", enum=["armed", "fired", "cancelled", "expired", "all"]),
         },
+    ),
+    # ENC-TSK-T64-0E: the code read surface (BRD DOC-DAA271DB76AF 5.3). Read-only: no governance hash.
+    "code_repos": _schema({}),
+    "code_tree": _schema(
+        {
+            "repo": _str("Repository as owner/name. Give repo or project_id."),
+            "project_id": _str("Project whose single readable repo to read; name repo when it lists several."),
+            "ref": _str("Branch, tag or commit. Default: the repo's default read ref."),
+            "path": _str("Directory under the repo root. Default: the root."),
+            "depth": _num("Levels to list, 1 to 4 (default 1)."),
+        },
+        anyOf=[{"required": ["repo"]}, {"required": ["project_id"]}],
+    ),
+    "code_get": _schema(
+        {
+            "repo": _str("Repository as owner/name. Give repo or project_id."),
+            "project_id": _str("Project whose single readable repo to read; name repo when it lists several."),
+            "ref": _str("Branch, tag or commit. Default: the repo's default read ref."),
+            "path": _str("File path under the repo root."),
+            "line_start": _num("First line, 1-based (default 1)."),
+            "line_end": _num("Last line, inclusive. At most 400 lines or 64 KB a call."),
+        },
+        anyOf=[{"required": ["repo", "path"]}, {"required": ["project_id", "path"]}],
+    ),
+    "code_search": _schema(
+        {
+            "repo": _str("Repository as owner/name. Give repo or project_id."),
+            "project_id": _str("Project whose single readable repo to read; name repo when it lists several."),
+            "ref": _str("Branch, tag or commit. Default: the repo's default read ref."),
+            "pattern": _str("Text to find. Literal unless regex is true."),
+            "regex": _bool("Treat pattern as a regular expression (default false)."),
+            "path_glob": _str("Only search paths matching this glob, for example 'backend/**/*.py'."),
+            "context_lines": _num("Lines of context around each match, 0 to 5 (default 0)."),
+            "max_results": _num("Most matches to return (default 50, cap 200)."),
+        },
+        anyOf=[{"required": ["repo", "pattern"]}, {"required": ["project_id", "pattern"]}],
     ),
     "component_propose": _governed(
         {

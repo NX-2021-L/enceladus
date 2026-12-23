@@ -1783,7 +1783,6 @@ Resources:
           GITHUB_APP_ID: !Ref GitHubAppId
           GITHUB_INSTALLATION_ID: !Ref GitHubInstallationId
           GITHUB_PRIVATE_KEY_SECRET: devops/github-app/private-key
-          ALLOWED_REPOS: NX-2021-L/enceladus
           GAMMA_INTEGRATION_BRANCH: v4/main
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
@@ -3405,6 +3404,113 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: events.amazonaws.com
       SourceArn: !GetAtt CostDigestSchedule.Arn
+
+  # ---------------------------------------------------------------------------
+  # ENC-TSK-T64-0D (ENC-PLN-109 W1-D, BRD DOC-DAA271DB76AF section 5.3, ruling A-3): the code
+  # read function. Answers code.get, code.search and code.tree from a stored per-commit snapshot.
+  # It is separate from github_integration on purpose: its role reads ONE S3 prefix (the plane's
+  # code-snapshots) and its environment holds no GitHub value, no App key and no service key; the
+  # snapshot fill (github_integration, W1-C) is the only side that reaches GitHub. It has NO HTTP
+  # route: the MCP server calls the fill first, then invokes this function directly with the repo,
+  # ref and commit the fill returned (contract at the top of backend/lambda/code_read/lambda_function.py).
+  # Only the MCP server's role may invoke it (CodeReadInvokeByMcp). ARM64, no VPC, no layer (stdlib
+  # and the runtime's boto3), no alarm, no schedule: idle cost is zero. Code is managed out-of-band (Gen2).
+  # ---------------------------------------------------------------------------
+  # Cost rule 5: the log group carries a retention. Retain so a stack rollback keeps the logs.
+  CodeReadLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/enceladus-code-read${EnvironmentSuffix}"
+      RetentionInDays: 30
+
+  CodeReadFunction:
+    Type: AWS::Lambda::Function
+    DeletionPolicy: Retain
+    DependsOn: CodeReadLogGroup
+    Properties:
+      LoggingConfig: !If
+        - IsGamma
+        - LogFormat: JSON
+          ApplicationLogLevel: INFO
+          SystemLogLevel: WARN
+        - !Ref "AWS::NoValue"
+      FunctionName: !Sub "enceladus-code-read${EnvironmentSuffix}"
+      Code:
+        ZipFile: "# managed outside CloudFormation"
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      MemorySize: 512
+      # A cold read downloads and unpacks one snapshot; API Gateway answers at 30 s, so stay under it.
+      Timeout: 29
+      # A warm cache holds up to two unpacked snapshots (each capped at 300 MB) plus one tarball.
+      EphemeralStorage:
+        Size: 1024
+      Architectures:
+        - arm64
+      SnapStart: !If
+        - SnapStartEnabled
+        - ApplyOn: PublishedVersions
+        - !Ref AWS::NoValue
+      Role: !GetAtt CodeReadRole.Arn
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref S3Bucket
+          S3_ENV_PREFIX: !Ref S3EnvPrefix
+          S3_REGION: us-west-1
+          SEARCH_TIME_BOUND_SECONDS: "8"
+      Tags:
+        - Key: Project
+          Value: enceladus
+        - Key: Component
+          Value: code-read
+
+  CodeReadRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    Properties:
+      RoleName: !Sub "enceladus-code-read-role${EnvironmentSuffix}"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: code-read-inline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/enceladus-code-read${EnvironmentSuffix}:*"
+              # Read one prefix of the plane's bucket: the snapshots. No ListBucket (a missing key then
+              # answers 403, which the code treats as a missing snapshot), no write, no other prefix,
+              # and no Secrets Manager statement of any kind.
+              - Sid: CodeSnapshotRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${S3Bucket}/${S3EnvPrefix}code-snapshots/*"
+      Tags:
+        - Key: Project
+          Value: enceladus
+        - Key: Component
+          Value: code-read
+
+  # Only the MCP server's role may invoke the code read function (BRD 5.3, A-3). mcp_code and
+  # mcp_streamable, the functions that run server.py, share CoordinationApiRole. A resource policy
+  # keeps this grant here, off that role's inline policies, which sit near their aggregate size cap.
+  CodeReadInvokeByMcp:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CodeReadFunction
+      Action: lambda:InvokeFunction
+      Principal: !Sub "arn:aws:iam::${AWS::AccountId}:role/devops-coordination-api-lambda-role${EnvironmentSuffix}"
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-K44 / ENC-FTR-071 (B66 Ph5): Production Health Monitor Lambda.
@@ -5245,6 +5351,13 @@ Resources:
                   - dynamodb:Scan
                   - dynamodb:Query
                 Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              - Sid: ProjectsRegistryWrite
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [project_id, code_repos, code_repos_updated_at, code_repos_updated_by]
               # ENC-TSK-I37 / ENC-TSK-J04 (ENC-FTR-117 / ENC-FTR-074): agent identity stores.
               # agent_id_alloc mints ENC-SES/ENC-AGT and the credential lifecycle
               # (issue/rotate/revoke + cascade) reads/writes the agent-credentials table.

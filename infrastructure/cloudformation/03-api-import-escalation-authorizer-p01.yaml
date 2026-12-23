@@ -2035,6 +2035,26 @@ Resources:
       RouteKey: POST /api/v1/coordination/components/{componentId}/reject
       Target: !Sub integrations/${CoordinationApiIntegration}
 
+  # ENC-TSK-T98 (BRD DOC-DAA271DB76AF 5.2): the repos the App installation covers, for code.repos.
+  # Internal-key callers only; the handler refuses any other auth mode.
+  RouteGetGithubCodeInstallationRepos:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/code/installation-repos
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  # ENC-TSK-T64-0C (BRD DOC-DAA271DB76AF 5.3): the snapshot fill. Internal-key callers only; the
+  # handler refuses any other auth mode. Same proxy integration as the other /github routes.
+  RoutePostGithubCodeSnapshot:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/github/code/snapshot
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
   RoutePostGithubDeployGammaSuccessByPrnumber:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain

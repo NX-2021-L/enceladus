@@ -360,6 +360,14 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     )
     search_actions["ping.list"] = _entry("ping_list", "List pings", READ)
 
+    # ENC-FTR-155 / ENC-TSK-T64-0E (BRD DOC-DAA271DB76AF 5.3): the code read surface. Read-only, named
+    # code.* so the provider can change without renaming them (D-15). Unflagged: the actions read a
+    # snapshot of a repo the registry marks readable and refuse everything else.
+    search_actions["code.repos"] = _entry("code_repos", "List code repos", READ)
+    search_actions["code.tree"] = _entry("code_tree", "List a code directory", READ)
+    search_actions["code.get"] = _entry("code_get", "Read a code file", READ)
+    search_actions["code.search"] = _entry("code_search", "Search code", READ)
+
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).
     execute_actions["component.propose"] = _entry(
