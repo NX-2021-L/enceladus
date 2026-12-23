@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.06",
-  "updated_at": "2026-12-23T03:21:19Z",
-  "last_change_summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed.",
+  "version": "2026-12-23.07",
+  "updated_at": "2026-12-23T03:23:51Z",
+  "last_change_summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12001,6 +12001,11 @@
       "version": "2026-12-23.06",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-23.07",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed."
     }
   ]
 }
