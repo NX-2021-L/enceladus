@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.29",
-  "updated_at": "2026-12-23T14:40:00Z",
-  "last_change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
+  "version": "2026-12-23.30",
+  "updated_at": "2026-12-23T16:10:00Z",
+  "last_change_summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11380,9 +11380,30 @@
           "definition": "A refusal with code SCI_REQUIRED or an sci_failure_mode (missing_sci, unknown_sci, wrong_token_type, session_mismatch, ...) is returned with failure_classification deterministic-governance and recommended_next_actions: call again with your own sci (the Session Claim ID coordination agent.claim returned to this session); if you have none, register and claim a session (agent.register, then agent.claim) and repeat the call; it is not an authority block and is not escalated. No key or sci is written to an answer or a log line."
         }
       }
+    },
+    "checkout_service.merged_main_commit_check": {
+      "description": "ENC-TSK-T66-0W: the check merged-main now makes after _validate_pr_merged (checkout_service/merge_commit_rule.py, _merge_commit_refusal).",
+      "fields": {
+        "rule": {
+          "type": "behavior",
+          "definition": "merged-main (every transition type that has it) is accepted only if the task's recorded commit_sha (set at committed, re-set by a re-commit) is: (1) the head of pull request pr_id, or (2) one of its commits (GitHub lists at most 250, read in three pages), or (3) an ancestor of the pull request's merge commit that the pull request brought, that is not already an ancestor of the merge commit's first parent (a commit already in the base before the merge belongs to an earlier merge, and a later pull request cannot vouch for it). The repository is the one in transition_evidence owner/repo, else the task's own. Reads only; every refusal writes nothing."
+        },
+        "MERGE_NOT_THIS_TASKS": {
+          "type": "error_code",
+          "definition": "409. The pull request does not carry the task's commit. Details: task_id, pr_id, github_owner, github_repo, commit_sha, pr_head, merge_commit, pr_commits. Next steps: use the pull request that carries your commit; if the head was rewritten (force-push, rebase), move the task back to committed with the new commit_sha and a revert_reason, then to pr, then retry."
+        },
+        "MERGE_NO_COMMIT_RECORDED": {
+          "type": "error_code",
+          "definition": "409. The task has no commit_sha, so no pull request can be tied to it (a commit is recorded when the task moves to committed). Next step: move the task back to committed with transition_evidence.commit_sha and a revert_reason, then to pr, then retry."
+        },
+        "GITHUB_UNAVAILABLE": {
+          "type": "error_code",
+          "definition": "503, retryable, failure_classification external-dependency. GitHub could not be read well enough to decide (pull request, its commits, a compare or the merge commit answered something other than a clear yes or no). Nothing was written; retry."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
+  "change_summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12806,6 +12827,11 @@
       "version": "2026-12-23.29",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation."
+    },
+    {
+      "version": "2026-12-23.30",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check."
     }
   ]
 }

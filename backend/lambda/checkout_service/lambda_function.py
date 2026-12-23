@@ -113,6 +113,7 @@ from enceladus_shared.github_app_auth import (
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
 import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
 import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
+import merge_commit_rule as _merge_rule  # ENC-TSK-T66-0W: merged-main only on the task's own commit (lane D)
 import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
 
@@ -534,6 +535,7 @@ def _error(
     retryable: Optional[bool] = None,
     details: Optional[Dict[str, Any]] = None,
     failure_classification: Optional[str] = None,
+    next_actions: Optional[list] = None,
 ) -> dict:
     details = dict(details or {})
     if not code:
@@ -556,7 +558,9 @@ def _error(
     if retryable is None:
         retryable = status >= 500
     classification = _failure_classification(code, status, failure_classification)
-    recommended_next_actions = _RECOMMENDED_NEXT_ACTIONS.get(classification, [])
+    recommended_next_actions = (
+        list(next_actions) if next_actions else _RECOMMENDED_NEXT_ACTIONS.get(classification, [])
+    )
     body: Dict[str, Any] = {
         "success": False,
         "error": message,
@@ -1238,6 +1242,62 @@ def _validate_pr_merged(
         return False, f"Invalid merged_at timestamp format: {exc}"
 
     return True, ""
+
+
+def _merge_commit_refusal(task: dict, task_id: str, owner: str, repo: str, pr_id: int) -> Optional[dict]:
+    """ENC-TSK-T66-0W: None when the task's recorded commit is in the merged code of pull request pr_id, else the
+    typed refusal. Reads only; nothing is written on any answer."""
+    full = f"{owner}/{repo}"
+    commit_sha = _merge_rule.normalize_sha(task.get("commit_sha"))
+    if not commit_sha:
+        return _error(
+            409,
+            f"Task {task_id} has no commit recorded, so pull request #{pr_id} cannot be tied to it. "
+            "A commit is recorded when the task moves to committed.",
+            code="MERGE_NO_COMMIT_RECORDED",
+            details={"task_id": task_id, "pr_id": pr_id, "github_owner": owner, "github_repo": repo},
+            next_actions=[
+                "Move the task back to committed with transition_evidence.commit_sha (the commit the pull request carries) "
+                "and a revert_reason, then to pr, then retry merged-main with that pull request.",
+            ],
+        )
+    try:
+        verdict = _merge_rule.commit_in_merge(
+            lambda path: _github_request(path, repo=full), owner, repo, pr_id, commit_sha,
+        )
+    except _merge_rule.MergeReadError as exc:
+        logger.warning("[ERROR] merged-main commit check unreadable for %s on %s#%s: %s", task_id, full, pr_id, exc)
+        return _error(
+            503,
+            f"GitHub could not be read to check that pull request #{pr_id} carries {commit_sha[:12]}: {exc}. "
+            "Nothing was written; retry.",
+            code="GITHUB_UNAVAILABLE",
+            retryable=True,
+            failure_classification="external-dependency",
+            details={"task_id": task_id, "pr_id": pr_id, "github_owner": owner, "github_repo": repo,
+                     "commit_sha": commit_sha},
+        )
+    if verdict["in_merge"]:
+        logger.info("[INFO] merged-main: %s commit %s is in %s#%s (%s)", task_id, commit_sha[:12], full, pr_id, verdict["how"])
+        return None
+    logger.warning("[ERROR] merged-main refused: %s commit %s is not in %s#%s", task_id, commit_sha[:12], full, pr_id)
+    return _error(
+        409,
+        f"Pull request #{pr_id} of {full} does not carry this task's commit {commit_sha}: it is not the pull request's "
+        f"head ({(verdict['pr_head'] or 'unknown')[:12]}), not one of its commits and not an ancestor of its merge commit "
+        f"({(verdict['merge_commit'] or 'unknown')[:12]}).",
+        code="MERGE_NOT_THIS_TASKS",
+        details={
+            "task_id": task_id, "pr_id": pr_id, "github_owner": owner, "github_repo": repo,
+            "commit_sha": commit_sha, "pr_head": verdict["pr_head"], "merge_commit": verdict["merge_commit"],
+            "pr_commits": verdict["pr_commits"],
+        },
+        next_actions=[
+            f"Use the pull request that carries your commit {commit_sha[:12]} (merged_at and pr_id of that pull request).",
+            "If the pull request's head was rewritten (a force-push or a rebase), move the task back to committed with the "
+            "new commit_sha and a revert_reason, then to pr, then retry.",
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4297,6 +4357,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 provider=provider or session_id,
                 extra_details={"github_owner": owner, "github_repo": repo, "pr_id": pr_id},
             )
+        # ENC-TSK-T66-0W: the pull request must carry this task's own commit. merged_at alone let a task at `pr` be
+        # advanced with another task's merged pull request (found on gamma, ZNC-TSK-0IM with pr 2080).
+        merge_refusal = _merge_commit_refusal(task, task_id, owner, repo, int(pr_id))
+        if merge_refusal is not None:
+            return merge_refusal
         transition_evidence["pr_id"] = pr_id
         transition_evidence["merged_at"] = merged_at
 
