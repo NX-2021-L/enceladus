@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_SEGMENT = "code-snapshots"
+KNOWN_FUNCTIONS = ("devops-github-integration", "devops-github-integration-gamma")
 DEFAULT_MAX_BYTES = 150 * 1024 * 1024  # a tarball over this is refused, never stored
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
@@ -77,6 +78,10 @@ def config_from_env(env: Mapping[str, str], function_name: str = "") -> FillConf
     gamma writes only under its own prefix (BRD 5.3, store).
     """
     name = function_name or env.get("AWS_LAMBDA_FUNCTION_NAME", "")
+    if name not in KNOWN_FUNCTIONS:
+        # The plane (and so the prefix and the table) is derived from the function name. A name
+        # this module does not know fails closed instead of defaulting to production.
+        raise FillError(500, "PLANE_UNKNOWN", "the plane of this function is not known")
     is_gamma = name.endswith("-gamma")
     configured = env.get("S3_ENV_PREFIX")
     prefix = configured if configured is not None else ("gamma/" if is_gamma else "")
@@ -99,6 +104,8 @@ def config_from_env(env: Mapping[str, str], function_name: str = "") -> FillConf
 
 def projects_table_name(env: Mapping[str, str], function_name: str = "") -> str:
     name = function_name or env.get("AWS_LAMBDA_FUNCTION_NAME", "")
+    if name not in KNOWN_FUNCTIONS:
+        raise FillError(500, "PLANE_UNKNOWN", "the plane of this function is not known")
     return env.get("PROJECTS_TABLE") or ("projects-gamma" if name.endswith("-gamma") else "projects")
 
 
@@ -239,7 +246,9 @@ def _exists(s3: Any, bucket: str, key: str) -> Optional[int]:
         return int(head.get("ContentLength", 0))
     except Exception as exc:  # noqa: BLE001 - botocore ClientError without importing botocore here
         code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
-        if code in ("404", "NoSuchKey", "NotFound"):
+        # Without s3:ListBucket (the grant gives none, on purpose) a HEAD on a missing key
+        # answers 403, not 404. Both are a miss here; a real denial then fails at the write.
+        if code in ("404", "NoSuchKey", "NotFound", "403", "AccessDenied", "Forbidden"):
             return None
         raise
 

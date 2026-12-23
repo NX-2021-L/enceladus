@@ -290,6 +290,87 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(set(glob.glob("/tmp/snapshot-*.tar.gz")), before)
 
 
+class GrantShapeTests(unittest.TestCase):
+    def test_a_head_that_answers_403_without_list_permission_is_a_miss_not_an_error(self):
+        class NoList(FakeS3):
+            def head_object(self, Bucket, Key):
+                err = Exception("forbidden")
+                err.response = {"Error": {"Code": "403"}}
+                raise err
+
+        deps, _ = _deps(ENC, s3=NoList())
+        out = cs.fill(deps, repo="NX-2021-L/enceladus")
+        self.assertTrue(out["snapshot"]["filled"])
+
+    def test_the_policy_files_grant_only_what_the_fill_uses(self):
+        import json
+
+        for plane, prefix, table in (("gamma", "gamma/", "projects-gamma"), ("production", "", "projects")):
+            path = os.path.join(HERE, "iam", f"code-snapshots.{plane}.policy.json")
+            with open(path, encoding="utf-8") as fh:
+                wrapper = json.load(fh)
+            stmts = wrapper["PolicyDocument"]["Statement"]
+            actions = sorted(a for st in stmts for a in st["Action"])
+            self.assertEqual(actions, ["dynamodb:GetItem", "dynamodb:Scan", "s3:GetObject", "s3:PutObject"])
+            resources = sorted(st["Resource"] for st in stmts)
+            self.assertEqual(
+                resources,
+                sorted([
+                    f"arn:aws:s3:::jreese-net/{prefix}code-snapshots/*",
+                    f"arn:aws:dynamodb:us-west-2:356364570033:table/{table}",
+                ]),
+            )
+            self.assertEqual(wrapper["PolicyName"], "devops-github-integration-code-snapshots")
+            self.assertEqual(
+                wrapper["RoleName"],
+                "devops-github-integration-lambda-role" + ("-gamma" if plane == "gamma" else ""),
+            )
+            self.assertNotIn("secretsmanager", json.dumps(wrapper["PolicyDocument"]))
+
+    def test_a_registry_read_that_is_denied_fails_closed_before_any_github_call(self):
+        class DeniedCodeRepos(_RegistryModule):
+            def load_registry(self, ddb, table):
+                raise RuntimeError("AccessDeniedException")
+
+        mints = []
+        transport = FakeTransport()
+        status, payload = cs.handle(
+            {"repo": "NX-2021-L/enceladus"},
+            {"auth_mode": "internal-key"},
+            mint=lambda r, p: mints.append(r) or TOKEN,
+            env={"AWS_LAMBDA_FUNCTION_NAME": "devops-github-integration"},
+            ddb=object(),
+            s3=FakeS3(),
+            transport=transport,
+            code_repos=DeniedCodeRepos(ENC),
+        )
+        self.assertEqual((status, payload["error"]["code"]), (500, "SNAPSHOT_STORE_ERROR"))
+        self.assertEqual((mints, transport.calls), ([], []))
+
+    def test_an_unknown_function_name_fails_closed_instead_of_defaulting_to_production(self):
+        for name in ("something-else", "", "devops-github-integration-beta"):
+            with self.assertRaises(cs.FillError) as cm:
+                cs.config_from_env({}, name)
+            self.assertEqual(cm.exception.code, "PLANE_UNKNOWN")
+            with self.assertRaises(cs.FillError):
+                cs.projects_table_name({}, name)
+
+    def test_the_route_refuses_with_a_500_on_an_unknown_plane_and_makes_no_call(self):
+        transport = FakeTransport()
+        status, payload = cs.handle(
+            {"repo": "NX-2021-L/enceladus"},
+            {"auth_mode": "internal-key"},
+            mint=lambda r, p: TOKEN,
+            env={"AWS_LAMBDA_FUNCTION_NAME": "other"},
+            ddb=object(),
+            s3=FakeS3(),
+            transport=transport,
+            code_repos=_RegistryModule(ENC),
+        )
+        self.assertEqual((status, payload["error"]["code"]), (500, "PLANE_UNKNOWN"))
+        self.assertEqual(transport.calls, [])
+
+
 class PlaneTests(unittest.TestCase):
     def test_gamma_writes_only_under_its_own_prefix(self):
         cfg = cs.config_from_env({}, "devops-github-integration-gamma")
@@ -374,7 +455,7 @@ class RouteTests(unittest.TestCase):
             body,
             {"auth_mode": "internal-key"},
             mint=lambda r, p: mints.append((r, p)) or TOKEN,
-            env={},
+            env={"AWS_LAMBDA_FUNCTION_NAME": "devops-github-integration"},
             ddb=object(),
             s3=FakeS3(),
             transport=FakeTransport(),
