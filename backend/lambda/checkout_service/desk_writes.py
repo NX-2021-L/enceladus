@@ -133,6 +133,9 @@ class Deps:
     # (project_id, task_id, description, provider, governance_hash) -> (status, body): the route's own worklog append.
     # Used only by a merge on io's word (ENC-TSK-T66-0N); None means that merge cannot write its audit line and is refused.
     log: Optional[Callable[[str, str, str, Optional[str], Optional[str]], Tuple[int, Dict[str, Any]]]] = None
+    # cci -> the checkout service's own token record ({token_type, task_id, project_id, ...}) or None when it has none.
+    # The only thing that says which task a CCI was issued for (ENC-TSK-T66-0Q). None means no older CCI is ever accepted.
+    lookup_cci: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -421,22 +424,45 @@ def _body_has_any_cci(pr: Mapping[str, Any], ccis: Any) -> bool:
     return any(c and c in text for c in ccis)
 
 
-def task_ccis(task: Mapping[str, Any]) -> Tuple[str, List[str]]:
-    """(the task's current CCI, every CCI this task has held, oldest first, current last).
+#: How many CCI-shaped strings from a task's history are checked against the token record, newest first. A worklog can
+#: name any number of them; only the ones the checkout service issued to this task count, and this bounds the reads.
+HISTORY_CCI_CANDIDATES = 20
 
-    Older ones come from the task's own history: the worklog notes the checkout service writes whenever it sets
-    commit_complete_id. Another task's CCI is never in this list."""
+
+def held_ccis(deps: Deps, project_id: str, task_id: str, task: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    """(the task's current CCI, every CCI the checkout service issued to THIS task, oldest first, current last).
+
+    The current one is the task record's own commit_complete_id. Older ones are CCI-shaped strings found in the task's
+    history, but a history line proves nothing: an agent writes worklog lines on its own task that name other tasks' CCIs
+    (hand-offs, reviews), and can write one that copies the service's own sentence. So every candidate is checked against the
+    checkout service's token record, which says which task a CCI was issued for, and counts only when that record is a CCI
+    issued for this project and task. With no lookup, or a lookup that fails, no older CCI counts (fail closed)."""
     current = str(task.get("commit_complete_id") or "")
-    seen: List[str] = []
-    for entry in task.get("history") or []:
+    candidates: List[str] = []
+    for entry in reversed(task.get("history") or []):  # newest first
         if not isinstance(entry, Mapping):
             continue
         for found in CCI_RE.findall(str(entry.get("description") or "")):
-            if found not in seen:
-                seen.append(found)
+            if found != current and found not in candidates:
+                candidates.append(found)
+    verified: List[str] = []
+    if deps.lookup_cci is not None:
+        for cci in candidates[:HISTORY_CCI_CANDIDATES]:
+            try:
+                record = deps.lookup_cci(cci)
+            except Exception:  # noqa: BLE001 - a failed lookup never widens what counts
+                continue
+            if (
+                isinstance(record, Mapping)
+                and record.get("token_type") == "CCI"
+                and str(record.get("task_id") or "") == task_id
+                and str(record.get("project_id") or "") == project_id
+            ):
+                verified.append(cci)
+    held = list(reversed(verified))  # oldest first
     if current:
-        seen = [c for c in seen if c != current] + [current]
-    return current, seen
+        held.append(current)
+    return current, held
 
 
 def _replace_ccis(text: str, old: Any, current: str) -> str:
@@ -549,7 +575,7 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
         )
 
     new_title, new_description = _text_args(body, cci)  # before any GitHub call: nothing is spent on a bad request
-    _, held = task_ccis(task)
+    _, held = held_ccis(deps, project_id, task_id, task)
 
     default_branch = _repo_default_branch(deps, caller, WRITE_PERMISSIONS)
     base = _base_for(task, caller.entry, default_branch)
@@ -988,7 +1014,7 @@ def update_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
     number = _pr_number(body)
     cci = _task_cci(caller)
     title, description = _text_args(body, cci)
-    current, held = task_ccis(caller.task)
+    current, held = held_ccis(deps, project_id, task_id, caller.task)
     pr = _load_pr(deps, caller, number, cci, accept_ccis=held)
     if str(pr.get("state")) != "open":
         raise _fail(409, "NOT_OPEN", f"pull request #{number} is not open, so its text cannot be set", pr=_pr_view(pr))
@@ -1000,9 +1026,9 @@ def update_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
     )
 
 
-def _own_pr(deps: Deps, caller: Caller, number: int, task: Mapping[str, Any]) -> Mapping[str, Any]:
+def _own_pr(deps: Deps, caller: Caller, number: int, project_id: str, task_id: str) -> Mapping[str, Any]:
     cci = _task_cci(caller)
-    _, held = task_ccis(task)
+    _, held = held_ccis(deps, project_id, task_id, caller.task)
     return _load_pr(deps, caller, number, cci, accept_ccis=held)
 
 
@@ -1010,7 +1036,7 @@ def close_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
     """github.pr.close: close the task's own open pull request. The branch is kept."""
     caller = check_caller(deps, project_id, task_id, body)
     number = _pr_number(body)
-    pr = _own_pr(deps, caller, number, caller.task)
+    pr = _own_pr(deps, caller, number, project_id, task_id)
     if str(pr.get("state")) != "open":
         raise _fail(409, "NOT_OPEN", f"pull request #{number} is not open", pr=_pr_view(pr))
     data = _expect_ok(*_perm(deps, caller, WRITE_PERMISSIONS, "PATCH", f"/repos/{caller.repo}/pulls/{number}", {"state": "closed"}), f"closing pull request #{number}")
@@ -1022,7 +1048,7 @@ def reopen_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
     """github.pr.reopen: reopen the task's own closed pull request. Refused when it was merged or its head branch is gone."""
     caller = check_caller(deps, project_id, task_id, body)
     number = _pr_number(body)
-    pr = _own_pr(deps, caller, number, caller.task)
+    pr = _own_pr(deps, caller, number, project_id, task_id)
     if pr.get("merged") or (str(pr.get("state")) != "open" and pr.get("merged_at")):
         raise _fail(409, "NOT_REOPENABLE", f"pull request #{number} was merged and cannot be reopened", pr=_pr_view(pr))
     if str(pr.get("state")) == "open":

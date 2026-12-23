@@ -27,14 +27,30 @@ HISTORY = [
 TOKEN = "gh" + "s_" + "Ab1" * 12  # assembled at run time: no secret-shaped literal is committed
 
 
+def token(cci_task=TASK, project=PROJECT, kind="CCI"):
+    return {"token_type": kind, "task_id": cci_task, "project_id": project, "created_at": "2026-12-23T08:00:00Z"}
+
+
 class PEnv(Env):
-    """Env with PATCH on a pull request. ``patches`` records every PATCH body."""
+    """Env with PATCH on a pull request. ``patches`` records every PATCH body. ``tokens`` is the checkout service's own
+    token table: which task each CCI was issued for."""
 
     def __init__(self, **over):
         self.patches = []
         self.patch_status = 200
         self.patch_data = None
+        self.token_exc = None
+        self.tokens = {OLD: token(), CCI: token(), OTHER: token("ENC-TSK-SOMEONE-ELSE")}
         super().__init__(**over)
+
+    def lookup_cci(self, cci):
+        if self.token_exc:
+            raise self.token_exc
+        return self.tokens.get(cci)
+
+    def deps(self, *a, **k):
+        import dataclasses
+        return dataclasses.replace(super().deps(*a, **k), lookup_cci=self.lookup_cci)
 
     def gh(self, method, path, perms, b):
         if method == "PATCH" and re.search(r"/pulls/\d+$", path):
@@ -492,3 +508,117 @@ def test_an_incomplete_or_failing_run_list_is_never_read_as_no_ci(clock):
         env.runs, env.runs_total = runs, total
         (st, out), log = run_merge(env)
         assert st == 409 and out["code"] == "CHECKS_NOT_GREEN" and not log.lines
+
+
+# ---------------------------------------------------------------------------- ownership: a history line proves nothing
+
+SOMEONE_ELSES = "CCI-" + "7" * 32
+
+
+def with_history(extra, **over):
+    env = penv(**over)
+    env.task = task(status="pr", history=list(HISTORY) + extra)
+    return env
+
+
+def worklog(text):
+    return {"description": text, "status": "worklog", "timestamp": "2026-12-23T09:30:00Z"}
+
+
+def test_a_worklog_that_names_another_tasks_cci_does_not_make_that_pull_request_this_tasks():
+    env = with_history([worklog(f"[INFO] handed off to the review lane; their pull request carries {SOMEONE_ELSES}")])
+    env.tokens[SOMEONE_ELSES] = token("ENC-TSK-SOMEONE-ELSE")
+    env.pr = dict(env.pr, body=f"Commit-complete: {SOMEONE_ELSES}\n")
+    for verb, over in (("pr_update", {"description": "x"}), ("pr_close", {})):
+        st, out = run(verb, env, **over)
+        assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS" and not env.patches, verb
+    env.pr = dict(env.pr, state="closed")
+    st, out = run("pr_reopen", env)
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS" and not env.patches
+
+
+def test_a_worklog_that_imitates_the_services_own_sentence_does_not_count_either():
+    imitation = f"Field 'commit_complete_id' set to '{SOMEONE_ELSES}' [provider={SES}]"
+    env = with_history([worklog(imitation), {"description": imitation, "status": "worklog", "timestamp": "2026-12-23T09:31:00Z"}])
+    env.tokens[SOMEONE_ELSES] = token("ENC-TSK-SOMEONE-ELSE")
+    env.pr = dict(env.pr, body=f"Commit-complete: {SOMEONE_ELSES}\n")
+    st, out = run("pr_update", env, description="x")
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS" and not env.patches
+    # a CCI nobody issued at all
+    invented = "CCI-" + "5" * 32
+    env = with_history([worklog(f"Field 'commit_complete_id' set to '{invented}' [provider={SES}]")])
+    env.pr = dict(env.pr, body=f"Commit-complete: {invented}\n")
+    st, out = run("pr_close", env)
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS" and not env.patches
+
+
+def test_open_does_not_refresh_a_pull_request_that_carries_another_tasks_cci_named_in_a_worklog():
+    env = stale_open_env()
+    env.task = task(status="committed", history=list(HISTORY) + [worklog(f"see {SOMEONE_ELSES} (review)")])
+    env.tokens[SOMEONE_ELSES] = token("ENC-TSK-SOMEONE-ELSE")
+    env.open_prs = [dict(env.open_prs[0], body=f"Commit-complete: {SOMEONE_ELSES}\n")]
+    st, out = dw.run("pr_open", env.deps(), PROJECT, TASK, body(pr_number=None))
+    assert st == 409 and out["code"] == "PR_EXISTS" and not env.patches
+
+
+def test_a_foreign_cci_in_the_body_is_not_replaced_or_stripped_even_when_a_worklog_names_it():
+    env = with_history([worklog(f"note {SOMEONE_ELSES}")])
+    env.tokens[SOMEONE_ELSES] = token("ENC-TSK-SOMEONE-ELSE")
+    env.pr = dict(env.pr, body=f"Commit-complete: {OLD}\n\nSee also {SOMEONE_ELSES}.\n")
+    st, out = run("pr_update", env)
+    assert st == 200
+    text = env.patches[0]["body"]
+    assert SOMEONE_ELSES in text and OLD not in text  # only this task's own CCI was replaced
+
+
+@pytest.mark.parametrize("record", [
+    token("ENC-TSK-SOMEONE-ELSE"), token(project="finance"), token(kind="CAI"), None, {"task_id": TASK}, "not a dict",
+])
+def test_an_older_cci_counts_only_when_the_token_record_says_it_was_issued_to_this_task_in_this_project(record):
+    env = penv()
+    env.tokens[OLD] = record
+    env.pr = dict(env.pr, body=f"Commit-complete: {OLD}\n")
+    st, out = run("pr_update", env, description="x")
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS" and not env.patches
+
+
+def test_with_no_token_lookup_or_a_failing_one_no_older_cci_counts_but_the_current_one_still_does():
+    env = penv(token_exc=RuntimeError("table unavailable"))
+    env.pr = dict(env.pr, body=f"Commit-complete: {OLD}\n")
+    st, out = run("pr_update", env, description="x")
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS"
+    env = penv(token_exc=RuntimeError("table unavailable"))
+    assert run("pr_update", env, description="x")[0] == 200  # the task's own current CCI needs no lookup
+    env = penv()
+    env.pr = dict(env.pr, body=f"Commit-complete: {OLD}\n")
+    deps = env.deps()
+    import dataclasses
+    st, out = dw.run("pr_close", dataclasses.replace(deps, lookup_cci=None), PROJECT, TASK, body())
+    assert st == 403 and out["code"] == "PR_NOT_THIS_TASKS"
+
+
+def test_only_the_newest_history_candidates_are_looked_up():
+    lines = [worklog(f"noise CCI-{i:032x}") for i in range(dw.HISTORY_CCI_CANDIDATES + 15)]
+    env = with_history(lines)
+    seen = []
+    orig = env.lookup_cci
+    env.lookup_cci = lambda c: (seen.append(c), orig(c))[1]
+    run("pr_update", env, description="x")
+    assert 0 < len(seen) <= dw.HISTORY_CCI_CANDIDATES
+    assert f"CCI-{dw.HISTORY_CCI_CANDIDATES + 14:032x}" in seen  # newest first
+
+
+def test_held_ccis_lists_this_tasks_own_oldest_first_and_the_current_last():
+    env = penv()
+    current, held = dw.held_ccis(env.deps(), PROJECT, TASK, env.task)
+    assert current == CCI and held == [OLD, CCI]
+
+
+def test_the_lambda_wires_the_token_lookup():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("checkout_lf_t66_0q_wiring", os.path.join(HERE, "lambda_function.py"))
+    lf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lf)
+    assert lf._desk_deps().lookup_cci is lf._desk_lookup_cci
+    lf._lookup_token = lambda cci: {"token_type": "CCI", "task_id": "T", "project_id": "p", "asked": cci}
+    assert lf._desk_lookup_cci("CCI-" + "1" * 32)["asked"] == "CCI-" + "1" * 32

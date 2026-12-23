@@ -5013,6 +5013,12 @@ def _desk_log(project_id: str, task_id: str, description: str, provider: Optiona
     return status, data if isinstance(data, dict) else {}
 
 
+def _desk_lookup_cci(cci: str) -> Optional[Dict[str, Any]]:
+    """The checkout service's own token record for a CCI: which task it was issued for. The desk's only proof that an older
+    CCI in a task's history is that task's (ENC-TSK-T66-0Q). Same table the commit gate reads; no new grant."""
+    return _lookup_token(cci)
+
+
 def _desk_deps() -> "_desk_writes.Deps":
     return _desk_writes.Deps(
         get_task=_get_task,
@@ -5024,6 +5030,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         lease_repos=DELIVERY_LEASE_REPOS,
         lease_api_base=DELIVERY_LEASE_API_BASE,
         log=_desk_log,
+        lookup_cci=_desk_lookup_cci,
     )
 
 
