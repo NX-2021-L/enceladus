@@ -340,10 +340,6 @@
       "class": "inert",
       "notes": "gate validation, read-only"
     },
-    "production-freeze-guard.yml": {
-      "class": "inert",
-      "notes": "DOC-40D13241DF46 E1 guard: read-only check that a freeze-marker state change names the governing document in the PR body; no AWS, no deploy"
-    },
     "promote-gamma-to-prod-request.yml": {
       "class": "inert",
       "notes": "ENC-TSK-Q21: relay -- opens/supersedes the auto/promote-v4main-to-main-* PR and dispatches PR Commit Gate against it; the actual v3-prod deploy is dispatched only on that PR's merge (promote-merged-dispatch.yml). Performs no AWS mutation itself."

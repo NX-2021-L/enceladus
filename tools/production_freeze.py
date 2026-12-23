@@ -12,6 +12,8 @@ Any other head branch (Channel X) is not touched.
 
 Subcommands (files are read from disk; a path that does not exist = missing):
   promote   --head-ref REF --base-file P --head-file P [--fail-if-frozen]
+  flip-git  --base-rev R --head-rev R --body-file P   (same rule read from git:
+            head vs the MERGE BASE of base and head, own diff only)
   flip      --base-file P --head-file P --body-file P --changed-files P
             (a marker state change must be alone in its pull request and the
             body must name DOC-40D13241DF46; the rule is that it merges only on
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Optional, Tuple
@@ -99,6 +102,33 @@ def decide_flip(base_text: Optional[str], head_text: Optional[str], body: str, c
     return {"ok": True, "reason": f"marker state {b_state} -> {h_state}, alone in its pull request, body names {DOC_ID}; it merges only on io's word for this pull request"}
 
 
+def _git(*args: str) -> str:
+    res = subprocess.run(["git", *args], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({res.returncode}): {res.stderr.strip()}")
+    return res.stdout
+
+
+def marker_at(rev: str) -> Optional[str]:
+    """Marker text at a git revision; None when the file is not in that commit.
+    Any git failure (unknown revision, unreadable object) raises: fail closed."""
+    if not _git("ls-tree", "--name-only", rev, "--", MARKER_PATH).strip():
+        return None
+    return _git("show", f"{rev}:{MARKER_PATH}")
+
+
+def decide_flip_git(base_rev: str, head_rev: str, body: str) -> dict:
+    """Flip rule against git. The comparison is head vs the MERGE BASE of base and head,
+    and the file list is the diff from that merge base, so only the pull request's own
+    change counts: an old branch that still says open does not look like a
+    frozen-to-open change once the base tip has moved to frozen."""
+    merge_base = _git("merge-base", base_rev, head_rev).strip()
+    files = [l for l in _git("diff", "--name-only", f"{merge_base}...{head_rev}").splitlines() if l]
+    res = decide_flip(marker_at(merge_base), marker_at(head_rev), body, files)
+    res["merge_base"] = merge_base
+    return res
+
+
 def _read(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
@@ -119,6 +149,10 @@ def main(argv=None) -> int:
     f.add_argument("--head-file", required=True)
     f.add_argument("--body-file", required=True)
     f.add_argument("--changed-files", required=True, help="file with one changed path per line")
+    g = sub.add_parser("flip-git")
+    g.add_argument("--base-rev", required=True)
+    g.add_argument("--head-rev", required=True)
+    g.add_argument("--body-file", required=True)
     args = ap.parse_args(argv)
 
     if args.cmd == "promote":
@@ -127,6 +161,17 @@ def main(argv=None) -> int:
         if res["frozen"]:
             print(f"::notice::production freeze ({DOC_ID}): {res['reason']}")
             return 1 if args.fail_if_frozen else 0
+        return 0
+    if args.cmd == "flip-git":
+        try:
+            res = decide_flip_git(args.base_rev, args.head_rev, _read(args.body_file) or "")
+        except RuntimeError as exc:
+            print(f"::error::production freeze marker ({DOC_ID}): {exc}")
+            return 1
+        print(json.dumps(res, sort_keys=True))
+        if not res["ok"]:
+            print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}")
+            return 1
         return 0
     changed = [l.strip() for l in (_read(args.changed_files) or "").splitlines() if l.strip()]
     res = decide_flip(_read(args.base_file), _read(args.head_file), _read(args.body_file) or "", changed)

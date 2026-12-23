@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -105,6 +107,69 @@ class FlipRule(unittest.TestCase):
     def test_repairing_a_malformed_base_is_a_change_and_must_be_alone(self):
         self.assertFalse(self.ok("garbage", marker("open"), pf.DOC_ID, [self.M, "a"]))
         self.assertTrue(self.ok("garbage", marker("open"), pf.DOC_ID, [self.M]))
+
+
+class FlipGit(unittest.TestCase):
+    """Real temp repos: the flip is judged against the merge base, not the base tip."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.cwd = os.getcwd()
+        os.chdir(self.d.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.invalid")
+        self.git("config", "user.name", "t")
+        self.git("config", "commit.gpgsign", "false")
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.d.cleanup()
+
+    def git(self, *a):
+        return subprocess.run(["git", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, msg="c"):
+        for path, text in files.items():
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            if text is None:
+                Path(path).unlink()
+            else:
+                Path(path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+
+    def test_stale_open_branch_does_not_look_like_a_flip_once_base_is_frozen(self):
+        self.commit({pf.MARKER_PATH: marker("open"), "a.txt": "1"})
+        self.git("checkout", "-q", "-b", "old")
+        self.commit({"b.txt": "work"})  # unrelated change; marker still says open
+        self.git("checkout", "-q", "main")
+        self.commit({pf.MARKER_PATH: marker("frozen")})  # base moved to frozen, alone
+        res = pf.decide_flip_git("main", "old", "")
+        self.assertTrue(res["ok"], res)
+        # the naive tip-vs-head comparison would have called it frozen -> open
+        self.assertFalse(pf.decide_flip(marker("frozen"), marker("open"), "", ["b.txt"])["ok"])
+
+    def test_own_flip_is_judged_alone_and_needs_the_doc(self):
+        self.commit({pf.MARKER_PATH: marker("open")})
+        self.git("checkout", "-q", "-b", "flip")
+        self.commit({pf.MARKER_PATH: marker("frozen")})
+        self.assertFalse(pf.decide_flip_git("main", "flip", "")["ok"])
+        self.assertTrue(pf.decide_flip_git("main", "flip", pf.DOC_ID)["ok"])
+        self.git("checkout", "-q", "-b", "flip2", "main")
+        self.commit({pf.MARKER_PATH: marker("frozen"), "x.txt": "1"})
+        self.assertFalse(pf.decide_flip_git("main", "flip2", pf.DOC_ID)["ok"])
+
+    def test_creating_the_file_open_with_other_files_is_allowed(self):
+        self.commit({"a.txt": "1"})
+        self.git("checkout", "-q", "-b", "create")
+        self.commit({pf.MARKER_PATH: marker("open"), "tools/x.py": "1"})
+        self.assertTrue(pf.decide_flip_git("main", "create", "")["ok"])
+
+    def test_unknown_revision_raises(self):
+        self.commit({"a.txt": "1"})
+        with self.assertRaises(RuntimeError):
+            pf.decide_flip_git("main", "deadbeef" * 5, "")
+        self.assertEqual(pf.main(["flip-git", "--base-rev", "main", "--head-rev", "nope", "--body-file", "/dev/null"]), 1)
 
 
 class Cli(unittest.TestCase):
