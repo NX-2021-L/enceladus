@@ -760,6 +760,12 @@ Resources:
           RELATIONSHIPS_TABLE: !Sub "enceladus-relationships${EnvironmentSuffix}"
           DYNAMODB_REGION: !Ref AWS::Region
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-T66-0J: these two had no setting, so the code defaults (production's unsuffixed names) were used on
+          # gamma: the delivery-lease filing read agent-sessions, was denied, and reported a claimed session as
+          # 'not live' (live 2026-12-23 08:44:02Z). Same suffix rule as the settings above; production resolves to the
+          # names the code defaults already give ("agent-sessions", "enceladus-checkout-tokens").
+          AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
+          CHECKOUT_TOKENS_TABLE: !Sub "enceladus-checkout-tokens${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
           APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
@@ -1003,6 +1009,11 @@ Resources:
           # so a stack apply that strips this silently repoints the gamma SCI gate at prod --
           # the ENC-ISS-640 write path, re-armed by our own deploy.
           AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
+          # ENC-TSK-T66-0I: the code default is the unsuffixed PROD table ("projects"), so gamma read production's
+          # table by accident of the default and the gamma role (rightly) cannot read it: every desk verb answered
+          # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
+          # to "projects" exactly as before (EnvironmentSuffix is empty there).
+          PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1102,6 +1113,15 @@ Resources:
             # require Query/Scan, so no index ARN is included. Do not broaden without confirming
             # the role actually needs index access.
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+          # ENC-TSK-T66-0I: the desk reads the repo registry (code_repos on the project records: a Scan of the base
+          # table, a GetItem for one project). Base table only, gamma's own table; no Query, no index, no write.
+          # Production's role already reads its table: this policy is IsGamma, so nothing changes there.
+          - Sid: ProjectsGammaRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:Scan
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same
@@ -5769,6 +5789,18 @@ Resources:
                   Resource:
                     - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker"
                 - !Ref AWS::NoValue
+              # ENC-TSK-T66-0J / ENC-TSK-T66-0K: the delivery-lease filing and apply read one session record (GetItem).
+              # ONE action on ONE base table, on both planes: no UpdateItem (the heartbeat and worklog-mirror writes are
+              # older, best-effort and separate), no Query, no Scan, no index, no other table.
+              # PRODUCTION PERMISSION, APPROVED: io, in chat to the coordination session (ENC-SES-1EO), about 12:50 AM PST
+              # on 2026-12-23: devops-tracker-mutation-lambda-role gets dynamodb:GetItem on the base table agent-sessions,
+              # single records only, no list and no write, going live with the production release. Nothing wider is approved.
+              - Sid: AgentSessionsRead
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:
