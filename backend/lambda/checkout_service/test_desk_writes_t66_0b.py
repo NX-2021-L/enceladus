@@ -542,3 +542,40 @@ def test_vendored_modules_are_declared():
     root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
     for ln in lines:
         assert os.path.exists(os.path.join(root, ln)), ln
+
+
+def test_production_gets_one_update_item_grant_on_agent_sessions_and_nothing_else():
+    """ENC-ISS-706: the heartbeat touch needs dynamodb:UpdateItem on agent-sessions in production."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def tag(loader, suffix, node):
+        if isinstance(node, yaml.ScalarNode):
+            return {suffix: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {suffix: loader.construct_sequence(node)}
+        return {suffix: loader.construct_mapping(node)}
+
+    Loader.add_multi_constructor("!", tag)
+    root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+    template = yaml.load(open(os.path.join(root, "infrastructure", "cloudformation", "02-compute.yaml")), Loader=Loader)
+    res = template["Resources"]["CheckoutServiceRoleAgentSessionsTouch"]
+    assert res["Type"] == "AWS::IAM::Policy" and res["Condition"] == "IsProduction"
+    props = res["Properties"]
+    assert props["PolicyName"] == "AgentSessionsTouchCfn"
+    sibling = template["Resources"]["CheckoutServiceRoleInvokeTrackerLive"]["Properties"]["PolicyName"]
+    gamma = template["Resources"]["CheckoutServiceRoleAgentSessionsGammaAccess"]["Properties"]["PolicyName"]
+    assert props["PolicyName"] not in (sibling, gamma)  # its own distinct name
+    statements = props["PolicyDocument"]["Statement"]
+    assert len(statements) == 1
+    st = statements[0]
+    assert st["Effect"] == "Allow" and st["Action"] == ["dynamodb:UpdateItem"]  # one action; no Get, Query, Scan or index
+    assert st["Resource"] == {"Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"}
+    assert "Condition" not in st  # no dynamodb:Attributes condition: not provable without a live write
+    # the gamma statement is untouched
+    assert template["Resources"]["CheckoutServiceRoleAgentSessionsGammaAccess"]["Condition"] == "IsGamma"
+    # and the code's only write to that table is the touch, which sets two attributes
+    src = open(os.path.join(HERE, "lambda_function.py")).read()
+    assert src.count("_ddb.update_item(") == 1 and 'SET last_activity_at = :now, updated_at = :now' in src

@@ -1133,6 +1133,33 @@ Resources:
               - lambda:InvokeFunction
             Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:devops-tracker-mutation-api${EnvironmentSuffix}:live"
 
+  # ENC-ISS-706 (via ENC-TSK-T66-0B, ENC-PLN-109 W3): production's enceladus-checkout-service-role has no
+  # dynamodb:UpdateItem on agent-sessions, so _touch_session_activity (the heartbeat every session-requiring
+  # call rides on) fails on every call, last_activity_at never moves, and the idle sweep retires working
+  # sessions after 2 hours. A delivery lease ends with its session, so the desk writes cannot work properly
+  # without this. Gamma has its own statement (CheckoutServiceRoleAgentSessionsGammaAccess, left alone).
+  # ONE action, ONE resource: the base table. No Get, Query, Scan or index (the role already reads), and no
+  # dynamodb:Attributes condition: the touch's ConditionExpression names session_id and status as well as the two
+  # attributes it sets, and whether IAM counts condition-expression attributes as accessed could not be proven
+  # without a live write, so a condition that might make the heartbeat fail again was left out.
+  # Attached by role name like its sibling above (the role is not CFN-managed), under its own policy name, and
+  # applied only by the production compute stack.
+  CheckoutServiceRoleAgentSessionsTouch:
+    Type: AWS::IAM::Policy
+    Condition: IsProduction
+    Properties:
+      PolicyName: AgentSessionsTouchCfn
+      Roles:
+        - !Sub "enceladus-checkout-service-role${EnvironmentSuffix}"
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AgentSessionsTouch
+            Effect: Allow
+            Action:
+              - dynamodb:UpdateItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+
   # ENC-TSK-H47 / B63 Phase 2B — Scoring Service. Standalone, SNS-triggered ASYNC consumer that owns
   # lesson constitutional scoring (pillar_composite + resonance_score, ENC-FTR-054) and the lesson
   # scoring_status: pending -> scored lifecycle. Subscribes to LessonScoringTopic; pure DynamoDB
