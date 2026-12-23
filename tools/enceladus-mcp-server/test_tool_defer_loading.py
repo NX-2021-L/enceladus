@@ -139,11 +139,30 @@ class ServerInstructionsT63Tests(unittest.TestCase):
         self.assertLess(len(ENCELADUS_MCP_SERVER_INSTRUCTIONS), SERVER_INSTRUCTIONS_MAX_CHARS)
 
     def test_text_names_no_action_that_is_not_live(self):
-        # W0: no code.* or github.pr.* action, no merge verb. Each wave that makes one live
-        # adds it to the text in its own pull request and removes it from this list.
+        # W1 (ENC-TSK-T64-0E): the code read actions are live and named; the desk (github.pr.*) and the
+        # merge verb are not. Each wave that makes one live adds it to the text in its own pull request.
         text = ENCELADUS_MCP_SERVER_INSTRUCTIONS
-        for not_live in ("code.repos", "code.tree", "code.search", "code.get", "github.pr", "merge_when_green"):
+        for live in ("code.repos", "code.tree", "code.search", "code.get"):
+            self.assertIn(live, text)
+        for not_live in ("github.pr", "github.ci", "merge_when_green"):
             self.assertNotIn(not_live, text)
+
+    def test_every_code_action_in_the_text_is_registered(self):
+        # The text may name only actions the registry holds (D-21).
+        import re
+        import sys
+
+        shared = Path(__file__).resolve().parents[2] / "backend" / "lambda" / "shared_layer" / "python"
+        if str(shared) not in sys.path:
+            sys.path.append(str(shared))
+        import server
+
+        named = set(re.findall(r"\bcode\.[a-z]+\b", ENCELADUS_MCP_SERVER_INSTRUCTIONS))
+        self.assertEqual(named, {"code.repos", "code.tree", "code.search", "code.get"})
+        self.assertTrue(named <= set(server._SEARCH_ACTIONS))
+
+    def test_text_tells_a_session_to_call_code_repos_before_saying_a_repo_cannot_be_read(self):
+        self.assertIn("Before saying a repo cannot be read, call", ENCELADUS_MCP_SERVER_INSTRUCTIONS.replace("\n", " "))
 
     def test_text_carries_no_credential_shaped_token(self):
         self.assertIsNone(re.search(r"gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}", ENCELADUS_MCP_SERVER_INSTRUCTIONS))

@@ -5351,6 +5351,13 @@ Resources:
                   - dynamodb:Scan
                   - dynamodb:Query
                 Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              - Sid: ProjectsRegistryWrite
+                Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes: [project_id, code_repos, code_repos_updated_at, code_repos_updated_by]
               # ENC-TSK-I37 / ENC-TSK-J04 (ENC-FTR-117 / ENC-FTR-074): agent identity stores.
               # agent_id_alloc mints ENC-SES/ENC-AGT and the credential lifecycle
               # (issue/rotate/revoke + cascade) reads/writes the agent-credentials table.
