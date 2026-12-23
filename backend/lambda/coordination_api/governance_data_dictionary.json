@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.16",
-  "updated_at": "2026-12-23T07:15:00Z",
-  "last_change_summary": "ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.",
+  "version": "2026-12-23.17",
+  "updated_at": "2026-12-23T08:00:00Z",
+  "last_change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo. (Carried from v4/main at the merge: ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.)",
   "owners": [
     "enceladus-platform"
   ],
@@ -2706,7 +2706,7 @@
         },
         "server_instructions": {
           "type": "string",
-          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W1 form (ENC-TSK-T64-0E): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W2 form (ENC-TSK-T65-0B): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the pull request desk reads (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
           "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
         },
         "server_instructions_rule_block_version": {
@@ -10750,6 +10750,14 @@
         "content_withheld": {
           "type": "boolean",
           "definition": "True when the repo is read-excluded: names, states and links only."
+        },
+        "head_sha": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the commit a run ran on, 40 lowercase hex or null (a value that is not a commit id is never echoed). On every run line of pr/status, ci/failure and deploy/status, and at the top level of the ci/failure answer (for a pull request with no failing run, the head commit of the pull request). The next call for the failing file is code.get with this sha as the ref. It stays on a read-excluded repo that keeps the desk."
+        },
+        "head_branch": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the branch a run ran on, on every run line, left out entirely on a read-excluded repo that keeps the desk (a branch name is text that can carry words, D-28)."
         }
       }
     },
@@ -10946,9 +10954,42 @@
           "definition": "Responses that already exist gain an additive next_step (no existing field changes): reference.search with match_count 0 or with an unreadable document, get_code_map with no components, and the 'code map unavailable' warning of get_compact_context. The text is CODE_NEXT_STEP in mcp_server/code_read.py: 'To read or search source code, call the search tool with action code.search (arguments: repo or project_id, and pattern); code.repos lists the repos.' It names only live actions (unit test)."
         }
       }
+    },
+    "mcp_server.desk_read_actions": {
+      "description": "ENC-FTR-156 / ENC-TSK-T65-0B (BRD DOC-DAA271DB76AF 5.4): code-mode MCP surface for reading pull requests and CI. Four read-only actions under the search tool; unflagged. Each is one GET on github_integration (GITHUB_API_BASE + /pr/status, /pr/list, /ci/failure, /deploy/status) with the internal key the server holds; the function (mcp_server/desk_read.py is the client) resolves the repo from the registry, mints one token narrowed to pull_requests read and actions read on that one repo, and answers. No token and no snapshot location comes back, and every response is scrubbed of token-shaped text a second time (T-5). A repo io marked read-excluded that keeps the desk is answered with names, states and links only (content_withheld true, D-28).",
+      "fields": {
+        "github.pr.status": {
+          "type": "search_action",
+          "definition": "search(github.pr.status, {repo, number}) -> state, draft, base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit (with head_sha and head_branch), superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld)."
+        },
+        "github.pr.list": {
+          "type": "search_action",
+          "definition": "search(github.pr.list, {repo}) -> pull_requests [number, head, base, linked_task, title], count, complete, content_withheld."
+        },
+        "github.ci.failure": {
+          "type": "search_action",
+          "definition": "search(github.ci.failure, {repo, number | run_id}) -> failing, run, failing_job, failing_step, log {text (last 80 lines at most, 6 KB at most), truncated}, annotations, annotations_source. Give exactly one of number (a pull request) or run_id. A workflow that failed and later passed does not count as failing. No log text and no annotation text on a content-withheld repo. The answer carries head_sha at the top level and on the run line (head_branch too, except on a content-withheld repo), so a session gets the failure and the file at that commit in two calls: github.ci.failure, then code.get with ref = head_sha."
+        },
+        "github.deploy.status": {
+          "type": "search_action",
+          "definition": "search(github.deploy.status, {repo, ref}) -> recent deploy runs for the ref (workflow, status, conclusion, head_sha, created_at, url), newest first, at most 10."
+        },
+        "arguments": {
+          "type": "behavior",
+          "definition": "repo is owner/name and required for every action. Accepted names: github.pr.status repo, number; github.pr.list repo; github.ci.failure repo, number, run_id; github.deploy.status repo, ref. Any other name is refused 400 UNKNOWN_ARGUMENT before any call, naming it, hinting at the likely intended one (pr_number, pull_request -> number; run -> run_id; branch, tag -> ref) and listing the accepted names; a null-valued unknown name is ignored. ACCEPTED_ARGS in mcp_server/code_read.py is the one list and a unit test pins it to the declared schema properties."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "{success: false, error: {code, status, message, retryable, details}}; the message carries 'Rule: ... Next step (io|caller|platform): ...'. From the route: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step), NOT_FOUND 404 (the pull request or run; github.pr.list lists the open ones), LOG_NOT_AVAILABLE 404 (the job log expired; the failing job and step names are still the answer), UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074; read githubstatus.com first), PERMISSION_DENIED 403, DESK_READ_ERROR 500, INVALID_INPUT 400. From the server: UNKNOWN_ARGUMENT 400, INVALID_INPUT 400, READ_TIMEOUT 504 (retryable)."
+        },
+        "time_budget": {
+          "type": "behavior",
+          "definition": "The MCP function has 30 s. github.ci.failure waits up to 26 s (it reads a job log); the other three wait up to 20 s. A route that does not answer in time returns 504 READ_TIMEOUT, retryable."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB).",
+  "change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12322,6 +12363,11 @@
       "version": "2026-12-23.13",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB)."
+    },
+    {
+      "version": "2026-12-23.17",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo."
     }
   ]
 }

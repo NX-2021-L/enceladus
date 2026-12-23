@@ -268,8 +268,17 @@ def latest_by_workflow(runs: List[Mapping[str, Any]]) -> Dict[str, Mapping[str, 
     return newest
 
 
-def _run_line(run: Mapping[str, Any]) -> Dict[str, Any]:
-    return {
+def _commit_id(value: Any) -> Optional[str]:
+    """A run's head commit, only when it is a 40-hex id: a session reads the file at it with code.get."""
+    text = str(value or "").strip().lower()
+    return text if _SHA_RE.match(text) else None
+
+
+def _run_line(run: Mapping[str, Any], content: bool = True) -> Dict[str, Any]:
+    """One line per Actions run. ``head_sha`` names the commit the run ran on (ENC-TSK-T65-0B), so a failure
+    and the file at that commit are two calls. ``head_branch`` is branch text, which can carry words, so a
+    read-excluded repo that keeps the desk gets the sha and no branch name (D-28)."""
+    line: Dict[str, Any] = {
         "run_id": run.get("id"),
         "workflow": run.get("name"),
         "event": run.get("event"),
@@ -277,7 +286,11 @@ def _run_line(run: Mapping[str, Any]) -> Dict[str, Any]:
         "conclusion": run.get("conclusion"),
         "attempt": run.get("run_attempt"),
         "url": run.get("html_url"),
+        "head_sha": _commit_id(run.get("head_sha")),
     }
+    if content:
+        line["head_branch"] = run.get("head_branch")
+    return line
 
 
 def _runs_for_head(desk: Desk, head_sha: str) -> Tuple[List[Dict[str, Any]], int]:
@@ -326,7 +339,7 @@ def pr_status(desk: Desk, number: int) -> Dict[str, Any]:
     newest = latest_by_workflow(raw_runs)
     runs = []
     for r in raw_runs:
-        line = _run_line(r)
+        line = _run_line(r, desk.content)
         line["superseded"] = newest[_workflow_key(r)] is not r  # a newer run of the same workflow exists
         runs.append(line)
     latest = [r for r in raw_runs if newest[_workflow_key(r)] is r]
@@ -422,7 +435,7 @@ def _failing_run(desk: Desk, number: Optional[int], run_id: Optional[int]) -> Di
     newest = list(latest_by_workflow(runs).values())
     failed = [r for r in newest if r.get("status") == "completed" and r.get("conclusion") in _FAILED]
     if not failed:
-        return {"_none": True, "_in_progress": sum(1 for r in newest if r.get("status") != "completed")}
+        return {"_none": True, "_in_progress": sum(1 for r in newest if r.get("status") != "completed"), "_head_sha": head_sha}
     return sorted(failed, key=lambda r: (str(r.get("updated_at") or ""), _newest_first_key(r)), reverse=True)[0]
 
 
@@ -544,6 +557,9 @@ def ci_failure(desk: Desk, number: Optional[int], run_id: Optional[int], *, dead
     base: Dict[str, Any] = {"success": True, "repo": desk.repo, "content_withheld": not desk.content}
     if number is not None:
         base["number"] = number
+    # The commit the failure is on, at the top level, so the next call is code.get with it as the ref.
+    head_sha = _commit_id(run.get("_head_sha") if run.get("_none") else run.get("head_sha"))
+    base["head_sha"] = head_sha
     if run.get("_none"):
         waiting = int(run.get("_in_progress") or 0)
         if waiting:
@@ -554,7 +570,7 @@ def ci_failure(desk: Desk, number: Optional[int], run_id: Optional[int], *, dead
     jobs_data = desk.get_json(f"/repos/{desk.repo}/actions/runs/{run.get('id')}/jobs?filter=latest&per_page=100", "the job list")
     jobs = jobs_data.get("jobs") or []
     failing_job = next((j for j in jobs if j.get("conclusion") in _FAILED), None)
-    run_line = _run_line(run)
+    run_line = _run_line(run, desk.content)
     if not failing_job:
         return {**base, "failing": run.get("conclusion") in _FAILED, "run": run_line, "failing_job": None, "failing_step": None,
                 "message": "the run has no failing job"}
@@ -611,8 +627,7 @@ def deploy_status(desk: Desk, ref: str) -> Dict[str, Any]:
     deploys.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
     rows = []
     for r in deploys[:DEPLOY_RUNS_MAX]:
-        line = _run_line(r)
-        line["head_sha"] = r.get("head_sha")
+        line = _run_line(r, desk.content)
         line["created_at"] = r.get("created_at")
         rows.append(line)
     return {"success": True, "repo": desk.repo, "ref": ref, "count": len(rows), "runs": rows, "content_withheld": not desk.content}

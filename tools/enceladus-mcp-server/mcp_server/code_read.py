@@ -47,6 +47,11 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     "code.tree": ("repo", "project_id", "ref", "path", "depth"),
     "code.get": ("repo", "project_id", "ref", "path", "line_start", "line_end"),
     "code.search": ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"),
+    # The pull request desk reads (ENC-TSK-T65-0B): same rule, same list.
+    "github.pr.status": ("repo", "number"),
+    "github.pr.list": ("repo",),
+    "github.ci.failure": ("repo", "number", "run_id"),
+    "github.deploy.status": ("repo", "ref"),
 }
 # A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
 NEAR_MISSES: Dict[str, str] = {
@@ -64,6 +69,14 @@ NEAR_MISSES: Dict[str, str] = {
     "directory": "path",
     "file": "path",
     "file_path": "path",
+    "pr": "number",
+    "pr_number": "number",
+    "pull_request": "number",
+    "pull_number": "number",
+    "run": "run_id",
+    "runid": "run_id",
+    "repository": "repo",
+    "tag": "ref",
 }
 
 # The next step a session is told when a document or map search finds nothing about code (ENC-TSK-T64-0K).
@@ -246,6 +259,23 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "platform",
         "Report it. A credential or resource policy between this server and the snapshot route or the read "
         "function was refused; that is the platform's step, not the session's.",
+    ),
+    "NOT_FOUND": (
+        _RULE_3,
+        "caller",
+        "Check the number or run id (github.pr.list lists the open pull requests) and ask again; do not describe a "
+        "pull request or run that was not found.",
+    ),
+    "LOG_NOT_AVAILABLE": (
+        _RULE_3,
+        "caller",
+        "The log of that job is gone or has expired; the failing job and step names are still the answer. "
+        "Say that no log was available.",
+    ),
+    "DESK_READ_ERROR": (
+        _RULE_9,
+        "platform",
+        "Report it. The desk read could not be completed; do not read the pull request another way.",
     ),
     "READ_UNAVAILABLE": (
         _RULE_9,
@@ -665,6 +695,9 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "SNAPSHOT_TOO_LARGE": 413,
         "FILL_TIMEOUT": 504,
         "SNAPSHOT_NOT_FOUND": 404,
+        "NOT_FOUND": 404,
+        "LOG_NOT_AVAILABLE": 404,
+        "DESK_READ_ERROR": 500,
         "SNAPSHOT_REJECTED": 422,
         "LINK_NOT_READABLE": 422,
         "PLANE_UNKNOWN": 500,
