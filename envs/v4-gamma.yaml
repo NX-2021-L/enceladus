@@ -104,8 +104,6 @@ function_name_map:
   mcp_streaming_gateway: enceladus-mcp-streaming-gateway-gamma
   memory_consolidation: enceladus-memory-consolidation-gamma
   neo4j_backup: enceladus-neo4j-backup-gamma
-  opensearch_backfill: devops-opensearch-backfill-gamma
-  opensearch_indexer: devops-opensearch-indexer-gamma
   percolation_monitor: enceladus-percolation-monitor-gamma
   prod_health_monitor: enceladus-prod-health-monitor-gamma
   project_service: devops-project-service-gamma
@@ -131,3 +129,5 @@ function_name_map:
 # machine-checkable instead, so an OMISSION can no longer masquerade as a DECISION.
 function_name_map_exclusions:
   deploy_capability_auditor: not provisioned in v4-gamma
+  opensearch_backfill: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
+  opensearch_indexer: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned

@@ -401,6 +401,16 @@ Parameters:
   # resource change (CloudFormation honours the policy of the last DEPLOYED template when a
   # resource leaves the stack). ENC-TSK-T73-0C flips the default to "false" in the next change;
   # io then dispatches the compute deploy with acknowledge_replacements to remove the resources.
+  # ENC-TSK-T73 E-B1 Part A (DOC-B9467D8033FB): EnableSearchIndexing governs the search FEEDERS (both search
+  # Lambdas, their roles, three event sources, two pipes, the DLQ, the pipe role) and graph_query_api's VPC
+  # attachment and OPENSEARCH_* settings. Default "false": gamma's search indexing and the keyword arm are off.
+  # EnableSearchNetwork below keeps the SHARED network (NAT, address, route, route table, association, security
+  # group), which io-graph's render tasks also use; it stays "true" until Part B (io-graph's window).
+  EnableSearchIndexing:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Gamma search indexing and keyword arm (feeders, search Lambdas, graph query VPC attachment).
   EnableSearchNetwork:
     Type: String
     Default: "true"
@@ -438,6 +448,9 @@ Conditions:
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
+  SearchIndexingOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Equals [!Ref EnableSearchIndexing, "true"]
   SearchNetworkOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Equals [!Ref EnableSearchNetwork, "true"]
@@ -2444,7 +2457,7 @@ Resources:
   # ENC-TSK-L41 / B67 Search2.0: CDC indexer Lambda (gamma-only until prod OpenSearch).
   OpenSearchIndexerFunction:
     Type: AWS::Lambda::Function
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       # ENC-TSK-O91: structured JSON logging, gamma-only (prod keeps Text).
@@ -2485,7 +2498,7 @@ Resources:
   # ENC-TSK-L42 / B67 Search2.0: full-corpus backfill + reindex job (gamma-only).
   OpenSearchBackfillFunction:
     Type: AWS::Lambda::Function
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       # ENC-TSK-O91: structured JSON logging, gamma-only (prod keeps Text).
@@ -2620,13 +2633,13 @@ Resources:
           # ENC-TSK-L43 (B67 Search2.0): OpenSearch keyword arm + within-search facets.
           # ENC-TSK-T73-0A: search arm and VPC attachment follow the switch; off = production's
           # shape (no endpoint, no VPC), so graph search answers by keyword ranking as in prod.
-          OPENSEARCH_ENDPOINT: !If [SearchNetworkOn, !Ref OpenSearchHttpsEndpoint, !Ref "AWS::NoValue"]
-          OPENSEARCH_READ_ALIAS: !If [SearchNetworkOn, "records_read", !Ref "AWS::NoValue"]
-          OPENSEARCH_SECRET_NAME: !If [SearchNetworkOn, !Ref OpenSearchQuerySecretName, !Ref "AWS::NoValue"]
-          OPENSEARCH_USERNAME: !If [SearchNetworkOn, !Ref OpenSearchQueryUsername, !Ref "AWS::NoValue"]
+          OPENSEARCH_ENDPOINT: !If [SearchIndexingOn, !Ref OpenSearchHttpsEndpoint, !Ref "AWS::NoValue"]
+          OPENSEARCH_READ_ALIAS: !If [SearchIndexingOn, "records_read", !Ref "AWS::NoValue"]
+          OPENSEARCH_SECRET_NAME: !If [SearchIndexingOn, !Ref OpenSearchQuerySecretName, !Ref "AWS::NoValue"]
+          OPENSEARCH_USERNAME: !If [SearchIndexingOn, !Ref OpenSearchQueryUsername, !Ref "AWS::NoValue"]
           FEED_API_BASE: !If [IsGamma, "https://enceladus-gamma.jreese.net/api/v1/feed", !Ref "AWS::NoValue"]
       VpcConfig: !If
-        - SearchNetworkOn
+        - SearchIndexingOn
         - SecurityGroupIds:
             - !Ref OpenSearchIndexerSecurityGroup
           SubnetIds: !Ref OpenSearchIndexerSubnetIds
@@ -4507,7 +4520,7 @@ Resources:
   # (Enabled: false) for rollback, not removed.
   SearchIndexSqsTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
@@ -4542,7 +4555,7 @@ Resources:
   # the stream keeps flowing and freshness stays <=15s.
   SearchIndexCdcDlq:
     Type: AWS::SQS::Queue
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       QueueName: !Sub "devops-search-index-cdc-dlq${EnvironmentSuffix}"
@@ -4553,7 +4566,7 @@ Resources:
 
   SearchIndexTrackerStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
@@ -4579,7 +4592,7 @@ Resources:
 
   SearchIndexDocumentsStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       EventSourceArn: !ImportValue
@@ -5170,7 +5183,7 @@ Resources:
   # pipe-name collision otherwise blocks CREATE on the documents pipe).
   TrackerToSearchIndexPipe:
     Type: AWS::Pipes::Pipe
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       Name: !Sub "devops-tracker-to-search-index-queue${EnvironmentSuffix}"
@@ -5194,7 +5207,7 @@ Resources:
 
   DocumentsToSearchIndexPipe:
     Type: AWS::Pipes::Pipe
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       Name: !Sub "devops-documents-to-search-index-queue${EnvironmentSuffix}"
@@ -8609,7 +8622,7 @@ Resources:
   # ENC-TSK-L41: EventBridge Pipes role for tracker/documents -> SearchIndexQueue.
   SearchIndexPipeRole:
     Type: AWS::IAM::Role
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-search-index-pipe-role${EnvironmentSuffix}"
@@ -8773,7 +8786,7 @@ Resources:
 
   OpenSearchIndexerRole:
     Type: AWS::IAM::Role
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-opensearch-indexer-lambda-role${EnvironmentSuffix}"
@@ -8860,7 +8873,7 @@ Resources:
 
   OpenSearchBackfillRole:
     Type: AWS::IAM::Role
-    Condition: SearchNetworkOn
+    Condition: SearchIndexingOn
     DeletionPolicy: Delete
     Properties:
       RoleName: !Sub "devops-opensearch-backfill-lambda-role${EnvironmentSuffix}"
