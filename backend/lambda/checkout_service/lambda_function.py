@@ -5008,6 +5008,12 @@ def _desk_advance(project_id: str, task_id: str, body: Dict[str, Any]) -> Tuple[
     return int(resp.get("statusCode", 500)), data if isinstance(data, dict) else {}
 
 
+def _desk_log(project_id: str, task_id: str, description: str, provider: Optional[str], governance_hash: Optional[str]) -> Tuple[int, Dict[str, Any]]:
+    """The audit line of a merge on io's word (ENC-TSK-T66-0N): this function's own worklog append, no new grant."""
+    status, data = _log_task(project_id, task_id, description, provider, governance_hash)
+    return status, data if isinstance(data, dict) else {}
+
+
 def _desk_deps() -> "_desk_writes.Deps":
     return _desk_writes.Deps(
         get_task=_get_task,
@@ -5018,6 +5024,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         advance=_desk_advance,
         lease_repos=DELIVERY_LEASE_REPOS,
         lease_api_base=DELIVERY_LEASE_API_BASE,
+        log=_desk_log,
     )
 
 

@@ -4310,7 +4310,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "write. Steps may carry id and depends_on: a declared graph runs on a pool of eight "
                 "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
                 "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
-                "github.pr.merge merges it, github.pr.update_branch brings its head up to date."
+                "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
+                "github.pr.update_branch brings its head up to date."
             ),
             inputSchema={
                 "type": "object",
