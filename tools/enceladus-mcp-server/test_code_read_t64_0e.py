@@ -605,3 +605,150 @@ def test_the_registry_and_the_installation_list_are_read_at_the_same_time(fk):
     )
     out = client.repos()  # a serial implementation would time the barrier out
     assert out["success"] is True and sorted(started) == ["installation", "registry"]
+
+
+# --------------------------------------------------------------- unknown arguments are refused, never dropped (ENC-ISS-940)
+
+REPO = "NX-2021-L/enceladus"
+VALID = {
+    "code.tree": {"repo": REPO, "ref": "v4/main", "path": "tools", "depth": 2},
+    "code.get": {"repo": REPO, "ref": "v4/main", "path": "README.md", "line_start": 10, "line_end": 12},
+    "code.search": {
+        "repo": REPO, "ref": "v4/main", "pattern": "x", "regex": False, "path_glob": "**/*.py",
+        "context_lines": 1, "max_results": 10,
+    },
+}
+
+
+def test_accepted_names_equal_the_declared_schema_properties():
+    from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
+
+    for action, tool in (("code.tree", "code_tree"), ("code.get", "code_get"), ("code.search", "code_search"), ("code.repos", "code_repos")):
+        assert set(cr.ACCEPTED_ARGS[action]) == set(ACTION_INPUT_SCHEMAS[tool]["properties"]), action
+
+
+@pytest.mark.parametrize("action", ["code.tree", "code.get", "code.search"])
+def test_every_valid_argument_name_still_succeeds(fk, action):
+    out = fk.client().read(action, VALID[action])
+    assert out["success"] is True, out
+
+
+@pytest.mark.parametrize(
+    "action,args,unknown",
+    [
+        ("code.get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12}, ["end_line", "start_line"]),
+        ("code.get", {"repo": REPO, "path": "a.py", "line_start": 10, "colour": "red"}, ["colour"]),
+        ("code.tree", {"repo": REPO, "recursive": True}, ["recursive"]),
+        ("code.tree", {"repo": REPO, "dir": "tools"}, ["dir"]),
+        ("code.search", {"repo": REPO, "pattern": "x", "case_sensitive": True}, ["case_sensitive"]),
+        ("code.search", {"repo": REPO, "query": "x"}, ["query"]),
+    ],
+)
+def test_an_unknown_argument_is_refused_before_any_call_naming_it_and_the_accepted_names(fk, action, args, unknown):
+    out = fk.client().read(action, args)
+    err = out["error"]
+    assert out["success"] is False
+    assert err["code"] == "UNKNOWN_ARGUMENT" and err["status"] == 400 and err["retryable"] is False
+    for name in unknown:
+        assert f"'{name}'" in err["message"]
+    for accepted in cr.ACCEPTED_ARGS[action]:
+        assert accepted in err["message"]
+    assert "Nothing was read" in err["message"]
+    assert "Rule:" in err["message"] and "Next step (caller)" in err["message"]
+    assert err["details"]["unknown"] == ", ".join(unknown)
+    assert fk.snapshot_calls == [] and fk.invokes == []  # no snapshot, no read
+
+
+def test_start_line_and_end_line_are_refused_with_a_hint_not_accepted_as_aliases(fk):
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12})["error"]
+    assert "'start_line' (did you mean 'line_start'?)" in err["message"]
+    assert "'end_line' (did you mean 'line_end'?)" in err["message"]
+    assert fk.invokes == []
+
+
+def test_a_typo_gets_a_close_match_hint(fk):
+    err = fk.client().read("code.search", {"repo": REPO, "pattren": "x"})["error"]
+    assert "did you mean 'pattern'?" in err["message"]
+
+
+def test_a_known_name_is_never_refused_even_beside_an_unknown_one(fk):
+    err = fk.client().read("code.get", {"repo": REPO, "path": "a.py", "line_start": 1, "bogus": 1})["error"]
+    assert "'bogus'" in err["message"] and "'line_start'" not in err["message"].split("Accepted arguments:")[0]
+
+
+def test_code_repos_refuses_any_argument(fk):
+    called = []
+    client = cr.CodeReadClient(
+        snapshot=fk.snapshot, invoke=fk.invoke, registry=lambda: called.append("registry") or fk.registry_answer,
+        installation=lambda: called.append("installation") or fk.installation_answer,
+    )
+    err = client.repos({"repo": REPO})["error"]
+    assert err["code"] == "UNKNOWN_ARGUMENT" and "'repo'" in err["message"]
+    assert "none (it takes no arguments)" in err["message"]
+    assert called == []  # neither the registry nor the installation list was read
+    assert client.repos({})["success"] is True
+    assert client.repos()["success"] is True
+
+
+@pytest.mark.parametrize(
+    "handler,args",
+    [
+        ("_code_get", {"repo": REPO, "path": "a.py", "start_line": 10, "end_line": 12}),
+        ("_code_tree", {"repo": REPO, "depht": 2}),
+        ("_code_search", {"repo": REPO, "pattern": "x", "limit": 5}),
+        ("_code_repos", {"include_excluded": True}),
+    ],
+)
+def test_the_handlers_refuse_an_unknown_argument_without_touching_a_transport(server, monkeypatch, handler, args):
+    import asyncio
+
+    def boom(*_a, **_k):
+        raise AssertionError("a transport was reached")
+
+    for name in ("_code_snapshot_request", "_code_read_invoke", "_code_registry_call", "_code_installation_call"):
+        monkeypatch.setattr(server, name, boom)
+    out = json.loads(asyncio.run(getattr(server, handler)(dict(args)))[0].text)
+    assert out["success"] is False and out["error"]["code"] == "UNKNOWN_ARGUMENT"
+
+
+def test_the_issue_reproduction_no_longer_answers_from_line_1(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_code_snapshot_request", lambda b, t: (200, {"success": True, "repo": REPO, "ref": "v4/main", "commit": COMMIT}))
+    monkeypatch.setattr(server, "_code_read_invoke", lambda p, r: {"status": 200, "success": True, "text": "line one\n", "line_start": 1, "line_end": 1, "total_lines": 900})
+    out = json.loads(asyncio.run(server._code_get({"repo": REPO, "ref": "v4/main", "path": "AGENTS.md", "start_line": 10, "end_line": 12}))[0].text)
+    assert out["success"] is False and "line_start" in out["error"]["message"] and "line_end" in out["error"]["message"]
+    # and the declared names reach the read function exactly as given
+    seen = {}
+    monkeypatch.setattr(server, "_code_read_invoke", lambda p, r: seen.update(p) or {"status": 200, "success": True, "text": "x", "line_start": 10, "line_end": 12})
+    ok = json.loads(asyncio.run(server._code_get({"repo": REPO, "ref": "v4/main", "path": "AGENTS.md", "line_start": 10, "line_end": 12}))[0].text)
+    assert ok["success"] is True
+    assert seen["args"]["line_start"] == 10 and seen["args"]["line_end"] == 12
+
+
+# --------------------------------------------------------------- S6: the pointer line in the rendered bootstraps
+
+INSTALL = Path(__file__).resolve().parent / "install_profile.sh"
+_POINTER_CHECK = "Code and GitHub: use the Enceladus connector"
+
+
+@pytest.mark.parametrize("eof", ["GLOBAL_AGENTS_EOF", "AGENTS_EOF", "CLAUDE_EOF"])
+def test_each_rendered_bootstrap_carries_the_pointer_line_once(eof):
+    text = INSTALL.read_text(encoding="utf-8")
+    start = text.index(f"<< '{eof}'\n") + len(f"<< '{eof}'\n")
+    body = text[start : text.index(f"\n{eof}\n", start)]
+    assert body.count(POINTER) == 1
+    assert "rule-block v" not in POINTER
+
+
+@pytest.mark.parametrize("variable", ["CODEX_GLOBAL_AGENTS_MD", "WORKSPACE_AGENTS_MD", "CLAUDE_GLOBAL_MD"])
+def test_a_host_with_a_current_file_is_regenerated_once_to_pick_the_line_up(variable):
+    text = INSTALL.read_text(encoding="utf-8")
+    assert f'! grep -q "{_POINTER_CHECK}" "${{{variable}}}"' in text
+
+
+def test_the_briefing_pack_copies_are_wrappers_around_the_canonical_script():
+    packs = Path(__file__).resolve().parent / "briefings"
+    for pack in ("native-desktop-mcp-briefing", "native-terminal-mcp-briefing"):
+        text = (packs / pack / "tools" / "enceladus-mcp-server" / "install_profile.sh").read_text(encoding="utf-8")
+        assert "exec \"${CANONICAL_INSTALLER}\"" in text  # no copy of the heredocs to keep in step

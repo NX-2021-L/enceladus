@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.12",
-  "updated_at": "2026-12-23T06:10:00Z",
-  "last_change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
+  "version": "2026-12-23.13",
+  "updated_at": "2026-12-23T06:55:00Z",
+  "last_change_summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is regenerated once to pick it up.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10832,7 +10832,7 @@
         },
         "refusals": {
           "type": "behavior",
-          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
+          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: UNKNOWN_ARGUMENT 400 (a name the action does not accept), INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
         },
         "no_token_no_location": {
           "type": "behavior",
@@ -10841,11 +10841,15 @@
         "connection_health.code_capabilities": {
           "type": "object",
           "definition": "search(system.connection_health) gains code_capabilities: {actions: the code.* actions present in the registry, unclassified_repo_count: integer or null when unknown, rule_block_version: GITHUB_RULE_BLOCK_VERSION}. The count is cached per container for 5 minutes and health waits at most 2.5 s for it, so a slow answer is reported as null and lands in the cache for the next call (T-20)."
+        },
+        "unknown_arguments": {
+          "type": "behavior",
+          "definition": "Each code action accepts only the argument names in its schema (code.repos accepts none). A name outside that list is refused 400 UNKNOWN_ARGUMENT before any snapshot call or read, never dropped: {success: false, error: {code: UNKNOWN_ARGUMENT, status: 400, retryable: false, message, details: {action, unknown, accepted, rule, next_step_owner, next_step}}}. The message names every unknown argument, hints at the likely intended one ('start_line' -> 'line_start', 'end_line' -> 'line_end', 'query' -> 'pattern', a close spelling), lists the accepted names and says 'Nothing was read'. A hint is not an alias: the call is still refused. The handlers forward the whole argument dict (PASSTHROUGH_TOOLS) and mcp_server/code_read.py ACCEPTED_ARGS is the one list; a unit test pins it to the declared schema properties (ENC-ISS-940)."
         }
       }
     }
   },
-  "change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
+  "change_summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is regenerated once to pick it up.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12214,6 +12218,11 @@
       "version": "2026-12-23.12",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated."
+    },
+    {
+      "version": "2026-12-23.13",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is regenerated once to pick it up."
     }
   ]
 }

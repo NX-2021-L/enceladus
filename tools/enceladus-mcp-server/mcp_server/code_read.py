@@ -40,6 +40,32 @@ MIN_SEARCH_READ_SECONDS = 12.0
 # code.repos reads the registry and the installation list together; the whole call stays under this.
 REPOS_DEADLINE_SECONDS = 24.0
 
+# The argument names each action accepts. An argument outside this list is refused before any call is
+# spent: dropping it silently once made code.get answer from line 1 when asked for start_line (ENC-ISS-940).
+ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
+    "code.repos": (),
+    "code.tree": ("repo", "project_id", "ref", "path", "depth"),
+    "code.get": ("repo", "project_id", "ref", "path", "line_start", "line_end"),
+    "code.search": ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"),
+}
+# A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
+NEAR_MISSES: Dict[str, str] = {
+    "start_line": "line_start",
+    "end_line": "line_end",
+    "startline": "line_start",
+    "endline": "line_end",
+    "line_from": "line_start",
+    "line_to": "line_end",
+    "query": "pattern",
+    "glob": "path_glob",
+    "limit": "max_results",
+    "context": "context_lines",
+    "branch": "ref",
+    "directory": "path",
+    "file": "path",
+    "file_path": "path",
+}
+
 MAX_GET_LINES = 400
 MAX_TREE_DEPTH = 4
 DEFAULT_MAX_RESULTS = 50
@@ -119,6 +145,12 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         _RULE_3,
         "caller",
         "Fix the arguments named in the message and call again.",
+    ),
+    "UNKNOWN_ARGUMENT": (
+        "Code read surface (BRD 5.3): an argument the action does not know is refused, never dropped, so a "
+        "session never reads the wrong lines without knowing it.",
+        "caller",
+        "Call again with only the accepted argument names listed in this message.",
     ),
     "REF_NOT_FOUND": (
         _RULE_3,
@@ -397,6 +429,31 @@ def build_read_args(action: str, args: Mapping[str, Any]) -> Tuple[Dict[str, str
     raise refusal(400, "INVALID_INPUT", f"{action} is not a code read action.")
 
 
+def unknown_arguments(action: str, args: Mapping[str, Any]) -> List[str]:
+    """The names in ``args`` that ``action`` does not accept, sorted."""
+    accepted = set(ACCEPTED_ARGS.get(action, ()))
+    return sorted(str(k) for k in args if k not in accepted)
+
+
+def unknown_argument_refusal(action: str, unknown: List[str]) -> CodeReadError:
+    """Name every unknown argument, hint at a likely intended one, and list the accepted names."""
+    import difflib
+
+    accepted = ACCEPTED_ARGS.get(action, ())
+    parts = []
+    for name in unknown:
+        guess = NEAR_MISSES.get(name.lower())
+        if guess not in accepted:
+            close = difflib.get_close_matches(name, accepted, n=1, cutoff=0.7)
+            guess = close[0] if close else None
+        parts.append(f"'{name}'" + (f" (did you mean '{guess}'?)" if guess else ""))
+    listed = ", ".join(accepted) if accepted else "none (it takes no arguments)"
+    message = (
+        f"{action} does not accept {', '.join(parts)}. Nothing was read. Accepted arguments: {listed}."
+    )
+    return refusal(400, "UNKNOWN_ARGUMENT", message, action=action, unknown=", ".join(unknown), accepted=", ".join(accepted))
+
+
 # ---------------------------------------------------------------------------
 # The client
 # ---------------------------------------------------------------------------
@@ -420,6 +477,9 @@ class CodeReadClient:
         started = self.clock()
         min_read = MIN_SEARCH_READ_SECONDS if action == "code.search" else MIN_READ_SECONDS
         try:
+            unknown = unknown_arguments(action, args)
+            if unknown:
+                raise unknown_argument_refusal(action, unknown)
             target, read_args, notes = build_read_args(action, args)
             repo, ref, commit = self._snapshot(target, started, min_read)
             raw = None
@@ -500,7 +560,10 @@ class CodeReadClient:
 
     # -- code.repos -----------------------------------------------------------
 
-    def repos(self) -> Dict[str, Any]:
+    def repos(self, args: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        unknown = unknown_arguments("code.repos", args or {})
+        if unknown:
+            return scrub(error_payload(unknown_argument_refusal("code.repos", unknown)))
         # The registry and the installation list are read at the same time, each under one deadline:
         # the installation route can take several seconds on a cold call, and the two must not add up
         # past the 30 s the function has. A list that does not arrive in time leaves the unclassified
@@ -600,6 +663,7 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "PERMISSION_DENIED": 403,
         "REPO_REQUIRED": 400,
         "INVALID_INPUT": 400,
+        "UNKNOWN_ARGUMENT": 400,
     }
     if code in table:
         return table[code]

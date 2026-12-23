@@ -260,6 +260,7 @@ CODEX_GLOBAL_AGENTS_MD="${CODEX_SETTINGS_DIR}/AGENTS.md"
 if [ ! -f "${CODEX_GLOBAL_AGENTS_MD}" ] \
     || ! grep -q "bootstrap-template" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
+    || ! grep -q "Code and GitHub: use the Enceladus connector" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null \
     || grep -q "enceladus-local" "${CODEX_GLOBAL_AGENTS_MD}" 2>/dev/null; then
     cat > "${CODEX_GLOBAL_AGENTS_MD}" << 'GLOBAL_AGENTS_EOF'
@@ -267,6 +268,9 @@ if [ ! -f "${CODEX_GLOBAL_AGENTS_MD}" ] \
 
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
+
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
 
 MCP server `enceladus` is configured in `~/.codex/config.toml`.
 
@@ -302,6 +306,7 @@ WORKSPACE_AGENTS_MD="${WORKSPACE_ROOT}/AGENTS.md"
 if [ ! -f "${WORKSPACE_AGENTS_MD}" ] \
     || ! grep -q "bootstrap-template" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
+    || ! grep -q "Code and GitHub: use the Enceladus connector" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${WORKSPACE_AGENTS_MD}" 2>/dev/null \
     || grep -q "enceladus-local" "${WORKSPACE_AGENTS_MD}" 2>/dev/null; then
     cat > "${WORKSPACE_AGENTS_MD}" << 'AGENTS_EOF'
@@ -309,6 +314,9 @@ if [ ! -f "${WORKSPACE_AGENTS_MD}" ] \
 
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
+
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
 
 MCP server `enceladus` is configured via remote HTTP gateway.
 Source: `tools/enceladus-mcp-server/server.py` (deployed as Lambda)
@@ -363,6 +371,7 @@ CLAUDE_GLOBAL_MD="${CLAUDE_SETTINGS_DIR}/CLAUDE.md"
 if [ ! -f "${CLAUDE_GLOBAL_MD}" ] \
     || ! grep -q "ENCELADUS_GIT_LIFECYCLE_QUICK_REFERENCE" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
     || ! grep -q "lifecycle-primer" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
+    || ! grep -q "Code and GitHub: use the Enceladus connector" "${CLAUDE_GLOBAL_MD}" 2>/dev/null \
     || ! grep -q "remote HTTP" "${CLAUDE_GLOBAL_MD}" 2>/dev/null; then
     cat > "${CLAUDE_GLOBAL_MD}" << 'CLAUDE_EOF'
 # Enceladus Claude Bootstrap
@@ -370,6 +379,9 @@ if [ ! -f "${CLAUDE_GLOBAL_MD}" ] \
 Source: `governance://agents/bootstrap-template.md`
 Managed MCP profile: remote HTTP
 Remote URL: `https://enceladus.jreese.net/api/v1/coordination/mcp`
+
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
 
 ## Session Init
 

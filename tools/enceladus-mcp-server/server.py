@@ -11420,49 +11420,32 @@ def _code_read_client():
 
 async def _code_repos(args: dict) -> list[TextContent]:
     """code.repos: every repo the installation covers with its state (readable, excluded or unclassified)."""
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos()))
-
-
-def _code_tree_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "depth"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_get_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "line_start", "line_end"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_search_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
+    passed = dict(args)  # code.repos takes no arguments: the client refuses any it is given (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos(passed)))
 
 
 async def _code_tree(args: dict) -> list[TextContent]:
     """code.tree: names, types and sizes under a path at a ref's commit."""
-    picked = _code_tree_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", passed)))
 
 
 async def _code_get(args: dict) -> list[TextContent]:
     """code.get: a line range of one file at a ref's commit (at most 400 lines or 64 KB)."""
-    picked = _code_get_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", passed)))
 
 
 async def _code_search(args: dict) -> list[TextContent]:
     """code.search: matches for a literal or regex pattern at a ref's commit."""
-    picked = _code_search_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", passed)))
 
 
 def _code_unclassified_count() -> Optional[int]:
