@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.06",
-  "updated_at": "2026-12-23T04:00:00Z",
-  "last_change_summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service.",
+  "version": "2026-12-23.09",
+  "updated_at": "2026-12-23T05:30:00Z",
+  "last_change_summary": "ENC-TSK-T64-0B (ENC-PLN-109 W1-B, BRD DOC-DAA271DB76AF 5.2, D-17): github_integration computes its accepted repos from the repo registry (webhook events need a readable repo, issue creation the write flag, commit reads a readable or writable repo; the one repo it served before, NX-2021-L/enceladus, is always accepted) and the deploy gate handlers run for that repo only. deploy_decide stops reading ALLOWED_REPOS and serves the gate repo from a constant until W4 names a registry mark for the gate. The two ALLOWED_REPOS values are removed from the template and the manifest. No schema change. Previous: ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service. | ENC-TSK-T64-0C (ENC-PLN-109 W1-C, BRD DOC-DAA271DB76AF 5.3): new entity github.code_snapshot_fill for POST /api/v1/github/code/snapshot on github_integration, the snapshot fill. It resolves the repo from the registry (excluded: 403 REPO_EXCLUDED, unclassified: 404 REPO_NOT_REGISTERED, both before any GitHub call), resolves the ref to a commit with one call, and stores one tarball per commit at <prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket using a token narrowed to contents read on that repo. Internal-key callers only. 30-day expiry by lifecycle rule on code-snapshots/ and gamma/code-snapshots/. Adds only a route and an entity; no existing field changes. | ENC-TSK-T64-0I (ENC-PLN-109 W1-A3): project_service create adopts a same-name tracker reference row left by an earlier copy (initialization.tracker_reference_row = adopted) instead of failing step 7; the adopted row is never overwritten and a step 8 failure after an adoption rolls back the projects entry only. A conflicting row fails as before.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10641,6 +10641,39 @@
         }
       }
     },
+    "github.code_snapshot_fill": {
+      "description": "ENC-TSK-T64-0C / BRD DOC-DAA271DB76AF 5.3 (flow steps 1 to 3, store, D-10, A-5, T-5): the snapshot fill. POST /api/v1/github/code/snapshot on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Resolves the repo from the registry (enceladus_shared/code_repos.py; an excluded repo is 403 REPO_EXCLUDED and an unclassified repo is 404 REPO_NOT_REGISTERED, both before any GitHub call or mint), resolves the ref to a commit with one GitHub call, and when no snapshot exists for that commit fetches the commit's tarball with a token narrowed to contents read on that one repo and stores it. A second request for the same commit makes no GitHub call beyond the ref lookup. No response carries a token.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name of a repo on a project record. Optional when project_id names a project with exactly one readable repo."
+        },
+        "project_id": {
+          "type": "string",
+          "definition": "The project whose record is read. A project reads only repos on its own record (D-18)."
+        },
+        "ref": {
+          "type": "string",
+          "definition": "Branch, tag or commit name. Absent means the registry entry's default_ref, else the repo's default branch (HEAD). No ref is written into code."
+        },
+        "snapshot.key": {
+          "type": "string",
+          "definition": "<prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket (jreese-net). The prefix is '' on production and 'gamma/' on gamma; a gamma function configured with any other prefix fails closed (PLANE_PREFIX_MISMATCH). One object per commit."
+        },
+        "snapshot.filled": {
+          "type": "boolean",
+          "definition": "true when this call stored the tarball; false when one already existed."
+        },
+        "errors": {
+          "type": "list<string>",
+          "definition": "400 INVALID_INPUT, 400 REPO_REQUIRED, 403 PERMISSION_DENIED (not internal-key), 403 REPO_EXCLUDED, 404 REPO_NOT_REGISTERED, 404 REF_NOT_FOUND, 413 SNAPSHOT_TOO_LARGE (limit 150 MB), 502 UPSTREAM_GITHUB (carries GitHub's status; a 403 is not an authorization defect, ENC-LSN-074), 504 FILL_TIMEOUT, 500 SNAPSHOT_STORE_ERROR."
+        },
+        "retention": {
+          "type": "string",
+          "definition": "Objects under code-snapshots/ and gamma/code-snapshots/ expire after 30 days by lifecycle rule (infrastructure/s3-lifecycle/jreese-net.json, rules enc-pln100-code-snapshots-current-30d and enc-pln100-gamma-code-snapshots-current-30d). A snapshot is a rebuildable cache (A-5)."
+        }
+      }
+    },
     "projects.code_repos": {
       "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table.",
       "fields": {
@@ -10699,6 +10732,20 @@
         "code_repos_updated_by": {
           "type": "string",
           "definition": "The principal that wrote it: the human's email on a PUT, the auth mode or service name on the seed."
+        }
+      }
+    },
+    "project_service.reference_row_adoption": {
+      "description": "ENC-TSK-T64-0I: POST /api/v1/projects (project_service _handle_create) step 7 writes the tracker row reference#<name>. When that conditional put fails with ConditionalCheckFailedException and the existing row is record_type reference of the same project (item_id equal to the name or unset), the row belongs to an earlier copy of the project: it is adopted, not overwritten, and the create carries on. Any other existing row, or any other error, fails the create at tracker_reference_row and rolls back the projects entry, as before.",
+      "fields": {
+        "initialization.tracker_reference_row": {
+          "type": "enum",
+          "enum": [
+            "created",
+            "adopted"
+          ],
+          "definition": "created: step 7 wrote the reference row. adopted: a same-name reference row already existed and was kept as it was.",
+          "usage_guidance": "Rollback rule: a step 8 (S3 reference doc) failure deletes the tracker reference row only when this create made it (created). After an adoption the row was not this create's to make, so rollback removes the projects entry only. Step 8 still writes the reference doc from the template, as for any create."
         }
       }
     }
@@ -12062,6 +12109,11 @@
       "version": "2026-12-23.06",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service."
+    },
+    {
+      "version": "2026-12-23.07",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0I (ENC-PLN-109 W1-A3): project_service create adopts a same-name tracker reference row left by an earlier copy (initialization.tracker_reference_row = adopted) instead of failing step 7; the adopted row is never overwritten and a step 8 failure after an adoption rolls back the projects entry only. A conflicting row fails as before."
     }
   ]
 }
