@@ -2118,6 +2118,12 @@ def _is_terminal_transition(record_type: Any, value: Any) -> bool:
 
 # J92 token shape: pk = "SCI-{uuid4_hex}"
 _SCI_TOKEN_RE = re.compile(r"^SCI-[0-9a-f]{32}$")
+# ENC-ISS-953: a presented SCI is a live credential; no log line and no refusal text repeats one.
+_SCI_SHAPED_RE = re.compile(r"SCI-[0-9a-fA-F]{32}")
+
+
+def _redact_sci(text: Any) -> str:
+    return _SCI_SHAPED_RE.sub("[sci removed]", str(text))
 # I37 minted session ids: ENC-SES-NNN (base-36, uppercase)
 _AGENT_SESSION_ID_RE = re.compile(r"^ENC-SES-[0-9A-Z]+$")
 
@@ -2129,6 +2135,7 @@ _SCI_REMEDIATION = (
 
 def _sci_error(failure_mode: str, message: str) -> Dict:
     """Build the 403 rejection envelope for an SCI gate failure (ENC-ISS-441)."""
+    message = _redact_sci(message)
     logger.warning("[ERROR] SCI gate rejection (%s): %s", failure_mode, message)
     return _error(
         403,
@@ -2147,7 +2154,7 @@ def _lookup_sci(sci_id: str) -> Optional[Dict]:
             Key={"pk": {"S": sci_id}},
         )
     except Exception as exc:
-        logger.warning("SCI token lookup failed for %s: %s", sci_id, exc)
+        logger.warning("SCI token lookup failed: %s", _redact_sci(exc))
         return None
     item = resp.get("Item")
     if not item:
