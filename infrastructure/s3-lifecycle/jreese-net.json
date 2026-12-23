@@ -1,7 +1,7 @@
 {
   "bucket": "jreese-net",
   "region": "us-west-1",
-  "tracker": "ENC-TSK-R18 (ENC-PLN-100 C1.1, FR-11/FR-12); ENC-TSK-R39 (C3.6, ruling A6 = rebuild-from-SHA: current-version expiry 30 d); ENC-TSK-T64-0C (ENC-PLN-109, BRD DOC-DAA271DB76AF A-5: code snapshots, a rebuildable cache, expire after 30 days)",
+  "tracker": "ENC-TSK-R18 (ENC-PLN-100 C1.1, FR-11/FR-12); ENC-TSK-R39 (C3.6, ruling A6 = rebuild-from-SHA: current-version expiry 30 d); ENC-TSK-T64-0C (ENC-PLN-109, BRD DOC-DAA271DB76AF A-5: code snapshots, a rebuildable cache, expire after 30 days; the bucket is versioned, so a noncurrent version expires after 1 day and the expired delete marker is cleaned up, as for cost-digest)",
   "note": "Explicit prefixes only. agent-documents/ must never be matched (FR-15); enforced in tools/apply_s3_lifecycle.py. Existing ENC-TSK-Q20 and RhythmArtifact-* rules are preserved verbatim by the tool.",
   "rules": [
     {
@@ -41,14 +41,28 @@
       "Status": "Enabled",
       "Filter": {"Prefix": "code-snapshots/"},
       "Expiration": {"Days": 30},
+      "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
       "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}
+    },
+    {
+      "ID": "enc-pln100-code-snapshots-delete-marker-cleanup",
+      "Status": "Enabled",
+      "Filter": {"Prefix": "code-snapshots/"},
+      "Expiration": {"ExpiredObjectDeleteMarker": true}
     },
     {
       "ID": "enc-pln100-gamma-code-snapshots-current-30d",
       "Status": "Enabled",
       "Filter": {"Prefix": "gamma/code-snapshots/"},
       "Expiration": {"Days": 30},
+      "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
       "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}
+    },
+    {
+      "ID": "enc-pln100-gamma-code-snapshots-delete-marker-cleanup",
+      "Status": "Enabled",
+      "Filter": {"Prefix": "gamma/code-snapshots/"},
+      "Expiration": {"ExpiredObjectDeleteMarker": true}
     }
   ]
 }
