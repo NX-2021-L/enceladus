@@ -136,7 +136,9 @@ def evidence_from_lines(lines: Sequence[str], function_name: str) -> Dict[str, A
             raise _fail(
                 409, "NO_VERSION_IN_LOG",
                 f"{function_name} was deployed through CodeDeploy (the canary path), and the job log does not print the "
-                "published version on that path. Nothing is guessed. The version is not available from this source.",
+                "published version on that path. Nothing is guessed. The version is not available from this source. "
+                "A task in that position can use the github_pr_deploy arc, with the job object from github.run.jobs as its "
+                "deploy evidence.",
             )
         raise _fail(404, "FUNCTION_NOT_IN_DEPLOY", f"the job log has no deploy line for {function_name}")
     version, stamp = live[0]

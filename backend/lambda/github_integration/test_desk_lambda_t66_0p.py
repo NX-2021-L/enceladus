@@ -160,6 +160,7 @@ class Refusals(unittest.TestCase):
         log = "2026-12-23T10:46:17Z   + enceladus-checkout-service \u2192 CodeDeploy deployment d-ABC123XYZ (canary)\n"
         exc = self.fail(Fakes(log=log), "NO_VERSION_IN_LOG", 409, function_name="enceladus-checkout-service")
         self.assertIn("Nothing is guessed", exc.message)
+        self.assertIn("github_pr_deploy arc, with the job object", exc.message)
 
     def test_a_version_line_with_no_timestamp_and_no_lastmodified(self):
         self.fail(Fakes(log="  + enceladus-x-gamma \u2192 live:9 (direct)\n"), "NO_TIMESTAMP_IN_LOG", 409, function_name="enceladus-x-gamma")
