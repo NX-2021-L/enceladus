@@ -408,6 +408,16 @@ Parameters:
     Description: >-
       Gamma search network switch (NAT, address, routes, security group, search Lambdas and
       feeders). Only ever meaningful in a gamma stack; production never creates these.
+  # ENC-TSK-T84-0U (ENC-PLN-111, DOC-3E8A49AA7305 section 2): the stage a gamma plane runs the graph callers at. It is
+  # NOT the switch: it only counts where the plane-keyed condition FalkorDBStageOn is true, so on production it is
+  # inert whatever it holds. Default neo4j renders no engine site at all (a plane at neo4j is a no-op). The
+  # engine selection itself is the plane expression in Conditions, never a Parameter.
+  GraphEngineStage:
+    Type: String
+    Default: "neo4j"
+    AllowedValues: ["neo4j", "dual-write", "falkordb"]
+    Description: >-
+      Graph engine stage for the gamma graph callers (neo4j, dual-write, falkordb). Ignored on production.
   OpenSearchNatGatewaySubnetId:
     Type: AWS::EC2::Subnet::Id
     Default: subnet-21fa106b
@@ -437,6 +447,15 @@ Conditions:
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # ENC-TSK-T84-0U (DOC-3E8A49AA7305 section 2): graph engine. A duplicated plane expression, deliberately: never a
+  # Parameter (a new parameter takes its Default on the first deploy and could cut production over by accident),
+  # never !Condition IsGamma (the env resolver rejects it). The production cutover flips THIS definition.
+  IsFalkorDB: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # The engine sites ride this: the plane expression ANDed with a stage other than neo4j (as SearchNetworkOn is
+  # ANDed with the plane). On production it is false whatever GraphEngineStage holds.
+  FalkorDBStageOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
   SearchNetworkOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
@@ -1093,6 +1112,26 @@ Resources:
   # AgentSessionsGammaAccess is now REDUNDANT drift: io can delete it at any time, with zero
   # access risk, because this CFN-managed policy already grants the same actions on the same
   # resource. Deleting it is the step that actually retires the drift; until then both exist.
+  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the four graph callers' roles. Condition
+  # FalkorDBStageOn: absent on production and on gamma at stage neo4j.
+  GraphCallersInvokeGraphFunction:
+    Type: AWS::IAM::Policy
+    Condition: FalkorDBStageOn
+    Properties:
+      PolicyName: GraphCallersInvokeGraphFunction
+      Roles:
+        - !Sub "devops-graph-sync-lambda-role${EnvironmentSuffix}"
+        - !Sub "devops-graph-query-api-lambda-role${EnvironmentSuffix}"
+        - !Sub "enceladus-prod-health-monitor-role${EnvironmentSuffix}"
+        - !Sub "enceladus-graph-health-metrics-role${EnvironmentSuffix}"
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: InvokeGraphFunction
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:enceladus-graph${EnvironmentSuffix}-fn"
+
   CheckoutServiceRoleAgentSessionsGammaAccess:
     Type: AWS::IAM::Policy
     Condition: IsGamma
@@ -2421,9 +2460,16 @@ Resources:
           - HasAppConfigLayer
           - !Ref AppConfigExtensionLayerArnArm64
           - !Ref AWS::NoValue
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           # ENC-TSK-L06 / B63 Phase 2 AC-6 AC-2: read-only access to the ID Service's HMAC
           # secret so graph_sync can recompute + verify item_id_provenance before MERGE
@@ -2561,9 +2607,16 @@ Resources:
           - HasAppConfigLayer
           - !Ref AppConfigExtensionLayerArnArm64
           - !Ref AWS::NoValue
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
           COGNITO_CLIENT_ID: !Ref CognitoClientId
@@ -3615,11 +3668,18 @@ Resources:
       Role: !GetAtt ProdHealthMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           FUNCTION_NAMES: "[]"
           DYNAMODB_TABLE_NAME: !Sub "devops-project-tracker${EnvironmentSuffix}"
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           S3_HEALTH_BUCKET: !Ref S3Bucket
           GRAPH_SYNC_QUEUE_URL: !ImportValue
             Fn::Sub: ${DataStackName}-GraphSyncQueueUrl
@@ -3739,9 +3799,16 @@ Resources:
           - HasAppConfigLayer
           - !Ref AppConfigExtensionLayerArnArm64
           - !Ref AWS::NoValue
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           CLOUDWATCH_NAMESPACE: Enceladus/GraphHealth
           PROJECT_ID: enceladus
           # ENC-TSK-N23: bucket for the rhythm heavy-beat completion stanza.
