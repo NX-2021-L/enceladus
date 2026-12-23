@@ -1017,7 +1017,13 @@ def _apply_delivery_lease(project_id: str, escalation: Dict, target: Dict) -> Di
         raise ValueError(
             "the lease names a session other than the one that filed the card; a session asks for its own lease"
         )
-    session = _get_agent_session(session_id)
+    try:
+        session = _read_agent_session(session_id)
+    except SessionReadUnavailable as exc:
+        # retryable: the card goes to failed and io's approval stands; nothing is written
+        raise SessionReadUnavailable(
+            "SESSION_READ_UNAVAILABLE: the session could not be read; no lease was written (retry the apply)"
+        ) from exc
     if not session or session.get("status") not in ("allocated", "claimed"):
         raise ValueError(f"session {session_id} is not live; a lease is never granted to a retired session")
     approved_by = escalation.get("approved_by") if isinstance(escalation.get("approved_by"), dict) else {}
@@ -1071,7 +1077,7 @@ def _validate_delivery_lease_request(project_id: str, payload: Dict, session_id:
         return "delivery_lease is not packaged in this function; it cannot be requested here."
     if str(payload.get("session_id") or "") != session_id:
         return "payload.session_id must be the session filing this card; a session asks for its own lease."
-    session = _get_agent_session(session_id)
+    session = _read_agent_session(session_id)  # raises SessionReadUnavailable: the request handler answers 503
     if not session or session.get("status") not in ("allocated", "claimed"):
         return f"session {session_id} is not live; a retired session cannot ask for a lease."
     repo = str(_delivery_lease.normalize_repo(payload.get("repo")) or "")
@@ -2160,8 +2166,18 @@ def _lookup_sci(sci_id: str) -> Optional[Dict]:
     }
 
 
-def _get_agent_session(session_id: str) -> Optional[Dict]:
-    """Fetch an agent-session record (ENC-FTR-117 store; key session_id)."""
+class SessionReadUnavailable(Exception):
+    """The agent-sessions read itself failed (permission, throttle, network): not 'no such session'.
+
+    ENC-TSK-T66-0J: gamma's role could not read agent-sessions-gamma, and the lookup's None for 'could not read'
+    was taken as 'session not live' by the delivery-lease code (live 2026-12-23 08:44:02Z)."""
+
+
+def _read_agent_session(session_id: str) -> Optional[Dict]:
+    """Fetch an agent-session record (ENC-FTR-117 store; key session_id).
+
+    Returns None only when the session does not exist. A failed read raises SessionReadUnavailable, so a caller that
+    must tell 'missing' from 'unreadable' can."""
     try:
         resp = _get_ddb().get_item(
             TableName=AGENT_SESSIONS_TABLE,
@@ -2169,7 +2185,7 @@ def _get_agent_session(session_id: str) -> Optional[Dict]:
         )
     except Exception as exc:
         logger.warning("Agent-session lookup failed for %s: %s", session_id, exc)
-        return None
+        raise SessionReadUnavailable(type(exc).__name__) from exc
     item = resp.get("Item")
     if not item:
         return None
@@ -2178,6 +2194,16 @@ def _get_agent_session(session_id: str) -> Optional[Dict]:
         "created_at": item.get("created_at", {}).get("S", ""),
         "status": item.get("status", {}).get("S", ""),
     }
+
+
+def _get_agent_session(session_id: str) -> Optional[Dict]:
+    """The SCI gate's read (and every older caller): a failed read is None, exactly as before, so the gate
+    keeps failing closed ('unknown_session'). Callers that must tell a failed read from a missing session use
+    _read_agent_session."""
+    try:
+        return _read_agent_session(session_id)
+    except SessionReadUnavailable:
+        return None
 
 
 def _touch_session_activity(session_id: str) -> None:
@@ -10445,7 +10471,13 @@ def _handle_escalation_request(project_id: str, body: Dict, hub: Optional[Dict] 
     # that could only fail at apply is refused here, before it reaches io's queue.
     request_check = handler.get("validate_request")
     if request_check is not None:
-        request_error = request_check(project_id, payload, session_id)
+        try:
+            request_error = request_check(project_id, payload, session_id)
+        except SessionReadUnavailable:
+            return _error(
+                503, "the session could not be read; no card was filed",
+                code="SESSION_READ_UNAVAILABLE", retryable=True,
+            )
         if request_error:
             return _error(400, request_error)
 

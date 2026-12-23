@@ -89,7 +89,7 @@ class _Base(unittest.TestCase):
             mock.patch.object(lf, "ENABLE_ESCALATION_PRIMITIVE", True),
             mock.patch.object(lf, "_get_events", return_value=mock.MagicMock()),
             mock.patch.object(lf, "_gate_now", return_value=__import__("datetime").datetime(2026, 12, 23, 5, 0, tzinfo=__import__("datetime").timezone.utc)),
-            mock.patch.object(lf, "_get_agent_session", side_effect=lambda sid: self.live if sid == SESSION else None),
+            mock.patch.object(lf, "_read_agent_session", side_effect=lambda sid: self.live if sid == SESSION else None),
             mock.patch.object(dl, "_now_default", return_value=__import__("datetime").datetime(2026, 12, 23, 5, 0, tzinfo=__import__("datetime").timezone.utc)),
             mock.patch.object(lf, "_delivery_lease_registry_entries", side_effect=lambda pid: self.entries),
         ]
@@ -446,7 +446,7 @@ class ApplyTests(_Base):
         first_deadline = ddb.items["delivery-lease#nx-2021-l/enceladus"]["deadline"]["S"]
         # a later approved card from a different session on the same repo, same table
         self.live = {"session_id": "ENC-SES-2ND", "status": "claimed"}
-        with mock.patch.object(self.lf, "_get_agent_session", side_effect=lambda sid: self.live):
+        with mock.patch.object(self.lf, "_read_agent_session", side_effect=lambda sid: self.live):
             second = _card(payload={"repo": REPO, "session_id": "ENC-SES-2ND", "ttl_days": 3}, requested_session="ENC-SES-2ND",
                            decided_at="2026-12-23T04:45:00Z", esc_id="ENC-ESC-901")
             ddb.escalation = second
@@ -469,3 +469,164 @@ class ApplyTests(_Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------- ENC-TSK-T66-0J: a failed session read is not 'not live'
+
+
+class SessionReadFailureTests(_Base):
+    """Live 2026-12-23 08:44:02Z: gamma's role could not read agent-sessions-gamma; the lookup's None was taken for
+    'session not live' and a claimed session's card was refused with a 400 that blamed the session."""
+
+    BODY = FilingTests.BODY
+    _file = FilingTests._file
+
+    def _unreadable(self):
+        import lambda_function as lf
+
+        p = mock.patch.object(lf, "_read_agent_session", side_effect=lf.SessionReadUnavailable("ClientError"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_filing_with_an_unreadable_session_is_a_typed_503_and_files_nothing(self):
+        self._unreadable()
+        resp, written = self._file(self.BODY)
+        body = json.loads(resp["body"])
+        self.assertEqual((resp["statusCode"], written), (503, []))
+        self.assertEqual(body["error_envelope"]["code"], "SESSION_READ_UNAVAILABLE")
+        self.assertEqual(body["error"], "the session could not be read; no card was filed")
+        self.assertIs(body["error_envelope"]["retryable"], True)
+        self.assertNotIn("not live", resp["body"])
+
+    def test_filing_still_says_not_live_for_a_session_that_is_readable_and_retired(self):
+        self.live = {"session_id": SESSION, "status": "retired"}
+        resp, written = self._file(self.BODY)
+        self.assertEqual((resp["statusCode"], written), (400, []))
+        self.assertIn("is not live", resp["body"])
+
+    def test_applying_with_an_unreadable_session_writes_no_lease_and_fails_the_card_retryably(self):
+        self._unreadable()
+        resp, ddb = self._apply(_card())
+        self.assertEqual(resp["statusCode"], 409)
+        self.assertIn("SESSION_READ_UNAVAILABLE: the session could not be read; no lease was written", resp["body"])
+        self.assertNotIn("is not live", resp["body"])
+        self.assertEqual(ddb.puts, [])  # no lease item was written
+        self.assertFalse(any(k.startswith("delivery-lease#") for k in ddb.items))
+
+    def test_the_card_that_failed_on_a_read_applies_once_the_read_works(self):
+        import lambda_function as lf
+
+        card = _card()
+        ddb = _Ddb(card)
+        with mock.patch.object(lf, "_read_agent_session", side_effect=lf.SessionReadUnavailable("ClientError")):
+            resp, _ = self._apply(card, ddb)
+        self.assertEqual(resp["statusCode"], 409)
+        # the FSM moved applying -> failed; a failed card may be applied again (same path as every apply failure)
+        failed = [u for u in ddb.updates if "failed" in json.dumps(u, default=str)]
+        self.assertTrue(failed)
+
+
+class SessionReadPrimitiveTests(unittest.TestCase):
+    """The real lookups, with no patch on them (SessionReadFailureTests patches the primitive)."""
+
+    def test_the_sci_gate_still_fails_closed_when_the_session_cannot_be_read(self):
+        import lambda_function as lf
+
+        class Boom:
+            def get_item(self, **kw):
+                raise RuntimeError("AccessDeniedException")
+
+        with mock.patch.object(lf, "_get_ddb", return_value=Boom()):
+            self.assertIsNone(lf._get_agent_session(SESSION))  # the old contract: a failed read is None
+            rejected = lf._validate_sci_gate(SESSION, "SCI-" + "a" * 32)
+        self.assertIsNotNone(rejected)  # fail closed, exactly as before
+        self.assertEqual(rejected["statusCode"], 403)
+        self.assertIn("unknown_session", rejected["body"])
+
+    def test_read_agent_session_tells_a_missing_session_from_an_unreadable_one(self):
+        import lambda_function as lf
+
+        class Missing:
+            def get_item(self, **kw):
+                return {}
+
+        class Present:
+            def get_item(self, **kw):
+                return {"Item": {"session_id": {"S": SESSION}, "status": {"S": "claimed"}, "created_at": {"S": "2026-12-23T00:00:00Z"}}}
+
+        class Denied:
+            def get_item(self, **kw):
+                raise RuntimeError("AccessDeniedException")
+
+        with mock.patch.object(lf, "_get_ddb", return_value=Missing()):
+            self.assertIsNone(lf._read_agent_session(SESSION))
+        with mock.patch.object(lf, "_get_ddb", return_value=Present()):
+            self.assertEqual(lf._read_agent_session(SESSION)["status"], "claimed")
+        with mock.patch.object(lf, "_get_ddb", return_value=Denied()):
+            with self.assertRaises(lf.SessionReadUnavailable):
+                lf._read_agent_session(SESSION)
+
+
+class TemplateTests(unittest.TestCase):
+    """The tracker mutation function's table settings and its agent-sessions grant, in 02-compute.yaml."""
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            pass
+
+        def tag(loader, suffix, node):
+            if isinstance(node, yaml.ScalarNode):
+                return {suffix: loader.construct_scalar(node)}
+            if isinstance(node, yaml.SequenceNode):
+                return {suffix: loader.construct_sequence(node)}
+            return {suffix: loader.construct_mapping(node)}
+
+        Loader.add_multi_constructor("!", tag)
+        root = Path(__file__).resolve().parents[3]
+        with open(root / "infrastructure" / "cloudformation" / "02-compute.yaml") as f:
+            cls.template = yaml.load(f, Loader=Loader)
+
+    def test_every_table_setting_of_the_function_carries_the_environment_suffix(self):
+        variables = self.template["Resources"]["TrackerMutationFunction"]["Properties"]["Environment"]["Variables"]
+        tables = {k: v for k, v in variables.items() if k.endswith("_TABLE")}
+        self.assertTrue(tables)
+        for name, value in tables.items():
+            self.assertTrue(isinstance(value, dict) and "${EnvironmentSuffix}" in value.get("Sub", ""), (name, value))
+
+    def test_the_tables_the_lease_path_reads_are_set_explicitly(self):
+        variables = self.template["Resources"]["TrackerMutationFunction"]["Properties"]["Environment"]["Variables"]
+        for needed in ("DYNAMODB_TABLE", "PROJECTS_TABLE", "AGENT_SESSIONS_TABLE", "CHECKOUT_TOKENS_TABLE"):
+            self.assertIn(needed, variables, needed)
+        self.assertEqual(variables["AGENT_SESSIONS_TABLE"], {"Sub": "agent-sessions${EnvironmentSuffix}"})
+        self.assertEqual(variables["CHECKOUT_TOKENS_TABLE"], {"Sub": "enceladus-checkout-tokens${EnvironmentSuffix}"})
+
+    def _statements(self):
+        role = self.template["Resources"]["TrackerMutationRole"]["Properties"]
+        for policy in role["Policies"]:
+            for st in policy["PolicyDocument"]["Statement"]:
+                yield policy["PolicyName"], st
+
+    def test_the_agent_sessions_grant_is_gamma_only_one_action_one_base_table(self):
+        found = []
+        for policy, st in self._statements():
+            if isinstance(st, dict) and "If" in st:  # [condition, then, else]
+                condition, then, _otherwise = st["If"]
+                if "agent-sessions" in json.dumps(then):
+                    found.append((policy, condition, then))
+            else:
+                self.assertNotIn("agent-sessions", json.dumps(st), "an unconditional statement names agent-sessions: production would gain IAM")
+        self.assertEqual(len(found), 1)
+        policy, condition, then = found[0]
+        self.assertEqual((policy, condition), ("tracker-dynamodb", "IsGamma"))  # an existing inline policy, no new one
+        self.assertEqual(then["Action"], ["dynamodb:GetItem"])  # no UpdateItem, no Query, no Scan
+        self.assertEqual(then["Resource"], [{"Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"}])
+
+    def test_the_role_gains_no_new_inline_policy_and_production_gains_no_iam(self):
+        names = [p["PolicyName"] for p in self.template["Resources"]["TrackerMutationRole"]["Properties"]["Policies"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(names[0], "tracker-dynamodb")
+        self.assertEqual(sorted(names), sorted(["tracker-dynamodb", "projects-read", "eventbridge-put-events", "AppConfigAccess",
+                                                 "invoke-lifecycle-service", "invoke-id-service", "publish-lesson-scoring"]))
