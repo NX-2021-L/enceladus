@@ -10641,6 +10641,23 @@
         }
       }
     },
+    "github.installation_repos": {
+      "description": "ENC-TSK-T98 / BRD DOC-DAA271DB76AF 5.2 and 5.3: GET /api/v1/github/code/installation-repos on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Lists every repository the GitHub App installation covers, so code.repos can show unclassified ones. Names only: no description, visibility, URL or token. Every page of GitHub's /installation/repositories is read; a failed page, a count that does not match GitHub's total, a name that is not owner/name, or a walk past 5000 repositories fails the whole call with 502 UPSTREAM_GITHUB, never a partial list. The answer is cached in the container for 5 minutes; a failure is never cached. The token is the one listing scope of the shared mint (repositories 'all', permissions exactly metadata read), minted, used and dropped inside one function, never cached, returned or logged.",
+      "fields": {
+        "repos": {
+          "type": "list<string>",
+          "definition": "Repository full names as owner/name, sorted case-insensitively, deduplicated."
+        },
+        "count": {
+          "type": "integer",
+          "definition": "The number of names in repos."
+        },
+        "errors": {
+          "type": "list<string>",
+          "definition": "403 PERMISSION_DENIED (not internal-key), 502 UPSTREAM_GITHUB (carries GitHub's status when GitHub answered; a 403 is not an authorization defect, ENC-LSN-074)."
+        }
+      }
+    },
     "github.code_snapshot_fill": {
       "description": "ENC-TSK-T64-0C / BRD DOC-DAA271DB76AF 5.3 (flow steps 1 to 3, store, D-10, A-5, T-5): the snapshot fill. POST /api/v1/github/code/snapshot on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Resolves the repo from the registry (enceladus_shared/code_repos.py; an excluded repo is 403 REPO_EXCLUDED and an unclassified repo is 404 REPO_NOT_REGISTERED, both before any GitHub call or mint), resolves the ref to a commit with one GitHub call, and when no snapshot exists for that commit fetches the commit's tarball with a token narrowed to contents read on that one repo and stores it. A second request for the same commit makes no GitHub call beyond the ref lookup. No response carries a token.",
       "fields": {
