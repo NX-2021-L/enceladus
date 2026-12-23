@@ -55,6 +55,9 @@ env:
 jobs:
   plan:
     name: Plan AppConfig Governance stack change-set
+    # ENC-PLN-114: no production stack exists for this template, and a plan on a main push would
+    # create one in REVIEW_IN_PROGRESS. A production stack comes only from a deliberate dispatch.
+    if: github.event_name != 'push' || github.ref_name != 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
