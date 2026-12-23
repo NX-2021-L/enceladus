@@ -84,8 +84,53 @@ jobs:
           COORDINATION_INTERNAL_API_KEY: ${{ secrets.COORDINATION_INTERNAL_API_KEY }}
         run: bash tools/gamma_validation_gate.sh --region "${AWS_REGION}"
 
+      # DOC-40D13241DF46 section 6 E3: production freeze. The gamma validation gate
+      # above still runs. Then the same rule as PR Commit Gate (tools/production_freeze.py):
+      # frozen iff main's marker (this checkout is main) AND the marker at the gamma
+      # head sha are both frozen; a marker that cannot be read or parsed counts as
+      # frozen. When frozen, NO promote branch or pull request is opened, and the
+      # reason goes to the job summary. A 404 for the head marker means it is absent
+      # (open); any other API failure fails the job (closed).
+      - name: Production freeze check (DOC-40D13241DF46 E3)
+        id: freeze
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          marker=".github/production-freeze.json"
+          mkdir -p "$RUNNER_TEMP/freeze"
+          head_file="$RUNNER_TEMP/freeze/head.json"
+          err="$RUNNER_TEMP/freeze/err.txt"
+          if gh api -H "Accept: application/vnd.github.raw" "/repos/$REPO/contents/$marker?ref=$SHA" > "$head_file" 2> "$err"; then
+            :
+          elif grep -q "HTTP 404" "$err"; then
+            rm -f "$head_file"
+          else
+            echo "::error::could not read $marker at $SHA: $(cat "$err")"
+            exit 1
+          fi
+          decision=$(python3 tools/production_freeze.py promote \
+            --head-ref "auto/promote-v4main-to-main-${SHA:0:8}" \
+            --base-file "$marker" --head-file "$head_file")
+          echo "$decision"
+          frozen=$(echo "$decision" | python3 -c "import sys,json; print(str(json.load(sys.stdin)['frozen']).lower())")
+          reason=$(echo "$decision" | python3 -c "import sys,json; print(json.load(sys.stdin)['reason'])")
+          echo "frozen=$frozen" >> "$GITHUB_OUTPUT"
+          if [ "$frozen" = "true" ]; then
+            {
+              echo "## Promotion frozen (DOC-40D13241DF46)"
+              echo ""
+              echo "The gamma validation gate passed for \`${SHA:0:8}\`, but production promotion is frozen, so no promote pull request was opened."
+              echo ""
+              echo "$reason"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Open promote PR + supersede older ones (ENC-TSK-Q21 FR-8)
         id: promote_pr
+        if: steps.freeze.outputs.frozen != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ github.event.workflow_run.head_sha }}
