@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Enceladus graph plane network (ENC-TSK-T84-0G, BRD V5-FR-10, V5-NFR-1). A private VPC for the self-hosted
+  FalkorDB host and the in-network graph function. No NAT gateway, no internet gateway, no public address, no
+  interface endpoint. The only endpoint is an S3 gateway endpoint (no charge), restricted by policy to this
+  plane's buckets, the Amazon Linux package repositories and the CloudFormation wait-condition bucket. Deploy as
+  its own stack, enceladus-graph-network-<plane>, so cost reads by stack name. The same template serves every
+  plane; nothing in it names an account, a person or a fixed resource.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Plane }
+        Parameters: [Plane, VpcCidr]
+
+Parameters:
+  Plane:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,11}$'
+    ConstraintDescription: lower-case plane name such as gamma or prod, 2 to 12 characters.
+    Description: Plane this network serves. Part of every resource name and export name.
+  VpcCidr:
+    Type: String
+    Default: 10.80.0.0/24
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/(2[0-4])$'
+    Description: IPv4 range of the VPC (a /24 or larger, up to /20). It is never peered or routed to another network, so it need not be unique across planes, but keep planes distinct for readability.
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}" }
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
+
+  # Two private subnets in two zones. The host uses the first (its data volume is zonal); the function may use both.
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!GetAtt Vpc.CidrBlock, 2, 6]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-a" }
+        - { Key: plane, Value: !Ref Plane }
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!GetAtt Vpc.CidrBlock, 2, 6]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-b" }
+        - { Key: plane, Value: !Ref Plane }
+
+  # One route table, no routes of its own: the only route is the S3 prefix route the gateway endpoint adds.
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-private" }
+        - { Key: plane, Value: !Ref Plane }
+
+  SubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  SubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Gateway endpoint: no hourly or data charge. The policy keeps the only path out of the VPC to this plane's own buckets,
+  # the Amazon Linux repositories (dnf at first boot) and the CloudFormation wait-condition bucket (host ready signal).
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTable]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PlaneBuckets
+            Effect: Allow
+            Principal: "*"
+            Action: [s3:GetObject, s3:PutObject, s3:ListBucket]
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-*"
+              - !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-*/*"
+          - Sid: AmazonLinuxRepositories
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::al2023-repos-${AWS::Region}-*/*"
+          - Sid: WaitConditionSignal
+            Effect: Allow
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "arn:${AWS::Partition}:s3:::cloudformation-waitcondition-${AWS::Region}/*"
+
+  # Security groups. Egress is 443 to anywhere inside the routing table, which reaches nothing but S3 through the endpoint;
+  # there is no internet route. The graph port is open only between the two groups.
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Graph host. Graph port from the function group only.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: S3 through the gateway endpoint only }
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-host" }
+        - { Key: plane, Value: !Ref Plane }
+
+  FunctionSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Graph function. Reaches the host and S3 only.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: S3 through the gateway endpoint only }
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-function" }
+        - { Key: plane, Value: !Ref Plane }
+
+  HostIngressFromFunction:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref HostSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      SourceSecurityGroupId: !Ref FunctionSecurityGroup
+      Description: Graph port from the function
+
+  FunctionEgressToHost:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref FunctionSecurityGroup
+      IpProtocol: tcp
+      FromPort: 6379
+      ToPort: 6379
+      DestinationSecurityGroupId: !Ref HostSecurityGroup
+      Description: Graph port to the host
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-VpcId" }
+  HostSubnetId:
+    Description: Subnet of the host (first zone).
+    Value: !Ref SubnetA
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-HostSubnetId" }
+  HostAvailabilityZone:
+    Value: !GetAtt SubnetA.AvailabilityZone
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-HostAvailabilityZone" }
+  FunctionSubnetIds:
+    Value: !Join [",", [!Ref SubnetA, !Ref SubnetB]]
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-FunctionSubnetIds" }
+  HostSecurityGroupId:
+    Value: !Ref HostSecurityGroup
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-HostSecurityGroupId" }
+  FunctionSecurityGroupId:
+    Value: !Ref FunctionSecurityGroup
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-FunctionSecurityGroupId" }
