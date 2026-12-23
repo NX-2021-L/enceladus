@@ -588,13 +588,15 @@ class StaleGateTests(_Base):
 
     def test_merged_main_accepts_a_new_pull_request(self):
         task = _task("pr", history=self._history(NOW), merge_evidence='{"pr_id": 2070}')
-        with patch.object(checkout_service, "_validate_pr_merged", return_value=(True, "")):
+        with patch.object(checkout_service, "_validate_pr_merged", return_value=(True, "")), \
+                patch.object(checkout_service, "_merge_commit_refusal", return_value=None):  # T66-0W: tested in test_merge_commit_rule_t66_0w
             resp = self.advance(task, "merged-main", {"owner": "o", "repo": "r", "pr_id": 2071, "merged_at": _z(NOW + timedelta(minutes=10))})
         self.assertEqual(resp["statusCode"], 200, resp["body"])
 
     def test_a_task_that_never_went_back_is_not_touched(self):
         task = _task("pr", merge_evidence='{"pr_id": 2070}')
-        with patch.object(checkout_service, "_validate_pr_merged", return_value=(True, "")):
+        with patch.object(checkout_service, "_validate_pr_merged", return_value=(True, "")), \
+                patch.object(checkout_service, "_merge_commit_refusal", return_value=None):  # T66-0W: tested in test_merge_commit_rule_t66_0w
             resp = self.advance(task, "merged-main", {"owner": "o", "repo": "r", "pr_id": 2070, "merged_at": _z(NOW - timedelta(days=3))})
         self.assertEqual(resp["statusCode"], 200, resp["body"])
 
