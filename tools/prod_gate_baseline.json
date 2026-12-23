@@ -161,6 +161,13 @@
       ],
       "notes": "v4/main-only file; dispatch-only IAM grant with doc-id consent input; apply job gated environment: v3-prod by ENC-TSK-J64's v4 port (baseline entry corrected by the J65 guard's own first v4 run)."
     },
+    "graph-plane-deploy.yml": {
+      "class": "conditional",
+      "gated_jobs": [
+        "apply"
+      ],
+      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is v4-gamma for plane gamma and v3-prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets."
+    },
     "iam-agent-cli-s3-boundary-fix.yml": {
       "class": "prod-mutating",
       "gated_jobs": [
