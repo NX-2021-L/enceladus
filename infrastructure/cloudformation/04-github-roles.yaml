@@ -916,10 +916,25 @@ Resources:
               - iam:RemoveRoleFromInstanceProfile
               - iam:TagInstanceProfile
             Resource: !Sub "arn:aws:iam::${AWS::AccountId}:instance-profile/enceladus-graph-*"
+          # Added live 2026-12-23T05:39:45Z with io's go (policy version v3): ssm:GetParameter beside GetParameters, because a
+          # CloudFormation dynamic reference may call either; and the function stack's log group.
           - Sid: GraphPlaneAmiParameter
             Effect: Allow
-            Action: ssm:GetParameters
+            Action:
+              - ssm:GetParameters
+              - ssm:GetParameter
             Resource: "arn:aws:ssm:us-west-2::parameter/aws/service/ami-amazon-linux-latest/*"
+          - Sid: GraphPlaneFunctionLogGroups
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:TagResource
+              - logs:ListTagsForResource
+            Resource:
+              - !Sub "arn:aws:logs:us-west-2:${AWS::AccountId}:log-group:/aws/lambda/enceladus-graph-*"
+              - !Sub "arn:aws:logs:us-west-2:${AWS::AccountId}:log-group:/aws/lambda/enceladus-graph-*:*"
           - Sid: GraphPlaneBucket
             Effect: Allow
             Action:
