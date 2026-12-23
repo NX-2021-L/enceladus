@@ -138,7 +138,7 @@ PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE") or (
     "projects-gamma" if DEPLOY_TABLE.endswith("-gamma") else "projects"
 )
 _REGISTRY_TTL_S = 60.0
-_registry_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+_registry_cache: Dict[str, Any] = {"at": 0.0, "value": None, "failed_at": None}
 GAMMA_INTEGRATION_BRANCH = os.environ.get("GAMMA_INTEGRATION_BRANCH", "v4/main")
 
 # Record ID parsing: prefix → project, type suffix → record type
@@ -238,24 +238,31 @@ def _default_repo_names() -> List[str]:
 
 
 def _load_registry() -> Optional[Dict[str, Dict[str, Any]]]:
-    """The repo registry, cached for a minute. On a failed read the last good copy is used; with
-    none, None is returned and only GATE_REPO is accepted. Logs the table and the error class,
-    never a value."""
+    """The repo registry, cached for a minute. A failed read is remembered for the same minute, so a
+    role without the table grant makes one denied call and one warning per window, not one per
+    delivery. During the window and after a failure the last good copy is used; with none, None is
+    returned and only GATE_REPO is accepted. Logs the table and the error class, never a value."""
     now = time.monotonic()
-    if _registry_cache["value"] is not None and (now - _registry_cache["at"]) < _REGISTRY_TTL_S:
-        return _registry_cache["value"]
+    cache = _registry_cache
+    if cache["value"] is not None and (now - cache["at"]) < _REGISTRY_TTL_S:
+        return cache["value"]
+    failed_at = cache.get("failed_at")
+    if failed_at is not None and (now - failed_at) < _REGISTRY_TTL_S:
+        return cache["value"]
     try:
         registry = _code_repos.load_registry(
             boto3.client("dynamodb", region_name=DYNAMODB_REGION), PROJECTS_TABLE
         )
     except Exception as exc:  # noqa: BLE001 - any read failure degrades to the last copy or the floor
+        cache["failed_at"] = now
         logger.warning(
-            "repo_registry_unavailable table=%s error=%s using_last_copy=%s",
-            PROJECTS_TABLE, type(exc).__name__, _registry_cache["value"] is not None,
+            "repo_registry_unavailable table=%s error=%s using_last_copy=%s retry_after_s=%d",
+            PROJECTS_TABLE, type(exc).__name__, cache["value"] is not None, int(_REGISTRY_TTL_S),
         )
-        return _registry_cache["value"]
-    _registry_cache["value"] = registry
-    _registry_cache["at"] = now
+        return cache["value"]
+    cache["value"] = registry
+    cache["at"] = now
+    cache["failed_at"] = None
     return registry
 
 

@@ -41,6 +41,10 @@ ENC, FIN, RO, NANA, OTHER = (
 )
 
 
+def _reset_cache():
+    gi._registry_cache.update({"at": 0.0, "value": None, "failed_at": None})
+
+
 def _registry():
     items = [
         {"project_id": "enceladus", "code_repos": [{"repo": ENC, "read_class": "readable", "write": True}]},
@@ -96,28 +100,61 @@ class RegistryUnavailable(unittest.TestCase):
             self.assertFalse(gi._repo_accepted(FIN, "read"))
 
     def test_loader_falls_back_to_the_last_copy_then_none(self):
-        gi._registry_cache.update({"at": 0.0, "value": None})
+        _reset_cache()
         with patch.object(gi._code_repos, "load_registry", side_effect=RuntimeError("boom")), \
              patch.object(gi, "logger") as log:
             self.assertIsNone(gi._load_registry())
             rendered = " ".join(str(a) for c in log.warning.call_args_list for a in c[0])
             self.assertIn("RuntimeError", rendered)
             self.assertNotIn("boom", rendered, "log the error class, not its text")
+        gi._registry_cache["failed_at"] = -1e9  # the failure window has passed
         good = _registry()
         with patch.object(gi._code_repos, "load_registry", return_value=good):
             self.assertIs(gi._load_registry(), good)
         gi._registry_cache["at"] = -1e9  # expired
         with patch.object(gi._code_repos, "load_registry", side_effect=RuntimeError("boom")):
             self.assertIs(gi._load_registry(), good)
-        gi._registry_cache.update({"at": 0.0, "value": None})
+        _reset_cache()
+
+    def test_a_failed_read_is_remembered_for_the_window_and_logged_once(self):
+        _reset_cache()
+        with patch.object(gi._code_repos, "load_registry", side_effect=PermissionError("denied")) as load, \
+             patch.object(gi, "logger") as log:
+            for _ in range(50):  # a busy evening of webhook deliveries from other repos
+                self.assertIsNone(gi._load_registry())
+                self.assertFalse(gi._repo_accepted(FIN, "event"))
+                self.assertTrue(gi._repo_accepted(ENC, "event"))
+        self.assertEqual(load.call_count, 1, "one denied call per window")
+        self.assertEqual(log.warning.call_count, 1, "one warning per window")
+        # the window passes: one more attempt, and a success clears the failure
+        gi._registry_cache["failed_at"] = -1e9
+        good = _registry()
+        with patch.object(gi._code_repos, "load_registry", return_value=good) as load:
+            self.assertIs(gi._load_registry(), good)
+            self.assertTrue(gi._repo_accepted(FIN, "event"))
+        self.assertEqual(load.call_count, 1)
+        self.assertIsNone(gi._registry_cache["failed_at"])
+        _reset_cache()
+
+    def test_a_failure_keeps_serving_the_last_copy_through_the_window(self):
+        _reset_cache()
+        good = _registry()
+        with patch.object(gi._code_repos, "load_registry", return_value=good):
+            gi._load_registry()
+        gi._registry_cache["at"] = -1e9  # the copy is stale
+        with patch.object(gi._code_repos, "load_registry", side_effect=RuntimeError("x")) as load:
+            for _ in range(5):
+                self.assertIs(gi._load_registry(), good)
+        self.assertEqual(load.call_count, 1)
+        _reset_cache()
 
     def test_loader_caches_for_the_ttl(self):
-        gi._registry_cache.update({"at": 0.0, "value": None})
+        _reset_cache()
         with patch.object(gi._code_repos, "load_registry", return_value=_registry()) as load:
             gi._load_registry()
             gi._load_registry()
         self.assertEqual(load.call_count, 1)
-        gi._registry_cache.update({"at": 0.0, "value": None})
+        _reset_cache()
 
 
 def _event(gh_event: str, repo: str, extra=None):
