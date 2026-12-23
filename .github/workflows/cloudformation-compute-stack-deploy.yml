@@ -263,6 +263,8 @@ jobs:
         # No `continue-on-error`: a non-zero exit is fail-closed and blocks the deploy.
         run: |
           set -euo pipefail
+          # ENC-PLN-110 E-B1: only a workflow_dispatch can set this input; a push leaves it empty (fail-closed).
+          export ACKNOWLEDGE_DESTRUCTIVE="${{ github.event.inputs.acknowledge_replacements == 'true' && 'true' || 'false' }}"
           bash tools/pre-deploy-health-gate.sh \
             --stack "${{ steps.params.outputs.stack_name }}" \
             --template "${TEMPLATE_FILE}" \

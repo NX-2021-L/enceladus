@@ -308,6 +308,13 @@ case "${STACK_NAME}" in
     *gamma*) DELTA_SUFFIX="-gamma"; DELTA_ENVIRONMENT="gamma" ;;
 esac
 DELTA_REPORT="/tmp/pre-deploy-apply-delta-${TIMESTAMP}.json"
+# ENC-PLN-110 E-B1: ACKNOWLEDGE_DESTRUCTIVE=true is set by the compute deploy workflow only from the
+# workflow_dispatch input acknowledge_replacements (io-only). Anything else stays fail-closed.
+ACKNOWLEDGE_DESTRUCTIVE_FLAG=""
+if [[ "${ACKNOWLEDGE_DESTRUCTIVE:-}" == "true" ]]; then
+    ACKNOWLEDGE_DESTRUCTIVE_FLAG="--acknowledge-destructive"
+    echo "[NOTE] ACKNOWLEDGE_DESTRUCTIVE=true: destructive removals are listed and allowed; collisions and every other check still fail."
+fi
 
 echo "[CHECK 8/9] Asserting apply delta vs stack ${STACK_NAME} (suffix='${DELTA_SUFFIX}')..."
 if python3 "${REPO_ROOT}/tools/assert_apply_delta.py" \
@@ -317,7 +324,8 @@ if python3 "${REPO_ROOT}/tools/assert_apply_delta.py" \
         --parameter "EnvironmentSuffix=${DELTA_SUFFIX}" \
         --parameter "Environment=${DELTA_ENVIRONMENT}" \
         --output-json "${DELTA_REPORT}" \
-        --fail-on-delta; then
+        --fail-on-delta \
+        ${ACKNOWLEDGE_DESTRUCTIVE_FLAG}; then
     echo "[PASS] Apply delta is safe: nothing destroyed, no CREATE collisions"
     DELTA_RC=0
 else
