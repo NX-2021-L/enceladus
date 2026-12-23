@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.06",
-  "updated_at": "2026-12-23T04:00:00Z",
-  "last_change_summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service.",
+  "version": "2026-12-23.07",
+  "updated_at": "2026-12-23T04:45:00Z",
+  "last_change_summary": "ENC-TSK-T64-0B (ENC-PLN-109 W1-B, BRD DOC-DAA271DB76AF 5.2, D-17): github_integration computes its accepted repos from the repo registry (webhook events need a readable repo, issue creation the write flag, commit reads a readable or writable repo; the one repo it served before, NX-2021-L/enceladus, is always accepted) and the deploy gate handlers run for that repo only. deploy_decide stops reading ALLOWED_REPOS and serves the gate repo from a constant until W4 names a registry mark for the gate. The two ALLOWED_REPOS values are removed from the template and the manifest. No schema change. Previous: ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service.",
   "owners": [
     "enceladus-platform"
   ],
