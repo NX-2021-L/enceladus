@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.28",
-  "updated_at": "2026-12-23T12:20:06Z",
-  "last_change_summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated.",
+  "version": "2026-12-23.29",
+  "updated_at": "2026-12-23T14:40:00Z",
+  "last_change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11363,9 +11363,26 @@
           "definition": "A Session Claim ID is a bearer secret of the calling session. execute shows it as the string '[redacted]' in every echo of the arguments (a step's resolved_calls, the top-level underlying_calls and the dry-run resolved_call), for every action, on a dry run, on a real call and on a refused one. The call itself carries the real value and the governance hash is echoed as given. Implemented in mcp_server/meta_support.py echo_arguments. github.commit.create keeps its own echo (names and sizes of files, size of the message)."
         }
       }
+    },
+    "mcp_server.key_rotation": {
+      "description": "ENC-TSK-T66-0V: when the MCP server tries the next internal API key (server.py _key_not_accepted), on the HTTP helpers and on the direct-invoke path.",
+      "fields": {
+        "rule": {
+          "type": "behavior",
+          "definition": "Rotation is for a key the service did not accept. Every service of this family (checkout, tracker, document, deploy, project, coordination) answers an unknown or missing key with 401. The next key is tried after: a 401; a 403 whose body names no code (a gateway refusal); a 403 that says the internal key scope is insufficient (another key may hold the scope). A 403 that carries a code or an sci_failure_mode is the service's own refusal after it accepted the key (SCI_REQUIRED, a Cognito-only guard, COMPONENT_DECIDER_REQUIRED) and is final: the call stops there and the answer is returned unchanged. Any other status is final. Applies to the tracker, deploy, changelog, projects, coordination, checkout and desk-write helpers and to _try_direct_tool_call."
+        },
+        "all_keys_fail": {
+          "type": "behavior",
+          "definition": "When every key was not accepted the answer returned is the most informative one: a typed 403, then a bare 403, then a 401; a tie keeps the earliest, so a keyed answer is never replaced by the keyless attempt (which is always last). A key is never repeated for a call that succeeded: the first success is returned at once, and a refused attempt ran nothing."
+        },
+        "sci_next_steps": {
+          "type": "behavior",
+          "definition": "A refusal with code SCI_REQUIRED or an sci_failure_mode (missing_sci, unknown_sci, wrong_token_type, session_mismatch, ...) is returned with failure_classification deterministic-governance and recommended_next_actions: call again with your own sci (the Session Claim ID coordination agent.claim returned to this session); if you have none, register and claim a session (agent.register, then agent.claim) and repeat the call; it is not an authority block and is not escalated. No key or sci is written to an answer or a log line."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated.",
+  "change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12784,6 +12801,11 @@
       "version": "2026-12-23.28",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0U (ENC-PLN-109 lane D, five fixes from the first half of the MCP-only walk on gamma): (1) web.verify reads each component through the coordination API (GET {DELIVERY_LEASE_API_BASE}/components/{id}, internal key) instead of the registry table, so it works on both planes with no infrastructure change and the gamma component gates stay as they are; (2) every code of the desk read modules reaches the agent under its own name (none as INTERNAL_ERROR), with a test that lists them all; (3) the move-back refusal's example_fix carries revert_reason; (4) checkout.recover on one's own checkout answers released true with a message that says it was released; (5) FUNCTION_NOT_IN_DEPLOY says the job may be the wrong one and how to find the deploy job. Entities checkout_service.web_verify, checkout_service.stale_holder_release, checkout_service.nonforward_moves and mcp_server.desk_read_actions updated."
+    },
+    {
+      "version": "2026-12-23.29",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation."
     }
   ]
 }

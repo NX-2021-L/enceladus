@@ -2247,6 +2247,97 @@ def _error_code_from_http_status(status_code: int) -> str:
     return "UPSTREAM_ERROR"
 
 
+# ENC-TSK-T66-0V: key rotation is only for a key the service did not accept.
+# Every service of this family answers an unknown or missing key with 401 (checkout _is_authenticated,
+# tracker/document/deploy/project/coordination _authenticate). A 403 means one of three things: the key was
+# accepted but its scope is too narrow (another key may hold the scope, so that one still rotates), a gateway
+# refusal with no typed body (rotates, as before), or the service's own typed refusal after it accepted the key
+# (SCI_REQUIRED, a Cognito-only guard, ...). The last is final: trying another key cannot change it.
+_KEY_SCOPE_REFUSAL = "internal key scope is insufficient"
+
+
+def _refusal_envelope(body: Any) -> Dict[str, Any]:
+    if isinstance(body, dict):
+        envelope = body.get("error_envelope")
+        if isinstance(envelope, dict):
+            return envelope
+        error = body.get("error")
+        if isinstance(error, dict):
+            return error
+    return {}
+
+
+def _refusal_text(body: Any) -> str:
+    envelope = _refusal_envelope(body)
+    text = envelope.get("message")
+    if not text and isinstance(body, dict):
+        text = body.get("error") if isinstance(body.get("error"), str) else body.get("message")
+    return str(text or "").lower()
+
+
+def _refusal_is_typed(body: Any) -> bool:
+    """True when the service itself named the refusal (a code in its envelope, or an SCI failure mode)."""
+    if _refusal_envelope(body).get("code"):
+        return True
+    return isinstance(body, dict) and bool(body.get("sci_failure_mode"))
+
+
+def _key_not_accepted(status: int, body: Any) -> bool:
+    """True when the next key is worth trying; False when this answer is the service's own and final."""
+    if status == 401:
+        return True
+    if status != 403:
+        return False
+    if _KEY_SCOPE_REFUSAL in _refusal_text(body):
+        return True
+    return not _refusal_is_typed(body)
+
+
+def _refusal_rank(status: int, body: Any) -> int:
+    if status == 403 and _refusal_is_typed(body):
+        return 2
+    if status == 403:
+        return 1
+    return 0
+
+
+def _best_refusal(refusals: List[Tuple[Any, ...]]) -> Tuple[Any, ...]:
+    """The most informative of the refusals (status, body, ...): a typed one over a bare 403 over a 401.
+    A tie keeps the earliest, so a keyed answer is never replaced by the keyless one."""
+    best = refusals[0]
+    for item in refusals[1:]:
+        if _refusal_rank(item[0], item[1]) > _refusal_rank(best[0], best[1]):
+            best = item
+    return best
+
+
+def _parse_refusal_text(text: str) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(text) if text else {}
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+_SCI_NEXT_STEPS = [
+    "Call again with your own sci: the Session Claim ID that coordination agent.claim returned to this session.",
+    "If you have no sci, register and claim a session (coordination agent.register, then agent.claim), then repeat the call with the sci it returns.",
+    "The call is missing something this agent holds, so it is not an authority block: do not escalate it.",
+]
+
+
+def _with_sci_next_steps(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """An SCI refusal is the agent's to fix: replace the generic advice (which can say to go to io)."""
+    details = envelope.get("details") if isinstance(envelope.get("details"), dict) else {}
+    if str(envelope.get("code") or "").upper() != "SCI_REQUIRED" and not details.get("sci_failure_mode"):
+        return envelope
+    fixed = dict(envelope)
+    fixed["failure_classification"] = "deterministic-governance"
+    fixed["recommended_next_actions"] = list(_SCI_NEXT_STEPS)
+    return fixed
+
+
+
 def _normalize_legacy_error_payload(
     response_body: Any,
     status_code: int,
@@ -2290,6 +2381,7 @@ def _normalize_legacy_error_payload(
                     "details": merged_details,
                 }
             )
+            normalized_envelope = _with_sci_next_steps(normalized_envelope)
             return {
                 "success": False,
                 "error": message,
@@ -2366,6 +2458,7 @@ def _deploy_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2381,8 +2474,12 @@ def _deploy_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Deployment API unreachable: {exc}", retryable=True)
@@ -2424,6 +2521,7 @@ def _changelog_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2439,8 +2537,12 @@ def _changelog_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Changelog API unreachable: {exc}", retryable=True)
@@ -2787,14 +2889,22 @@ def _try_direct_tool_call(
     _t_invoke = time.perf_counter()
     try:
         keys = key_candidates or [""]
+        refusals: List[Tuple[int, Dict[str, Any], str]] = []
         for idx, key in enumerate(keys):
             attempt_headers = dict(headers)
             if key:
                 attempt_headers["X-Coordination-Internal-Key"] = key
             event = _build_tool_event(method, path, payload, attempt_headers, query)
             status, text = _invoke_tool_lambda_raw(function_name, event)
-            if status in (401, 403) and key and idx < len(keys) - 1:
-                continue
+            # ENC-TSK-T66-0V: only an answer that says the key was not accepted rotates; the service ran
+            # nothing for it, so the next key cannot repeat a write. Its own typed refusal is final.
+            if status in (401, 403):
+                body = _parse_refusal_text(text)
+                if _key_not_accepted(status, body):
+                    refusals.append((status, body, text))
+                    if key and idx < len(keys) - 1:
+                        continue
+                    status, _body, text = _best_refusal(refusals)
             _note_invoke_mode("direct")
             return _translate_tool_response(status, text)
     except _ToolInvokeUnavailable as exc:
@@ -2934,6 +3044,7 @@ def _tracker_api_request(
     if direct is not None:
         return direct
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2950,8 +3061,12 @@ def _tracker_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Tracker API unreachable: {exc}", retryable=True)
@@ -2961,6 +3076,17 @@ def _tracker_api_request(
             _note_invoke((time.perf_counter() - _t_invoke) * 1000)
 
     return _error_payload("PERMISSION_DENIED", "Authentication required", retryable=False)
+
+
+def _checkout_key_candidates() -> List[str]:
+    """The checkout service's keys in order, each once; the keyless attempt is always the last."""
+    keys: List[str] = []
+    for candidate in (TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS):
+        key = str(candidate or "").strip()
+        if key and key not in keys:
+            keys.append(key)
+    keys.append("")
+    return keys
 
 
 def _checkout_api_request(
@@ -2986,20 +3112,14 @@ def _checkout_api_request(
     # ENC-TSK-S28-0F: direct qualified (:live) invoke on the write path; None -> HTTP below.
     direct = _try_direct_tool_call(
         "checkout", method, CHECKOUT_SERVICE_API_BASE, route, payload, None, headers,
-        [str(c or "").strip() for c in (
-            TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
-        )],
+        _checkout_key_candidates(),
     )
     if direct is not None:
         return direct
 
-    for candidate in (
-        TRACKER_API_INTERNAL_API_KEY,
-        *TRACKER_API_INTERNAL_API_KEYS,
-        *COMMON_INTERNAL_API_KEYS,
-        "",
-    ):
-        key = str(candidate or "").strip()
+    checkout_keys = _checkout_key_candidates()
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
+    for idx, key in enumerate(checkout_keys):
         attempt_headers = dict(headers)
         if key:
             attempt_headers["X-Coordination-Internal-Key"] = key
@@ -3015,8 +3135,12 @@ def _checkout_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and key:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(checkout_keys) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Checkout service unreachable: {exc}", retryable=True)
@@ -3024,7 +3148,6 @@ def _checkout_api_request(
             return _error_payload("INTERNAL_ERROR", f"Checkout API request failed: {exc}", retryable=False)
         finally:
             _note_invoke((time.perf_counter() - _t_invoke) * 1000)
-        break
 
     return _error_payload("PERMISSION_DENIED", "Authentication required", retryable=False)
 
@@ -3096,6 +3219,7 @@ def _projects_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -3111,8 +3235,12 @@ def _projects_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Projects API unreachable: {exc}", retryable=True)
@@ -3159,6 +3287,7 @@ def _coordination_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -3174,8 +3303,12 @@ def _coordination_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Coordination API unreachable: {exc}", retryable=True)
@@ -11694,6 +11827,7 @@ def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> T
         TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
     )]
     seen: set = set()
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for key in keys:
         if key in seen:
             continue
@@ -11718,14 +11852,19 @@ def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> T
                 parsed = {}
             parsed = parsed if isinstance(parsed, dict) else {}
             desk_answer = "verb" in parsed or "verb" in (parsed.get("error_envelope") or {}).get("details", {})
-            if exc.code in (401, 403) and not desk_answer and key:
-                continue  # an authentication refusal before anything ran: the next key may be the right one
-            return exc.code, parsed
+            if not desk_answer and _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))  # the key was not accepted and nothing ran
+                if key:
+                    continue  # the next key may be the right one
+                return _best_refusal(refusals)  # the keyless attempt is last: the most informative answer wins
+            return exc.code, parsed  # the service's own answer, final
         except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException) as exc:
             # The request left. Whether it ran is not known, so it is never repeated here.
             raise WriteOutcomeUnknown() from exc
         finally:
             _note_invoke((time.perf_counter() - t0) * 1000)
+    if refusals:
+        return _best_refusal(refusals)
     return 403, {"success": False, "error": {"code": "PERMISSION_DENIED", "message": "the desk write route did not accept the server's credential"}}
 
 
