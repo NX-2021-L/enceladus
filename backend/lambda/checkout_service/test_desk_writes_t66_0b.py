@@ -70,6 +70,9 @@ class Env:
         self.task = task()
         self.registry = REGISTRY
         self.claim_error = None
+        self.claim_exc = None
+        self.task_exc = None
+        self.registry_exc = None
         self.lease_body = {"allowed": True, "reason": "ok", "lease": {"repo": REPO, "session_id": SES, "merge_when_green": False}}
         self.lease_exc = None
         self.default_branch = "main"
@@ -103,13 +106,19 @@ class Env:
 
     # -- deps
     def get_task(self, project_id, task_id):
+        if self.task_exc:
+            raise self.task_exc
         return (200, self.task) if self.task is not None else (404, {})
 
     def strict_claim(self, session_id, sci):
+        if self.claim_exc:
+            raise self.claim_exc
         if self.claim_error:
             raise self.claim_error
 
     def load_registry(self):
+        if self.registry_exc:
+            raise self.registry_exc
         return self.registry
 
     def lease(self, repo, session_id):
@@ -713,3 +722,103 @@ def test_a_task_override_naming_another_projects_repo_shows_the_owning_project()
 def test_a_repo_of_the_tasks_own_project_shows_no_owning_project():
     st, out = call("pr_open", Env())
     assert st == 200 and "repo_project_id" not in out
+
+
+# ---------------------------------------------------------------------------- ENC-TSK-T66-0I: reads that fail are typed refusals
+
+
+class _Denied(Exception):
+    """Stands for botocore's ClientError AccessDeniedException: carries text a refusal must never repeat."""
+
+
+SECRET_TEXT = "arn:aws:dynamodb:us-west-2:111122223333:table/projects ... dynamodb:Scan"
+
+
+@pytest.mark.parametrize("verb", sorted(dw.VERBS))
+@pytest.mark.parametrize("which,code", [("registry_exc", "REGISTRY_UNAVAILABLE"), ("task_exc", "TRACKER_UNAVAILABLE"), ("claim_exc", "CLAIM_CHECK_UNAVAILABLE")])
+def test_a_failed_read_is_a_typed_503_before_any_github_call(verb, which, code):
+    env = Env(task=task(status="pr"), **{which: _Denied(SECRET_TEXT)})
+    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body())
+    assert st == 503 and out["success"] is False and out["code"] == code, (st, out)
+    assert "nothing was done" in out["message"]
+    assert out["error_type"] == "_Denied" and SECRET_TEXT not in json.dumps(out)  # the exception's text is not echoed
+    assert env.calls == [] and env.advances == []
+
+
+def test_the_registry_message_is_the_one_the_coordination_session_asked_for():
+    st, out = dw.run("pr_open", Env(registry_exc=_Denied("x")).deps(), PROJECT, TASK, body())
+    assert out["message"] == "the repo registry could not be read; nothing was done"
+
+
+def test_a_refusal_that_is_already_typed_passes_through_unchanged():
+    env = Env(claim_exc=dw.DeskWriteError(403, "SCI_REQUIRED", "a valid Session Claim ID is required"))
+    st, out = dw.run("pr_open", env.deps(), PROJECT, TASK, body())
+    assert (st, out["code"]) == (403, "SCI_REQUIRED")
+
+
+@pytest.mark.parametrize("verb", sorted(dw.VERBS))
+def test_an_unexpected_error_after_the_checks_is_a_typed_500_that_says_the_write_may_have_happened(verb):
+    env = Env(task=task(status="pr"))
+    real = env.gh
+
+    def boom(method, path, perms, body_):
+        raise RuntimeError(SECRET_TEXT)
+
+    env.gh = boom
+    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body())
+    assert st == 500 and out["code"] == "DESK_INTERNAL" and "may or may not have changed GitHub" in out["message"]
+    assert SECRET_TEXT not in json.dumps(out) and out["error_type"] == "RuntimeError"
+    env.gh = real
+
+
+# ---------------------------------------------------------------------------- the template: table settings carry the suffix
+
+
+def _compute_template():
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def tag(loader, suffix, node):
+        if isinstance(node, yaml.ScalarNode):
+            return {suffix: loader.construct_scalar(node)}
+        if isinstance(node, yaml.SequenceNode):
+            return {suffix: loader.construct_sequence(node)}
+        return {suffix: loader.construct_mapping(node)}
+
+    Loader.add_multi_constructor("!", tag)
+    root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+    with open(os.path.join(root, "infrastructure", "cloudformation", "02-compute.yaml")) as f:
+        return yaml.load(f, Loader=Loader)
+
+
+def test_every_table_setting_of_the_checkout_function_carries_the_environment_suffix():
+    """ENC-TSK-T66-0I: PROJECTS_TABLE was unset, the code default is production's table, and gamma read it."""
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    tables = {k: v for k, v in variables.items() if k.endswith("_TABLE")}
+    assert tables, "no table settings found: the test would pass for the wrong reason"
+    for name, value in tables.items():
+        assert isinstance(value, dict) and "Sub" in value and "${EnvironmentSuffix}" in value["Sub"], (name, value)
+
+
+def test_the_tables_the_desk_reads_are_set_explicitly_never_left_to_the_code_default():
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    for needed in ("PROJECTS_TABLE", "AGENT_SESSIONS_TABLE", "CHECKOUT_TOKENS_TABLE"):
+        assert needed in variables, f"{needed} falls back to the production default in the code"
+    assert variables["PROJECTS_TABLE"] == {"Sub": "projects${EnvironmentSuffix}"}  # production resolves to \"projects\"
+
+
+def test_gamma_reads_its_own_projects_table_and_nothing_wider_and_production_gains_no_iam():
+    resources = _compute_template()["Resources"]
+    gamma = resources["CheckoutServiceRoleAgentSessionsGammaAccess"]
+    assert gamma["Condition"] == "IsGamma"
+    stmt = [x for x in gamma["Properties"]["PolicyDocument"]["Statement"] if x["Sid"] == "ProjectsGammaRead"]
+    assert len(stmt) == 1
+    st = stmt[0]
+    assert st["Effect"] == "Allow" and sorted(st["Action"]) == ["dynamodb:GetItem", "dynamodb:Scan"]
+    assert st["Resource"] == {"Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"}  # base table, no /index
+    # no production IAM change: the IsProduction policies on the checkout role are exactly the two that already existed
+    prod = sorted(k for k, v in resources.items() if v.get("Type") == "AWS::IAM::Policy" and v.get("Condition") == "IsProduction"
+                  and "enceladus-checkout-service-role" in json.dumps(v["Properties"]["Roles"]))
+    assert prod == ["CheckoutServiceRoleAgentSessionsTouch", "CheckoutServiceRoleInvokeTrackerLive"]

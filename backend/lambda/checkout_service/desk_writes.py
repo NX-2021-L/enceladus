@@ -28,10 +28,13 @@ states, branch names, shas and links, which is also all an excluded-but-writable
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 try:  # vendored to the function root by .build_extras (this function has a layer, but the registry has one source)
     import code_repos as _code_repos
@@ -176,9 +179,25 @@ def check_caller(deps: Deps, project_id: str, task_id: str, body: Mapping[str, A
             "CALLER_NOT_A_SESSION",
             "the desk write verbs are for server-minted sessions: provider must be an ENC-SES id (register and claim a session first)",
         )
-    deps.strict_claim(provider, body.get("sci"))
+    try:
+        deps.strict_claim(provider, body.get("sci"))
+    except DeskWriteError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a read that fails is a typed refusal, never an escaped exception
+        raise _fail(
+            503, "CLAIM_CHECK_UNAVAILABLE",
+            "the session claim could not be checked; nothing was done", error_type=type(exc).__name__,
+        )
 
-    status, task = deps.get_task(project_id, task_id)
+    try:
+        status, task = deps.get_task(project_id, task_id)
+    except DeskWriteError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _fail(
+            503, "TRACKER_UNAVAILABLE",
+            "the task could not be read; nothing was done", error_type=type(exc).__name__,
+        )
     if status == 404:
         raise _fail(404, "NOT_FOUND", f"task {task_id} was not found in project {project_id}")
     if status != 200 or not isinstance(task, dict):
@@ -191,7 +210,16 @@ def check_caller(deps: Deps, project_id: str, task_id: str, body: Mapping[str, A
             checkout_holder=str(task.get("active_agent_session_id") or ""),
         )
 
-    registry = deps.load_registry()
+    try:
+        registry = deps.load_registry()
+    except DeskWriteError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - live 2026-12-23: AccessDenied on the projects table escaped as a bare 500,
+        # which the MCP action reported as WRITE_OUTCOME_UNKNOWN although nothing had been written
+        raise _fail(
+            503, "REGISTRY_UNAVAILABLE",
+            "the repo registry could not be read; nothing was done", error_type=type(exc).__name__,
+        )
     repo = _resolve_repo(task, project_id, registry)
     found = _code_repos.lookup(registry, repo)
     if not found:
@@ -664,3 +692,13 @@ def run(verb: str, deps: Deps, project_id: str, task_id: str, body: Mapping[str,
         out = {"success": False, "verb": verb, "code": exc.code, "message": exc.message}
         out.update({k: v for k, v in exc.details.items() if v is not None})
         return exc.status, out
+    except Exception as exc:  # noqa: BLE001 - nothing escapes as a bare 500 (ENC-TSK-T66-0I)
+        # The reads in check_caller are typed above, so what lands here happened after the caller checks passed:
+        # a GitHub write may or may not have taken effect. Say so, and name no text from the exception.
+        logger.exception("[ERROR] desk verb %s stopped on an unexpected %s", verb, type(exc).__name__)
+        return 500, {
+            "success": False, "verb": verb, "code": "DESK_INTERNAL",
+            "message": "the verb stopped on an unexpected error after its checks passed; it may or may not have changed "
+                       "GitHub, so read the pull request before retrying",
+            "error_type": type(exc).__name__,
+        }
