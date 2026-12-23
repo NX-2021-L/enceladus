@@ -48,6 +48,7 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-a" }
         - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
 
   SubnetB:
     Type: AWS::EC2::Subnet
@@ -59,6 +60,7 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-b" }
         - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
 
   # One route table, no routes of its own: the only route is the S3 prefix route the gateway endpoint adds.
   PrivateRouteTable:
@@ -68,6 +70,7 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-private" }
         - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
 
   SubnetARoute:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -123,6 +126,7 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-host" }
         - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
 
   FunctionSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -134,6 +138,7 @@ Resources:
       Tags:
         - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-function" }
         - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
 
   HostIngressFromFunction:
     Type: AWS::EC2::SecurityGroupIngress
