@@ -28,6 +28,7 @@ states, branch names, shas and links, which is also all an excluded-but-writable
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 import time
@@ -69,6 +70,10 @@ GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 RUNS_PAGE = 100
 RUNS_MAX_PAGES = 5
+
+#: A merge on io's word with no Actions run at all on the head (a path filter, a repo with no CI) is allowed only when
+#: GitHub says the pull request is clean and nothing has touched it for this long (ENC-TSK-T66-0Q).
+NO_RUNS_QUIET_SECONDS = 180
 
 #: Text the agent may put on its pull request (ENC-TSK-T66-0Q). GitHub allows 256 and 65536 characters; these are well under.
 TITLE_MAX_CHARS = 200
@@ -461,6 +466,27 @@ def _pr_body(task_id: str, title: str, cci: str, target: str, provider: str, tex
     return block + (f"\n{text.strip()}\n" if text and text.strip() else "")
 
 
+def _strip_old_block(text: str, task_id: str, task_title: str, ccis: Any) -> str:
+    """The agent's text of a body written before the block existed: the old header lines (the task heading, the task's
+    title line, 'Deploy target:', 'Opened through the Enceladus desk', and every line that holds a CCI this task has
+    held) are dropped; everything else stays, so nothing an agent wrote is lost."""
+    held = [c for c in ccis if c]
+    keep: List[str] = []
+    for line in text.splitlines():
+        bare = line.strip()
+        if bare == f"## {task_id}" or (task_title and bare == task_title.strip()):
+            continue
+        if bare.startswith("Deploy target:") or bare.startswith("Opened through the Enceladus desk"):
+            continue
+        if any(c in line for c in held):
+            continue
+        keep.append(line)
+    out = "\n".join(keep)
+    while "\n\n\n" in out:
+        out = out.replace("\n\n\n", "\n\n")
+    return out.strip()
+
+
 def _tail_after_block(body: str) -> Optional[str]:
     """The agent's text below the desk's block, or None when the body has no block (written before the block existed)."""
     start = body.find(BLOCK_BEGIN)
@@ -576,7 +602,7 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
             refreshed = True
         pr = match
         if refreshed or new_title is not None or new_description is not None:
-            pr, text_written = _write_pr_text(deps, caller, pr, int(match.get("number")), dict(task, task_id=task_id), cci, held, new_title, new_description)
+            pr, text_written = _write_pr_text(deps, caller, pr, int(match.get("number")), dict(task, task_id=task_id), cci, held, new_title, new_description, cci_only=True)
     elif status_now == "pr":
         raise _fail(
             409, "PR_NOT_FOUND",
@@ -763,12 +789,14 @@ def _io_word_args(body: Mapping[str, Any]) -> Tuple[bool, str]:
 
 def _write_io_word_audit(
     deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any], caller: Caller, number: int, head_sha: str, base: str,
+    checks: str = "",
 ) -> None:
     """The audit line, on the caller's own checked-out task, before the merge. Refuses the merge if it cannot be written."""
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     line = (
         f"[INFO] [IO-WORD-MERGE] session {caller.provider} asked to merge {caller.repo}#{number} on io's word (io_word true, "
         f"as stated by the session, not verified by the desk): head {head_sha}, base {base}, at {stamp}."
+        + (f" checks: {checks}." if checks else "")
     )
     refusal = _fail(
         503, "AUDIT_WRITE_FAILED",
@@ -783,6 +811,34 @@ def _write_io_word_audit(
         raise refusal
     if status not in (200, 201):
         raise refusal
+
+
+def _epoch(stamp: Any) -> Optional[float]:
+    try:
+        return float(calendar.timegm(time.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError):
+        return None
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _no_runs_accepted(pr: Mapping[str, Any]) -> Tuple[bool, str]:
+    """(ok, why not). A pull request with no Actions run is acceptable on io's word when mergeable_state is clean and
+    updated_at is at least NO_RUNS_QUIET_SECONDS old."""
+    state = str(pr.get("mergeable_state") or "unknown")
+    if state != "clean":
+        return False, (
+            f"GitHub's mergeable_state is 'clean' (it is '{state}'" + ("; GitHub may still be computing it, read the pull request again in a minute" if state == "unknown" else "") + ")"
+        )
+    touched = _epoch(pr.get("updated_at"))
+    if touched is None:
+        return False, "the pull request says when it last changed (it did not)"
+    quiet = _now() - touched
+    if quiet < NO_RUNS_QUIET_SECONDS:
+        return False, f"the pull request has been unchanged for at least {NO_RUNS_QUIET_SECONDS} seconds (it was last changed {int(max(quiet, 0))} seconds ago)"
+    return True, ""
 
 
 def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -816,11 +872,23 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
         raise _fail(502, "UPSTREAM_GITHUB", "GitHub did not return the pull request's head commit")
     runs, total = _runs(deps, caller, head_sha)
     green, lines, reason = verdict_for_runs(runs, total)
+    checks_note = ""
+    if not green and on_io_word and not runs and total == 0:
+        # No workflow ran on this head at all. On io's word only, that is accepted when GitHub says the pull request is clean
+        # and nothing has touched it for NO_RUNS_QUIET_SECONDS (a push or any change moves updated_at), so a run that is
+        # merely slow to start is not mistaken for no CI.
+        no_ci_ok, no_ci_reason = _no_runs_accepted(pr)
+        if no_ci_ok:
+            green, checks_note = True, "none"
+        else:
+            reason = f"{reason}; on io's word that is accepted only when {no_ci_reason}"
     if not green:
         raise _fail(409, "CHECKS_NOT_GREEN", f"the merge is refused: {reason}", head_sha=head_sha, runs=lines)
 
     if on_io_word:
-        _write_io_word_audit(deps, project_id, task_id, body, caller, number, head_sha, str((pr.get("base") or {}).get("ref") or ""))
+        _write_io_word_audit(
+            deps, project_id, task_id, body, caller, number, head_sha, str((pr.get("base") or {}).get("ref") or ""), checks=checks_note,
+        )
 
     status, data = _perm(
         deps, caller, WRITE_PERMISSIONS, "PUT", f"/repos/{caller.repo}/pulls/{number}/merge",
@@ -831,7 +899,9 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
         g_status, fresh = _perm(deps, caller, WRITE_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}")
         if g_status == 200 and isinstance(fresh, dict):
             merged_at = fresh.get("merged_at")
-        extra: Dict[str, Any] = {"on_io_word": True} if on_io_word else {}
+        extra: Dict[str, Any] = ({"on_io_word": True} if on_io_word else {})
+        if checks_note:
+            extra["checks"] = checks_note
         return 200, _ok(
             "pr_merge", caller, pr_number=number, merged=True, merge_sha=(data or {}).get("sha"),
             head_sha=head_sha, merged_at=merged_at, branch_kept=True, **extra,
@@ -876,14 +946,15 @@ def update_branch(deps: Deps, project_id: str, task_id: str, body: Mapping[str, 
 
 def _write_pr_text(
     deps: Deps, caller: Caller, pr: Mapping[str, Any], number: int, task: Mapping[str, Any], cci: str, held: List[str],
-    title: Optional[str], description: Optional[str],
+    title: Optional[str], description: Optional[str], *, cci_only: bool = False,
 ) -> Tuple[Mapping[str, Any], bool]:
     """Set the title and body of the task's own open pull request. Returns (the pull request as it stands, whether
     anything was written).
 
     The desk's block is always rewritten with the task's current CCI. With a description the agent's text is the
     description; without one the existing agent text below the block stays, and a body that has no block (written
-    before the block existed) keeps all its text, with only this task's older CCIs replaced by the current one."""
+    before the block existed) keeps every line the agent wrote below the new block; only the old header lines and the lines holding
+    one of this task's CCIs are dropped. ``cci_only`` (open's refresh) replaces just the CCI in such a body."""
     existing = str(pr.get("body") or "")
     task_id = str(task.get("task_id") or "")
     target = str(task.get("deploy_target") or "").strip().lower()
@@ -892,8 +963,12 @@ def _write_pr_text(
         new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider, description)
     else:
         tail = _tail_after_block(existing)
-        if tail is None:
-            new_body = _replace_ccis(existing, older, cci)
+        if tail is None and cci_only:
+            new_body = _replace_ccis(existing, older, cci)  # open's refresh: only the CCI changes
+        elif tail is None:
+            # a body from before the block: the desk's block on top, every line the agent wrote kept below it
+            new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider,
+                                _strip_old_block(existing, task_id, str(task.get("title") or ""), held))
         else:
             new_body = _pr_body(task_id, str(task.get("title") or ""), cci, target, caller.provider, _replace_ccis(tail, older, cci))
     patch: Dict[str, Any] = {}
@@ -961,7 +1036,13 @@ def reopen_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
         )
     data = _expect_ok(status, data, f"reopening pull request #{number}")
     state = str((data or {}).get("state") or "open") if isinstance(data, dict) else "open"
-    return 200, _ok("pr_reopen", caller, pr_number=number, reopened=state == "open", state=state)
+    # The merge gates read the live head, so a reopen is not refused when the branch moved on; the answer says so.
+    live = str(((data if isinstance(data, dict) else {}).get("head") or (pr.get("head") or {})).get("sha") or "").lower()
+    validated = str(caller.task.get("commit_sha") or "").lower()
+    extra: Dict[str, Any] = {}
+    if SHA_RE.match(live) and SHA_RE.match(validated) and live != validated:
+        extra = {"head_moved_since_validation": True, "head_sha": live, "validated_commit": validated}
+    return 200, _ok("pr_reopen", caller, pr_number=number, reopened=state == "open", state=state, **extra)
 
 
 VERBS = {

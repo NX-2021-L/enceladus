@@ -96,13 +96,28 @@ def test_update_with_neither_field_refreshes_only_the_block_and_keeps_the_text_b
     assert "title" not in env.patches[0]
 
 
-def test_update_of_a_body_with_no_block_replaces_only_this_tasks_older_ccis():
+def test_update_of_a_body_from_before_the_block_keeps_every_line_the_agent_wrote():
     env = penv()
-    env.pr = dict(env.pr, body=f"## {TASK}\n\nCommit-complete: {OLD}\n\nHand-written notes {OLD} again.\n")
+    env.pr = dict(env.pr, body=(
+        f"## {TASK}\n\nThe desk write routes\n\nCommit-complete: {OLD}\n\nDeploy target: gamma\n\n"
+        "Opened through the Enceladus desk (github.pr.open) by session ENC-SES-OLD.\n\n"
+        f"Summary the agent wrote.\n\nTest notes {OLD} were run.\n\n- bullet one\n- bullet two\n"
+    ))
     st, out = run("pr_update", env)
     assert st == 200 and out["updated"] is True
     text = env.patches[0]["body"]
-    assert OLD not in text and text.count(CCI) == 2 and "Hand-written notes" in text and dw.BLOCK_BEGIN not in text
+    assert text.startswith(dw.BLOCK_BEGIN) and first_cci(text) == CCI and OLD not in text and text.count(CCI) == 1
+    tail = text.split(dw.BLOCK_END, 1)[1]
+    assert "Summary the agent wrote." in tail and "- bullet one" in tail and "- bullet two" in tail
+    assert "Opened through" not in tail and "Deploy target" not in tail.split("Summary")[0]
+    assert "\n\n\n" not in tail
+
+
+def test_update_of_a_body_with_no_block_and_a_description_replaces_the_whole_text():
+    env = penv()
+    env.pr = dict(env.pr, body=f"old text {OLD}")
+    st, out = run("pr_update", env, description="Fresh.")
+    assert st == 200 and "old text" not in env.patches[0]["body"] and env.patches[0]["body"].endswith("Fresh.\n")
 
 
 def test_update_that_changes_nothing_sends_nothing():
@@ -378,3 +393,102 @@ def test_the_routes_and_the_verb_table_carry_the_three_new_verbs():
         for verb in ("pr_update", "pr_close", "pr_reopen"):
             for method in ("POST", "OPTIONS"):
                 assert f"RouteKey: {method} /api/v1/checkout/{{project}}/task/{{taskId}}/{verb}\n" in text, (name, method, verb)
+
+
+# ---------------------------------------------------------------------------- reopen: the head moved
+
+
+def test_reopen_of_a_pull_request_whose_head_moved_still_reopens_and_says_so():
+    env = penv()
+    env.pr = dict(env.pr, state="closed", merged=False, head={"ref": "agent/x", "sha": "d" * 40})
+    env.task = task(status="pr", history=list(HISTORY), commit_sha=SHA)
+    st, out = run("pr_reopen", env)
+    assert st == 200 and out["reopened"] is True
+    assert out["head_moved_since_validation"] is True and out["head_sha"] == "d" * 40 and out["validated_commit"] == SHA
+    env = penv()
+    env.pr = dict(env.pr, state="closed", merged=False, head={"ref": "agent/x", "sha": SHA})
+    env.task = task(status="pr", history=list(HISTORY), commit_sha=SHA)
+    st, out = run("pr_reopen", env)
+    assert st == 200 and "head_moved_since_validation" not in out
+
+
+# ---------------------------------------------------------------------------- merge on io's word with no run at all
+
+
+from test_desk_writes_io_word_t66_0n import Log, run_merge, word_env  # noqa: E402
+
+NOW = 1798000000.0
+
+
+def stamp(offset):
+    import time as _t
+    return _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(NOW + offset))
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    monkeypatch.setattr(dw, "_now", lambda: NOW)
+
+
+def no_ci_env(state="clean", updated_offset=-600):
+    env = word_env(runs=[])
+    env.pr = dict(env.pr, mergeable_state=state, updated_at=stamp(updated_offset))
+    return env
+
+
+def test_zero_runs_are_accepted_on_io_word_when_clean_and_quiet_and_the_audit_and_answer_say_so(clock):
+    env = no_ci_env()
+    (st, out), log = run_merge(env)
+    assert st == 200 and out["merged"] is True and out["on_io_word"] is True and out["checks"] == "none"
+    assert "checks: none" in log.lines[0][2]
+    assert [c for c in env.calls if c[0] == "PUT"]
+
+
+def test_a_run_of_checks_still_leaves_no_checks_note(clock):
+    env = word_env()
+    env.pr = dict(env.pr, mergeable_state="clean", updated_at=stamp(-600))
+    (st, out), log = run_merge(env)
+    assert st == 200 and "checks" not in out and "checks:" not in log.lines[0][2]
+
+
+@pytest.mark.parametrize("state", ["blocked", "behind", "dirty", "unstable", "unknown", "draft", "has_hooks"])
+def test_zero_runs_with_any_other_mergeable_state_refuse_and_say_why(clock, state):
+    env = no_ci_env(state=state)
+    (st, out), log = run_merge(env)
+    assert st == 409 and out["code"] == "CHECKS_NOT_GREEN" and not [c for c in env.calls if c[0] == "PUT"] and not log.lines
+    assert "no Actions run exists" in out["message"] and "mergeable_state" in out["message"] and state in out["message"]
+
+
+def test_zero_runs_on_a_pull_request_changed_less_than_three_minutes_ago_refuse_and_say_why(clock):
+    for offset in (-1, -60, -179):
+        env = no_ci_env(updated_offset=offset)
+        (st, out), log = run_merge(env)
+        assert st == 409 and out["code"] == "CHECKS_NOT_GREEN" and "180 seconds" in out["message"] and not log.lines, offset
+    (st, out), _ = run_merge(no_ci_env(updated_offset=-180))
+    assert st == 200
+
+
+def test_zero_runs_with_no_updated_at_refuse(clock):
+    env = no_ci_env()
+    env.pr = {k: v for k, v in env.pr.items() if k != "updated_at"}
+    (st, out), _ = run_merge(env)
+    assert st == 409 and out["code"] == "CHECKS_NOT_GREEN"
+
+
+def test_zero_runs_without_io_word_are_refused_exactly_as_before(clock):
+    env = no_ci_env()
+    st, out = dw.run("pr_merge", env.deps(), PROJECT, TASK, body())
+    assert out["code"] != "CHECKS_NOT_GREEN"  # the lease gate answers first on this repo
+    plain = Env(task=task(status="pr"), lease_body={"allowed": True, "reason": "ok", "lease": {"merge_when_green": True}}, runs=[])
+    plain.pr = dict(plain.pr, mergeable_state="clean", updated_at=stamp(-600))
+    st, out = dw.run("pr_merge", plain.deps(), PROJECT, TASK, body())
+    assert st == 409 and out["code"] == "CHECKS_NOT_GREEN" and "no Actions run exists on the head commit yet" in out["message"]
+    assert "on io's word" not in out["message"]
+
+
+def test_an_incomplete_or_failing_run_list_is_never_read_as_no_ci(clock):
+    for runs, total in (([Env.run(1, "CI", "push", "completed", "failure")], None), ([], 3)):
+        env = no_ci_env()
+        env.runs, env.runs_total = runs, total
+        (st, out), log = run_merge(env)
+        assert st == 409 and out["code"] == "CHECKS_NOT_GREEN" and not log.lines
