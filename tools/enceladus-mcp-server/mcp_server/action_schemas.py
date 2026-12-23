@@ -101,11 +101,14 @@ _PAGE = _int("Maximum records per page.")
 # introspection test only checks that every handler-read key is declared for these.
 # ENC-ISS-940: the four code actions forward the whole dict to the client, which refuses every name the action
 # does not accept; a handler that picked known names would drop the rest silently.
-PASSTHROUGH_TOOLS = frozenset({"documents_patch_section", "code_repos", "code_tree", "code_get", "code_search"})
+PASSTHROUGH_TOOLS = frozenset({
+    "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
+    "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
+})
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search"})
+ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure"})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -673,6 +676,33 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "line_end": _num("Last line, inclusive. At most 400 lines or 64 KB a call."),
         },
         anyOf=[{"required": ["repo", "path"]}, {"required": ["project_id", "path"]}],
+    ),
+    # ENC-TSK-T65-0B: the pull request desk reads (BRD DOC-DAA271DB76AF 5.4). Read-only: no governance hash.
+    "github_pr_status": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "number": _int("Pull request number (github.pr.list lists the open ones)."),
+        },
+        ["repo", "number"],
+    ),
+    "github_pr_list": _schema(
+        {"repo": _str("Repository as owner/name (code.repos lists them).")},
+        ["repo"],
+    ),
+    "github_ci_failure": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "number": _int("Pull request number: the newest failing run on its head commit. Give number or run_id, not both."),
+            "run_id": _int("Actions run id. Give number or run_id, not both."),
+        },
+        anyOf=[{"required": ["repo", "number"]}, {"required": ["repo", "run_id"]}],
+    ),
+    "github_deploy_status": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "ref": _str("Branch or tag name, for example v4/main."),
+        },
+        ["repo", "ref"],
     ),
     "code_search": _schema(
         {

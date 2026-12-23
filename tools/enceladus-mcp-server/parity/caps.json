@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T05:12:08Z",
+  "generatedAt": "2026-12-23T07:12:22Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3170,6 +3170,49 @@
       "via": "top-level"
     },
     {
+      "name": "github.ci.failure",
+      "title": "CI failure digest",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          },
+          "number": {
+            "type": "integer",
+            "description": "Pull request number: the newest failing run on its head commit. Give number or run_id, not both."
+          },
+          "run_id": {
+            "type": "integer",
+            "description": "Actions run id. Give number or run_id, not both."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo",
+              "number"
+            ]
+          },
+          {
+            "required": [
+              "repo",
+              "run_id"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
       "name": "github.create_issue",
       "title": "Create GitHub issue",
       "inputSchema": {
@@ -3222,6 +3265,88 @@
       "requiresGovernanceHash": false,
       "via": "execute",
       "dryRun": true
+    },
+    {
+      "name": "github.deploy.status",
+      "title": "Deploy runs for a ref",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch or tag name, for example v4/main."
+          }
+        },
+        "required": [
+          "repo",
+          "ref"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "github.pr.list",
+      "title": "List open pull requests",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          }
+        },
+        "required": [
+          "repo"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "github.pr.status",
+      "title": "Pull request status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          },
+          "number": {
+            "type": "integer",
+            "description": "Pull request number (github.pr.list lists the open ones)."
+          }
+        },
+        "required": [
+          "repo",
+          "number"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
     },
     {
       "name": "github.projects_list",

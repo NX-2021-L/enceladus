@@ -368,6 +368,13 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     search_actions["code.get"] = _entry("code_get", "Read a code file", READ)
     search_actions["code.search"] = _entry("code_search", "Search code", READ)
 
+    # ENC-FTR-156 / ENC-TSK-T65-0B (BRD DOC-DAA271DB76AF 5.4): the pull request desk reads. Read-only; the
+    # github_integration function mints one token narrowed to pull_requests read and actions read on the one repo.
+    search_actions["github.pr.status"] = _entry("github_pr_status", "Pull request status", READ)
+    search_actions["github.pr.list"] = _entry("github_pr_list", "List open pull requests", READ)
+    search_actions["github.ci.failure"] = _entry("github_ci_failure", "CI failure digest", READ)
+    search_actions["github.deploy.status"] = _entry("github_deploy_status", "Deploy runs for a ref", READ)
+
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).
     execute_actions["component.propose"] = _entry(

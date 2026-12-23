@@ -4140,7 +4140,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
             description=(
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
-                "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
+                "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
+                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status) "
                 "and health lookups. "
                 "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
                 "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
@@ -4154,7 +4155,7 @@ def _code_mode_tool_catalog() -> list[Tool]:
                             "Read action identifier such as projects.list, tracker.get, "
                             "tracker.graphsearch, tracker.sheaf_cohomology, documents.search, "
                             "deploy.history, changelog.version, governance.dictionary, "
-                            "reference.search, code.get, or system.connection_health."
+                            "reference.search, code.get, github.pr.status, or system.connection_health."
                         ),
                     },
                     "arguments": {
@@ -11465,6 +11466,72 @@ async def _code_search(args: dict) -> list[TextContent]:
     return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", passed)))
 
 
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T65-0B: the pull request desk reads (BRD DOC-DAA271DB76AF 5.4).
+# github.pr.status, github.pr.list, github.ci.failure and github.deploy.status under the search tool.
+# The logic is in mcp_server/desk_read.py; this is the transport: one GET on the github_integration API
+# with the internal key the server already holds. That function mints the one narrowed token; none comes back.
+# ============================================================================
+
+def _desk_read_request(path: str, query: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """GET /api/v1/github<path>?<query>. Raises SnapshotTimeout when it does not answer in time."""
+    from mcp_server.code_read import SnapshotTimeout
+
+    url = f"{GITHUB_API_BASE.rstrip('/')}{path}?{urllib.parse.urlencode(query)}"
+    headers = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT}
+    if GITHUB_API_INTERNAL_API_KEY:
+        headers["X-Coordination-Internal-Key"] = GITHUB_API_INTERNAL_API_KEY
+    req = urllib.request.Request(url=url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, (json.loads(text) if text else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        if exc.code in (502, 503, 504) and not parsed:
+            raise SnapshotTimeout() from None  # a gateway or function timeout answers with no body
+        return exc.code, parsed if isinstance(parsed, dict) else {}
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise SnapshotTimeout() from None
+        return 502, {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "the desk route was unreachable"}}
+
+
+def _desk_read_client():
+    from mcp_server.desk_read import DeskReadClient
+
+    return DeskReadClient(fetch=_desk_read_request)
+
+
+async def _github_pr_status(args: dict) -> list[TextContent]:
+    """github.pr.status: state, base, head, mergeable and one line per Actions run on the head commit."""
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.status", passed)))
+
+
+async def _github_pr_list(args: dict) -> list[TextContent]:
+    """github.pr.list: open pull requests with head, base and linked task."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.list", passed)))
+
+
+async def _github_ci_failure(args: dict) -> list[TextContent]:
+    """github.ci.failure: failing job, failing step, the tail of its log (6 KB at most) and annotations."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.ci.failure", passed)))
+
+
+async def _github_deploy_status(args: dict) -> list[TextContent]:
+    """github.deploy.status: recent deploy runs for a ref with conclusion and run link."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.status", passed)))
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -11888,6 +11955,10 @@ _TOOL_HANDLERS = {
     "code_tree": _code_tree,
     "code_get": _code_get,
     "code_search": _code_search,
+    "github_pr_status": _github_pr_status,
+    "github_pr_list": _github_pr_list,
+    "github_ci_failure": _github_ci_failure,
+    "github_deploy_status": _github_deploy_status,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,
