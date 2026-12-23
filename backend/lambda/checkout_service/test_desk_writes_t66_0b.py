@@ -79,6 +79,7 @@ class Env:
         self.update_status = 202
         self.update_data = {"message": "Updating pull request branch."}
         self.create_status = 201
+        self.pr_files = []
         self.label_status = 200
         self.advance_status = 200
         self.calls = []
@@ -121,6 +122,8 @@ class Env:
                                             base={"ref": body["base"]}, body=body["body"])
         if method == "POST" and path.endswith("/labels"):
             return self.label_status, {}
+        if method == "GET" and re.search(r"/pulls/\d+/files", path):
+            return 200, self.pr_files
         if method == "GET" and re.search(r"/pulls/\d+$", path):
             return 200, self.pr
         if method == "GET" and "/actions/runs" in path:
@@ -393,11 +396,26 @@ def test_merge_when_the_head_moves_after_the_check_nothing_merges():
 
 
 def test_merge_of_a_pr_that_changes_a_workflow_file_is_named_for_a_human():
-    msg = "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
-    st, out = call("pr_merge", merge_env(merge_status=422, merge_data={"message": msg}))
-    assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN" and "without `workflows` permission" in out["message"]
-    st, out = call("pr_update_branch", Env(task=task(status="pr"), update_status=422, update_data={"message": msg}))
+    # live probe 2026-12-23: with this scope GitHub answers a workflow write with a plain 403
+    # "Resource not accessible by integration", so the verb looks at the pull request's files to tell it apart.
+    msg = "Resource not accessible by integration"
+    files = [{"filename": "backend/x.py"}, {"filename": ".github/workflows/ci.yml"}]
+    env = merge_env(merge_status=403, merge_data={"message": msg}, pr_files=files)
+    st, out = call("pr_merge", env)
+    assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN" and msg in out["message"]
+    env = Env(task=task(status="pr"), update_status=403, update_data={"message": msg}, pr_files=files)
+    st, out = call("pr_update_branch", env)
     assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN"
+    # GitHub's own wording is recognised too
+    text = "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission"
+    st, out = call("pr_merge", merge_env(merge_status=422, merge_data={"message": text}, pr_files=files))
+    assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN"
+    # the same 403 on a pull request that touches no workflow file is not blamed on workflows
+    st, out = call("pr_merge", merge_env(merge_status=403, merge_data={"message": msg}, pr_files=[{"filename": "backend/x.py"}]))
+    assert st == 502 and out["code"] == "UPSTREAM_GITHUB"
+    # the files are read with the read scope only
+    reads = [c for c in env.calls if "/files" in c[1]]
+    assert reads and all(c[2] == dw.READ_PERMISSIONS for c in reads)
 
 
 def test_merge_on_a_repo_marked_io_word_needs_the_lease_to_say_merge_when_green():

@@ -257,6 +257,36 @@ def _expect_ok(status: int, data: Any, what: str, ok: Tuple[int, ...] = (200,)) 
     raise _map_github_error(status, data, what)
 
 
+def _touches_workflows(deps: Deps, caller: Caller, number: int) -> bool:
+    """Does the pull request change a file under .github/workflows? Read with the read scope, on demand: only when
+    GitHub has refused a write, to tell the workflow refusal (which GitHub words as a plain 403 'Resource not
+    accessible by integration' for a token without the workflows permission) from any other refusal."""
+    for page in range(1, 4):
+        status, data = _perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}/files?per_page=100&page={page}")
+        if status != 200 or not isinstance(data, list):
+            return False
+        if any(str(f.get("filename") or "").startswith(".github/workflows/") or str(f.get("previous_filename") or "").startswith(".github/workflows/")
+               for f in data if isinstance(f, dict)):
+            return True
+        if len(data) < 100:
+            return False
+    return False
+
+
+def _refused_for_workflows(deps: Deps, caller: Caller, number: int, status: int, data: Any) -> Optional[DeskWriteError]:
+    text = _github_text(data)
+    lowered = text.lower()
+    if status in (403, 404, 422) and ("workflow" in lowered or "not accessible" in lowered) and _touches_workflows(deps, caller, number):
+        return _fail(
+            409,
+            "WORKFLOW_CHANGE_NEEDS_HUMAN",
+            "GitHub refused because this pull request changes a file under .github/workflows and the desk's token has no "
+            "workflows permission (by design). A human merges or updates this pull request. GitHub said: " + text[:300],
+            upstream_status=status,
+        )
+    return None
+
+
 def _repo_default_branch(deps: Deps, caller: Caller, perms: Mapping[str, str]) -> str:
     data = _expect_ok(*_perm(deps, caller, perms, "GET", f"/repos/{caller.repo}"), f"the repo {caller.repo}")
     branch = str((data or {}).get("default_branch") or "")
@@ -555,8 +585,9 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
             head_sha=head_sha, merged_at=merged_at, branch_kept=True,
         )
     text = _github_text(data)
-    if "workflow" in text.lower():
-        raise _map_github_error(status, data, "merging the pull request")
+    wf = _refused_for_workflows(deps, caller, number, status, data)
+    if wf:
+        raise wf
     if status == 409:
         raise _fail(
             409, "HEAD_MOVED",
@@ -583,8 +614,9 @@ def update_branch(deps: Deps, project_id: str, task_id: str, body: Mapping[str, 
     if status == 202:
         return 200, _ok("pr_update_branch", caller, pr_number=number, updated=True, head_sha_before=head_sha)
     text = _github_text(data)
-    if "workflow" in text.lower():
-        raise _map_github_error(status, data, "updating the branch")
+    wf = _refused_for_workflows(deps, caller, number, status, data)
+    if wf:
+        raise wf
     if status in (409, 422):
         raise _fail(409, "NOT_MERGEABLE", f"GitHub will not update the branch: {text[:300]}", head_sha=head_sha, upstream_status=status)
     raise _map_github_error(status, data, "updating the branch")
