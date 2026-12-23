@@ -197,6 +197,7 @@ def _get_webhook_secret() -> str:
 # layer function's.
 
 from enceladus_shared.github_app_auth import GitHubAppConfig, get_installation_token
+import code_snapshot  # ENC-TSK-T64-0C: the snapshot fill (its own module)
 
 _GITHUB_APP_CONFIG = GitHubAppConfig(
     app_id=GITHUB_APP_ID,
@@ -1935,6 +1936,20 @@ def _handle_compare_main(event: Dict, claims: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+def _handle_code_snapshot(event: Dict, claims: Dict, context: Any) -> Dict:
+    """POST /api/v1/github/code/snapshot (ENC-TSK-T64-0C). The work is in code_snapshot.py."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    budget = max(1.0, remaining() / 1000.0 - 4.0) if callable(remaining) else None
+    status, payload = code_snapshot.handle(
+        _parse_body(event),
+        claims,
+        mint=_get_installation_token,
+        env=os.environ,
+        budget_seconds=budget,
+    )
+    return _response(status, payload)
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     method, path = _path_method(event)
 
@@ -1960,6 +1975,8 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
         return _handle_compare_main(event, claims)
     elif method == "GET" and "/github/commits/validate" in path:
         return _handle_validate_commit(event, claims)
+    elif method == "POST" and "/github/code/snapshot" in path:
+        return _handle_code_snapshot(event, claims, context)
     elif method == "POST" and "/github/issues" in path:
         return _handle_create_issue(event, claims)
     elif method == "POST" and "/github/deploy/gamma-success/" in path:

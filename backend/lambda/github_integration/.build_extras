@@ -12,3 +12,5 @@
 backend/lambda/shared_layer/python/enceladus_shared/__init__.py => enceladus_shared/__init__.py
 backend/lambda/shared_layer/python/enceladus_shared/aws_clients.py => enceladus_shared/aws_clients.py
 backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py => enceladus_shared/github_app_auth.py
+# ENC-TSK-T64-0C: the repo registry's one resolver, which the snapshot fill reads. Same source, same rule.
+backend/lambda/shared_layer/python/enceladus_shared/code_repos.py => enceladus_shared/code_repos.py
