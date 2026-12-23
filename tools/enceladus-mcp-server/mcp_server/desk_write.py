@@ -122,8 +122,10 @@ _R9 = "GitHub rule 9: a refusal is a signal, not an obstacle. Report it and whos
 
 _LEASE_ASK = (
     "Ask io for the delivery lease: file an escalation (mutation_type delivery_lease, payload {repo, session_id}) "
-    "against the task you are delivering. io approves it in his queue; a lease names one repo and one session, "
-    "ends when io revokes it, when the session is retired or at its deadline (7 days)."
+    "against the task you are delivering. io approves it in his queue. A lease names one repo and one session and "
+    "ends with that session: when the session ends or has been idle for 2 hours, and at most 24 hours after its "
+    "claim (io can also revoke it). If you will also merge, ask with merge_when_green true in the same card, so io "
+    "is not asked twice; merge_when_green is refused at filing on a repo with no separate working branch."
 )
 
 # code -> (rule, next-step owner, next step)
@@ -138,19 +140,28 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         _R5,
         "io",
         "Ask io for a lease that says merge_when_green true: file a delivery_lease escalation with merge_when_green "
-        "true and name the pull requests you will merge. Without it, say the pull request is ready and stop.",
+        "true and name the pull requests you will merge (it is refused at filing on a repo with no separate working "
+        "branch, where io merges). Without it, say the pull request is ready and stop.",
     ),
     "PRODUCTION_IS_IOS": (
         _R6,
         "io",
         "Do not open, update or merge a pull request into the production branch. The promotion relay opens it and io "
-        "decides it; report the pull request and stop.",
+        "decides it; report the pull request and stop. On a repo whose registry entry has no separate working "
+        "branch, a merge into the default branch is a production merge, so io merges it: say the pull request is "
+        "ready and stop.",
     ),
     "DESK_NOT_CONFIGURED": (
-        _R8,
-        "io",
-        "This repo has no working branch for the desk to open against. Report it; io or the product lead sets the "
-        "repo's working ref in the registry.",
+        _R9,
+        "platform",
+        "The desk write verbs are not configured on this plane: the settings named in details.missing are unset. "
+        "Report it with that list; nothing was done. Do not write another way.",
+    ),
+    "REPO_AMBIGUOUS": (
+        _R4,
+        "caller",
+        "The project lists more than one writable repo. Set github_repo on the task (tracker.set) to pick the one "
+        "you are delivering to, then call again; nothing was written.",
     ),
     "REPO_NOT_WRITABLE": (
         _R8,
@@ -443,15 +454,23 @@ class DeskWriteClient:
     # -- the answer
 
     def _answer(self, action: str, status: int, body: Any) -> Dict[str, Any]:
-        if isinstance(body, dict) and status == 200 and body.get("success") is True:
+        is_2xx = isinstance(status, int) and 200 <= status < 300
+        if is_2xx and isinstance(body, dict) and body.get("success") is True:
             out = {k: v for k, v in body.items() if k not in ("status", "statusCode")}
             out["success"] = True
             return clean(out)
 
+        if is_2xx or (isinstance(status, int) and status >= 500 and not _is_desk_answer(body)):
+            # The call was sent. Either it came back as a success the desk did not write (a body that is empty, broken or
+            # lacks success true), or a 5xx that is not the desk's own answer: the HTTP API gateway words a timeout or a
+            # crashed function as JSON ({"message": "Service Unavailable"}), and by then the merge may have happened.
+            raise refusal(
+                504, "WRITE_OUTCOME_UNKNOWN",
+                f"{action} was sent and the answer ({status}) is not one the desk wrote, so the outcome is unknown.",
+                action=action,
+            )
+
         if not isinstance(body, dict) or not body:
-            # An answer with no body from a 5xx is a gateway or function timeout: the write may have happened.
-            if isinstance(status, int) and status in (502, 503, 504):
-                raise refusal(504, "WRITE_OUTCOME_UNKNOWN", f"{action} was sent and the gateway answered {status} with no body, so the outcome is unknown.", action=action)
             raise refusal(_status_of("DESK_WRITE_ERROR", status), "DESK_WRITE_ERROR", f"{action} was answered with status {status} and no reason.", action=action)
 
         env = body.get("error_envelope") if isinstance(body.get("error_envelope"), dict) else {}
@@ -463,6 +482,17 @@ class DeskWriteClient:
         details = _details_of(body)
         exc = refusal(_status_of(code, status), code, message, action=action)
         raise RouteRefusal(exc, details)
+
+
+def _is_desk_answer(body: Any) -> bool:
+    """Is this the desk's own answer? Its refusals carry an error code in the envelope (or at the top) and the verb;
+    a gateway's {"message": "Service Unavailable"} carries neither."""
+    if not isinstance(body, dict):
+        return False
+    env = body.get("error_envelope")
+    if isinstance(env, dict) and str(env.get("code") or "").strip():
+        return True
+    return bool(body.get("verb")) or bool(str(body.get("code") or "").strip())
 
 
 def _status_of(code: str, http_status: Any) -> int:

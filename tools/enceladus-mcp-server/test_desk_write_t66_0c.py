@@ -196,6 +196,11 @@ def test_a_403_on_a_write_verb_names_the_rule_and_how_to_ask_for_the_lease():
     assert err["details"]["next_step_owner"] == "io" and "delivery_lease" in err["details"]["next_step"]
     assert err["details"]["lease_reason"] == "no_lease"
     assert len(rt.calls) == 1, "a refusal is not retried"
+    # The lease ends with the session, not at a deadline; ask for merge_when_green in the same card (ENC-TSK-T66-0C review).
+    step = err["details"]["next_step"]
+    assert "7 days" not in step and "deadline" not in step
+    assert "idle for 2 hours" in step and "24 hours after its claim" in step
+    assert "merge_when_green true in the same card" in step and "no separate working branch" in step
 
 
 def test_merge_needs_io_word_and_production_is_ios_name_their_rules():
@@ -205,12 +210,37 @@ def test_merge_needs_io_word_and_production_is_ios_name_their_rules():
     assert out["error"]["code"] == "PRODUCTION_IS_IOS" and "GitHub rule 6" in out["error"]["message"] and out["error"]["details"]["base"] == "main"
 
 
+def test_production_is_ios_also_covers_a_repo_with_no_separate_working_branch():
+    out = Route(envelope("PRODUCTION_IS_IOS", "no working branch here", 403, base="main")).client().write("github.pr.merge", args_for("github.pr.merge"))
+    step = out["error"]["details"]["next_step"]
+    assert "no separate working branch" in step and "default branch is a production merge" in step and "io merges it" in step
+
+
+def test_desk_not_configured_means_the_settings_are_missing_on_this_plane():
+    status, body = envelope("DESK_NOT_CONFIGURED", "the desk write verbs are not configured on this plane (DELIVERY_LEASE_REPOS unset); nothing was done", 503,
+                            missing=["DELIVERY_LEASE_REPOS", "DELIVERY_LEASE_API_BASE"])
+    out = Route((status, body)).client().write("github.pr.open", args_for("github.pr.open"))
+    err = out["error"]
+    assert err["code"] == "DESK_NOT_CONFIGURED" and err["status"] == 503, "a 503 with a code is a known refusal, not an unknown outcome"
+    assert err["details"]["next_step_owner"] == "platform"
+    assert "details.missing" in err["details"]["next_step"] and "nothing was done" in err["details"]["next_step"]
+    assert "Do not write another way" in err["details"]["next_step"] and "working branch" not in err["details"]["next_step"]
+    assert err["details"]["missing"] == ["DELIVERY_LEASE_REPOS", "DELIVERY_LEASE_API_BASE"]
+
+
+def test_repo_ambiguous_has_its_own_entry():
+    out = Route(envelope("REPO_AMBIGUOUS", "project enceladus lists 2 writable repos; set github_repo on the task to pick one", 422)).client().write("github.pr.open", args_for("github.pr.open"))
+    err = out["error"]
+    assert err["code"] == "REPO_AMBIGUOUS" and err["details"]["next_step_owner"] == "caller" and "github_repo" in err["details"]["next_step"]
+    assert err["details"]["next_step"] != dw._DEFAULT_REFUSAL[2]
+
+
 def test_the_new_codes_of_the_route_are_named_not_swallowed():
-    for code in ("DESK_NOT_CONFIGURED", "PRODUCTION_IS_IOS"):
+    for code in ("DESK_NOT_CONFIGURED", "PRODUCTION_IS_IOS", "REPO_AMBIGUOUS"):
         out = Route(envelope(code, "the route says so", 403)).client().write("github.pr.open", args_for("github.pr.open"))
         err = out["error"]
         assert err["code"] == code and "the route says so" in err["message"] and err["details"]["rule"] and err["details"]["next_step"]
-        assert err["details"]["rule"] != dw._DEFAULT_REFUSAL[0] or code == "DESK_WRITE_ERROR"
+        assert err["details"]["next_step"] != dw._DEFAULT_REFUSAL[2], "its own step, not the generic one"
 
 
 def test_a_pull_request_in_a_refusal_survives_without_its_title_or_body():
@@ -359,6 +389,47 @@ def test_a_gateway_timeout_with_no_body_is_an_unknown_outcome_too(status):
     rt = Route((status, {}))
     out = rt.client().write("github.pr.merge", args_for("github.pr.merge"))
     assert out["error"]["code"] == "WRITE_OUTCOME_UNKNOWN" and len(rt.calls) == 1
+
+
+GATEWAY_BODIES = [
+    (503, {"message": "Service Unavailable"}),
+    (500, {"message": "Internal Server Error"}),
+    (502, {"message": "Bad Gateway"}),
+    (504, {"message": "Endpoint request timed out"}),
+]
+
+
+@pytest.mark.parametrize("status,body", GATEWAY_BODIES)
+@pytest.mark.parametrize("action", ACTIONS)
+def test_a_gateway_answer_with_a_json_body_is_an_unknown_outcome(action, status, body):
+    """An HTTP API words a timeout or a crashed function as JSON. A merge may have happened: it is never DESK_WRITE_ERROR."""
+    rt = Route((status, dict(body)))
+    out = rt.client().write(action, args_for(action))
+    assert out["error"]["code"] == "WRITE_OUTCOME_UNKNOWN" and len(rt.calls) == 1
+    assert "github.pr.status" in out["error"]["message"]
+    assert_clean(out)
+
+
+@pytest.mark.parametrize("body", [{}, {"merged": True}, {"success": False}, {"message": "OK"}, "not a dict", None, ["x"]])
+@pytest.mark.parametrize("action", ACTIONS)
+def test_a_2xx_without_success_true_is_an_unknown_outcome(action, body):
+    out = Route((200, body)).client().write(action, args_for(action))
+    assert out["success"] is False and out["error"]["code"] == "WRITE_OUTCOME_UNKNOWN"
+    assert_clean(out)
+
+
+def test_a_5xx_that_carries_the_desks_own_answer_stays_a_known_refusal():
+    for status, (code, extra) in ((503, ("DESK_NOT_CONFIGURED", {})), (502, ("UPSTREAM_GITHUB", {})), (500, ("UPSTREAM_TRACKER", {}))):
+        out = Route(envelope(code, "the desk says so", status, **extra)).client().write("github.pr.merge", args_for("github.pr.merge"))
+        assert out["error"]["code"] == code and out["error"]["status"] == status
+    # the verb alone (a body the desk wrote without an envelope) is also the desk's
+    out = Route((500, {"success": False, "verb": "pr_merge", "error": "boom"})).client().write("github.pr.merge", args_for("github.pr.merge"))
+    assert out["error"]["code"] == "DESK_WRITE_ERROR"
+
+
+def test_a_4xx_from_the_gateway_is_not_an_unknown_outcome():
+    out = Route((404, {"message": "Not Found"})).client().write("github.pr.merge", args_for("github.pr.merge"))
+    assert out["error"]["code"] == "DESK_WRITE_ERROR"
 
 
 def test_a_502_with_a_reason_is_a_known_failure_not_an_unknown_outcome():
@@ -534,3 +605,41 @@ def test_a_handler_runs_end_to_end_through_the_execute_tool(server, monkeypatch)
 def test_every_refusal_code_has_a_rule_an_owner_and_a_next_step():
     for code, (rule, owner, step) in dw._REFUSALS.items():
         assert rule and step and owner in ("io", "caller", "platform"), code
+
+
+def test_the_transport_survives_a_200_that_is_not_json(server, monkeypatch):
+    for body in (b"", b"<html>", b"\xff\xfe", b"[1, 2]", b'"text"'):
+        monkeypatch.setattr(server, "TRACKER_API_INTERNAL_API_KEY", "k1")
+        monkeypatch.setattr(server.urllib.request, "urlopen", lambda *a, _b=body, **k: _resp(200, _b))
+        status, answer = server._desk_write_request("/enceladus/task/ENC-TSK-T66-0C/pr_merge", {"pr_number": 1}, 5.0)
+        assert status == 200 and answer == {}, body
+        out = dw.DeskWriteClient(post=lambda *_a: (status, answer), parse_record_id=fake_parse).write("github.pr.merge", args_for("github.pr.merge"))
+        assert out["error"]["code"] == "WRITE_OUTCOME_UNKNOWN"
+
+
+def test_the_transport_returns_the_gateways_json_body_of_a_503_and_never_retries_it(server, monkeypatch):
+    calls = []
+
+    def gateway(req, *a, **k):
+        calls.append(1)
+        raise urllib.error.HTTPError("u", 503, "Service Unavailable", {}, io.BytesIO(b'{"message":"Service Unavailable"}'))
+
+    monkeypatch.setattr(server, "TRACKER_API_INTERNAL_API_KEY", "k1")
+    monkeypatch.setattr(server, "TRACKER_API_INTERNAL_API_KEYS", ("k2",))
+    monkeypatch.setattr(server.urllib.request, "urlopen", gateway)
+    status, body = server._desk_write_request("/enceladus/task/ENC-TSK-T66-0C/pr_merge", {"pr_number": 1}, 5.0)
+    assert status == 503 and body == {"message": "Service Unavailable"} and len(calls) == 1
+    out = dw.DeskWriteClient(post=lambda *_a: (status, body), parse_record_id=fake_parse).write("github.pr.merge", args_for("github.pr.merge"))
+    assert out["error"]["code"] == "WRITE_OUTCOME_UNKNOWN"
+
+
+def test_a_connection_dropped_mid_body_is_an_unknown_outcome(server, monkeypatch):
+    import http.client
+
+    def cut(*a, **k):
+        raise http.client.IncompleteRead(b"par")
+
+    monkeypatch.setattr(server, "TRACKER_API_INTERNAL_API_KEY", "k1")
+    monkeypatch.setattr(server.urllib.request, "urlopen", cut)
+    with pytest.raises(dw.WriteOutcomeUnknown):
+        server._desk_write_request("/enceladus/task/ENC-TSK-T66-0C/pr_merge", {"pr_number": 1}, 5.0)

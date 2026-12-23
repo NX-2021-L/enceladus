@@ -34,6 +34,7 @@ import re
 import ssl
 import sys
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11570,20 +11571,23 @@ def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> T
         t0 = time.perf_counter()
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
-                text = resp.read().decode("utf-8")
-                return resp.status, (json.loads(text) if text else {})
+                try:
+                    parsed_ok = json.loads(resp.read().decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    parsed_ok = {}  # a 2xx that cannot be read: the client answers WRITE_OUTCOME_UNKNOWN
+                return resp.status, (parsed_ok if isinstance(parsed_ok, dict) else {})
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
             try:
+                raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
                 parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except (ValueError, UnicodeDecodeError):
                 parsed = {}
             parsed = parsed if isinstance(parsed, dict) else {}
             desk_answer = "verb" in parsed or "verb" in (parsed.get("error_envelope") or {}).get("details", {})
             if exc.code in (401, 403) and not desk_answer and key:
                 continue  # an authentication refusal before anything ran: the next key may be the right one
             return exc.code, parsed
-        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError) as exc:
+        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException) as exc:
             # The request left. Whether it ran is not known, so it is never repeated here.
             raise WriteOutcomeUnknown() from exc
         finally:

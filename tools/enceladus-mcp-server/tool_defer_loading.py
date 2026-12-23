@@ -59,21 +59,21 @@ SERVER_INSTRUCTIONS_MAX_CHARS = 1200
 
 ENCELADUS_MCP_SERVER_INSTRUCTIONS = f"""
 Enceladus: io's governed delivery system. Four tools.
-search: read-only. Records, documents, governance, deploys; code: code.repos, code.tree,
+search: read-only. Records, docs, governance, deploys; code: code.repos, code.tree,
 code.search, code.get (registered repos, any ref); pull requests: github.pr.status,
 github.pr.list, github.ci.failure, github.deploy.status. actions.schemas lists actions.
-get_compact_context: context for a record or topic.
-execute: governed writes (tracker.*, checkout.*, documents.*); the pull
+get_compact_context: record or topic context.
+execute: governed writes (tracker.*, checkout.*, documents.*); pull
 request desk: github.pr.open (writes the CCI), github.pr.merge,
 github.pr.update_branch. On enceladus they need io's delivery lease.
 coordination: dispatch plans, capabilities, agent identity.
-Start: search system.connection_health (the governance hash).
+Start: search system.connection_health (governance hash).
 GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): GitHub only as the
-enceladus-integration App, via Enceladus: no GitHub app, gh login or token; never ask for or
-store one. Before saying a repo cannot be read, call code.repos. Cite path and commit for claims
-about code. A change is a commit on a checked-out task, in a pull request with its CCI. A merge
-needs io's word and is not a deploy. Gates, branch protection and repo settings are io's. Report
-a refusal; never route around it. If unsure, ask io.
+enceladus-integration App, via Enceladus or a delivery host's own mint: no GitHub app, gh login or
+token; never ask for or store one. Before saying a repo cannot be read, call code.repos. Cite path and commit for code
+claims. A change is a commit on a checked-out task, in a pull request with its CCI. A merge
+needs io's word and is not a deploy. Gates, branch protection, repo settings: io's. Report a
+refusal; never route around it. If unsure, ask io.
 """.strip()
 
 
