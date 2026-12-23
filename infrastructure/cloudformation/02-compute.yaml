@@ -1125,7 +1125,7 @@ Resources:
   # AgentSessionsGammaAccess is now REDUNDANT drift: io can delete it at any time, with zero
   # access risk, because this CFN-managed policy already grants the same actions on the same
   # resource. Deleting it is the step that actually retires the drift; until then both exist.
-  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the four graph callers' roles. Condition
+  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the five graph callers' roles. Condition
   # FalkorDBStageOn: absent on production and on gamma at stage neo4j.
   GraphCallersInvokeGraphFunction:
     Type: AWS::IAM::Policy
@@ -1137,6 +1137,7 @@ Resources:
         - !Sub "devops-graph-query-api-lambda-role${EnvironmentSuffix}"
         - !Sub "enceladus-prod-health-monitor-role${EnvironmentSuffix}"
         - !Sub "enceladus-graph-health-metrics-role${EnvironmentSuffix}"
+        - !Sub "enceladus-neo4j-backup-lambda-role${EnvironmentSuffix}"
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -2804,9 +2805,16 @@ Resources:
           - HasAppConfigLayer
           - !Ref AppConfigExtensionLayerArnArm64
           - !Ref AWS::NoValue
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           # ENC-TSK-Q61: gamma and prod share the bucket and are separated by the
           # <env> path segment (neo4j-backups/<env>/...), not by S3EnvPrefix.
           BACKUP_BUCKET: !Ref Neo4jBackupBucket

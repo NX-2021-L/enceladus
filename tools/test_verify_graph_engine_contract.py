@@ -11,6 +11,11 @@ import verify_graph_engine_contract as G  # noqa: E402
 LAYER = "arn:aws:lambda:us-west-2:000000000000:layer:io-kit-graph:7"
 
 
+def copy_of(x):
+    import copy
+    return copy.deepcopy(x)
+
+
 def fns(**per):
     return {n: {"env": e.get("env", {}), "layers": e.get("layers", [])} for n, e in per.items()}
 
@@ -104,12 +109,26 @@ class TemplateShapeTests(unittest.TestCase):
         t.update(over)
         return t
 
+    def with_callers(self, t):
+        for name in G.GRAPH_CALLERS:
+            t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
+        return t
+
     def test_the_real_template_passes(self):
         import cfn_env_resolver as R
         self.assertEqual(G.check_template_shape(R.load_template(G.COMPUTE_TEMPLATE)), [])
 
     def test_well_formed_template_passes(self):
-        self.assertEqual(G.check_template_shape(self.tpl()), [])
+        t = self.with_callers(self.tpl())
+        self.assertEqual(G.check_template_shape(t), [])
+
+    def test_a_missing_or_extra_caller_fails(self):
+        t = self.with_callers(self.tpl())
+        gone = t["Resources"].pop("Neo4jBackupFunction")
+        self.assertTrue(any("missing=['Neo4jBackupFunction']" in x for x in G.check_template_shape(t)))
+        t["Resources"]["Neo4jBackupFunction"] = gone
+        t["Resources"]["Other"] = copy_of(gone)
+        self.assertTrue(any("extra=['Other']" in x for x in G.check_template_shape(t)))
 
     def test_ifalkordb_as_parameter_fails(self):
         t = self.tpl()
@@ -140,6 +159,7 @@ class TemplateShapeTests(unittest.TestCase):
 
     def test_conditioned_resource_may_carry_the_layer(self):
         t = self.tpl()
+        t = self.with_callers(t)
         t["Resources"]["P"] = {"Condition": "FalkorDBStageOn", "Type": "X", "Properties": {"Layers": [LAYER]}}
         self.assertEqual(G.check_template_shape(t), [])
 
