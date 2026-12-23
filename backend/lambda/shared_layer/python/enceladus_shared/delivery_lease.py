@@ -278,11 +278,12 @@ def revoke(
         ddb.update_item(
             TableName=table,
             Key={"project_id": _s(project_id), "record_id": _s(lease_record_id(name))},
-            UpdateExpression="SET revoked_at = :at, revoked_by = :by",
+            UpdateExpression="SET revoked_at = :at, revoked_by = :by, write_kind = :wk",
             ConditionExpression="attribute_exists(record_id) AND attribute_not_exists(revoked_at) AND lease_seq = :seq",
             ExpressionAttributeValues={
                 ":at": _s(stamp),
                 ":by": _s(str(revoked_by).strip()),
+                ":wk": _s("marker"),  # still internal authority state: the stream pipes drop it
                 ":seq": {"N": str(lease.get("lease_seq", 0))},
             },
         )
