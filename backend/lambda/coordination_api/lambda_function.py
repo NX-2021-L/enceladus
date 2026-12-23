@@ -1109,6 +1109,15 @@ except ImportError:  # source tree, tests, or after the layer carries the scoped
     from enceladus_shared.github_app_auth import get_installation_token as _shared_get_installation_token
 
 
+# ENC-TSK-T64-0A (BRD DOC-DAA271DB76AF 5.2): the repo registry's one resolver. The build
+# vendors its single source (shared_layer/python/enceladus_shared/code_repos.py) to the function
+# root through .build_extras, so no layer publish is needed; source tree and tests take the fallback.
+try:
+    import code_repos as _code_repos
+except ImportError:  # source tree, tests, or once a layer carrying it is pinned
+    from enceladus_shared import code_repos as _code_repos
+
+
 def _github_queue_scope() -> Dict[str, Any]:
     """Scope of the io-queue reads: the one repository, actions read."""
     return {
@@ -17500,6 +17509,174 @@ def _handle_projects_get(project_id: str) -> Dict[str, Any]:
     return _response(200, {"project": project})
 
 
+def _code_repos_problem_response(status: int, message: str, problems: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """RFC 9457-shaped refusal; the first problem's code leads (SCAN_RUN_REQUIRED, DUPLICATE_REPO, ...)."""
+    code = str((problems[0] if problems else {}).get("code") or "INVALID_INPUT")
+    return _error(status, message, code=code, errors=problems)
+
+
+def _code_repos_view(registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    rows = []
+    for k in sorted(registry):
+        row = registry[k]
+        entry = dict(row["entry"])
+        entry["project_id"] = row["project_id"]
+        entry["effective_merge_mark"] = _code_repos.effective_merge_mark(row["entry"])
+        rows.append(entry)
+    return {
+        "entries": rows,
+        "count": len(rows),
+        "readable": _code_repos.readable_repos(registry),
+        "writable": _code_repos.writable_repos(registry),
+        "unclassified": "fails closed",
+    }
+
+
+def _handle_code_repos_registry(event: Dict[str, Any]) -> Dict[str, Any]:
+    """GET /api/v1/coordination/code-repos -- the registry computed from every project record."""
+    try:
+        registry = _code_repos.load_registry(_get_ddb(), PROJECTS_TABLE)
+    except Exception as exc:
+        logger.exception("Failed to load the repo registry")
+        return _error(500, f"Failed to load repo registry: {exc}")
+    return _response(200, _code_repos_view(registry))
+
+
+def _handle_project_code_repos_get(project_id: str) -> Dict[str, Any]:
+    """GET /api/v1/coordination/projects/{id}/code-repos -- this record's entries only (D-18)."""
+    ddb = _get_ddb()
+    try:
+        resp = ddb.get_item(
+            TableName=PROJECTS_TABLE,
+            Key={"project_id": _serialize(project_id)},
+            ConsistentRead=True,
+            ProjectionExpression="project_id, code_repos",
+        )
+    except Exception as exc:
+        logger.exception("Failed to get code_repos for %s", project_id)
+        return _error(500, f"Failed to get project: {exc}")
+    item = resp.get("Item")
+    if not item:
+        return _error(404, f"Project '{project_id}' not found")
+    entries = _code_repos.project_entries(_deserialize(item))
+    for e in entries:
+        e["effective_merge_mark"] = _code_repos.effective_merge_mark(e)
+    return _response(200, {"project_id": project_id, "entries": entries, "count": len(entries)})
+
+
+def _code_repos_actor(claims: Dict[str, Any]) -> str:
+    claims = claims or {}
+    return str(claims.get("email") or claims.get("service_name") or claims.get("auth_mode") or "unknown")[:128]
+
+
+def _write_project_code_repos(project_id: str, entries: List[Dict[str, Any]], claims: Dict[str, Any],
+                              *, create_only: bool) -> None:
+    ddb = _get_ddb()
+    # The projects table, named statically (not **kwargs) so the write_kind stamp guard resolves it
+    # as a different table: this record feeds no tracker or documents event source mapping.
+    ddb.update_item(
+        TableName=PROJECTS_TABLE,
+        Key={"project_id": _serialize(project_id)},
+        UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+        ExpressionAttributeValues={
+            ":v": _serialize(entries),
+            ":t": _serialize(_now_z()),
+            ":a": _serialize(_code_repos_actor(claims)),
+        },
+        ConditionExpression=(
+            "attribute_exists(project_id) AND attribute_not_exists(code_repos)"
+            if create_only else "attribute_exists(project_id)"
+        ),
+    )
+
+
+def _handle_project_code_repos_put(project_id: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """PUT /api/v1/coordination/projects/{id}/code-repos -- replace this record's list.
+
+    io only (D-23, D-25, D-27: after the seed a mark changes only by io). The list is validated
+    whole; a readable mark on an entry tied to other people needs a scan run id.
+    """
+    denied = _require_component_decider(claims)
+    if denied:
+        return denied
+    try:
+        body = _json_body(event)
+    except ValueError as exc:
+        return _error(400, str(exc))
+    entries, problems = _code_repos.validate_entries(body.get("entries"))
+    if problems:
+        return _code_repos_problem_response(400, "code_repos entries refused", problems)
+    ddb = _get_ddb()
+    try:
+        if not ddb.get_item(TableName=PROJECTS_TABLE, Key={"project_id": _serialize(project_id)},
+                            ProjectionExpression="project_id").get("Item"):
+            return _error(404, f"Project '{project_id}' not found")
+        others = [r for r in _code_repos.load_registry(ddb, PROJECTS_TABLE).items()
+                  if r[1]["project_id"] != project_id]
+        taken = {k: v["project_id"] for k, v in others}
+        clash = [
+            {"pointer": f"/entries/{i}/repo", "code": "DUPLICATE_REPO",
+             "message": f"{e['repo']} is already listed under project '{taken[e['repo'].lower()]}'"}
+            for i, e in enumerate(entries) if e["repo"].lower() in taken
+        ]
+        if clash:
+            return _code_repos_problem_response(409, "a repo has one home", clash)
+        _write_project_code_repos(project_id, entries, claims, create_only=False)
+    except Exception as exc:
+        logger.exception("Failed to write code_repos for %s", project_id)
+        return _error(500, f"Failed to write code_repos: {exc}")
+    logger.info("[SUCCESS] code_repos set project=%s entries=%d actor=%s", project_id, len(entries), _code_repos_actor(claims))
+    return _response(200, {"project_id": project_id, "entries": entries, "count": len(entries)})
+
+
+def _handle_code_repos_seed(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /api/v1/coordination/code-repos/seed -- the one W1 seed of the registry (D-27).
+
+    Body {"seed": [{"project_id", "entry"}], "dry_run": bool}. The route seals itself: it refuses
+    once any project record holds an entry, so the seed runs once per plane. Every row is checked
+    before any write (unknown project, bad entry, repeated repo, D-25), and a write only creates
+    a list where none exists. The run id of a clean scan is the only way a flagged entry is readable.
+    """
+    if not (_has_managed_permission(claims, "admin") or _is_cognito_session(claims)):
+        return _error(403, "Seeding the repo registry needs an authenticated admin principal.")
+    try:
+        body = _json_body(event)
+    except ValueError as exc:
+        return _error(400, str(exc))
+    ddb = _get_ddb()
+    try:
+        registry = _code_repos.load_registry(ddb, PROJECTS_TABLE)
+        ids: List[str] = []
+        scan_kwargs: Dict[str, Any] = {"TableName": PROJECTS_TABLE, "ProjectionExpression": "project_id"}
+        while True:
+            page = ddb.scan(**scan_kwargs)
+            ids.extend(_deserialize(i)["project_id"] for i in page.get("Items", []))
+            if not page.get("LastEvaluatedKey"):
+                break
+            scan_kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+        plan, problems = _code_repos.plan_seed(body.get("seed"), ids, registry)
+        if problems:
+            sealed = problems[0].get("code") == "ALREADY_SEEDED"
+            return _code_repos_problem_response(409 if sealed else 422, "registry seed refused; nothing written", problems)
+        if body.get("dry_run") is True:
+            return _response(200, {"dry_run": True, "projects": sorted(plan), "entries": sum(len(v) for v in plan.values())})
+        written: List[str] = []
+        for pid in sorted(plan):
+            try:
+                _write_project_code_repos(pid, plan[pid], claims, create_only=True)
+                written.append(pid)
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return _error(409, f"Project '{pid}' already holds code_repos; written before this stop: {written}",
+                                  code="ALREADY_SEEDED")
+                raise
+    except Exception as exc:
+        logger.exception("Failed to seed the repo registry")
+        return _error(500, f"Failed to seed repo registry: {exc}")
+    logger.info("[SUCCESS] code_repos seeded projects=%d actor=%s", len(written), _code_repos_actor(claims))
+    return _response(200, {"seeded": True, "projects": written, "entries": sum(len(v) for v in plan.values())})
+
+
 def _normalize_permissions(raw_value: Any) -> List[str]:
     raw_list: List[str] = []
     if isinstance(raw_value, list):
@@ -19567,6 +19744,17 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     match_project = re.fullmatch(r"/api/v1/coordination/projects/([a-z0-9_-]+)", path)
     if method == "GET" and match_project:
         return _handle_projects_get(match_project.group(1))
+
+    # ENC-TSK-T64-0A: the repo registry (BRD DOC-DAA271DB76AF 5.2)
+    if method == "GET" and path == "/api/v1/coordination/code-repos":
+        return _handle_code_repos_registry(event)
+    if method == "POST" and path == "/api/v1/coordination/code-repos/seed":
+        return _handle_code_repos_seed(event, claims or {})
+    match_project_repos = re.fullmatch(r"/api/v1/coordination/projects/([a-z0-9_-]+)/code-repos", path)
+    if match_project_repos and method == "GET":
+        return _handle_project_code_repos_get(match_project_repos.group(1))
+    if match_project_repos and method == "PUT":
+        return _handle_project_code_repos_put(match_project_repos.group(1), event, claims or {})
 
     # --- Unified auth token management (auth required) ---
 
