@@ -27,3 +27,6 @@ backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py
 # import at load), vendored to the function root from its one source in the shared layer, so no layer publish
 # is needed; the function imports `code_repos` and falls back to enceladus_shared.code_repos.
 backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
+
+# ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5): the delivery lease module, vendored to the function root from its one source.
+backend/lambda/shared_layer/python/enceladus_shared/delivery_lease.py

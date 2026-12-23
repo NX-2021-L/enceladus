@@ -3238,6 +3238,37 @@ Resources:
       RouteKey: "OPTIONS /api/v1/coordination/projects/{projectId}/code-repos"
       Target: !Sub integrations/${CoordinationApiIntegration}
 
+  # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. coordination_api handles
+  # both paths with its own auth: the read needs an authenticated caller, the revoke is io's human
+  # allow-listed principal only. No route here creates a lease; only io's approval of a delivery_lease card does.
+  RouteDeliveryLeasesGet:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /api/v1/coordination/delivery-leases"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteDeliveryLeasesRevoke:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/delivery-leases/revoke"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptDeliveryLeases:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/delivery-leases"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
+  RouteOptDeliveryLeasesRevoke:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /api/v1/coordination/delivery-leases/revoke"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+
   # ENC-TSK-Q83 notify v2: per-device routes (v1 unsubscribe/preferences routes removed).
   RouteNotificationsDevices:
     Type: AWS::ApiGatewayV2::Route

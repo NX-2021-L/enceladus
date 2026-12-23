@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.14",
-  "updated_at": "2026-12-23T07:40:00Z",
-  "last_change_summary": "ENC-TSK-T65-0A (ENC-PLN-109 W2-A, BRD DOC-DAA271DB76AF 5.4): new entity github.desk_reads for the four pull request desk reads on github_integration (GET /api/v1/github/pr/status, /pr/list, /ci/failure, /deploy/status). Read-only, one repo per call from the registry, one token with pull_requests read and actions read. Two deviations from 5.4, both forced by the token scope: behind instead of behind_by, and annotations taken from the job log instead of the Checks API. No schema change elsewhere. Previous: ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB).",
+  "version": "2026-12-23.16",
+  "updated_at": "2026-12-23T07:15:00Z",
+  "last_change_summary": "ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10638,6 +10638,56 @@
         "ping.list": {
           "type": "search_action",
           "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
+        }
+      }
+    },
+    "delivery_lease": {
+      "description": "ENC-TSK-T66-0A / BRD DOC-DAA271DB76AF 5.5 (D-24, A-14): the delivery lease. io grants one repo to one server-minted session. A session ASKS by filing an ENC-FTR-121 approval card with mutation_type delivery_lease against the task it is delivering (payload {repo, session_id, ttl_days?, merge_when_green?}); filing writes a card and never a lease. Only io's approval creates the lease: the approved card's apply handler (tracker_mutation, via escalation/{id}/apply, which refuses any card that is not approved) writes one item in the existing tracker table, key (project, delivery-lease#<owner/repo lower-cased>). One lease per repo: a new grant replaces the old by a conditional write on lease_seq AND on io's approval time, so an older approved card re-driven after a failure can never replace a newer lease or bring back a revoked one (the revoked item stays in place as a marker); the deadline counts from io's APPROVAL (decision.decidedAt), not from the apply, and a card whose window has already closed grants nothing. It ends on io's revoke, on the session's retirement, or at its deadline (default 7 days, max 14), all read at each call with no scheduler. Apply refuses unless the card names the session that filed it, that session is live, the repo is writable on the project's own registry record, and the approval records io's identity and time. Routes (coordination_api): GET /api/v1/coordination/delivery-leases?repo=owner/name[&session_id=ENC-SES-...] reads the lease or checks one session (allowed, reason, lease); POST /api/v1/coordination/delivery-leases/revoke {repo} is io's human allow-listed principal only. Write verbs refused for want of a lease answer 403 WRITE_VERB_NOT_ALLOWED with the rule and the way to ask (the verbs ship in W3-B). Honest limit: a Session Claim ID is a bearer fact; the lease proves io chose that session, not which process is speaking. Filing refuses at once a card that names another session, a retired session or a repo that is not writable on the project's record. The approval card shows io the exact end time if approved now. The stored item keeps the approver's and revoker's identity; the public read and the apply result name no email (approved_by and revoked_by read io). The item is a write_kind=marker row with a known write_source channel (mutation_api): the feed and graph mappings drop it, the search indexer skips record_type delivery_lease, the governance audit sees a known channel, convergence telemetry finds no taxonomy field, and the unfiltered list and census walks skip it. No generic tracker route can reach it (record types are a closed set; ids hold no # or /). merge_when_green is an optional real boolean (default false; anything else is refused at filing). It records io's word for merges: the card says in plain words either 'May merge pull requests into <the registry entry's default_ref> when all checks pass, without asking you each time' or 'May not merge without asking you', and that production is never included. The lease stores it (BOOL), the read and check return it, and every grant sets it fresh, never inherited from the lease it replaces. It only records the word; the merge verb (W3-B) enforces it together with the production refusal.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name. One lease per repo; the key is lower-cased."
+        },
+        "session_id": {
+          "type": "string",
+          "definition": "The server-minted ENC-SES id that holds the lease. Must equal the session that filed the card."
+        },
+        "granted_by": {
+          "type": "string",
+          "definition": "io's recorded approver identity, taken from the approved card. A grant with none is refused."
+        },
+        "granted_at": {
+          "type": "string",
+          "definition": "UTC timestamp of the grant."
+        },
+        "deadline": {
+          "type": "string",
+          "definition": "granted_at plus ttl_days (default 7, 1 to 30). Read at each call; an unreadable deadline fails closed as expired."
+        },
+        "lease_seq": {
+          "type": "integer",
+          "definition": "Starts at 1; a replacing grant is a conditional write on the prior value."
+        },
+        "principal_kind": {
+          "type": "string",
+          "definition": "Empty for now. The seam for the reopen threshold in BRD 3.2."
+        },
+        "revoked_at": {
+          "type": "string",
+          "definition": "Set by io's revoke; absent while the lease stands."
+        },
+        "check.reason": {
+          "type": "enum",
+          "enum": [
+            "ok",
+            "no_lease",
+            "session_not_holder",
+            "revoked",
+            "expired",
+            "session_retired",
+            "session_unknown"
+          ],
+          "definition": "Why a check refused, or ok."
         }
       }
     },
