@@ -81,6 +81,8 @@ DEDUP_NAMESPACE = os.environ.get("DEDUP_NAMESPACE", "Enceladus/DedupConvergence"
 DEDUP_AUDIT_NAMESPACE = os.environ.get("DEDUP_AUDIT_NAMESPACE", DEDUP_NAMESPACE)
 DEDUP_AUTO_MERGE_METRIC = os.environ.get("DEDUP_AUTO_MERGE_METRIC", "AutoMergeCount")
 DEDUP_WALK_BACK_METRIC = os.environ.get("DEDUP_WALK_BACK_METRIC", "WalkBackCount")
+# ENC-TSK-T75-0D: the only dedup-convergence signals still published as CloudWatch series (read back above).
+DEDUP_SERIES_NAMES = frozenset({DEDUP_AUTO_MERGE_METRIC, DEDUP_WALK_BACK_METRIC})
 
 
 def _dedup_float(name: str, default: float) -> float:
@@ -352,15 +354,19 @@ def _publish_dedup_signals(signals: Dict[str, Any]) -> Dict[str, float]:
     cw = boto3.client("cloudwatch")
     now = datetime.now(timezone.utc)
     dimensions = [{"Name": "ProjectId", "Value": PROJECT_ID}]
+    # ENC-TSK-T75-0D (E-B4): only the two series this function reads back (_read_walk_back_counts) stay
+    # CloudWatch metrics; the other eleven signals are fields of one structured log line.
     metric_data = [
         {"MetricName": name, "Value": value, "Unit": "None", "Timestamp": now, "Dimensions": dimensions}
         for name, value in metrics.items()
+        if name in DEDUP_SERIES_NAMES
     ]
+    logger.info("[DEDUP-SIGNALS] %s", json.dumps({k: round(v, 6) for k, v in sorted(metrics.items())}, sort_keys=True))
     if metric_data:
         cw.put_metric_data(Namespace=DEDUP_NAMESPACE, MetricData=metric_data)
         logger.info(
-            "[SUCCESS] Published %d dedup-convergence signals to %s: %s",
-            len(metric_data), DEDUP_NAMESPACE, {k: round(v, 4) for k, v in metrics.items()},
+            "[SUCCESS] Published %d dedup-convergence series to %s and logged %d signals",
+            len(metric_data), DEDUP_NAMESPACE, len(metrics),
         )
     return metrics
 
