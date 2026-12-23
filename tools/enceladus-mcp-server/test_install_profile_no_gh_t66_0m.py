@@ -20,7 +20,7 @@ POINTER = (
     "§github. Read code before describing it. Never use a GitHub app, a gh login or a token.\n"
 )
 
-CARD = "with a delivery card, `github.pr.open` writes the CCI in the body; without one, the PR body must carry it"
+CARD = "with a live delivery lease (io grants it by approving a delivery_lease card), `github.pr.open` writes the CCI in the body; without one, the PR body must carry it"
 GH_RULE = "For GitHub, use the Enceladus connector (`agents.md` §github), never a `gh` login"
 D9_ROW = (
     "| Run `git` from the task worktree CWD. For GitHub, use the Enceladus connector (`agents.md` §github), "
@@ -102,7 +102,7 @@ def test_the_codex_global_agents_text_uses_the_connector_and_the_delivery_card_w
 
 def test_the_workspace_agents_text_uses_the_connector_and_the_delivery_card_wording(tmp_path):
     text = _rendered(tmp_path)["workspace_agents"]
-    assert f"- The PR body must carry the `CCI-...` token: {CARD}." in text
+    assert f"- The `CCI-...` token goes in the PR body: {CARD}." in text
     assert f"- Run `git` from the task worktree CWD so branch and commit commands target the right repo state. {GH_RULE}." in text
     assert "- Re-running PR workflows can use stale payloads; push a new commit or call `github.pr.update_branch` before assuming the CCI gate saw a change." in text
 
