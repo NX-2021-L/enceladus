@@ -6,7 +6,7 @@ name: Graph Plane Deploy
 #   image    -> copies the pinned engine image (an asset of the io-kit release) into the plane bucket, sha256 checked
 #   host     -> enceladus-graph-host-<plane>      (needs the image object; refused without io's cost-approved label)
 #   function -> enceladus-graph-function-<plane>  (needs the host stack and the io-kit layer version)
-# Plan and apply are split. Apply runs inside the GitHub Environment of the plane: v4-gamma for gamma, v3-prod for
+# Plan and apply are split. Apply runs inside the GitHub Environment of the plane: gamma for gamma, prod for
 # production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
 #
 # Production (plane prod) runs tools/pre-deploy-health-gate.sh before the plan job and stops on a failure.
@@ -198,7 +198,7 @@ jobs:
             echo "stack_name=enceladus-graph-${part}-${PLANE}" >> "${GITHUB_OUTPUT}"
             echo "template=infrastructure/graph-plane/graph-${part}.yaml" >> "${GITHUB_OUTPUT}"
           fi
-          if [ "${PLANE}" = "gamma" ]; then env_name="v4-gamma"; else env_name="v3-prod"; fi
+          if [ "${PLANE}" = "gamma" ]; then env_name="gamma"; else env_name="prod"; fi
           echo "environment=${env_name}" >> "${GITHUB_OUTPUT}"
 
   health_gate:
@@ -375,7 +375,7 @@ jobs:
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    environment: ${{ inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ inputs.plane == 'gamma' && 'gamma' || 'prod' }}
     permissions:
       contents: read
       id-token: write

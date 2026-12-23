@@ -24,9 +24,9 @@ planes:
   prod: {arch: arm64, runtime: python3.12, runner: ubuntu-24.04-arm}
   gamma: {arch: arm64, runtime: python3.12, runner: ubuntu-24.04-arm}
 env_plane:
-  v3-prod: prod
-  v4-prod: prod
-  v4-gamma: gamma
+  prod: prod
+  prod: prod
+  gamma: gamma
 """
 
 
@@ -42,15 +42,15 @@ class TestLoadDeclaration(unittest.TestCase):
         self.assertEqual(decl.schema_version, 1)
         self.assertEqual(decl.planes["prod"], {"arch": "arm64", "runtime": "python3.12", "runner": "ubuntu-24.04-arm"})
         self.assertEqual(decl.planes["gamma"], {"arch": "arm64", "runtime": "python3.12", "runner": "ubuntu-24.04-arm"})
-        self.assertEqual(decl.env_plane["v3-prod"], "prod")
-        self.assertEqual(decl.env_plane["v4-prod"], "prod")
-        self.assertEqual(decl.env_plane["v4-gamma"], "gamma")
+        self.assertEqual(decl.env_plane["prod"], "prod")
+        self.assertEqual(decl.env_plane["prod"], "prod")
+        self.assertEqual(decl.env_plane["gamma"], "gamma")
 
     def test_good_fixture_parses(self):
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), GOOD)
             decl = ad.load_declaration(path)
-        self.assertEqual(decl.field_for_env("v3-prod", "arch"), "arm64")
+        self.assertEqual(decl.field_for_env("prod", "arch"), "arm64")
         self.assertEqual(decl.field_for_plane("gamma", "runtime"), "python3.12")
 
     def test_missing_file_raises(self):
@@ -114,7 +114,7 @@ class TestCli(unittest.TestCase):
         )
 
     def test_env_arch(self):
-        result = self._run("--env", "v3-prod", "--field", "arch")
+        result = self._run("--env", "prod", "--field", "arch")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "arm64")
 
@@ -134,7 +134,7 @@ class TestCli(unittest.TestCase):
         self.assertIn("::error::", result.stderr)
 
     def test_env_and_plane_mutually_exclusive(self):
-        result = self._run("--env", "v3-prod", "--plane", "prod", "--field", "arch")
+        result = self._run("--env", "prod", "--plane", "prod", "--field", "arch")
         self.assertNotEqual(result.returncode, 0)
 
 

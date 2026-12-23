@@ -485,7 +485,7 @@ def _aggregate_posture(outcomes: List[FetchOutcome]) -> Tuple[str, List[str]]:
 
 
 def run_batch_get(ids: List[str], environment_profile_name: str, timeout: int) -> Dict[str, Any]:
-    # ENC-TSK-P77: `environment_profile_name` is the "prod"/"v4-gamma"
+    # ENC-TSK-P77: `environment_profile_name` is the "prod"/"gamma"
     # ENVIRONMENT profile (elr_lib.profiles) coming from --profile; the
     # TRANSPORT profile is always "internal" here (the only one batch
     # reads support), so it's passed through as the literal string.
@@ -631,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help=(
             "ELR ENVIRONMENT profile (ENC-TSK-P77) -- which deployed "
             "Enceladus environment to read from (default: prod; "

@@ -133,7 +133,7 @@ class LogGitHub(FakeGitHub):
 
 def log_world(text, repo=GATE, status="completed", conclusion="success", log_status=302):
     gh = LogGitHub(text, log_status)
-    gh.add(f"{API}/repos/{repo}/actions/jobs/2", job(2, "Deploy → v4-gamma", status=status, conclusion=conclusion))
+    gh.add(f"{API}/repos/{repo}/actions/jobs/2", job(2, "Deploy → gamma", status=status, conclusion=conclusion))
     gh.add(f"{API}/repos/{repo}/actions/runs/900", run(900))
     return gh
 

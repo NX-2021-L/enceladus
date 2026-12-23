@@ -11,12 +11,12 @@ logic lives in the workflow itself.
 
 ## Current manifests
 
-- `v3-prod.yaml` \u2014 v3 production stack (x86_64, python3.11). **Authored in F65
+- `prod.yaml` \u2014 v3 production stack (x86_64, python3.11). **Authored in F65
   Phase 7 cutover (not yet present).** v3 is the current production target.
-- `v4-gamma.yaml` \u2014 v4 pre-prod on the arm64/python3.12 matrix row. First
+- `gamma.yaml` \u2014 v4 pre-prod on the arm64/python3.12 matrix row. First
   consumer of the Gen2 pipeline end-to-end. Authored here in Phase 8 scaffold
   (this PR).
-- `v4-prod.yaml` \u2014 v4 production on arm64/python3.12. Guards against accidental
+- `prod.yaml` \u2014 v4 production on arm64/python3.12. Guards against accidental
   prod deploy until the environment is created on the AWS side. Authored here
   in Phase 8 scaffold (this PR).
 
@@ -26,7 +26,7 @@ logic lives in the workflow itself.
 every YAML file in this directory. Required top-level keys:
 
 ```yaml
-env_name: string       # v3-gamma | v3-prod | v4-gamma | v4-prod
+env_name: string       # v3-gamma | prod | gamma | prod
 architecture_plane: prod|gamma   # ENC-TSK-Q19 FR-1: see envs/architecture.yaml,
                                   # the ONE declaration architecture/runtime derive from
 stack_name: string
@@ -36,7 +36,7 @@ artifact_prefix: string
 required_reviewers: list[string]
 canary_preference: Linear10PercentEvery1Minute | Linear10PercentEvery10Minutes | AllAtOnce
 runner_label: string   # ubuntu-latest (x86_64) | ubuntu-24.04-arm (arm64)
-environment: string    # GitHub environment name (v3-prod, v4-prod, etc.)
+environment: string    # GitHub environment name (prod, prod, etc.)
 ```
 
 ## Invariants
@@ -58,4 +58,4 @@ environment: string    # GitHub environment name (v3-prod, v4-prod, etc.)
 - ENC-TSK-F58 \u2014 Phase 0 (cfn-guard framework + trust policies)
 - ENC-TSK-F60 \u2014 Phase 2 reusable `_deploy.yml` (manifest consumer)
 - ENC-TSK-F65 \u2014 Phase 7 v3 cutover (adds v3 manifests)
-- ENC-FTR-090 AC-7 \u2014 v4-prod arm64/python3.12 matrix row
+- ENC-FTR-090 AC-7 \u2014 prod arm64/python3.12 matrix row

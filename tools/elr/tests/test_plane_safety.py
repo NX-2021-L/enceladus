@@ -323,7 +323,7 @@ class PerProfileSentinelTests(unittest.TestCase):
     def test_profiles_carry_sentinel_ids(self):
         from elr_lib import profiles as elr_profiles
         self.assertEqual(elr_profiles.get_environment_profile("prod").sentinel_document_id, "DOC-87EC08ECF51A")
-        self.assertEqual(elr_profiles.get_environment_profile("v4-gamma").sentinel_document_id, "DOC-EF02AE82AD3A")
+        self.assertEqual(elr_profiles.get_environment_profile("gamma").sentinel_document_id, "DOC-EF02AE82AD3A")
 
     def test_default_sentinel_is_prod_constant(self):
         client = self._EchoClient(ps.SENTINEL_DOCUMENT_ID)

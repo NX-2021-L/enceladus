@@ -47,7 +47,7 @@ refuse-activation paths.
 
 ``profile`` and ``governance_hash`` (added for ENC-TSK-P77 / elr_smoke.py's
 elr.smoke_digest schema) carry the ENVIRONMENT profile name
-("prod"/"v4-gamma") the run used and the live governance_hash echoed by
+("prod"/"gamma") the run used and the live governance_hash echoed by
 the health endpoint body. The two ENC-TSK-P90 prefix-resolution fields
 that used to sit beside them (the map's provenance, and the client-side
 list of record ids that map could not classify) were REMOVED by
