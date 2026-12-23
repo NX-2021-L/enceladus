@@ -120,8 +120,13 @@ class Refusals(unittest.TestCase):
         for j in (job(status="in_progress", conclusion=None), job(conclusion="failure"), job(conclusion="cancelled"), job(conclusion=None)):
             self.fail(Fakes(job_=j), "JOB_NOT_GREEN", 409)
 
+    def test_the_run_path_may_carry_the_ref_after_an_at_sign(self):
+        for path in (".github/workflows/_deploy.yml@refs/heads/v4/main", ".github/workflows/_deploy.yml@main"):
+            self.assertEqual(Fakes(run_=run(path=path)).go()["lambda_deploy_evidence"]["version"], "716")
+
     def test_a_run_of_another_workflow_is_not_a_source(self):
-        for path in (".github/workflows/ci.yml", ".github/workflows/_ui_deploy.yml", ".github/workflows/deploy.yml", "", None):
+        for path in (".github/workflows/ci.yml", ".github/workflows/_ui_deploy.yml", ".github/workflows/deploy.yml", "", None,
+                     ".github/workflows/_deploy.yml.evil.yml@main", "x/.github/workflows/_deploy.yml@main"):
             self.fail(Fakes(run_=run(path=path)), "NO_LAMBDA_SOURCE", 403)
 
     def test_a_run_from_an_event_that_is_not_a_push_or_dispatch(self):
@@ -155,6 +160,7 @@ class Refusals(unittest.TestCase):
         log = "2026-12-23T10:46:17Z   + enceladus-checkout-service \u2192 CodeDeploy deployment d-ABC123XYZ (canary)\n"
         exc = self.fail(Fakes(log=log), "NO_VERSION_IN_LOG", 409, function_name="enceladus-checkout-service")
         self.assertIn("Nothing is guessed", exc.message)
+        self.assertIn("github_pr_deploy arc, with the job object", exc.message)
 
     def test_a_version_line_with_no_timestamp_and_no_lastmodified(self):
         self.fail(Fakes(log="  + enceladus-x-gamma \u2192 live:9 (direct)\n"), "NO_TIMESTAMP_IN_LOG", 409, function_name="enceladus-x-gamma")

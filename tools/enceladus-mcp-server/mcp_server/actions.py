@@ -398,6 +398,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     # ENC-TSK-T66-0R: the Actions run reads. Jobs carry exactly the fields deploy-success validates, no log text.
     search_actions["github.run.jobs"] = _entry("github_run_jobs", "Jobs of an Actions run", READ)
     search_actions["github.run.list"] = _entry("github_run_list", "Actions runs of a ref or commit", READ)
+    # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log (no AWS call, no grant).
+    search_actions["github.deploy.lambda"] = _entry("github_deploy_lambda", "Lambda deploy evidence of a deploy job", READ)
 
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).

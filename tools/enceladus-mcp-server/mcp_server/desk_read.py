@@ -38,6 +38,7 @@ from .code_read import (
 DESK_ACTIONS: Tuple[str, ...] = (
     "github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status",
     "github.run.jobs", "github.run.list",  # ENC-TSK-T66-0R
+    "github.deploy.lambda",  # ENC-TSK-T66-0P
 )
 
 # action -> route path under the github API base
@@ -48,6 +49,7 @@ ROUTES: Dict[str, str] = {
     "github.deploy.status": "/deploy/status",
     "github.run.jobs": "/run/jobs",
     "github.run.list": "/run/list",
+    "github.deploy.lambda": "/deploy/lambda",
 }
 
 # The MCP function has 30 s. The failure digest reads a log, the others are one or a few GitHub calls.
@@ -58,11 +60,13 @@ TIMEOUT_SECONDS: Dict[str, float] = {
     "github.deploy.status": 20.0,
     "github.run.jobs": 26.0,
     "github.run.list": 20.0,
+    "github.deploy.lambda": 26.0,
 }
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_FUNCTION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,140}$")
 _WORKFLOW_RE = re.compile(r"^(?:[A-Za-z0-9_.-]{1,100}\.ya?ml|[0-9]{1,12})$")
 
 # fetch(path, query, timeout) -> (http status, body). Raises SnapshotTimeout when it does not answer in time.
@@ -131,6 +135,15 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
             if job_id is None:
                 raise refusal(400, "INVALID_INPUT", "log_tail reads one job's log: give job_id (github.run.jobs with run_id lists the jobs), not run_id.")
             query["log_tail"] = "true"
+    elif action == "github.deploy.lambda":
+        job_id = _positive_int(args, "job_id")
+        if job_id is None:
+            raise refusal(400, "INVALID_INPUT", "job_id (the Gen2 deploy job: github.run.list, then github.run.jobs) is required.")
+        function_name = args.get("function_name")
+        if not isinstance(function_name, str) or not _FUNCTION_RE.match(function_name.strip()):
+            raise refusal(400, "INVALID_INPUT", "function_name must be a plain Lambda function name, for example enceladus-checkout-service-gamma.")
+        query["job_id"] = str(job_id)
+        query["function_name"] = function_name.strip()
     elif action == "github.run.list":
         ref, head_sha = args.get("ref"), args.get("head_sha")
         has_ref = ref is not None and ref != ""
