@@ -64,11 +64,19 @@ GITHUB_INSTALLATION_ID = os.environ.get("GITHUB_INSTALLATION_ID", "")
 GITHUB_PRIVATE_KEY_SECRET = os.environ.get(
     "GITHUB_PRIVATE_KEY_SECRET", "devops/github-app/private-key"
 )
-ALLOWED_REPOS = [
-    r.strip()
-    for r in os.environ.get("ALLOWED_REPOS", "NX-2021-L/enceladus").split(",")
-    if r.strip()
-]
+# ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): the ALLOWED_REPOS environment value is retired.
+# The registry lets the webhook accept events from other registered repos, but the deploy gate
+# handlers are live in both planes and served one repo. Accepting another repo must not run them for
+# it, so the gate's own set stays this one repo until W4 names a registry mark for the gate. Nothing
+# here reads the environment for it.
+GATE_REPOS = ("NX-2021-L/enceladus",)
+
+
+def _gate_repo_allowed(owner: str, repo_name: str) -> bool:
+    """True when ``owner/repo_name`` is a repo the deploy gate serves (compared case-insensitively)."""
+    return f"{owner}/{repo_name}".lower() in {r.lower() for r in GATE_REPOS}
+
+
 GAMMA_INTEGRATION_BRANCH = os.environ.get("GAMMA_INTEGRATION_BRANCH", "v4/main")
 
 # ENC-TSK-E57: Four-eyes enforcement for deploy approvals.
@@ -394,8 +402,8 @@ def _handle_approve(decision: Dict, user_sub: str, reason: str, user_email: str 
     repo = decision.get("github_repo", "NX-2021-L/enceladus")
     owner, repo_name = repo.split("/", 1) if "/" in repo else ("NX-2021-L", repo)
 
-    if f"{owner}/{repo_name}" not in ALLOWED_REPOS:
-        return _error(403, f"Repository {owner}/{repo_name} not in allowed repos")
+    if not _gate_repo_allowed(owner, repo_name):
+        return _error(403, f"Repository {owner}/{repo_name} is not served by the deploy gate")
 
     # ENC-TSK-E57 AC9: Four-eyes enforcement — detect self-approval
     pr_author = decision.get("pr_author", "")
@@ -463,8 +471,8 @@ def _handle_divert(decision: Dict, user_sub: str, reason: str) -> dict:
     repo = decision.get("github_repo", "NX-2021-L/enceladus")
     owner, repo_name = repo.split("/", 1) if "/" in repo else ("NX-2021-L", repo)
 
-    if f"{owner}/{repo_name}" not in ALLOWED_REPOS:
-        return _error(403, f"Repository {owner}/{repo_name} not in allowed repos")
+    if not _gate_repo_allowed(owner, repo_name):
+        return _error(403, f"Repository {owner}/{repo_name} is not served by the deploy gate")
 
     # Retarget PR base branch to gamma integration branch
     status, gh_resp = _github_api(
@@ -525,8 +533,8 @@ def _handle_revert(decision: Dict, user_sub: str, reason: str) -> dict:
     if not reason:
         return _error(400, "Revert requires a reason (decision_reason field)")
 
-    if f"{owner}/{repo_name}" not in ALLOWED_REPOS:
-        return _error(403, f"Repository {owner}/{repo_name} not in allowed repos")
+    if not _gate_repo_allowed(owner, repo_name):
+        return _error(403, f"Repository {owner}/{repo_name} is not served by the deploy gate")
 
     # Add closing comment with reason
     comment_body = (

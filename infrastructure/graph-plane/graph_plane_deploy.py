@@ -102,11 +102,16 @@ def _api(url: str, token: str):
         return json.load(r)
 
 
-def label_state(events):
-    """The latest `labeled` event of cost-approved, or None when it is absent or was removed afterwards."""
+def required_label(plane: str) -> str:
+    """Gamma accepts cost-approved. Every other plane needs its own label, which the gamma label cannot satisfy."""
+    return "cost-approved" if plane == "gamma" else "cost-approved-prod"
+
+
+def label_state(events, name="cost-approved"):
+    """The latest `labeled` event of the named label, or None when it is absent or was removed afterwards."""
     state = None
     for ev in events:
-        if (ev.get("label") or {}).get("name") != "cost-approved":
+        if (ev.get("label") or {}).get("name") != name:
             continue
         if ev.get("event") == "labeled":
             state = ev
@@ -129,15 +134,16 @@ def label(a: argparse.Namespace) -> int:
         if len(chunk) < 100:
             break
         page += 1
-    state = label_state(events)
+    name = required_label(a.plane)
+    state = label_state(events, name)
     if state is None:
-        die(f"pull request {a.pr} does not carry the cost-approved label")
+        die(f"pull request {a.pr} does not carry the {name} label required for plane {a.plane}")
     actor = state.get("actor") or {}
     # Same standard as the repository's persistent-cost guard (.github/workflows/cost-resource-guard.yml): the label is
     # present and has not been removed. The workflow records who applied it and when; it does not require a human actor,
     # because io has the lead session apply the label on his approval (ENC-TSK-T84 ledger turn 100).
     print(
-        f"cost-approved on pull request {a.pr}, applied by {actor.get('login')!r} ({actor.get('type')}) at {state.get('created_at')}"
+        f"{name} on pull request {a.pr} (plane {a.plane}), applied by {actor.get('login')!r} ({actor.get('type')}) at {state.get('created_at')}"
     )
     return 0
 
@@ -196,7 +202,7 @@ def main() -> int:
 
     v = sub.add_parser("validate"); common(v); v.set_defaults(fn=validate)
     pr = sub.add_parser("params"); common(pr); pr.set_defaults(fn=params)
-    lb = sub.add_parser("label"); lb.add_argument("--repo", required=True); lb.add_argument("--pr", required=True); lb.set_defaults(fn=label)
+    lb = sub.add_parser("label"); lb.add_argument("--repo", required=True); lb.add_argument("--pr", required=True); lb.add_argument("--plane", required=True); lb.set_defaults(fn=label)
     sh = sub.add_parser("sha256"); sh.add_argument("file"); sh.set_defaults(fn=sha256)
     a = p.parse_args()
     return a.fn(a)
