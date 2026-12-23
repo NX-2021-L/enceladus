@@ -106,6 +106,7 @@ class Deps:
     gh: Callable[[str, str, Mapping[str, str], Optional[Dict[str, Any]]], Tuple[int, Any]]
     advance: Callable[[str, str, Dict[str, Any]], Tuple[int, Dict[str, Any]]]
     lease_repos: FrozenSet[str]
+    lease_api_base: str = ""  # the plane's coordination API, from DELIVERY_LEASE_API_BASE alone: no fallback
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -120,6 +121,8 @@ class Caller:
     name: str
     entry: Dict[str, Any]
     lease_body: Optional[Dict[str, Any]]
+    task_project_id: str = ""
+    repo_project_id: str = ""  # the project whose registry record owns the repo
 
 
 def _fail(status: int, code: str, message: str, **details: Any) -> DeskWriteError:
@@ -219,7 +222,10 @@ def check_caller(deps: Deps, project_id: str, task_id: str, body: Mapping[str, A
                 lease_reason=str(reason or "no_lease"),
             )
     owner, name = _split(repo)
-    return Caller(provider=provider, task=task, repo=repo, owner=owner, name=name, entry=entry, lease_body=lease_body)
+    return Caller(
+        provider=provider, task=task, repo=repo, owner=owner, name=name, entry=entry, lease_body=lease_body,
+        task_project_id=project_id, repo_project_id=str(found.get("project_id") or ""),
+    )
 
 
 # ---------------------------------------------------------------------------- GitHub helpers
@@ -295,11 +301,22 @@ def _repo_default_branch(deps: Deps, caller: Caller, perms: Mapping[str, str]) -
     return branch
 
 
-def is_production_base(entry: Mapping[str, Any], default_branch: str, base: str) -> bool:
-    """The repo's production branch is its default branch when the registry names a different working ref
-    (enceladus: default_ref v4/main, default branch main). A repo with no such split has none to guard."""
+def is_production_base(entry: Mapping[str, Any], default_branch: str, base: str, *, merging: bool = False) -> bool:
+    """Is ``base`` the repo's production branch?
+
+    The production branch is the default branch when the registry names a different working ref
+    (enceladus: default_ref v4/main, default branch main). For a MERGE there is one more case: a repo whose
+    registry entry has no separate working branch (no default_ref, or one equal to the default branch) deploys
+    production from its default branch, so on a repo whose merge mark is io's word a merge into the default
+    branch is a merge into production, and no lease covers it (card change B). Only a mark of when_green, set
+    by io on the registry, lets a session merge there. Opening and updating a branch stay allowed.
+    """
     working = str(entry.get("default_ref") or "")
-    return bool(working) and working != default_branch and base == default_branch
+    if working and working != default_branch and base == default_branch:
+        return True
+    if merging and base == default_branch and working in ("", default_branch):
+        return _code_repos.effective_merge_mark(entry) == "io_word"
+    return False
 
 
 def _base_for(task: Mapping[str, Any], entry: Mapping[str, Any], default_branch: str) -> str:
@@ -331,6 +348,9 @@ def _pr_view(pr: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _ok(verb: str, caller: Caller, **extra: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {"success": True, "verb": verb, "repo": caller.repo}
+    if caller.repo_project_id and caller.repo_project_id != caller.task_project_id:
+        # D-18 only asks for a registered repo, so a task's github_repo may belong to another project; say so.
+        out["repo_project_id"] = caller.repo_project_id
     out.update(extra)
     return out
 
@@ -473,7 +493,7 @@ def _pr_number(body: Mapping[str, Any]) -> int:
     return raw
 
 
-def _load_pr(deps: Deps, caller: Caller, number: int, cci: str) -> Mapping[str, Any]:
+def _load_pr(deps: Deps, caller: Caller, number: int, cci: str, *, merging: bool = False) -> Mapping[str, Any]:
     pr = _expect_ok(
         *_perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}"), f"pull request #{number}"
     )
@@ -489,7 +509,7 @@ def _load_pr(deps: Deps, caller: Caller, number: int, cci: str) -> Mapping[str, 
     if not default_branch:
         default_branch = _repo_default_branch(deps, caller, READ_PERMISSIONS)
     base = str((pr.get("base") or {}).get("ref") or "")
-    if is_production_base(caller.entry, default_branch, base):
+    if is_production_base(caller.entry, default_branch, base, merging=merging):
         raise _fail(403, "PRODUCTION_IS_IOS", PRODUCTION_RULE, base=base)
     return pr
 
@@ -551,7 +571,7 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
     caller = check_caller(deps, project_id, task_id, body, need_lease_body=True)
     number = _pr_number(body)
     cci = _task_cci(caller)
-    pr = _load_pr(deps, caller, number, cci)
+    pr = _load_pr(deps, caller, number, cci, merging=True)
     if str(pr.get("state")) != "open" or pr.get("merged"):
         raise _fail(409, "NOT_MERGEABLE", f"pull request #{number} is not open", pr=_pr_view(pr))
     if pr.get("draft"):
@@ -628,6 +648,17 @@ VERBS = {"pr_open": open_pr, "pr_merge": merge_pr, "pr_update_branch": update_br
 def run(verb: str, deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """Run one verb; every refusal becomes (status, {success: False, code, message, ...})."""
     try:
+        # Fail closed (review of PR 2053): Gen2 ships this code before the compute stack sets the two variables. With
+        # either one missing or empty a write on the lease repo would need no lease, or the lease would be read from
+        # the wrong plane, so no verb does anything, and no GitHub call is made.
+        if not deps.lease_repos or not str(deps.lease_api_base or "").strip():
+            missing = [n for n, v in (("DELIVERY_LEASE_REPOS", deps.lease_repos), ("DELIVERY_LEASE_API_BASE", deps.lease_api_base)) if not v or not str(v).strip()]
+            raise _fail(
+                503,
+                "DESK_NOT_CONFIGURED",
+                "the desk write verbs are not configured on this plane (" + ", ".join(missing) + " unset); nothing was done",
+                missing=missing,
+            )
         return VERBS[verb](deps, project_id, task_id, body or {})
     except DeskWriteError as exc:
         out = {"success": False, "verb": verb, "code": exc.code, "message": exc.message}

@@ -1074,7 +1074,18 @@ def _validate_delivery_lease_request(project_id: str, payload: Dict, session_id:
     session = _get_agent_session(session_id)
     if not session or session.get("status") not in ("allocated", "claimed"):
         return f"session {session_id} is not live; a retired session cannot ask for a lease."
-    return _delivery_lease_repo_problem(project_id, str(_delivery_lease.normalize_repo(payload.get("repo")) or ""))
+    repo = str(_delivery_lease.normalize_repo(payload.get("repo")) or "")
+    problem = _delivery_lease_repo_problem(project_id, repo)
+    if problem:
+        return problem
+    if payload.get("merge_when_green") is True:
+        # ENC-TSK-T66-0B: a repo whose registry entry has no default_ref has no separate working branch, so its
+        # default branch IS production. io's word for merges never covers production, so a card asking for it
+        # is refused here rather than shown to him. The stored lease and check() are unchanged.
+        entry = next((e for e in _delivery_lease_registry_entries(project_id) if str(e.get("repo", "")).lower() == repo.lower()), None)
+        if not (entry or {}).get("default_ref"):
+            return "this repo has no separate working branch, so its merges stay io's"
+    return ""
 
 
 def _delivery_lease_registry_entries(project_id: str) -> List[Dict[str, Any]]:

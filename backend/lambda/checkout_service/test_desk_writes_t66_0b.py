@@ -29,6 +29,8 @@ HEAD2 = "d" * 40
 PROJECT = "enceladus"
 TASK = "ENC-TSK-T66-0B"
 REPO = "NX-2021-L/enceladus"
+# configured, but naming no repo a test uses: the desk is configured (fail closed otherwise) and a repo outside it needs no lease
+NO_LEASE = frozenset({"nx-2021-l/not-a-repo-in-any-test"})
 
 REGISTRY = code_repos.build_registry([
     {"project_id": "enceladus", "code_repos": [
@@ -36,6 +38,12 @@ REGISTRY = code_repos.build_registry([
     ]},
     {"project_id": "finance", "code_repos": [
         {"repo": "NX-2021-L/finance", "read_class": "readable", "write": True, "merge_mark": "when_green"},
+    ]},
+    {"project_id": "plain", "code_repos": [
+        {"repo": "NX-2021-L/plain", "read_class": "readable", "write": True, "merge_mark": "io_word"},
+    ]},
+    {"project_id": "samebranch", "code_repos": [
+        {"repo": "NX-2021-L/samebranch", "read_class": "readable", "write": True, "default_ref": "main", "merge_mark": "io_word"},
     ]},
     {"project_id": "readonly", "code_repos": [
         {"repo": "NX-2021-L/ro", "read_class": "readable", "write": False},
@@ -140,8 +148,8 @@ class Env:
         self.advances.append(body)
         return self.advance_status, ({} if self.advance_status == 200 else {"error": "nope"})
 
-    def deps(self, lease_repos=frozenset({REPO.lower()})):
-        return dw.Deps(self.get_task, self.strict_claim, self.load_registry, self.lease, self.gh, self.advance, lease_repos)
+    def deps(self, lease_repos=frozenset({REPO.lower()}), lease_api_base="https://coord.test/api/v1/coordination"):
+        return dw.Deps(self.get_task, self.strict_claim, self.load_registry, self.lease, self.gh, self.advance, lease_repos, lease_api_base)
 
 
 def body(**over):
@@ -180,7 +188,7 @@ def test_open_base_comes_from_the_deploy_target():
     env = Env(task=task(deploy_target="gamma"))
     assert call("pr_open", env)[0] == 200
     finance = Env(task=task(deploy_target="prod", github_repo="NX-2021-L/finance"), default_branch="main", lease_body={})
-    st, out = dw.run("pr_open", finance.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+    st, out = dw.run("pr_open", finance.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 200
     create = [c for c in finance.calls if c[0] == "POST" and c[1].endswith("/pulls")][0]
     assert create[3]["base"] == "main"  # a repo with no working ref: its default branch
@@ -320,21 +328,21 @@ def test_the_strict_claim_gate_has_no_pass_for_old_sessions_missing_or_foreign_c
 def test_an_unregistered_or_read_only_repo_gets_no_write_verb():
     for verb in ("pr_open", "pr_merge", "pr_update_branch"):
         env = Env(task=task(github_repo="NX-2021-L/not-listed"))
-        st, out = dw.run(verb, env.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+        st, out = dw.run(verb, env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
         assert st == 404 and out["code"] == "REPO_NOT_REGISTERED" and env.calls == []
         env = Env(task=task(github_repo="NX-2021-L/ro"))
-        st, out = dw.run(verb, env.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+        st, out = dw.run(verb, env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
         assert st == 403 and out["code"] == "REPO_NOT_WRITABLE" and env.calls == []
 
 
 def test_a_project_with_no_repo_of_its_own_inherits_nothing():
     env = Env(registry=code_repos.build_registry([
         {"project_id": "parent", "code_repos": [{"repo": "NX-2021-L/enceladus", "read_class": "readable", "write": True}]}]))
-    st, out = dw.run("pr_open", env.deps(lease_repos=frozenset()), "child-project", TASK, body())
+    st, out = dw.run("pr_open", env.deps(lease_repos=NO_LEASE), "child-project", TASK, body())
     assert st == 404 and out["code"] == "REPO_NOT_REGISTERED" and env.calls == []
     two = Env(registry=code_repos.build_registry([{"project_id": PROJECT, "code_repos": [
         {"repo": "NX-2021-L/a", "read_class": "readable", "write": True}, {"repo": "NX-2021-L/b", "read_class": "readable", "write": True}]}]))
-    st, out = dw.run("pr_open", two.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+    st, out = dw.run("pr_open", two.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 422 and out["code"] == "REPO_AMBIGUOUS"
 
 
@@ -424,12 +432,12 @@ def test_merge_on_a_repo_marked_io_word_needs_the_lease_to_say_merge_when_green(
         assert st == 403 and out["code"] == "MERGE_NEEDS_IO_WORD" and "merge_when_green" in out["message"], lease
     # a repo marked io's word that needs no lease for the other verbs still needs one for merge
     env = merge_env(lease_body={"allowed": False, "reason": "no_lease", "lease": None})
-    st, out = dw.run("pr_merge", env.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+    st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 403 and out["code"] == "MERGE_NEEDS_IO_WORD"
     # io marked it when green: no lease word is needed, and the lease route is not even read
     fin = merge_env(task=task(status="pr", github_repo="NX-2021-L/finance"), lease_exc=RuntimeError("down"), default_branch="main")
     fin.pr = dict(fin.pr, base={"ref": "main", "repo": {"full_name": "NX-2021-L/finance", "default_branch": "main"}})
-    st, out = dw.run("pr_merge", fin.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+    st, out = dw.run("pr_merge", fin.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 200
 
 
@@ -471,7 +479,7 @@ def test_an_excluded_but_writable_repo_keeps_the_desk_and_shows_no_text():
     env = Env(task=task(github_repo="NX-2021-L/nana", status="pr"), default_branch="main")
     env.pr = dict(env.pr, title="a private title", body=f"a private body {CCI}", base={"ref": "main", "repo": {"full_name": "NX-2021-L/nana", "default_branch": "main"}})
     env.runs = [Env.run(1, "private-name-workflow", "push", "completed", "success")]
-    st, out = dw.run("pr_merge", env.deps(lease_repos=frozenset()), PROJECT, TASK, body())
+    st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 200
     text = json.dumps(out)
     assert "private title" not in text and "private body" not in text
@@ -579,3 +587,129 @@ def test_production_gets_one_update_item_grant_on_agent_sessions_and_nothing_els
     # and the code's only write to that table is the touch, which sets two attributes
     src = open(os.path.join(HERE, "lambda_function.py")).read()
     assert src.count("_ddb.update_item(") == 1 and 'SET last_activity_at = :now, updated_at = :now' in src
+
+
+# ---------------------------------------------------------------------------- review of PR 2053, change 1: fail closed
+
+
+@pytest.mark.parametrize("verb", sorted(dw.VERBS))
+@pytest.mark.parametrize("which", ["DELIVERY_LEASE_REPOS", "DELIVERY_LEASE_API_BASE"])
+@pytest.mark.parametrize("empty", ["", "   ", None])
+def test_an_unconfigured_desk_answers_503_before_any_other_call(verb, which, empty):
+    """Gen2 ships the code before the compute stack sets the two variables; until then nothing is done."""
+    env = Env(task=task(status="pr"))
+    kwargs = {}
+    if which == "DELIVERY_LEASE_REPOS":
+        kwargs["lease_repos"] = frozenset()
+    else:
+        kwargs["lease_api_base"] = empty if empty is not None else ""
+        if empty is None:
+            kwargs["lease_api_base"] = ""
+    claims = []
+    env.strict_claim = lambda sid, sci: claims.append(sid)
+    st, out = dw.run(verb, env.deps(**kwargs), PROJECT, TASK, body())
+    assert st == 503 and out["code"] == "DESK_NOT_CONFIGURED" and which in out["missing"], (st, out)
+    assert env.calls == [] and env.advances == [] and claims == []  # no GitHub call, no advance, not even the claim check
+
+
+def test_both_variables_missing_names_both():
+    env = Env()
+    st, out = dw.run("pr_open", env.deps(lease_repos=frozenset(), lease_api_base=""), PROJECT, TASK, body())
+    assert st == 503 and out["missing"] == ["DELIVERY_LEASE_REPOS", "DELIVERY_LEASE_API_BASE"] and env.calls == []
+
+
+def test_the_api_base_has_no_fallback_to_the_production_default_of_the_coordination_base():
+    src = open(os.path.join(HERE, "lambda_function.py")).read()
+    line = [l for l in src.splitlines() if l.startswith("DELIVERY_LEASE_API_BASE = ")]
+    assert len(line) == 1 and "COORDINATION_API_BASE" not in line[0]
+    spec = importlib.util.spec_from_file_location("checkout_lf_unconfigured", os.path.join(HERE, "lambda_function.py"))
+    saved = {k: os.environ.pop(k, None) for k in ("DELIVERY_LEASE_API_BASE", "DELIVERY_LEASE_REPOS")}
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        assert mod.DELIVERY_LEASE_API_BASE == "" and mod.DELIVERY_LEASE_REPOS == frozenset()
+        # and the real route answers 503 for it, with no GitHub call
+        resp = mod._handle_desk_write("pr_open", PROJECT, TASK, body())
+        assert resp["statusCode"] == 503 and json.loads(resp["body"])["error_envelope"]["code"] == "DESK_NOT_CONFIGURED"
+    finally:
+        for k, v in saved.items():
+            if v is not None:
+                os.environ[k] = v
+
+
+# ---------------------------------------------------------------------------- review of PR 2053, change 2: no working branch
+
+
+def _plain_pr_env(repo, project, base="main", **over):
+    env = merge_env(task=task(status="pr", github_repo=repo, deploy_target="prod"), default_branch="main", **over)
+    env.pr = dict(env.pr, base={"ref": base, "repo": {"full_name": repo, "default_branch": "main"}})
+    return env
+
+
+@pytest.mark.parametrize("repo", ["NX-2021-L/plain", "NX-2021-L/samebranch"])
+def test_merge_into_the_default_branch_of_an_io_word_repo_with_no_separate_working_branch_is_production(repo):
+    # even with a live lease that says merge_when_green: true, and even with green checks
+    env = _plain_pr_env(repo, "plain")
+    lease_calls = []
+    env.lease = lambda r, sid: lease_calls.append(r) or env.lease_body
+    st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE | {repo.lower()}), PROJECT, TASK, body())
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS", (st, out)
+    assert not [c for c in env.calls if c[0] == "PUT"]  # nothing was merged
+
+
+@pytest.mark.parametrize("repo", ["NX-2021-L/plain", "NX-2021-L/samebranch"])
+def test_open_and_update_branch_stay_allowed_on_those_repos(repo):
+    env = _plain_pr_env(repo, "plain")
+    st, out = dw.run("pr_update_branch", env.deps(lease_repos=NO_LEASE | {repo.lower()}), PROJECT, TASK, body())
+    assert st == 200 and out["updated"] is True
+    env = Env(task=task(status="committed", github_repo=repo, deploy_target="prod"), default_branch="main")
+    st, out = dw.run("pr_open", env.deps(lease_repos=NO_LEASE | {repo.lower()}), PROJECT, TASK, body())
+    assert st == 200 and out["created"] is True
+
+
+def test_a_when_green_mark_set_by_io_does_allow_the_merge_into_the_default_branch():
+    reg = code_repos.build_registry([
+        {"project_id": "plain", "code_repos": [{"repo": "NX-2021-L/plain", "read_class": "readable", "write": True, "merge_mark": "when_green"}]},
+        {"project_id": "samebranch", "code_repos": [{"repo": "NX-2021-L/samebranch", "read_class": "readable", "write": True, "default_ref": "main", "merge_mark": "when_green"}]},
+    ])
+    for repo in ("NX-2021-L/plain", "NX-2021-L/samebranch"):
+        env = _plain_pr_env(repo, "plain", registry=reg)
+        st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+        assert st == 200 and out["merged"] is True, (repo, st, out)
+
+
+def test_a_merge_into_a_non_default_branch_of_those_repos_is_not_refused_as_production():
+    env = _plain_pr_env("NX-2021-L/plain", "plain", base="release-x")
+    st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+    # not production: the io-word mark is met by the lease word the fake lease carries, so it merges
+    assert st == 200 and out["merged"] is True
+
+
+def test_enceladus_keeps_both_refusals_the_split_branch_and_the_old_rule():
+    env = merge_env()
+    env.pr = dict(env.pr, base={"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}})
+    st, out = call("pr_merge", env)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS"
+    st, out = call("pr_merge", merge_env())  # base v4/main: allowed with the lease word
+    assert st == 200
+
+
+# ---------------------------------------------------------------------------- review of PR 2053, change 3: owning project shown
+
+
+def test_a_task_override_naming_another_projects_repo_shows_the_owning_project():
+    env = Env(task=task(status="committed", github_repo="NX-2021-L/finance", deploy_target="prod"), default_branch="main")
+    st, out = dw.run("pr_open", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+    assert st == 200 and out["repo_project_id"] == "finance" and out["repo"] == "NX-2021-L/finance"
+    env = _plain_pr_env("NX-2021-L/finance", "finance")
+    st, out = dw.run("pr_merge", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+    assert st == 200 and out["repo_project_id"] == "finance"
+    env = _plain_pr_env("NX-2021-L/finance", "finance")
+    st, out = dw.run("pr_update_branch", env.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+    assert st == 200 and out["repo_project_id"] == "finance"
+
+
+def test_a_repo_of_the_tasks_own_project_shows_no_owning_project():
+    st, out = call("pr_open", Env())
+    assert st == 200 and "repo_project_id" not in out

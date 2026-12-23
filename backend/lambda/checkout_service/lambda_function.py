@@ -4949,7 +4949,9 @@ def _handle_plan_status(project_id: str, plan_id: str) -> dict:
 DELIVERY_LEASE_REPOS = frozenset(
     r.strip().lower() for r in os.environ.get("DELIVERY_LEASE_REPOS", "").split(",") if r.strip()
 )
-DELIVERY_LEASE_API_BASE = os.environ.get("DELIVERY_LEASE_API_BASE", "").strip().rstrip("/") or COORDINATION_API_BASE.rstrip("/")
+# No fallback to COORDINATION_API_BASE: its code default is the PRODUCTION host, even on gamma. Unset means the desk
+# answers 503 DESK_NOT_CONFIGURED (desk_writes.run) before any GitHub call.
+DELIVERY_LEASE_API_BASE = os.environ.get("DELIVERY_LEASE_API_BASE", "").strip().rstrip("/")
 _DESK_UA = "checkout-service-desk/1.0"
 _DESK_REPO_PATH_RE = re.compile(r"^/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/|$|\?)")
 
@@ -5014,6 +5016,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         gh=_desk_gh,
         advance=_desk_advance,
         lease_repos=DELIVERY_LEASE_REPOS,
+        lease_api_base=DELIVERY_LEASE_API_BASE,
     )
 
 
