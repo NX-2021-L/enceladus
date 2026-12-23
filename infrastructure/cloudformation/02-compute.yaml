@@ -5789,10 +5789,12 @@ Resources:
                   Resource:
                     - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker"
                 - !Ref AWS::NoValue
-              # ENC-TSK-T66-0J: the delivery-lease filing and apply read one session record (GetItem). ONE action on
-              # ONE base table, on both planes: no UpdateItem (the heartbeat and worklog-mirror writes are older,
-              # best-effort and separate), no Query, no index, no other table. The production grant needs io's word
-              # (a production permission) and is prepared on its own branch; the gamma grant shipped first.
+              # ENC-TSK-T66-0J / ENC-TSK-T66-0K: the delivery-lease filing and apply read one session record (GetItem).
+              # ONE action on ONE base table, on both planes: no UpdateItem (the heartbeat and worklog-mirror writes are
+              # older, best-effort and separate), no Query, no Scan, no index, no other table.
+              # PRODUCTION PERMISSION, APPROVED: io, in chat to the coordination session (ENC-SES-1EO), about 12:50 AM PST
+              # on 2026-12-23: devops-tracker-mutation-lambda-role gets dynamodb:GetItem on the base table agent-sessions,
+              # single records only, no list and no write, going live with the production release. Nothing wider is approved.
               - Sid: AgentSessionsRead
                 Effect: Allow
                 Action:
