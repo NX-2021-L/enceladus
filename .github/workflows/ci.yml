@@ -386,6 +386,18 @@ jobs:
           python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py -q -p no:cacheprovider
           python3 tools/enceladus-mcp-server/parity/emit_caps.py --check
 
+      # ENC-TSK-T63-0B (ENC-PLN-109, BRD DOC-DAA271DB76AF 5.1 / D-09): the shared
+      # GitHub App mint and its scope guard. Before this step nothing in CI ran
+      # backend/lambda/shared_layer/test_github_app_auth.py. It carries the scoped-mint
+      # unit tests and ScopeCallSiteGuardTests, which fails the build when a call to
+      # get_installation_token / github_request passes no scope outside the exact
+      # pre-plan allowance. No AWS access, no network, no credential.
+      - name: Shared-layer GitHub App mint tests and scope call-site guard (ENC-TSK-T63-0B)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography
+          python3 -m unittest backend/lambda/shared_layer/test_github_app_auth.py -v
+
   frontend-ui-tests:
     name: Frontend UI Tests
     runs-on: ubuntu-latest
