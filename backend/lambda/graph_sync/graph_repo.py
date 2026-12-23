@@ -516,6 +516,17 @@ def as_repository(handle: Any) -> GraphRepository:
         raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
     return Neo4jRepository(handle)
 
+def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options: Any) -> GraphRepository:
+    """Wrap an engine handle (the per-container object ``open_repository(...).driver`` returned)
+    in a per-invocation repository carrying that invocation's session wrapper, commit hook and
+    batching switch. Call sites never name a concrete repository class."""
+    import os
+
+    which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
+    if which == "neo4j":
+        return Neo4jRepository(handle, **repo_options)
+    raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
+
 
 def require_driver(engine: Optional[str] = None) -> None:
     """Raise ImportError when the engine's driver package is missing (callers keep their own

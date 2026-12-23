@@ -11993,6 +11993,11 @@
       "summary": "ENC-TSK-T83-0A (ENC-PLN-111 W2.1): the graph repository seam gains a read surface (read, health, verify_connectivity, close) and one adapter factory, graph_repo.open_repository(creds, engine=None, driver_options=None); engine from arg or env GRAPH_ENGINE (default neo4j; falkordb is a slot for the io-kit layer DVP-TSK-M98 and raises GraphEngineUnavailable until it is attached). The eight driver opens (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup, probe_standing_projection, tools/backfill_graph.py) now open through it with their existing driver options; no behaviour change on Aura. graph_repo.py ships to the other functions through .build_extras."
     },
     {
+      "version": "2026-12-23.05",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0B (ENC-PLN-111 W2.1): graph_sync's per-invocation repository is built through graph_repo.bind_repository(handle, ...) instead of naming Neo4jRepository; every graph_sync write already runs through the repository contract (captured tx.run statements on the batched path, repository session on the fallback path). No query or behaviour change on Aura."
+    },
+    {
       "version": "2026-12-23.06",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."

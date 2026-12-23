@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Enceladus graph plane function (ENC-TSK-T84-0I, BRD V5-FR-10, V5-NFR-1). One Lambda function inside the plane network
+  that the graph functions call by direct invoke and that talks to the plane's FalkorDB host. The FalkorDB Python client
+  arrives as a shared Lambda layer (DVP-TSK-M98), given by version ARN. No AppConfig layer, no function URL, no
+  event source. Invoke permission is granted to the graph function roles named in the parameters and to nothing
+  wider. Deploy as its own stack, enceladus-graph-function-<plane>, after the network and host stacks. Parameterised
+  by plane; nothing in it names an account, a person or a fixed resource.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Plane }
+        Parameters: [Plane, HostEndpoint]
+      - Label: { default: Client layer }
+        Parameters: [ClientLayerArn]
+      - Label: { default: Callers allowed to invoke }
+        Parameters: [CallerRoleArn1, CallerRoleArn2, CallerRoleArn3, CallerRoleArn4]
+
+Parameters:
+  Plane:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,11}$'
+    Description: Plane this function serves. The network and host stacks for the plane must exist.
+  HostEndpoint:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9.-]{3,253}$'
+    Description: Private DNS name of the plane's host (output PrivateDnsName of enceladus-graph-host-<plane>). A parameter, not an export, so a host replacement never blocks this stack.
+  ClientLayerArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:layer:[A-Za-z0-9_-]+:[0-9]+$'
+    Description: Version ARN of the shared FalkorDB Python client layer built by io-kit CI (DVP-TSK-M98). No default; this is the input that waits on that release. A layer is not monthly-billed.
+  CallerRoleArn1:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+)?$'
+    Description: Exact ARN of a graph function execution role that may invoke this function.
+  CallerRoleArn2:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+)?$'
+    Description: Optional second caller role.
+  CallerRoleArn3:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+)?$'
+    Description: Optional third caller role.
+  CallerRoleArn4:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+)?$'
+    Description: Optional fourth caller role.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: Retention of the function's log group.
+
+Conditions:
+  HasCaller1: !Not [!Equals [!Ref CallerRoleArn1, ""]]
+  HasCaller2: !Not [!Equals [!Ref CallerRoleArn2, ""]]
+  HasCaller3: !Not [!Equals [!Ref CallerRoleArn3, ""]]
+  HasCaller4: !Not [!Equals [!Ref CallerRoleArn4, ""]]
+
+Resources:
+  FunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/enceladus-graph-${Plane}-fn"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # The role name starts enceladus-graph-<plane>-fn-, which is what the plane bucket policy allows to read the engine password.
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "enceladus-graph-${Plane}-fn-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: engine-auth-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EngineAuthRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-backup-${AWS::AccountId}/auth/engine"
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+
+  GraphFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: FunctionLogGroup
+    Properties:
+      FunctionName: !Sub "enceladus-graph-${Plane}-fn"
+      Description: In-network graph function. Direct invoke only. Ops health and query.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt FunctionRole.Arn
+      Layers: [!Ref ClientLayerArn]
+      VpcConfig:
+        SubnetIds: !Split [",", { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-FunctionSubnetIds" }]
+        SecurityGroupIds:
+          - { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-FunctionSecurityGroupId" }
+      Environment:
+        Variables:
+          GRAPH_HOST: !Ref HostEndpoint
+          GRAPH_PORT: "6379"
+          AUTH_BUCKET: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
+          AUTH_KEY: auth/engine
+      Code:
+        ZipFile: |
+          import json
+          import os
+
+          import boto3
+
+          _state = {}
+
+
+          def _db():
+              if "db" not in _state:
+                  from falkordb import FalkorDB
+
+                  body = boto3.client("s3").get_object(
+                      Bucket=os.environ["AUTH_BUCKET"], Key=os.environ["AUTH_KEY"]
+                  )["Body"].read()
+                  _state["db"] = FalkorDB(
+                      host=os.environ["GRAPH_HOST"],
+                      port=int(os.environ["GRAPH_PORT"]),
+                      password=body.decode().strip(),
+                      socket_timeout=25,
+                  )
+              return _state["db"]
+
+
+          def handler(event, context):
+              op = (event or {}).get("op", "health")
+              db = _db()
+              if op == "health":
+                  db.connection.ping()
+                  return {"ok": True}
+              if op == "query":
+                  graph = db.select_graph(event["graph"])
+                  res = graph.query(event["cypher"], event.get("params") or {})
+                  return json.loads(
+                      json.dumps(
+                          {"header": res.header, "rows": res.result_set}, default=str
+                      )
+                  )
+              raise ValueError("unknown op: %s" % op)
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-function-${Plane}" }
+
+  # Invoke permission: exactly the named caller roles, this function only, direct invoke only.
+  InvokeCaller1:
+    Type: AWS::Lambda::Permission
+    Condition: HasCaller1
+    Properties:
+      FunctionName: !Ref GraphFunction
+      Action: lambda:InvokeFunction
+      Principal: !Ref CallerRoleArn1
+
+  InvokeCaller2:
+    Type: AWS::Lambda::Permission
+    Condition: HasCaller2
+    Properties:
+      FunctionName: !Ref GraphFunction
+      Action: lambda:InvokeFunction
+      Principal: !Ref CallerRoleArn2
+
+  InvokeCaller3:
+    Type: AWS::Lambda::Permission
+    Condition: HasCaller3
+    Properties:
+      FunctionName: !Ref GraphFunction
+      Action: lambda:InvokeFunction
+      Principal: !Ref CallerRoleArn3
+
+  InvokeCaller4:
+    Type: AWS::Lambda::Permission
+    Condition: HasCaller4
+    Properties:
+      FunctionName: !Ref GraphFunction
+      Action: lambda:InvokeFunction
+      Principal: !Ref CallerRoleArn4
+
+Outputs:
+  FunctionName:
+    Value: !Ref GraphFunction
+  FunctionArn:
+    Description: Callers invoke this ARN. Their own role may also need lambda:InvokeFunction on it.
+    Value: !GetAtt GraphFunction.Arn
+  FunctionRoleName:
+    Value: !Ref FunctionRole

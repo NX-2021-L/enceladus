@@ -118,3 +118,12 @@ def test_query_and_query_one_use_autocommit_run(monkeypatch):
     assert d.s.seen == ("Q", {"x": 1, "y": 2})
     assert repo.query_one("Q") == {"a": 1}
     assert graph_repo.as_repository(repo) is repo and repo.scores_on_neo4j_scale is True
+
+def test_bind_repository_carries_invocation_options(monkeypatch):
+    monkeypatch.delenv("GRAPH_ENGINE", raising=False)
+    d = _Driver()
+    repo = graph_repo.bind_repository(d, batching=False, state_property_hash="h")
+    assert isinstance(repo, graph_repo.Neo4jRepository) and repo.driver is d and repo.batching is False
+    monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
+    with pytest.raises(graph_repo.GraphEngineUnavailable):
+        graph_repo.bind_repository(d)
