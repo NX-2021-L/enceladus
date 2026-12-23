@@ -25,6 +25,7 @@ import {
   type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
+import { DeliveryLeasePanel } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
 import { notifyApi } from '../notifications/notifyApi'
 import './escalations.css'
@@ -292,6 +293,8 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
           ) : (
             <div className="ev2-esc__actions ev2-esc__actions--closed">This escalation is {focusRow.status}: decisions are only available while it is pending. <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button></div>
           )}
+          {/* ENC-TSK-T66-0G: an approved delivery_lease card shows its lease and io's one way to end it. */}
+          <DeliveryLeasePanel card={focusRow.card} />
         </div>
       )}
       {/* With a card open the notice renders inside the modal (a 412 keeps it open), else here. */}
