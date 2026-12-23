@@ -331,6 +331,21 @@ def run_controls(live_stack: Dict[str, str], resources: Dict[str, Any],
     return results, failures
 
 
+def exit_code(destructive, collisions, control_failures, *, fail_on_delta, acknowledge_destructive=False) -> int:
+    """Gate verdict. 1 = a confirmed finding fails the gate, 2 = inconclusive, 0 = pass.
+
+    ``acknowledge_destructive`` (io-only, set from the workflow_dispatch input; default off) turns ONLY the
+    confirmed-destructive-removal finding into a printed, acknowledged WARNING. A CREATE collision still
+    fails, and an inconclusive control still returns 2, so no other check is weakened.
+    """
+    blocking = bool(collisions) or (bool(destructive) and not acknowledge_destructive)
+    if fail_on_delta and blocking:
+        return 1
+    if control_failures:
+        return 2
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Assert what a CloudFormation apply would ADD and REMOVE."
@@ -344,6 +359,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--parameter", action="append", default=[], metavar="Key=Value")
     ap.add_argument("--output-json")
     ap.add_argument("--fail-on-delta", action="store_true")
+    # ENC-PLN-110 E-B1: an io-dispatched, deliberate removal. Default off = fail-closed exactly as before.
+    ap.add_argument("--acknowledge-destructive", action="store_true",
+                    help="downgrade confirmed destructive removals to an acknowledged warning (never CREATE collisions)")
     args = ap.parse_args(argv)
 
     overrides: Dict[str, str] = {}
@@ -441,7 +459,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     for rtype, status in sorted(controls.items()):
         print(f"  control {rtype}: {status}")
     for row in destructive:
-        print(f"  [FAIL] would DESTROY {row['logical_id']} "
+        tag = "ACKNOWLEDGED" if args.acknowledge_destructive else "FAIL"
+        print(f"  [{tag}] would DESTROY {row['logical_id']} "
               f"({row['physical_id']}) - no DeletionPolicy")
     for row in orphaning:
         print(f"  [WARN] would ORPHAN {row['logical_id']} "
@@ -458,18 +477,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     # first version of this function returned 2 first, which let an unrelated
     # denied IAM control MASK a proven "would DESTROY" -- surfaced by running the
     # negative control rather than by reading the code.
-    if args.fail_on_delta and (destructive or collisions):
-        if control_failures:
-            print(f"[NOTE] controls were inconclusive for: {', '.join(control_failures)} -- "
-                  "reported below, but the confirmed findings above already fail this gate.")
-        return 1
-
-    if control_failures:
+    code = exit_code(destructive, collisions, control_failures,
+                     fail_on_delta=args.fail_on_delta, acknowledge_destructive=args.acknowledge_destructive)
+    if code == 1 and control_failures:
+        print(f"[NOTE] controls were inconclusive for: {', '.join(control_failures)} -- "
+              "reported below, but the confirmed findings above already fail this gate.")
+    if code == 2:
         print(f"[INDETERMINATE] positive control failed for: {', '.join(control_failures)}. "
               "Treat this run as inconclusive, NOT as a pass.")
-        return 2
-
-    return 0
+    if code == 0 and destructive and args.acknowledge_destructive:
+        print(f"[ACKNOWLEDGED] {len(destructive)} destructive removal(s) allowed by the io-only "
+              "acknowledge input; every other check unchanged.")
+    return code
 
 
 if __name__ == "__main__":
