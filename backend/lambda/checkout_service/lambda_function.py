@@ -5294,22 +5294,48 @@ def _web_verify_strict_claim(session_id: str, sci: Any) -> None:
         raise _web_verify.WebVerifyError(exc.status, exc.code, exc.message, **dict(exc.details)) from None
 
 
+WEB_VERIFY_REGISTRY_TIMEOUT_S = 5.0
+WEB_VERIFY_REGISTRY_DEADLINE_S = 12.0
+
+
 def _web_verify_components(component_ids: Any) -> list:
-    """The registry rows of the task's components, reduced to the two address fields. Missing rows are left out."""
+    """The task's components as the coordination API gives them, reduced to the two address fields (ENC-TSK-T66-0U).
+
+    GET {DELIVERY_LEASE_API_BASE}/components/{id} with the internal key, the way the desk reads the lease: that variable is
+    set on both planes (gamma's own host on gamma, production's on production), so the same code reads each plane's own
+    registry and no table, grant or variable is added. The component gates (FTR-041, FTR-076, F50) are not touched.
+    An unset base, an unset key, a failed or slow read: raises, and the verb answers REGISTRY_UNAVAILABLE. A 404 leaves
+    the component out (it does not exist, or its lifecycle makes it opaque). A proposal is not a component and is left out.
+    The key is sent as a header only: it is never put in an exception, an answer or a log line."""
+    base = str(DELIVERY_LEASE_API_BASE or "").strip().rstrip("/")
+    if not base or not _PRIMARY_INTERNAL_KEY:
+        raise RuntimeError("the component registry route is not configured on this plane")
     out = []
+    deadline = time.monotonic() + WEB_VERIFY_REGISTRY_DEADLINE_S
     for cid in component_ids or []:
-        resp = _ddb.get_item(
-            TableName=COMPONENTS_TABLE,
-            Key={"component_id": {"S": str(cid)}},
-            ProjectionExpression="component_id, component_address, component_address_class",
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            raise TimeoutError("the component registry did not answer in time")
+        req = urllib.request.Request(
+            f"{base}/components/{urllib.parse.quote(str(cid), safe='')}",
+            headers={"X-Coordination-Internal-Key": _PRIMARY_INTERNAL_KEY, "Accept": "application/json", "User-Agent": _DESK_UA},
         )
-        item = resp.get("Item")
-        if not item:
+        try:
+            with urllib.request.urlopen(req, timeout=min(WEB_VERIFY_REGISTRY_TIMEOUT_S, remaining)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise RuntimeError(f"the component registry answered HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RuntimeError(f"the component registry could not be read ({type(exc).__name__})") from None
+        comp = data.get("component") if isinstance(data, dict) else None
+        if not isinstance(comp, dict):
             continue
         out.append({
             "component_id": str(cid),
-            "component_address": (item.get("component_address") or {}).get("S", ""),
-            "component_address_class": (item.get("component_address_class") or {}).get("S", ""),
+            "component_address": str(comp.get("component_address") or ""),
+            "component_address_class": str(comp.get("component_address_class") or ""),
         })
     return out
 

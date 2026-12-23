@@ -429,20 +429,6 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual((parsed["route"], parsed["action"]), ("task_action", "web_verify"))
         self.assertEqual(checkout_service._wa_tool_for("POST", "/api/v1/checkout/enceladus/task/ENC-TSK-1/web_verify")[0], "checkout.web_verify")
 
-    def test_components_are_read_with_a_projection_of_the_two_address_fields(self):
-        calls = []
-        class Ddb:
-            def get_item(self, **kw):
-                calls.append(kw)
-                if kw["Key"]["component_id"]["S"] == "comp-gone":
-                    return {}
-                return {"Item": {"component_address": {"S": "https://app.example.net/"}, "component_address_class": {"S": "https_url"},
-                                 "description": {"S": "must not be read"}}}
-        with patch.object(checkout_service, "_ddb", Ddb()):
-            rows = checkout_service._web_verify_components(["comp-site", "comp-gone"])
-        self.assertEqual(rows, [{"component_id": "comp-site", "component_address": "https://app.example.net/", "component_address_class": "https_url"}])
-        self.assertIn("component_address", calls[0]["ProjectionExpression"])
-
     def test_a_desk_claim_refusal_becomes_a_web_verify_refusal(self):
         err = checkout_service._desk_writes.DeskWriteError(403, "SCI_REQUIRED", "nope", sci_failure_mode="expired_sci")
         with patch.object(checkout_service, "_desk_strict_claim", side_effect=err):
@@ -476,3 +462,131 @@ class EveryCodeKeepsItsNameTests(unittest.TestCase):
             envelope = json.loads(resp["body"])["error_envelope"]
             self.assertEqual(envelope["code"], code)
             self.assertNotIn("INTERNAL", json.dumps(envelope))
+
+
+KEY = "k-" + "Z9" * 12  # a planted internal key; it must never appear in an answer, an exception or a log line
+
+
+class _Resp:
+    def __init__(self, payload):
+        import io
+        self._b = io.BytesIO(json.dumps(payload).encode())
+
+    def read(self):
+        return self._b.read()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class RegistryReadTests(unittest.TestCase):
+    """ENC-TSK-T66-0U: web.verify reads each component through the coordination API, the way the desk reads the lease."""
+
+    BASE = "https://enceladus-gamma.jreese.net/api/v1/coordination"
+
+    def run_read(self, answers, ids=("comp-site", "comp-fn"), base=BASE, key=KEY):
+        import urllib.error
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append((req.full_url, dict(req.header_items()), timeout))
+            answer = answers[len(seen) - 1] if isinstance(answers, list) else answers
+            if isinstance(answer, Exception):
+                raise answer
+            return _Resp(answer)
+
+        with patch.object(checkout_service, "DELIVERY_LEASE_API_BASE", base), \
+             patch.object(checkout_service, "_PRIMARY_INTERNAL_KEY", key), \
+             patch.object(checkout_service.urllib.request, "urlopen", fake_urlopen):
+            try:
+                return checkout_service._web_verify_components(list(ids)), seen, None
+            except Exception as exc:  # noqa: BLE001
+                return None, seen, exc
+
+    def http(self, code):
+        import urllib.error
+        return urllib.error.HTTPError("https://x/y", code, "msg", {}, None)
+
+    def test_each_component_is_read_with_the_internal_key_from_the_delivery_lease_base(self):
+        ok = {"success": True, "component": {"component_id": "x", "component_address": "https://app.example.net/", "component_address_class": "https_url",
+                                              "description": "must not be kept", "required_transition_type": "code"}}
+        rows, seen, err = self.run_read(ok)
+        self.assertIsNone(err)
+        self.assertEqual([u for u, _, _ in seen], [f"{self.BASE}/components/comp-site", f"{self.BASE}/components/comp-fn"])
+        for _, headers, timeout in seen:
+            self.assertEqual(headers.get("X-coordination-internal-key"), KEY)
+            self.assertLessEqual(timeout, 5.0)
+        # only the two address fields (and the id) are kept
+        self.assertEqual(rows[0], {"component_id": "comp-site", "component_address": "https://app.example.net/", "component_address_class": "https_url"})
+
+    def test_a_404_leaves_the_component_out(self):
+        rows, _, err = self.run_read([self.http(404), {"component": {"component_address": "https://a.example.net/", "component_address_class": "https_url"}}])
+        self.assertIsNone(err)
+        self.assertEqual([r["component_id"] for r in rows], ["comp-fn"])
+
+    def test_a_proposal_is_not_a_component(self):
+        rows, _, err = self.run_read({"success": True, "proposal": {"component_address": "https://p.example.net/"}})
+        self.assertIsNone(err)
+        self.assertEqual(rows, [])
+
+    def test_a_failed_read_is_registry_unavailable_and_names_no_key(self):
+        import urllib.error
+        for failure in (self.http(500), self.http(403), urllib.error.URLError("boom"), TimeoutError("slow"), OSError("down")):
+            rows, _, err = self.run_read(failure)
+            self.assertIsNone(rows)
+            self.assertIsNotNone(err, failure)
+            self.assertNotIn(KEY, str(err))
+            self.assertNotIn(KEY, repr(err))
+
+    def test_an_unset_base_or_key_is_registry_unavailable_with_no_request(self):
+        for base, key in (("", KEY), ("   ", KEY), (None, KEY), (self.BASE, "")):
+            rows, seen, err = self.run_read({"component": {}}, base=base, key=key)
+            self.assertIsNone(rows)
+            self.assertIsNotNone(err)
+            self.assertEqual(seen, [])
+
+    def test_a_non_json_answer_is_registry_unavailable(self):
+        class Bad:
+            def read(self):
+                return b"<html>not json</html>"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+        with patch.object(checkout_service, "DELIVERY_LEASE_API_BASE", self.BASE), \
+             patch.object(checkout_service, "_PRIMARY_INTERNAL_KEY", KEY), \
+             patch.object(checkout_service.urllib.request, "urlopen", lambda req, timeout=None: Bad()):
+            with self.assertRaises(RuntimeError) as ctx:
+                checkout_service._web_verify_components(["comp-site"])
+        self.assertNotIn(KEY, str(ctx.exception))
+
+    def test_the_verb_answers_registry_unavailable_without_the_key_in_any_field(self):
+        f = Fakes()
+        deps = f.deps()
+        deps.load_components = lambda ids: checkout_service._web_verify_components(ids)
+        with patch.object(checkout_service, "DELIVERY_LEASE_API_BASE", self.BASE), \
+             patch.object(checkout_service, "_PRIMARY_INTERNAL_KEY", KEY), \
+             patch.object(checkout_service.urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(self.http(502))):
+            status, out = wv.run(deps, "enceladus", "ENC-TSK-1", body())
+        self.assertEqual((status, out["code"]), (503, "REGISTRY_UNAVAILABLE"))
+        self.assertNotIn(KEY, json.dumps(out))
+
+    def test_a_task_whose_components_have_no_https_url_is_told_so_on_the_real_path(self):
+        f = Fakes()
+        deps = f.deps()
+        deps.load_components = lambda ids: checkout_service._web_verify_components(ids)
+        answer = {"component": {"component_address": "arn:aws:lambda:us-west-2:111122223333:function:x", "component_address_class": "aws_arn"}}
+        with patch.object(checkout_service, "DELIVERY_LEASE_API_BASE", self.BASE), \
+             patch.object(checkout_service, "_PRIMARY_INTERNAL_KEY", KEY), \
+             patch.object(checkout_service.urllib.request, "urlopen", lambda req, timeout=None: _Resp(answer)):
+            status, out = wv.run(deps, "enceladus", "ENC-TSK-1", body())
+        self.assertEqual((status, out["code"]), (409, "NO_REGISTERED_HOST"))
+
+    def test_the_infrastructure_templates_are_not_changed_for_this(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        text = open(os.path.join(root, "infrastructure", "cloudformation", "02-compute.yaml"), encoding="utf-8").read()
+        self.assertNotIn("ComponentRegistryGammaRead", text)
+        self.assertNotIn("COMPONENTS_TABLE: !If", text)
