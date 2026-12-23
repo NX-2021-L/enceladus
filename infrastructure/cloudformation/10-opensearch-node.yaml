@@ -20,6 +20,15 @@ Metadata:
       - CFN deploy role needs ec2:RunInstances, ec2:CreateTags, ec2:Describe*, iam:PassRole on OpenSearchNodeInstanceProfile
 
 Parameters:
+  # ENC-TSK-T73-0B: default "false" = the stack declares no resources. The removal deletes the
+  # instance and its root volume (DeleteOnTermination true), so the disk is snapshotted before the
+  # first removal or io waives it. Set "true" to stand the node back up.
+  EnableSearchNode:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Gamma search machine switch (instance, volume, role, profile, security group, alarms, topic).
+
   EnvironmentSuffix:
     Type: String
     Default: "-gamma"
@@ -86,10 +95,14 @@ Parameters:
 
 Conditions:
   HasSnapshotBucket: !Not [!Equals [!Ref SnapshotBucketName, ""]]
+  # ENC-TSK-T73-0B (E-B1, ENC-PLN-110): the whole search machine follows the same gamma search
+  # switch as 02-compute (EnableSearchNetwork there, EnableSearchNode here). Default off.
+  SearchNodeOn: !Equals [!Ref EnableSearchNode, "true"]
 
 Resources:
   OpenSearchNodeRole:
     Type: AWS::IAM::Role
+    Condition: SearchNodeOn
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -138,6 +151,7 @@ Resources:
 
   OpenSearchNodeInstanceProfile:
     Type: AWS::IAM::InstanceProfile
+    Condition: SearchNodeOn
     Properties:
       InstanceProfileName: !Sub "enceladus-opensearch-node${EnvironmentSuffix}"
       Roles:
@@ -145,6 +159,7 @@ Resources:
 
   OpenSearchNodeSecurityGroup:
     Type: AWS::EC2::SecurityGroup
+    Condition: SearchNodeOn
     Properties:
       GroupDescription: !Sub "OpenSearch node (TLS :9200 only; ENC-TSK-L44 hardened) ${EnvironmentSuffix}"
       VpcId: !Ref VpcId
@@ -171,6 +186,7 @@ Resources:
 
   OpenSearchNodeInstance:
     Type: AWS::EC2::Instance
+    Condition: SearchNodeOn
     Properties:
       InstanceType: !Ref InstanceType
       IamInstanceProfile: !Ref OpenSearchNodeInstanceProfile
@@ -215,6 +231,7 @@ Resources:
   # an email/Slack endpoint later without a template change.
   OpenSearchAlarmTopic:
     Type: AWS::SNS::Topic
+    Condition: SearchNodeOn
     Properties:
       TopicName: !Sub "enceladus-opensearch-alerts${EnvironmentSuffix}"
       Tags:
@@ -225,6 +242,7 @@ Resources:
 
   OpenSearchCpuHighAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: SearchNodeOn
     Properties:
       AlarmName: !Sub "enceladus-opensearch-cpu-high${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-L45 AC-1: EC2 CPUUtilization > 80% for 15 minutes."
@@ -244,6 +262,7 @@ Resources:
 
   OpenSearchDiskHighAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: SearchNodeOn
     Properties:
       AlarmName: !Sub "enceladus-opensearch-disk-high${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-L45 AC-1: root volume used_percent > 80% for 15 minutes (CloudWatch Agent, disk metric)."
@@ -265,6 +284,7 @@ Resources:
 
   OpenSearchJvmHeapHighAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: SearchNodeOn
     Properties:
       AlarmName: !Sub "enceladus-opensearch-jvm-heap-high${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-L45 AC-1: OpenSearch JVM heap_used_percent > 75% for 5 minutes (custom metric, opensearch-jvm-heartbeat.sh cron)."
@@ -284,6 +304,7 @@ Resources:
 
   OpenSearchNodeDownAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: SearchNodeOn
     Properties:
       AlarmName: !Sub "enceladus-opensearch-node-down${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-L45 AC-1: EC2 instance status check failed (hard instance-level down signal; complements the OpenSearch-process NodeUp heartbeat)."
@@ -303,6 +324,7 @@ Resources:
 
   OpenSearchProcessDownAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: SearchNodeOn
     Properties:
       AlarmName: !Sub "enceladus-opensearch-process-down${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-L45 AC-1: OpenSearch process unreachable per opensearch-jvm-heartbeat.sh (NodeUp=0) or the cron itself stopped running (missing data)."
@@ -323,18 +345,21 @@ Resources:
 Outputs:
   OpenSearchInstanceId:
     Description: EC2 instance id for the gamma OpenSearch node
+    Condition: SearchNodeOn
     Value: !Ref OpenSearchNodeInstance
     Export:
       Name: !Sub "enceladus-opensearch-node-instance-id${EnvironmentSuffix}"
 
   OpenSearchPrivateIp:
     Description: Private IPv4 for in-VPC clients (https://<ip>:9200)
+    Condition: SearchNodeOn
     Value: !GetAtt OpenSearchNodeInstance.PrivateIp
     Export:
       Name: !Sub "enceladus-opensearch-node-private-ip${EnvironmentSuffix}"
 
   OpenSearchHttpsEndpoint:
     Description: TLS REST endpoint inside the VPC (demo/self-signed certs from bootstrap)
+    Condition: SearchNodeOn
     Value: !Sub
       - "https://${Ip}:9200"
       - Ip: !GetAtt OpenSearchNodeInstance.PrivateIp
@@ -343,10 +368,12 @@ Outputs:
 
   OpenSearchNodeRoleArn:
     Description: Instance role ARN (SSM + CloudWatch; optional snapshot bucket)
+    Condition: SearchNodeOn
     Value: !GetAtt OpenSearchNodeRole.Arn
 
   OpenSearchAlarmTopicArn:
     Description: ENC-TSK-L45 SNS topic all monitoring alarms publish to; subscribe an email/Slack endpoint here.
+    Condition: SearchNodeOn
     Value: !Ref OpenSearchAlarmTopic
     Export:
       Name: !Sub "enceladus-opensearch-alarm-topic-arn${EnvironmentSuffix}"
