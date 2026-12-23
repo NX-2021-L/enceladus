@@ -396,6 +396,51 @@ class WhatIsStoredAndWhatIsShownTests(unittest.TestCase):
         self.assertNotIn("token", repr(lease).lower())
 
 
+class MergeWhenGreenTests(unittest.TestCase):
+    """io's word for merges: recorded on the lease, set fresh by every grant, never inherited."""
+
+    def test_it_defaults_to_false_and_reads_false(self):
+        ddb = FakeDdb()
+        lease = _grant(ddb)
+        self.assertIs(lease["merge_when_green"], False)
+        self.assertIs(dl._public_view(dl.read(ddb, "tracker", PROJECT, REPO))["merge_when_green"], False)
+        self.assertIs(_check(ddb, now=T0 + timedelta(hours=1)).lease["merge_when_green"], False)
+
+    def test_true_is_stored_and_returned_by_read_and_check(self):
+        ddb = FakeDdb()
+        _grant(ddb, merge_when_green=True)
+        self.assertEqual(ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]["merge_when_green"], {"BOOL": True})
+        self.assertIs(dl._public_view(dl.read(ddb, "tracker", PROJECT, REPO))["merge_when_green"], True)
+        r = _check(ddb, now=T0 + timedelta(hours=1))
+        self.assertTrue(r.allowed)
+        self.assertIs(r.lease["merge_when_green"], True)
+
+    def test_a_grant_without_it_replaces_a_lease_that_had_it(self):
+        ddb = FakeDdb()
+        _grant(ddb, session="ENC-SES-AAA", merge_when_green=True, approved_at=T0, now=T0)
+        _grant(ddb, session="ENC-SES-BBB", approved_at=T0 + timedelta(hours=1), now=T0 + timedelta(hours=1))
+        self.assertIs(_check(ddb, session="ENC-SES-BBB", now=T0 + timedelta(hours=2)).lease["merge_when_green"], False)
+
+    def test_an_older_item_with_no_such_field_reads_false(self):
+        ddb = FakeDdb()
+        _grant(ddb)
+        del ddb.items[(PROJECT, "delivery-lease#nx-2021-l/enceladus")]["merge_when_green"]
+        self.assertIs(_check(ddb, now=T0 + timedelta(hours=1)).lease["merge_when_green"], False)
+
+    def test_only_a_real_boolean_passes_the_filing_check(self):
+        base = {"repo": REPO, "session_id": "ENC-SES-1FI"}
+        for ok in (True, False):
+            self.assertEqual(dl.validate_request_payload({**base, "merge_when_green": ok}), "")
+        self.assertEqual(dl.validate_request_payload(base), "")
+        for bad in ("true", "false", 1, 0, "yes", [], {}, None.__class__):
+            self.assertIn("merge_when_green", dl.validate_request_payload({**base, "merge_when_green": bad}), repr(bad))
+
+    def test_the_grant_itself_refuses_a_non_boolean(self):
+        for bad in ("true", 1, None):
+            with self.assertRaises(dl.LeaseError):
+                _grant(FakeDdb(), merge_when_green=bad)
+
+
 class SurfaceTests(unittest.TestCase):
     def test_the_module_exposes_no_session_callable_writer_besides_grant_and_revoke(self):
         writers = {name for name in dl.__all__ if callable(getattr(dl, name)) and name in ("grant", "revoke")}

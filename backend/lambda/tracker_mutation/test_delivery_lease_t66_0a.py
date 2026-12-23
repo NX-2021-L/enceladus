@@ -337,6 +337,34 @@ class ListScanTests(_Base):
         self.assertIn('item.get("record_type") == "delivery_lease"', walk[:1200])
 
 
+class MergeWhenGreenApplyTests(_Base):
+    def test_default_false_and_true_stored_and_returned_by_apply(self):
+        resp, ddb = self._apply(_card())
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["merge_when_green"], {"BOOL": False})
+        self.assertIs(json.loads(resp["body"])["result"]["lease"]["merge_when_green"], False)
+        resp, ddb = self._apply(_card(payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}))
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["merge_when_green"], {"BOOL": True})
+        self.assertIs(json.loads(resp["body"])["result"]["lease"]["merge_when_green"], True)
+
+    def test_a_later_grant_without_it_replaces_one_that_had_it(self):
+        ddb = _Ddb(_card())
+        first = _card(payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}, decided_at="2026-12-23T04:10:00Z", esc_id="ENC-ESC-A")
+        second = _card(decided_at="2026-12-23T04:40:00Z", esc_id="ENC-ESC-B")
+        for card in (first, second):
+            ddb.escalation = card
+            with mock.patch.object(self.lf, "_get_ddb", return_value=ddb):
+                self.assertEqual(self.lf._handle_escalation_apply("enceladus", card["item_id"]["S"], {"write_source": {"provider": "io:test"}})["statusCode"], 200)
+        self.assertEqual(ddb.items["delivery-lease#nx-2021-l/enceladus"]["merge_when_green"], {"BOOL": False})
+
+    def test_a_non_boolean_is_refused_at_filing_and_never_reaches_apply(self):
+        for bad in ("true", 1, "false"):
+            body = dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": bad})
+            resp, written = FilingTests._file(self, body)
+            self.assertEqual((resp["statusCode"], written), (400, []), repr(bad))
+        resp, written = FilingTests._file(self, dict(FilingTests.BODY, payload={"repo": REPO, "session_id": SESSION, "merge_when_green": True}))
+        self.assertEqual(resp["statusCode"], 201, resp["body"])
+
+
 class ApplyTests(_Base):
     def test_an_approved_card_writes_the_lease(self):
         resp, ddb = self._apply(_card())

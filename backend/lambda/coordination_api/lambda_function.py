@@ -11386,6 +11386,24 @@ def _render_escalation_diff(
             "ends_at_if_approved_now": _gate_fmt(rendered + dt.timedelta(days=ttl)),
             "counts_from": "your approval, not from when it is applied",
         }
+        # io's word for merges, in plain words beside the repo and end time. The branch is the repo's
+        # registry entry (default_ref), never a literal; production is never part of it.
+        mwg = payload.get("merge_when_green") is True
+        branch = ""
+        try:
+            registry = _code_repos.load_registry(_get_ddb(), PROJECTS_TABLE)
+            found = _code_repos.lookup(registry, repo)
+            branch = str(((found or {}).get("entry") or {}).get("default_ref") or "")
+        except Exception:  # noqa: BLE001 - the card must render even if the registry read fails
+            branch = ""
+        target_branch = branch or "the repo's default branch"
+        diff["requested"]["merge_when_green"] = mwg
+        diff["requested"]["merge_permission"] = (
+            f"May merge pull requests into {target_branch} when all checks pass, without asking you each time. "
+            "Production is never included."
+            if mwg else
+            "May not merge without asking you. Production is never included."
+        )
         try:
             project = str(escalation.get("project_id") or "")
             held = _delivery_lease.read(_get_ddb(), TRACKER_TABLE, project, repo) if project and repo else None

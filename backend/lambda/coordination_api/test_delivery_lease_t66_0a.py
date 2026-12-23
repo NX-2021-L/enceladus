@@ -95,6 +95,47 @@ class ApplierAndDiffTests(unittest.TestCase):
         self.assertIn("not from when it is applied", after["counts_from"])
 
 
+class MergePermissionCardTextTests(unittest.TestCase):
+    def _diff(self, payload, registry):
+        card = {"project_id": PROJECT, "mutation_type": "delivery_lease", "target_record_id": "ENC-TSK-T66-0A",
+                "payload": json.dumps({"repo": REPO, "session_id": SESSION, **payload})}
+        with patch.object(coord, "_get_ddb", return_value=FakeDdb()), patch.object(coord._code_repos, "load_registry", return_value=registry):
+            return coord._render_escalation_diff(card, {"record_type": "task", "item_id": "ENC-TSK-T66-0A"})["after"]["delivery_lease"]
+
+    def test_true_says_it_in_plain_words_with_the_branch_from_the_registry_entry(self):
+        registry = {REPO.lower(): {"project_id": PROJECT, "entry": {"repo": REPO, "read_class": "readable", "write": True, "default_ref": "release-branch-x"}}}
+        after = self._diff({"merge_when_green": True}, registry)
+        self.assertIs(after["merge_when_green"], True)
+        self.assertEqual(after["merge_permission"],
+                         "May merge pull requests into release-branch-x when all checks pass, without asking you each time. Production is never included.")
+
+    def test_false_and_absent_say_may_not_merge_without_asking(self):
+        for payload in ({}, {"merge_when_green": False}):
+            after = self._diff(payload, REGISTRY)
+            self.assertIs(after["merge_when_green"], False)
+            self.assertEqual(after["merge_permission"], "May not merge without asking you. Production is never included.")
+
+    def test_the_branch_is_never_a_literal_in_the_source(self):
+        text = (HERE / "lambda_function.py").read_text(encoding="utf-8")
+        body = text[text.index('elif mutation_type == "delivery_lease"'):text.index('if diff.get("field"):\n        diff["before"]')]
+        self.assertNotIn("v4/main", body)
+        self.assertNotIn('"main"', body)
+        self.assertIn("default_ref", body)
+
+    def test_a_registry_entry_with_no_ref_names_no_branch_it_did_not_read(self):
+        after = self._diff({"merge_when_green": True}, REGISTRY)
+        self.assertIn("the repo's default branch", after["merge_permission"])
+
+
+class MergePermissionReadTests(_Env):
+    def test_read_and_check_return_it(self):
+        dl.grant(self.ddb, coord.TRACKER_TABLE, project_id=PROJECT, repo=REPO, session_id=SESSION, escalation_id="e",
+                 granted_by="io@example.test", now=NOW, approved_at=NOW, merge_when_green=True)
+        for qs in ({"repo": REPO}, {"repo": REPO, "session_id": SESSION}):
+            body = json.loads(coord._handle_delivery_lease_get(_event(qs))["body"])
+            self.assertIs(body["lease"]["merge_when_green"], True, qs)
+
+
 class ReadAndCheckTests(_Env):
     def _get(self, **qs):
         resp = coord._handle_delivery_lease_get(_event(qs))
@@ -110,7 +151,7 @@ class ReadAndCheckTests(_Env):
         self.assertEqual(body["lease"]["session_id"], SESSION)
         self.assertEqual(body["lease"]["principal_kind"], "")
         self.assertEqual(set(body["lease"]) - {"repo", "session_id", "approved_by", "approved_at", "granted_at", "deadline",
-                                               "ttl_days", "escalation_id", "lease_seq", "principal_kind"}, set())
+                                               "ttl_days", "escalation_id", "lease_seq", "principal_kind", "merge_when_green"}, set())
         self.assertEqual(body["lease"]["approved_by"], "io")
         self.assertNotIn("@", json.dumps(body))  # the approver's email is stored, never served
 

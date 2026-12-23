@@ -1039,14 +1039,16 @@ def _apply_delivery_lease(project_id: str, escalation: Dict, target: Dict) -> Di
             project_id=project_id, repo=repo, session_id=session_id,
             escalation_id=str(escalation.get("item_id") or ""), granted_by=granted_by,
             approved_at=approved_at, ttl_days=payload.get("ttl_days"),
+            merge_when_green=payload.get("merge_when_green") is True,
             write_source={"channel": "mutation_api", "provider": "delivery_lease_apply"},
         )
     except _delivery_lease.LeaseError as exc:
         raise ValueError(f"{exc.code}: {exc}") from None
     return {
         "before": {"holder": lease.get("replaced_session_id") or None},
-        "after": {"holder": session_id, "repo": repo, "deadline": lease.get("deadline")},
-        "lease": {k: lease.get(k) for k in ("repo", "session_id", "approved_at", "deadline", "lease_seq")},
+        "after": {"holder": session_id, "repo": repo, "deadline": lease.get("deadline"),
+                  "merge_when_green": lease.get("merge_when_green") is True},
+        "lease": {k: lease.get(k) for k in ("repo", "session_id", "approved_at", "deadline", "lease_seq", "merge_when_green")},
     }
 
 

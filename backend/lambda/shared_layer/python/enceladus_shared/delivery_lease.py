@@ -153,7 +153,7 @@ def validate_request_payload(payload: Any) -> str:
     """Request-time check of a lease card's payload. '' when fine, else the reason."""
     if not isinstance(payload, Mapping):
         return "payload must be an object"
-    unknown = sorted(set(payload) - {"repo", "session_id", "ttl_days"})
+    unknown = sorted(set(payload) - {"repo", "session_id", "ttl_days", "merge_when_green"})
     if unknown:
         return f"unknown payload field '{unknown[0]}'"
     if not normalize_repo(payload.get("repo")):
@@ -164,6 +164,9 @@ def validate_request_payload(payload: Any) -> str:
     if ttl is not None:
         if isinstance(ttl, bool) or not isinstance(ttl, int) or not (1 <= ttl <= MAX_TTL_DAYS):
             return f"payload.ttl_days must be an integer from 1 to {MAX_TTL_DAYS} (default {DEFAULT_TTL_DAYS})"
+    mwg = payload.get("merge_when_green")
+    if mwg is not None and not isinstance(mwg, bool):
+        return "payload.merge_when_green must be true or false (default false)"
     return ""
 
 
@@ -224,6 +227,7 @@ def grant(
     approved_at: datetime,
     now: Optional[datetime] = None,
     ttl_days: Optional[int] = None,
+    merge_when_green: bool = False,
     write_source: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Write the lease for this repo, replacing any earlier one by a conditional write.
@@ -243,6 +247,8 @@ def grant(
         raise LeaseError("a lease needs the approval time recorded on the approved card", "NO_APPROVAL_TIME")
     if not _SESSION_RE.match(str(session_id or "")):
         raise LeaseError("session_id must be a server-minted ENC-SES id")
+    if not isinstance(merge_when_green, bool):
+        raise LeaseError("merge_when_green must be true or false")
     ttl = DEFAULT_TTL_DAYS if ttl_days is None else ttl_days
     if isinstance(ttl, bool) or not isinstance(ttl, int) or not (1 <= ttl <= MAX_TTL_DAYS):
         raise LeaseError(f"ttl_days must be an integer from 1 to {MAX_TTL_DAYS}")
@@ -290,6 +296,9 @@ def grant(
         "granted_at": _s(stamp),
         "deadline": _s(_fmt(deadline)),
         "ttl_days": {"N": str(ttl)},
+        # io's word for merges, recorded here and enforced by the merge verb (W3-B). Set fresh by every
+        # grant, never inherited from the lease it replaces.
+        "merge_when_green": {"BOOL": merge_when_green},
         "lease_seq": {"N": str(prior_seq + 1)},
         "principal_kind": _s(""),  # the seam for the reopen threshold, BRD 3.2: empty for now
     }
@@ -412,6 +421,7 @@ def _public_view(lease: Mapping[str, Any]) -> Dict[str, Any]:
         "lease_seq", "principal_kind", "revoked_at", "last_revoked_at",
     )
     view = {k: lease[k] for k in keys if k in lease}
+    view["merge_when_green"] = lease.get("merge_when_green") is True  # absent (older item) reads false
     if lease.get("granted_by"):
         view["approved_by"] = "io"
     if lease.get("revoked_by"):
