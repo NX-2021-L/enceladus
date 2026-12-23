@@ -139,12 +139,14 @@ class ServerInstructionsT63Tests(unittest.TestCase):
         self.assertLess(len(ENCELADUS_MCP_SERVER_INSTRUCTIONS), SERVER_INSTRUCTIONS_MAX_CHARS)
 
     def test_text_names_no_action_that_is_not_live(self):
-        # W1 (ENC-TSK-T64-0E): the code read actions are live and named; the desk (github.pr.*) and the
-        # merge verb are not. Each wave that makes one live adds it to the text in its own pull request.
+        # W2-B (ENC-TSK-T65-0B): the code read actions and the four pull request desk reads are live and named;
+        # the desk's write verbs and the merge verb are not. Each wave that makes one live adds it to the text
+        # in its own pull request and removes it from this list.
         text = ENCELADUS_MCP_SERVER_INSTRUCTIONS
-        for live in ("code.repos", "code.tree", "code.search", "code.get"):
+        for live in ("code.repos", "code.tree", "code.search", "code.get",
+                     "github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status"):
             self.assertIn(live, text)
-        for not_live in ("github.pr", "github.ci", "merge_when_green"):
+        for not_live in ("github.pr.open", "github.pr.merge", "github.pr.update", "merge_when_green"):
             self.assertNotIn(not_live, text)
 
     def test_every_code_action_in_the_text_is_registered(self):
@@ -160,6 +162,9 @@ class ServerInstructionsT63Tests(unittest.TestCase):
         named = set(re.findall(r"\bcode\.[a-z]+\b", ENCELADUS_MCP_SERVER_INSTRUCTIONS))
         self.assertEqual(named, {"code.repos", "code.tree", "code.search", "code.get"})
         self.assertTrue(named <= set(server._SEARCH_ACTIONS))
+        desk = set(re.findall(r"\bgithub\.[a-z]+\.[a-z]+\b", ENCELADUS_MCP_SERVER_INSTRUCTIONS))
+        self.assertEqual(desk, {"github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status"})
+        self.assertTrue(desk <= set(server._SEARCH_ACTIONS))
 
     def test_text_tells_a_session_to_call_code_repos_before_saying_a_repo_cannot_be_read(self):
         self.assertIn("Before saying a repo cannot be read, call", ENCELADUS_MCP_SERVER_INSTRUCTIONS.replace("\n", " "))

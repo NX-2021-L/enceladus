@@ -43,6 +43,8 @@ BM25_REPRESENTATIVE_QUERIES: Tuple[str, ...] = (
     "deploy lambda to gamma environment",
     "read a function's source code in a repo at a branch",
     "search the enceladus repo for where a name is defined",
+    "why did the CI checks of pull request 123 fail",
+    "which pull requests are open and what is their status",
 )
 
 # ENC-TSK-T63-0A (BRD DOC-DAA271DB76AF section 5.8, surface S1): the text a client reads at
@@ -55,14 +57,14 @@ SERVER_INSTRUCTIONS_MAX_CHARS = 1200
 
 ENCELADUS_MCP_SERVER_INSTRUCTIONS = f"""
 Enceladus is io's governed delivery system. Four tools.
-search: read-only. Records (tracker.get, tracker.list), documents (documents.get,
-documents.search), governance, deploys, and source code: code.repos, code.tree,
-code.search, code.get read registered repos at any ref.
-actions.schemas lists every action.
+search: read-only. Records, documents, governance, deploys; source code: code.repos,
+code.tree, code.search, code.get (registered repos, any ref); pull requests:
+github.pr.status, github.pr.list, github.ci.failure, github.deploy.status.
+actions.schemas lists actions.
 get_compact_context: context for a record, project or topic.
 execute: governed writes (tracker.*, checkout.*, documents.put, documents.patch).
 coordination: dispatch plans, capabilities, agent identity.
-Start with search action system.connection_health: it returns the governance hash writes need.
+Start with search system.connection_health (the governance hash writes need).
 GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): act on GitHub only as the
 enceladus-integration App, via Enceladus or a delivery host's own mint. No GitHub app, gh
 login or token; never ask for, print or store one. Before saying a repo cannot be read, call
