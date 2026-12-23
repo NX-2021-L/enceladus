@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-23.15",
+  "version": "2026-12-23.16",
   "updated_at": "2026-12-23T07:15:00Z",
   "last_change_summary": "ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.",
   "owners": [
@@ -10705,6 +10705,51 @@
         "errors": {
           "type": "list<string>",
           "definition": "403 PERMISSION_DENIED (not internal-key), 502 UPSTREAM_GITHUB (carries GitHub's status when GitHub answered; a 403 is not an authorization defect, ENC-LSN-074)."
+        }
+      }
+    },
+    "github.desk_reads": {
+      "description": "ENC-TSK-T65-0A / BRD DOC-DAA271DB76AF 5.4 (D-12, D-28, T-6, T-7): the four pull request desk reads on github_integration, GET /api/v1/github/pr/status, /pr/list, /ci/failure and /deploy/status (proxy routes in 03-api.yaml). Internal-key callers only. Every call names ONE repo from the registry and mints one token for it: pull_requests read and actions read, nothing else. Unclassified repo: 404 REPO_NOT_REGISTERED; read-excluded repo without the write flag: 403 REPO_EXCLUDED; read-excluded repo with the write flag keeps the desk and gets names, states and links only (no titles, no log text, no annotation text). Only the newest run of each workflow and event on the head commit counts as failing or passing; earlier runs stay in the list marked superseded. Deviations from BRD 5.4, both forced by the token scope: behind_by (a commit count) needs the compare API (contents read), so the status returns mergeable_state and behind (true only for state 'behind', false only for 'clean', null otherwise); annotations come from the Checks API (checks read, not in the App's grid), so they are the ##[error] and ##[warning] lines of the failing job's log.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name, required on every route. Resolved from the registry; the gate repo is always served in full."
+        },
+        "number": {
+          "type": "integer",
+          "definition": "Pull request number for pr/status and ci/failure."
+        },
+        "run_id": {
+          "type": "integer",
+          "definition": "Actions run id for ci/failure. Give exactly one of number and run_id."
+        },
+        "ref": {
+          "type": "string",
+          "definition": "Branch or tag for deploy/status; runs whose workflow name contains 'deploy', newest first, at most 10."
+        },
+        "runs": {
+          "type": "array",
+          "definition": "pr/status: one line per Actions run on the head commit (run_id, workflow, event, status, conclusion, attempt, url, superseded), paged until GitHub's total_count is reached; runs_total and runs_complete say whether the list is whole. superseded is true when a newer run of the same workflow and event exists; latest_by_workflow rolls up only the newest runs."
+        },
+        "behind": {
+          "type": "boolean",
+          "definition": "True only when mergeable_state is 'behind', false only when it is 'clean', null otherwise with behind_note. Never false by inference. behind_by is not returned."
+        },
+        "log.text": {
+          "type": "string",
+          "definition": "ci/failure: at most 80 lines of the failing job's log ending at the failure, scrubbed of token-shaped strings before the lines are chosen, each line cut to 400 characters. Log text plus annotations is at most 6144 bytes. A log is never returned whole; the stream is read to a bounded tail."
+        },
+        "annotations": {
+          "type": "array",
+          "definition": "ci/failure: ##[error] and ##[warning] lines of the failing job's log (annotations_source names this), scrubbed, counted inside the 6 KB cap."
+        },
+        "in_progress": {
+          "type": "integer",
+          "definition": "ci/failure when nothing is failing: how many workflows' newest run is still running. A workflow whose newest run is running is not failing."
+        },
+        "content_withheld": {
+          "type": "boolean",
+          "definition": "True when the repo is read-excluded: names, states and links only."
         }
       }
     },
