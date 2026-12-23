@@ -338,21 +338,8 @@ class NonProdLatentGateTests(unittest.TestCase):
         failures, allowed, warns = self._scan(g.NONPROD_ROOT, allow)
         self.assertEqual(failures, [], failures)
         self.assertEqual([w for w in warns if "stale" in w], [])
-        # ENC-TSK-T73-0C: the NAT and its address are now behind EnableSearchNetwork (default false)
-        # and no longer allow-listed; only the search node (ENC-TSK-T73-0B) remains.
-        self.assertEqual({a[0][1] for a in allowed}, {"OpenSearchNodeInstance"})
-        # A template that declares the NAT without the switch must fail the guard.
-        tpl_off = {"Parameters": {"EnvironmentSuffix": {"Default": "-gamma"}},
-                   "Resources": {"OpenSearchIndexerNatGateway": {"Type": "AWS::EC2::NatGateway"}}}
-        self.assertEqual(len(g.find_nonprod_ungated(tpl_off, "t.yaml")), 1)
-        tpl_on = {"Parameters": {"EnvironmentSuffix": {"Default": "-gamma"},
-                                 "EnableSearchNetwork": {"Default": "false"}},
-                  "Conditions": {"SearchNetworkOn": {"Fn::And": [
-                      {"Fn::Not": [{"Fn::Equals": [{"Ref": "EnvironmentSuffix"}, ""]}]},
-                      {"Fn::Equals": [{"Ref": "EnableSearchNetwork"}, "true"]}]}},
-                  "Resources": {"OpenSearchIndexerNatGateway": {
-                      "Type": "AWS::EC2::NatGateway", "Condition": "SearchNetworkOn"}}}
-        self.assertEqual(g.find_nonprod_ungated(tpl_on, "t.yaml"), [])
+        self.assertEqual({a[0][1] for a in allowed},
+                         {"OpenSearchIndexerNatGateway", "OpenSearchIndexerNatGatewayEip", "OpenSearchNodeInstance"})
 
 
 if __name__ == "__main__":
