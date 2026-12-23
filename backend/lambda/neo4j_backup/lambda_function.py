@@ -151,12 +151,9 @@ def _get_cloudwatch():
 
 def _open_driver(creds):
     """Open a neo4j 5.x driver. Imported lazily so tests need no driver package."""
-    from neo4j import GraphDatabase
+    import graph_repo
 
-    return GraphDatabase.driver(
-        creds["NEO4J_URI"],
-        auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
-    )
+    return graph_repo.open_repository(creds).driver
 
 
 def _config():

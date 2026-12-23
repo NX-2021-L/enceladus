@@ -44,6 +44,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs
 
 import corroboration
+import graph_repo as _graph_repo  # ENC-TSK-T83-0A: the one graph adapter factory
 import dedup_convergence
 import energy_function
 import inproc_ppr
@@ -447,7 +448,7 @@ def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
         try:
-            from neo4j import GraphDatabase
+            _graph_repo.require_driver()
         except ImportError:
             logger.error("[ERROR] neo4j driver not installed")
             return None
@@ -456,14 +457,15 @@ def _get_neo4j_driver():
             uri = creds["NEO4J_URI"]
             user = creds.get("NEO4J_USERNAME", "neo4j")
             password = creds["NEO4J_PASSWORD"]
-            _neo4j_driver = GraphDatabase.driver(
-                uri,
-                auth=(user, password),
-                max_connection_lifetime=_NEO4J_MAX_CONNECTION_LIFETIME_S,
-                connection_acquisition_timeout=_NEO4J_CONNECTION_ACQUISITION_TIMEOUT_S,
-                max_connection_pool_size=_NEO4J_MAX_CONNECTION_POOL_SIZE,
-                keep_alive=True,
-            )
+            _neo4j_driver = _graph_repo.open_repository(
+                {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password},
+                driver_options=dict(
+                    max_connection_lifetime=_NEO4J_MAX_CONNECTION_LIFETIME_S,
+                    connection_acquisition_timeout=_NEO4J_CONNECTION_ACQUISITION_TIMEOUT_S,
+                    max_connection_pool_size=_NEO4J_MAX_CONNECTION_POOL_SIZE,
+                    keep_alive=True,
+                ),
+            ).driver
         except Exception:
             logger.exception("[ERROR] Failed to initialize Neo4j driver")
             return None

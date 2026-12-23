@@ -1,0 +1,2 @@
+# ENC-TSK-T83-0A: the graph adapter factory (canonical owner: graph_sync).
+backend/lambda/graph_sync/graph_repo.py
