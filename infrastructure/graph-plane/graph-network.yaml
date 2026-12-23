@@ -160,6 +160,68 @@ Resources:
       DestinationSecurityGroupId: !Ref HostSecurityGroup
       Description: Graph port to the host
 
+  # One bucket per plane: backups under backup/, the engine image under image/, the generated engine password under auth/.
+  # It is retained on delete. Unversioned, and backup keys are overwritten in place (latest.rdb and daily/<Mon..Sun>.rdb),
+  # so the footprint is bounded; only stray multipart uploads need an expiry.
+  PlaneBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-stale-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+      # Request metrics for the backup prefix only. The 26-hour alarm reads PutRequests from here, because a host with no
+      # route to CloudWatch cannot publish a metric of its own.
+      MetricsConfigurations:
+        - Id: backup
+          Prefix: backup/
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
+
+  PlaneBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PlaneBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt PlaneBucket.Arn
+              - !Sub "${PlaneBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+          # The engine password is readable only by this plane's host role and by the plane's function role.
+          - Sid: AuthObjectOnlyHostAndFunction
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: !Sub "${PlaneBucket.Arn}/auth/*"
+            Condition:
+              StringNotLike:
+                "aws:PrincipalArn":
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-host-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-fn-*"
+
 Outputs:
   VpcId:
     Value: !Ref Vpc
@@ -180,3 +242,7 @@ Outputs:
   FunctionSecurityGroupId:
     Value: !Ref FunctionSecurityGroup
     Export: { Name: !Sub "enceladus-graph-network-${Plane}-FunctionSecurityGroupId" }
+  PlaneBucketName:
+    Description: Plane bucket (backup/, image/ and auth/ prefixes). Upload the engine image under image/ before deploying the host stack.
+    Value: !Ref PlaneBucket
+    Export: { Name: !Sub "enceladus-graph-network-${Plane}-PlaneBucketName" }
