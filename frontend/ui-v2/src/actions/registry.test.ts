@@ -19,9 +19,9 @@ describe('generic coverage registry', () => {
     expect([...DEFAULT_ON_ACTIONS].sort()).toEqual(live.sort())
   })
 
-  it('covers all 109 live actions (105 flags-off incl. 4 ping + 4 code + 4 github desk reads + 3 github desk writes + 4 escalation); palette lists each without a bespoke route', async () => {
+  it('covers all 112 live actions (108 flags-off incl. 4 ping + 4 code + 4 github desk reads + 6 github desk writes + 4 escalation); palette lists each without a bespoke route', async () => {
     const reg = await loadActionRegistry()
-    expect(reg.contracts).toHaveLength(109)
+    expect(reg.contracts).toHaveLength(112)
     for (const a of DEFAULT_ON_ACTIONS) expect(reg.get(a)).toBeDefined()
     expect(reg.contracts.every((c) => c.inputSchema)).toBe(true)
     const names = new Set(ACTION_COMMANDS.map((c) => c.name))
