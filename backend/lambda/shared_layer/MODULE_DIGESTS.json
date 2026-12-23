@@ -9,6 +9,7 @@
     "aws_clients.py": "d245a0e73e73cfc1f69fc072ac1f04ddcc4545915ab73acfd09d2133ead37b45",
     "code_repos.py": "f0652f1360fbd15f3ef6a315b5a95b445dbc63e1e8dcfce546152c33063f6714",
     "content_store.py": "048361793dc5d6cd97bce6de9bede6f72f1e11d204886ed45a20dda62866f7d8",
+    "delivery_lease.py": "186f1dcab1517f643965fb67405bc39d32346ceb35e3b48a2ea23328366487ce",
     "github_app_auth.py": "55dc09f4f92ef10c23d63c73cdae28b56b94a6a8895a7b1e326db322b310defa",
     "http_utils.py": "72d938cebeed47127dc9446b3b19aac287da03721a080d0f433f2b2c45d65e9e",
     "hub_exchange.py": "4f5f8245034905bf2f897efd4f263cea24c529ff8d593dd871199517561f3c23",

@@ -64,6 +64,16 @@ except ImportError:  # layer :7 lacks appconfig_flags — fall back to a direct 
     def _appconfig_flag(name, *, env_fallback=None, default=False):
         raw = os.environ.get(env_fallback, "") if env_fallback else ""
         return raw.strip().lower() == "true" if raw != "" else bool(default)
+# ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5): the delivery lease module. One source in the shared
+# layer, vendored to this function's root by .build_extras (the layer in use predates it). A build
+# that has neither copy leaves _delivery_lease None and the delivery_lease handler fails closed.
+try:
+    import delivery_lease as _delivery_lease
+except ImportError:
+    try:
+        from enceladus_shared import delivery_lease as _delivery_lease
+    except ImportError:
+        _delivery_lease = None  # type: ignore[assignment]
 try:
     from enceladus_shared.version_seq import allocate_version_seq, version_seq_attr, version_seq_update_clause
 
@@ -970,6 +980,76 @@ def _apply_direct_state_override(project_id: str, escalation: Dict, target: Dict
     return {"before": before, "after": after, "waived_fields": waived}
 
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-T66-0A: mutation_type delivery_lease (BRD DOC-DAA271DB76AF 5.5, D-24, A-14).
+#
+# A session ASKS for the delivery lease by filing this card against the task it is delivering.
+# Filing writes a card, never a lease. The lease is written only by apply, which runs only from
+# escalation/{id}/apply, which refuses any card that is not approved by io's human decision.
+# ---------------------------------------------------------------------------
+
+def _validate_delivery_lease_payload(payload: Dict, target_record_type: str) -> str:
+    """§5.3 handler 3: request-time validation for delivery_lease."""
+    if _delivery_lease is None:
+        return "delivery_lease is not packaged in this function; it cannot be requested here."
+    if target_record_type != "task":
+        return "delivery_lease targets the task being delivered; it must be a task record."
+    return _delivery_lease.validate_request_payload(payload)
+
+
+def _apply_delivery_lease(project_id: str, escalation: Dict, target: Dict) -> Dict:
+    """§5.3 handler 3 apply: write the lease io just approved, replacing any earlier one.
+
+    Refuses (the card then fails, retryable) unless: the lease asks for the session that filed the
+    card; that session is still live; the repo is on THIS project's registry record with the write
+    flag; and the approval carries io's recorded identity. The write is conditional on lease_seq.
+    """
+    if _delivery_lease is None:
+        raise ValueError("delivery_lease is not packaged in this function")
+    payload = escalation.get("payload") if isinstance(escalation.get("payload"), dict) else {}
+    problem = _delivery_lease.validate_request_payload(payload)
+    if problem:
+        raise ValueError(problem)
+    repo = _delivery_lease.normalize_repo(payload.get("repo")) or ""
+    session_id = str(payload.get("session_id") or "")
+    requested_by = escalation.get("requested_by") if isinstance(escalation.get("requested_by"), dict) else {}
+    if str(requested_by.get("session_id") or "") != session_id:
+        raise ValueError(
+            "the lease names a session other than the one that filed the card; a session asks for its own lease"
+        )
+    session = _get_agent_session(session_id)
+    if not session or session.get("status") not in ("allocated", "claimed"):
+        raise ValueError(f"session {session_id} is not live; a lease is never granted to a retired session")
+    approved_by = escalation.get("approved_by") if isinstance(escalation.get("approved_by"), dict) else {}
+    granted_by = str(approved_by.get("email") or approved_by.get("sub") or "").strip()
+    if not granted_by:
+        raise ValueError("the approved card records no approver; a lease is granted only on io's recorded approval")
+    entries = _delivery_lease_registry_entries(project_id)
+    entry = next((e for e in entries if str(e.get("repo", "")).lower() == repo.lower()), None)
+    if not entry or entry.get("write") is not True:
+        raise ValueError(f"{repo} is not a writable repo on project '{project_id}' in the repo registry")
+    lease = _delivery_lease.grant(
+        _get_ddb(), DYNAMODB_TABLE,
+        project_id=project_id, repo=repo, session_id=session_id,
+        escalation_id=str(escalation.get("item_id") or ""), granted_by=granted_by,
+        ttl_days=payload.get("ttl_days"),
+    )
+    return {
+        "before": {"holder": lease.get("replaced_session_id") or None},
+        "after": {"holder": session_id, "repo": repo, "deadline": lease.get("deadline")},
+        "lease": {k: lease.get(k) for k in ("repo", "session_id", "granted_by", "granted_at", "deadline", "lease_seq")},
+    }
+
+
+def _delivery_lease_registry_entries(project_id: str) -> List[Dict[str, Any]]:
+    """The repo registry entries on this one project record (no inheritance, D-18)."""
+    try:
+        import code_repos as _cr
+    except ImportError:
+        from enceladus_shared import code_repos as _cr
+    return _cr.load_project_entries(_get_ddb(), PROJECTS_TABLE, project_id)
+
+
 # §5.3 mutation handler registry (v4-shaped). Each handler grows three
 # functions across the feature: validate_payload (request time, Ph1/ENC-TSK-J68),
 # render_diff (approval time, Ph3/ENC-TSK-J70), and apply (invoked ONLY by
@@ -983,6 +1063,10 @@ _ESCALATION_MUTATION_HANDLERS = {
     "direct_state_override": {
         "validate_payload": _validate_direct_state_override_payload,
         "apply": _apply_direct_state_override,
+    },
+    "delivery_lease": {  # ENC-TSK-T66-0A
+        "validate_payload": _validate_delivery_lease_payload,
+        "apply": _apply_delivery_lease,
     },
 }
 

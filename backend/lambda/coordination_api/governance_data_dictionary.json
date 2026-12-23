@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.12",
-  "updated_at": "2026-12-23T06:10:00Z",
-  "last_change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
+  "version": "2026-12-23.13",
+  "updated_at": "2026-12-23T07:15:00Z",
+  "last_change_summary": "ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10638,6 +10638,56 @@
         "ping.list": {
           "type": "search_action",
           "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
+        }
+      }
+    },
+    "delivery_lease": {
+      "description": "ENC-TSK-T66-0A / BRD DOC-DAA271DB76AF 5.5 (D-24, A-14): the delivery lease. io grants one repo to one server-minted session. A session ASKS by filing an ENC-FTR-121 approval card with mutation_type delivery_lease against the task it is delivering (payload {repo, session_id, ttl_days?}); filing writes a card and never a lease. Only io's approval creates the lease: the approved card's apply handler (tracker_mutation, via escalation/{id}/apply, which refuses any card that is not approved) writes one item in the existing tracker table, key (project, delivery-lease#<owner/repo lower-cased>). One lease per repo: a new grant replaces the old by a conditional write on lease_seq and renews the deadline. It ends on io's revoke, on the session's retirement, or at its deadline (default 7 days, max 30), all read at each call with no scheduler. Apply refuses unless the card names the session that filed it, that session is live, the repo is writable on the project's own registry record, and the approval records io's identity. Routes (coordination_api): GET /api/v1/coordination/delivery-leases?repo=owner/name[&session_id=ENC-SES-...] reads the lease or checks one session (allowed, reason, lease); POST /api/v1/coordination/delivery-leases/revoke {repo} is io's human allow-listed principal only. Write verbs refused for want of a lease answer 403 WRITE_VERB_NOT_ALLOWED with the rule and the way to ask (the verbs ship in W3-B). Honest limit: a Session Claim ID is a bearer fact; the lease proves io chose that session, not which process is speaking.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name. One lease per repo; the key is lower-cased."
+        },
+        "session_id": {
+          "type": "string",
+          "definition": "The server-minted ENC-SES id that holds the lease. Must equal the session that filed the card."
+        },
+        "granted_by": {
+          "type": "string",
+          "definition": "io's recorded approver identity, taken from the approved card. A grant with none is refused."
+        },
+        "granted_at": {
+          "type": "string",
+          "definition": "UTC timestamp of the grant."
+        },
+        "deadline": {
+          "type": "string",
+          "definition": "granted_at plus ttl_days (default 7, 1 to 30). Read at each call; an unreadable deadline fails closed as expired."
+        },
+        "lease_seq": {
+          "type": "integer",
+          "definition": "Starts at 1; a replacing grant is a conditional write on the prior value."
+        },
+        "principal_kind": {
+          "type": "string",
+          "definition": "Empty for now. The seam for the reopen threshold in BRD 3.2."
+        },
+        "revoked_at": {
+          "type": "string",
+          "definition": "Set by io's revoke; absent while the lease stands."
+        },
+        "check.reason": {
+          "type": "enum",
+          "enum": [
+            "ok",
+            "no_lease",
+            "session_not_holder",
+            "revoked",
+            "expired",
+            "session_retired",
+            "session_unknown"
+          ],
+          "definition": "Why a check refused, or ok."
         }
       }
     },
