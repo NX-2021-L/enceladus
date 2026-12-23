@@ -62,12 +62,23 @@ lands.
 ## Managed policies recorded from live (ENC-TSK-T99)
 
 The CFN deploy role's log grants live in the managed policy `enceladus-cfn-deploy-logs-ops`,
-applied by hand because the role's inline budget is full (see the comment in
-`infrastructure/cloudformation/04-github-roles.yaml`).
+applied by hand because the role's inline budget is full (see the comment on `LogsReadOnly` in
+`infrastructure/cloudformation/04-github-roles.yaml`, which says future logs grants extend this
+managed policy). That template is not edited for this record: a change to it starts a full Gen2 run.
 
-- `enceladus-cfn-deploy-logs-ops.live.policy.json` is exactly what is applied (v3). It is a
-  plain IAM document. `tools/cfn_deploy_role_reach_guard.py` reads it as a grant source.
-  v2 is the rollback: the same document without the `CodeReadLogGroupLifecycle` statement.
-- `enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json` is v3 plus production's
-  two log-group ARNs for `enceladus-code-read`. It is NOT applied and the guard does not read
-  it. Applying it is io's, with the production promotion.
+- `enceladus-cfn-deploy-logs-ops.live.policy.json` is exactly what is applied: **v3, applied
+  2026-12-23**. It is a plain IAM document. v3 is v2's `CfnMetricFilterOps` plus
+  `CodeReadLogGroupLifecycle` (create, delete, retention, tag and list-tags on the log group
+  `/aws/lambda/enceladus-code-read-gamma` and its streams), gamma only.
+  `tools/cfn_deploy_role_reach_guard.py` reads this file as a grant source.
+- **Rollback:** v2 is the same document without the `CodeReadLogGroupLifecycle` statement. Set v2
+  as the policy's default version. With v2 live, the next gamma apply of a new function's log
+  group is denied, and the guard run against a repo whose live file is v2 fails on it.
+- `enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json` is v3 plus production's two
+  log-group ARNs for `enceladus-code-read` (`/aws/lambda/enceladus-code-read` and `:*`) in
+  `CodeReadLogGroupLifecycle`. It is NOT applied and the guard does not read it. Applying it is
+  io's, with the production promotion.
+- `tools/cfn_deploy_role_reach_map.json` carries one dated exception for `CodeReadLogGroup` on the
+  production plane (owner ENC-TSK-T99). **When io applies the held policy, the exception stops
+  firing and the build fails: that is the cue to replace the live file with the held one (same
+  content, now applied) and delete the exception.**
