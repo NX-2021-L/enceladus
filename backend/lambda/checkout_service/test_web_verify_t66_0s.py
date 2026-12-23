@@ -454,3 +454,25 @@ class HandlerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EveryCodeKeepsItsNameTests(unittest.TestCase):
+    """ENC-TSK-T66-0U: every code web_verify.py can raise is what the route answers with (never a generic one)."""
+
+    def test_every_code_in_the_module_reaches_the_answer_unchanged(self):
+        import re
+        src = open(os.path.join(os.path.dirname(__file__), "web_verify.py"), encoding="utf-8").read()
+        codes = sorted(set(re.findall(r'_fail\(\s*\d+,\s*"([A-Z][A-Z0-9_]{3,})"', src)))
+        self.assertGreaterEqual(len(codes), 18)
+        for code in codes:
+            def claim(session, sci, _code=code):
+                raise wv.WebVerifyError(409, _code, f"says {_code}")
+            f = Fakes()
+            deps = f.deps()
+            deps.strict_claim = claim
+            with patch.object(checkout_service, "_web_verify_deps", lambda d=deps: d):
+                resp = checkout_service._handle_web_verify("enceladus", "ENC-TSK-1", body())
+            self.assertEqual(resp["statusCode"], 409, code)
+            envelope = json.loads(resp["body"])["error_envelope"]
+            self.assertEqual(envelope["code"], code)
+            self.assertNotIn("INTERNAL", json.dumps(envelope))

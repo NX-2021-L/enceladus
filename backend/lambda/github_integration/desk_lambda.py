@@ -140,7 +140,13 @@ def evidence_from_lines(lines: Sequence[str], function_name: str) -> Dict[str, A
                 "A task in that position can use the github_pr_deploy arc, with the job object from github.run.jobs as its "
                 "deploy evidence.",
             )
-        raise _fail(404, "FUNCTION_NOT_IN_DEPLOY", f"the job log has no deploy line for {function_name}")
+        raise _fail(
+            404, "FUNCTION_NOT_IN_DEPLOY",
+            f"the job log has no deploy line for {function_name}. This may not be the deploy job: the deploy job of a Gen2 run has a "
+            "name that starts with \"Deploy\" (github.run.jobs {repo, run_id} lists the jobs of a run; the preflight, resolve, build and "
+            "record jobs print no deploy lines). It may also be that the function was not part of this deploy, or that function_name is "
+            "not the full name (for example enceladus-checkout-service-gamma).",
+        )
     version, stamp = live[0]
     if fresh:
         updated_at = fresh[-1]

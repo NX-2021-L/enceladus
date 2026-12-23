@@ -799,6 +799,10 @@ def test_every_table_setting_of_the_checkout_function_carries_the_environment_su
     tables = {k: v for k, v in variables.items() if k.endswith("_TABLE")}
     assert tables, "no table settings found: the test would pass for the wrong reason"
     for name, value in tables.items():
+        if name == "COMPONENTS_TABLE":
+            # ENC-TSK-T66-0U: gamma only; on production the key is not rendered at all (the code default is right there)
+            assert value == {"If": ["IsGamma", {"Sub": "component-registry${EnvironmentSuffix}"}, {"Ref": "AWS::NoValue"}]}, value
+            continue
         assert isinstance(value, dict) and "Sub" in value and "${EnvironmentSuffix}" in value["Sub"], (name, value)
 
 

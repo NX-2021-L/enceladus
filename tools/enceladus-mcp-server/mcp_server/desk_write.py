@@ -364,6 +364,10 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "for the pull request first, and act on what it says.",
     ),
     "DESK_WRITE_ERROR": (_R9, "platform", "Report it. The desk write could not be completed; do not do the write another way."),
+    # ENC-TSK-T66-0U: the typed refusals of a read the verb needs before it does anything (nothing was done).
+    "CLAIM_CHECK_UNAVAILABLE": (_R9, "platform", "The session claim could not be checked, so nothing was done. Call again once; if it repeats, report it."),
+    "REGISTRY_UNAVAILABLE": (_R9, "platform", "A registry the verb needs could not be read, so nothing was done. Call again once; if it repeats, report it and say which registry."),
+    "TRACKER_UNAVAILABLE": (_R9, "platform", "The task could not be read, so nothing was done. Call again once; if it repeats, report it."),
 }
 _DEFAULT_REFUSAL = _REFUSALS["DESK_WRITE_ERROR"]
 

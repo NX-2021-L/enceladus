@@ -1014,6 +1014,11 @@ Resources:
           # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
           # to "projects" exactly as before (EnvironmentSuffix is empty there).
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-T66-0U: web.verify reads the task's components from the component registry. The code default is the
+          # unsuffixed PROD table ("component-registry"), so on gamma the function asked for production's table and its
+          # role (rightly) cannot read it: web.verify answered REGISTRY_UNAVAILABLE (live, 2026-12-23). Gamma only: on
+          # production the key is not rendered at all, exactly as before, and the code default is the right table there.
+          COMPONENTS_TABLE: !If [IsGamma, !Sub "component-registry${EnvironmentSuffix}", !Ref "AWS::NoValue"]
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1122,6 +1127,14 @@ Resources:
               - dynamodb:GetItem
               - dynamodb:Scan
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+          # ENC-TSK-T66-0U: web.verify (and the component gates of checkout.task and checkout.advance) read the
+          # component registry with GetItem by component id. One table, gamma's own; no Scan, no Query, no index, no
+          # write. Production's role already reads its table: this policy is IsGamma, so nothing changes there.
+          - Sid: ComponentRegistryGammaRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same

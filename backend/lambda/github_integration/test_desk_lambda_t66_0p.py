@@ -151,6 +151,13 @@ class Refusals(unittest.TestCase):
         self.fail(Fakes(), "FUNCTION_NOT_IN_DEPLOY", 404, function_name="enceladus-checkout-service")  # a prefix is not a match
         self.fail(Fakes(), "FUNCTION_NOT_IN_DEPLOY", 404, function_name="checkout-service-gamma")
 
+    def test_a_function_that_is_not_in_the_job_says_the_job_may_be_the_wrong_one(self):
+        exc = self.fail(Fakes(), "FUNCTION_NOT_IN_DEPLOY", 404, function_name="enceladus-other-gamma")
+        self.assertIn("may not be the deploy job", exc.message)
+        self.assertIn('starts with "Deploy"', exc.message)
+        self.assertIn("github.run.jobs", exc.message)
+        self.assertIn("full name", exc.message)
+
     def test_more_than_one_version_line_is_refused(self):
         log = GAMMA_LOG + "2026-12-23T10:50:00.0000000Z   + enceladus-checkout-service-gamma \u2192 live:717 (direct)\n"
         exc = self.fail(Fakes(log=log), "AMBIGUOUS_VERSION", 409)
