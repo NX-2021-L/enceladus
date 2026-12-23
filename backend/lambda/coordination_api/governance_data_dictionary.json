@@ -1,6 +1,6 @@
 {
   "version": "2026-12-23.33",
-  "updated_at": "2026-12-23T16:00:00Z",
+  "updated_at": "2026-12-23T16:05:00Z",
   "last_change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
   "owners": [
     "enceladus-platform"
@@ -11402,6 +11402,27 @@
         }
       }
     },
+    "checkout_service.merged_main_commit_check": {
+      "description": "ENC-TSK-T66-0W: the check merged-main now makes after _validate_pr_merged (checkout_service/merge_commit_rule.py, _merge_commit_refusal).",
+      "fields": {
+        "rule": {
+          "type": "behavior",
+          "definition": "merged-main (every transition type that has it) is accepted only if the task's recorded commit_sha (set at committed, re-set by a re-commit) is: (1) the head of pull request pr_id, or (2) one of its commits (GitHub lists at most 250, read in three pages), or (3) an ancestor of the pull request's merge commit that the pull request brought, that is not already an ancestor of the merge commit's first parent (a commit already in the base before the merge belongs to an earlier merge, and a later pull request cannot vouch for it). The repository is the one in transition_evidence owner/repo, else the task's own. Reads only; every refusal writes nothing."
+        },
+        "MERGE_NOT_THIS_TASKS": {
+          "type": "error_code",
+          "definition": "409. The pull request does not carry the task's commit. Details: task_id, pr_id, github_owner, github_repo, commit_sha, pr_head, merge_commit, pr_commits, already_on_base (true when the commit was already on the base before the pull request, so an earlier merge carries it; the message then says so instead of 'not an ancestor'). Next steps: use the pull request that carries your commit; if the head was rewritten (force-push, rebase), move the task back to committed with the new commit_sha and a revert_reason, then to pr, then retry."
+        },
+        "MERGE_NO_COMMIT_RECORDED": {
+          "type": "error_code",
+          "definition": "409. The task has no commit_sha, so no pull request can be tied to it (a commit is recorded when the task moves to committed). Next step: move the task back to committed with transition_evidence.commit_sha and a revert_reason, then to pr, then retry."
+        },
+        "GITHUB_UNAVAILABLE": {
+          "type": "error_code",
+          "definition": "503, retryable, failure_classification external-dependency. GitHub could not be read well enough to decide (pull request, its commits, a compare or the merge commit answered something other than a clear yes or no). Nothing was written; retry."
+        }
+      }
+    },
     "mcp_server.error_detail_no_values": {
       "description": "ENC-TSK-T66-0Y: what an MCP refusal, dry-run preview or log line may say about the arguments it was given. Reads and wording only: the same calls are accepted and refused as before.",
       "fields": {
@@ -12853,6 +12874,11 @@
       "version": "2026-12-23.31",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0X (ENC-PLN-109 lane B2, found in the MCP-only walk ZNC-TSK-0IM): github.pr.status returns merged (true/false), merged_at and merge_commit_sha exactly as GitHub gives them, null when the pull request is not merged (GitHub's merge_commit_sha on an open pull request is a test merge and is not passed on), so checkout.advance to merged-main takes pr_id and merged_at from there; github.pr.list rows carry merged from the same list call (no extra call). The tracker.validation_rules preflight now answers from the lifecycle the live path enforces (committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed, the coding-updates re-entry, each arc's own statuses and shortcuts, every record type); it had kept the statuses from before ENC-FTR-035 (pushed, deployed) and called deploy-init -> deploy-success invalid. New entity mcp_server.preflight_table. Reads only: nothing accepted or refused changes."
+    },
+    {
+      "version": "2026-12-23.32",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0W (ENC-PLN-109 lane D, found on gamma): the checkout service accepts merged-main only on a pull request that carries the task's own recorded commit_sha: the pull request's head, one of its commits (squash and rebase merges), or an ancestor of its merge commit that the pull request brought (combined pull requests, promotes, pull requests over 250 commits). Refusals: MERGE_NOT_THIS_TASKS (409), MERGE_NO_COMMIT_RECORDED (409), GITHUB_UNAVAILABLE (503, retryable, nothing written). New entity checkout_service.merged_main_commit_check. Everything in dictionary 2026-12-23.31 (lane B) stands."
     },
     {
       "version": "2026-12-23.33",
