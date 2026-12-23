@@ -4010,7 +4010,23 @@ def _enforce_document_storage_policy(
 # MCP SERVER DEFINITION
 # ===================================================================
 
-app = Server(SERVER_NAME)
+def _load_server_instructions() -> Optional[str]:
+    """Instruction text sent to every client in the initialize result (ENC-TSK-T63-0A).
+
+    Single source: tool_defer_loading.ENCELADUS_MCP_SERVER_INSTRUCTIONS, shipped beside
+    server.py. A missing sibling must not stop the server from starting, so a failure is
+    logged and the server starts with no instructions (the pre-T63-0A behaviour).
+    """
+    try:
+        from tool_defer_loading import ENCELADUS_MCP_SERVER_INSTRUCTIONS
+    except Exception as exc:  # pragma: no cover - packaging fault, reported not hidden
+        logger.warning("MCP server instructions unavailable: %s", exc)
+        return None
+    text = str(ENCELADUS_MCP_SERVER_INSTRUCTIONS or "").strip()
+    return text or None
+
+
+app = Server(SERVER_NAME, instructions=_load_server_instructions())
 
 
 # -------------------------------------------------------------------

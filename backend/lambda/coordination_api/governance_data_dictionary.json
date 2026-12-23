@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-22.05",
-  "updated_at": "2026-12-22T22:10:00Z",
-  "last_change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
+  "version": "2026-12-22.06",
+  "updated_at": "2026-12-23T01:40:00Z",
+  "last_change_summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2702,7 +2702,18 @@
         "tool_search_tool_bm25_20251119": {
           "type": "tool",
           "definition": "BM25 tool search registered in the Anthropic tools array for deferred tool discovery.",
-          "usage_guidance": "Keyword-rich ENCELADUS_MCP_SERVER_INSTRUCTIONS and MCP initialize serverInfo.instructions improve BM25 routing for tracker, docstore, checkout, deploy, and governance queries."
+          "usage_guidance": "ENCELADUS_MCP_SERVER_INSTRUCTIONS, delivered as the top-level instructions member of the MCP initialize result, names the four tools and the lifecycle verbs the BM25 index routes on."
+        },
+        "server_instructions": {
+          "type": "string",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W0 form: what the connector is, the four tools, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request.",
+          "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
+        },
+        "server_instructions_rule_block_version": {
+          "type": "string",
+          "value": "v1",
+          "definition": "Version of the GitHub rule block (agents.md section github, rule-block) that ENCELADUS_MCP_SERVER_INSTRUCTIONS cites as 'rule-block <version>'. Changes only when io changes a rule; the server text, this entry and agents.md carry the same version.",
+          "usage_guidance": "Bump together with GITHUB_RULE_BLOCK_VERSION in tool_defer_loading.py. A unit test fails when the two differ."
         },
         "anthropic_beta_headers": {
           "type": "array",
@@ -10644,7 +10655,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26).",
+  "change_summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11978,6 +11989,11 @@
       "version": "2026-12-22.05",
       "date": "2026-12-22",
       "summary": "ENC-TSK-T55 (io, 2026-12-22, 'fix tooltips now'): feed_query plan-scope TASK rows (GET and POST /api/v1/feed/plan-scope) carry attrs.checkout_count and attrs.transition_type when the record has them, for the Plans tooltip's Checkouts and Arc lines. Both come off the item the route already loads by BatchGetItem (no extra read). Plan rows, and every /feed/corpus and /feed/delta row, are unchanged (D-26)."
+    },
+    {
+      "version": "2026-12-22.06",
+      "date": "2026-12-22",
+      "summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ."
     }
   ]
 }

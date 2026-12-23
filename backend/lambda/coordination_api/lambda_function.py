@@ -8849,6 +8849,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
             "name": "enceladus",
             "version": "0.4.1",
         }
+        # ENC-TSK-T63-0A: `instructions` is a top-level member of the MCP initialize result.
+        # Clients do not read it inside serverInfo, so it is never nested there.
+        instructions = ""
         try:
             from mcp_integration import _get_defer_loading_policy_summary
 
@@ -8856,11 +8859,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
                 deferred_tool_count=len(_ENCELADUS_ALLOWED_RAW_TOOLS),
             )
             instructions = str(policy.get("server_instructions") or "").strip()
-            if instructions:
-                server_info["instructions"] = instructions
         except Exception as exc:
             logger.warning("MCP initialize: defer-loading server instructions unavailable: %s", exc)
-        return {
+        result: Dict[str, Any] = {
             "protocolVersion": "2024-11-05",
             "serverInfo": server_info,
             "capabilities": {
@@ -8868,6 +8869,9 @@ def _dispatch_mcp_jsonrpc_method(method: str, params: Dict[str, Any]) -> Dict[st
                 "resources": {"subscribe": False, "listChanged": False},
             },
         }
+        if instructions:
+            result["instructions"] = instructions
+        return result
 
     if method_name in {"initialized", "notifications/initialized", "ping"}:
         return {}
