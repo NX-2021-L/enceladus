@@ -18162,7 +18162,7 @@ def _handle_agent_session_register(event: Dict[str, Any], claims: Dict[str, Any]
     except _agent_id_alloc.IdAllocationError as exc:
         logger.exception("[ERROR] mint_session_id failed: %s", exc)
         return _error(500, "Failed to allocate session id — see Lambda logs")
-    return _response(201, {"session": item})
+    return _response(201, {"session": _agent_id_alloc.public_session(item)})
 
 
 def _handle_agent_session_claim(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
@@ -18201,11 +18201,13 @@ def _handle_agent_session_claim(event: Dict[str, Any], claims: Dict[str, Any]) -
             "Session claimed but SCI mint failed — retire this session (agent.retire) "
             "and register a new one",
         )
+    # ENC-ISS-953: the caller gets its SCI once, at the top-level "sci" field below, and nowhere
+    # else: the session item in the answer is the public form (has_sci, never the token).
     item["sci_token_id"] = sci["token_id"]
     return _response(
         200,
         {
-            "session": item,
+            "session": _agent_id_alloc.public_session(item),
             "sci": sci["token_id"],
             "sci_issued_at": sci["issued_at"],
             "sci_ttl_seconds": _agent_id_alloc.SCI_TTL_SECONDS,
@@ -18225,6 +18227,8 @@ def _handle_agent_session_list(event: Dict[str, Any]) -> Dict[str, Any]:
     except (BotoCoreError, ClientError) as exc:
         logger.exception("[ERROR] list_sessions failed: %s", exc)
         return _error(500, "Failed to list sessions")
+    # ENC-ISS-953: list_sessions scans whole items; the answer carries the public form only.
+    sessions = [_agent_id_alloc.public_session(s) for s in sessions]
     return _response(200, {"sessions": sessions, "count": len(sessions)})
 
 
@@ -18232,9 +18236,9 @@ def _handle_agent_session_get(session_id: str) -> Dict[str, Any]:
     """GET /api/v1/coordination/agents/sessions/{id} — single session detail
     (ENC-TSK-L35: B67 PWA2.0 session detail + worklog mirroring).
 
-    Returns the full session item exactly as persisted (SESSION_NODE_PROPERTIES
-    plus post-mint attributes: last_activity_at, updated_at, sci_token_id,
-    credential_id, and — as of ENC-TSK-L35 — the mirrored ``history`` list
+    Returns the session item in its public form (ENC-ISS-953: SESSION_NODE_PROPERTIES
+    plus post-mint attributes: last_activity_at, updated_at, has_sci in place of the
+    stored token, credential_id, and — as of ENC-TSK-L35 — the mirrored ``history`` list
     populated by tracker_mutation._mirror_worklog_to_session whenever this
     session appends a worklog entry to any record).
     """
@@ -18247,7 +18251,7 @@ def _handle_agent_session_get(session_id: str) -> Dict[str, Any]:
         return _error(500, "Failed to fetch session")
     if session is None:
         return _error(404, f"Session not found: {session_id}", retryable=False)
-    return _response(200, {"session": session})
+    return _response(200, {"session": _agent_id_alloc.public_session(session)})
 
 
 def _handle_agent_session_retire(
@@ -18266,13 +18270,11 @@ def _handle_agent_session_retire(
         logger.exception("[ERROR] retire_session failed: %s", exc)
         return _error(500, "DynamoDB error during session retire")
     payload: Dict[str, Any] = {
-        "session": result["session"],
+        "session": _agent_id_alloc.public_session(result["session"]),
         "sci_revoked": bool(result.get("sci_revoked")),
         "released_task_count": int(result.get("released_task_count") or 0),
         "released_tasks": result.get("released_tasks", []),
     }
-    if result.get("sci_token_id"):
-        payload["sci_token_id"] = result["sci_token_id"]
     return _response(200, payload)
 
 

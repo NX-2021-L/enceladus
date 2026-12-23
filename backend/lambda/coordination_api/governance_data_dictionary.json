@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.33",
-  "updated_at": "2026-12-23T16:05:00Z",
-  "last_change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
+  "version": "2026-12-23.34",
+  "updated_at": "2026-12-23T16:22:05Z",
+  "last_change_summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table.",
   "owners": [
     "enceladus-platform"
   ],
@@ -7863,11 +7863,11 @@
         },
         "summary": {
           "type": "object",
-          "definition": "Return value (CloudWatch only - no HTTP envelope): {enabled, dry_run, idle_threshold_seconds, cutoff, scanned_live, candidate_count, candidate_ids, retired_count, retired, skipped_count, skipped, revoked_sci_count, revoked_scis, released_task_count, released_tasks, released_by_session}."
+          "definition": "Return value (CloudWatch only - no HTTP envelope): {enabled, dry_run, idle_threshold_seconds, cutoff, scanned_live, candidate_count, candidate_ids, retired_count, retired, skipped_count, skipped, revoked_sci_count, released_task_count, released_tasks, released_by_session}."
         },
         "revoked_scis": {
           "type": "array",
-          "definition": "ENC-TSK-J94: token ids of SCIs revoked by this sweep pass (revocation_reason=idle_ttl_exceeded). revoked_sci_count carries the count; both appear in the summary envelope and CloudWatch logs."
+          "definition": "REMOVED by ENC-ISS-953 / ENC-TSK-T66-0Z: the sweep no longer returns or logs the token ids it revoked, because a token is a live credential. revoked_sci_count carries the count of SCIs revoked by this pass (revocation_reason=idle_ttl_exceeded); the unclaim sweep and the checkout-release backfill follow the same rule."
         }
       }
     },
@@ -7904,7 +7904,11 @@
         },
         "sci_token_id": {
           "type": "string",
-          "definition": "On the agent-sessions item (NOT this token record): the session's active SCI pointer, stamped at claim. Post-mint attribute outside SESSION_NODE_PROPERTIES."
+          "definition": "On the agent-sessions item (NOT this token record): the session's active SCI pointer, stamped at claim. Post-mint attribute outside SESSION_NODE_PROPERTIES. STORED ONLY: it is the live credential, so no answer and no log line carries it (ENC-ISS-953). Handlers return the public form of the item (agent_id_alloc.public_session) with has_sci in its place; the claim answer's own top-level sci field is the one place the token is handed to its owner."
+        },
+        "has_sci": {
+          "type": "boolean",
+          "definition": "ENC-ISS-953: in the public form of a session item (register, claim, list, get, retire answers), true when the stored session item holds a claim token and false when it does not. Replaces sci_token_id in every answer; the PWA session page shows it as held or none."
         }
       }
     },
@@ -7925,7 +7929,7 @@
         },
         "summary": {
           "type": "object",
-          "definition": "Return value (CloudWatch only): {enabled, dry_run, unclaim_ttl_minutes, cutoff, scanned_allocated, candidate_count, candidate_ids, retired_count, retired, skipped_count, skipped, revoked_sci_count, revoked_scis, released_task_count, released_tasks, released_by_session}."
+          "definition": "Return value (CloudWatch only): {enabled, dry_run, unclaim_ttl_minutes, cutoff, scanned_allocated, candidate_count, candidate_ids, retired_count, retired, skipped_count, skipped, revoked_sci_count, released_task_count, released_tasks, released_by_session}."
         }
       }
     },
@@ -12884,6 +12888,11 @@
       "version": "2026-12-23.33",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes."
+    },
+    {
+      "version": "2026-12-23.34",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table."
     }
   ]
 }
