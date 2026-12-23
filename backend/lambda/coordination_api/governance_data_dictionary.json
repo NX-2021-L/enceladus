@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.17",
-  "updated_at": "2026-12-23T08:00:00Z",
-  "last_change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo. (Carried from v4/main at the merge: ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.)",
+  "version": "2026-12-23.19",
+  "updated_at": "2026-12-23T09:00:00Z",
+  "last_change_summary": "ENC-TSK-T66-0C (ENC-PLN-109 W3-C, BRD DOC-DAA271DB76AF 5.5 and 5.8, surfaces S1, S2, S4, S6): the pull request desk writes on the MCP server. New entity mcp_server.desk_write_actions: execute actions github.pr.open, github.pr.merge and github.pr.update_branch, each one POST on the checkout_service route /api/v1/checkout/{project}/task/{id}/pr_open|pr_merge|pr_update_branch (ENC-TSK-T66-0B) with provider, sci and governance_hash passed through; the server's refusals come back with its code and message plus the rule, whose step is next and what to do (a 403 WRITE_VERB_NOT_ALLOWED names the delivery lease and how to ask for it). No title, body or token is in any response or error. merge and update_branch are never retried: a timeout answers WRITE_OUTCOME_UNKNOWN and says to read github.pr.status first. Unknown arguments are refused before any call (UNKNOWN_ARGUMENT, nothing written). mcp_server.deferred_tool_loading.server_instructions takes its W3 form (names the three writes, the delivery lease; rule-block v1 unchanged). Caps copies (133 actions), ui-v2 parity map and registry count updated. AGENTS.md: github.pr.open replaces the hand-pasted CCI; changes to .github/workflows and anything into production are io's.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10987,9 +10987,38 @@
           "definition": "The MCP function has 30 s. github.ci.failure waits up to 26 s (it reads a job log); the other three wait up to 20 s. A route that does not answer in time returns 504 READ_TIMEOUT, retryable."
         }
       }
+    },
+    "mcp_server.desk_write_actions": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Three actions under the execute tool (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text).",
+      "fields": {
+        "github.pr.open": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.open, {record_id, provider, sci, governance_hash, draft?}) -> repo, pr {number, url, state, draft, head {ref, sha}, base, merged}, created, resumed, label_applied, task {id, status}. Opens the committed task's pull request with its CCI in the body and advances the task to pr; a pull request already open with that CCI is resumed, not duplicated. Replaces the hand-pasted CCI. The answer carries no title and no body."
+        },
+        "github.pr.merge": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.merge, {record_id, pr_number, provider, sci, governance_hash}) -> repo, pr_number, merged, merge_sha, head_sha, merged_at, branch_kept. Merge commit, branch kept, only when the checks are green and the head has not moved; needs io's delivery lease and, on enceladus, his word (merge_when_green). Never retried automatically."
+        },
+        "github.pr.update_branch": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.update_branch, {record_id, pr_number, provider, sci, governance_hash}) -> repo, pr_number, updated, head_sha_before. Asks GitHub to bring the pull request's head up to date with its base; read github.pr.status for the new head. Never retried automatically."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "error = {code, status, message, retryable false, details}. message is the server's words plus 'Rule: ... Next step (owner): ...'. Codes include WRITE_VERB_NOT_ALLOWED (403, the repo needs io's delivery lease: file an escalation with mutation_type delivery_lease, payload {repo, session_id}), MERGE_NEEDS_IO_WORD (merge_when_green lease), PRODUCTION_IS_IOS (no merge to a repo's production branch; a repo with no separate working branch refuses merges), DESK_NOT_CONFIGURED (503, with the missing list), WORKFLOW_CHANGE_NEEDS_HUMAN, CHECKS_NOT_GREEN, HEAD_MOVED, NOT_MERGEABLE, PR_EXISTS, NOT_COMMITTED, CHECKOUT_REQUIRED, REPO_NOT_REGISTERED, REPO_NOT_WRITABLE, UPSTREAM_GITHUB, UPSTREAM_TRACKER, UNKNOWN_ARGUMENT and WRITE_OUTCOME_UNKNOWN."
+        },
+        "unknown_outcome": {
+          "type": "behavior",
+          "definition": "One attempt only. A timeout, a connection error or a body-less 502/503/504 answers WRITE_OUTCOME_UNKNOWN (504): the write may have happened. Read github.pr.status before doing anything else; never merge or update the branch a second time on a guess."
+        },
+        "arguments": {
+          "type": "behavior",
+          "definition": "record_id (a task id), provider (the ENC-SES id of the server-minted session) and sci (its Session Claim ID) are required; pr_number (integer) for merge and update_branch; draft (boolean) for open. A name the action does not accept is refused with the accepted names (a name that is not a plain short word is not echoed back)."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo.",
+  "change_summary": "ENC-TSK-T66-0C (ENC-PLN-109 W3-C, BRD DOC-DAA271DB76AF 5.5 and 5.8, surfaces S1, S2, S4, S6): the pull request desk writes on the MCP server. New entity mcp_server.desk_write_actions: execute actions github.pr.open, github.pr.merge and github.pr.update_branch, each one POST on the checkout_service route /api/v1/checkout/{project}/task/{id}/pr_open|pr_merge|pr_update_branch (ENC-TSK-T66-0B) with provider, sci and governance_hash passed through; the server's refusals come back with its code and message plus the rule, whose step is next and what to do (a 403 WRITE_VERB_NOT_ALLOWED names the delivery lease and how to ask for it). No title, body or token is in any response or error. merge and update_branch are never retried: a timeout answers WRITE_OUTCOME_UNKNOWN and says to read github.pr.status first. Unknown arguments are refused before any call (UNKNOWN_ARGUMENT, nothing written). mcp_server.deferred_tool_loading.server_instructions takes its W3 form (names the three writes, the delivery lease; rule-block v1 unchanged). Caps copies (133 actions), ui-v2 parity map and registry count updated. AGENTS.md: github.pr.open replaces the hand-pasted CCI; changes to .github/workflows and anything into production are io's.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12368,6 +12397,11 @@
       "version": "2026-12-23.17",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo."
+    },
+    {
+      "version": "2026-12-23.19",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0C (ENC-PLN-109 W3-C, BRD DOC-DAA271DB76AF 5.5 and 5.8, surfaces S1, S2, S4, S6): the pull request desk writes on the MCP server. New entity mcp_server.desk_write_actions: execute actions github.pr.open, github.pr.merge and github.pr.update_branch, each one POST on the checkout_service route /api/v1/checkout/{project}/task/{id}/pr_open|pr_merge|pr_update_branch (ENC-TSK-T66-0B) with provider, sci and governance_hash passed through; the server's refusals come back with its code and message plus the rule, whose step is next and what to do (a 403 WRITE_VERB_NOT_ALLOWED names the delivery lease and how to ask for it). No title, body or token is in any response or error. merge and update_branch are never retried: a timeout answers WRITE_OUTCOME_UNKNOWN and says to read github.pr.status first. Unknown arguments are refused before any call (UNKNOWN_ARGUMENT, nothing written). mcp_server.deferred_tool_loading.server_instructions takes its W3 form (names the three writes, the delivery lease; rule-block v1 unchanged). Caps copies (133 actions), ui-v2 parity map and registry count updated. AGENTS.md: github.pr.open replaces the hand-pasted CCI; changes to .github/workflows and anything into production are io's."
     }
   ]
 }
