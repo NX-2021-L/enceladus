@@ -472,6 +472,12 @@ jobs:
           (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
           (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
           (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+      # ENC-TSK-T66-0X: github.pr.status merged fields (github_integration); the preflight table test runs with the MCP parity step above.
+      - name: pull request merged fields (ENC-TSK-T66-0X)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_merged_t66_0x.py -q -p no:cacheprovider)
 
   frontend-ui-tests:
     name: Frontend UI Tests

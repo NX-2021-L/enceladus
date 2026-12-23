@@ -715,10 +715,20 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             ),
         },
         ["repo", "number"],
+        description=(
+            "State, head, mergeability and the Actions runs of one pull request. It also says whether, when and as what the pull "
+            "request was merged: merged (true or false), merged_at and merge_commit_sha, exactly as GitHub gives them and null when "
+            "it is not merged. checkout.advance to merged-main takes pr_id, merged_at and the merge commit from here when somebody "
+            "else merged it: read them, do not guess them."
+        ),
     ),
     "github_pr_list": _schema(
         {"repo": _str("Repository as owner/name (code.repos lists them).")},
         ["repo"],
+        description=(
+            "The open pull requests of a repo, each with head, base, linked task and merged (always false here: the list is "
+            "open pull requests). Read a merged one with github.pr.status."
+        ),
     ),
     "github_ci_failure": _schema(
         {
