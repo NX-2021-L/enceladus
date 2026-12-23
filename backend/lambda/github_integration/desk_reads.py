@@ -370,11 +370,18 @@ def pr_status(desk: Desk, number: int, include_body: bool = False) -> Dict[str, 
     }
     state = "merged" if pr.get("merged") else pr.get("state")
     behind, behind_note = behind_from_state(pr.get("mergeable_state"))
+    merged = bool(pr.get("merged"))
     out: Dict[str, Any] = {
         "success": True,
         "repo": desk.repo,
         "number": number,
         "state": state,
+        # Whether, when and as what the pull request was merged, exactly as GitHub gives them: checkout.advance to
+        # merged-main takes pr_id, merged_at and the merge commit from here when somebody else merged it. Null when it
+        # is not merged: for an open pull request GitHub's merge_commit_sha is a TEST merge, which is not a merge.
+        "merged": merged,
+        "merged_at": pr.get("merged_at") if merged else None,
+        "merge_commit_sha": pr.get("merge_commit_sha") if merged else None,
         "draft": bool(pr.get("draft")),
         "base": base.get("ref"),
         "head": {"ref": head.get("ref"), "sha": head_sha},
@@ -457,6 +464,7 @@ def pr_list(desk: Desk) -> Dict[str, Any]:
                 "draft": bool(pr.get("draft")),
                 "head": {"ref": head.get("ref"), "sha": head.get("sha")},
                 "base": base.get("ref"),
+                "merged": bool(pr.get("merged_at")),  # from the same list call; the list is open pull requests, so false
                 "url": pr.get("html_url"),
                 "linked_task": linked_task(pr.get("title") if desk.content else None, head.get("ref"), use_title=desk.content),
             }

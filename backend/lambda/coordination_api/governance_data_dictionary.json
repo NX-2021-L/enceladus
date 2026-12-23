@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.29",
-  "updated_at": "2026-12-23T14:40:00Z",
-  "last_change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
+  "version": "2026-12-23.31",
+  "updated_at": "2026-12-23T15:40:00Z",
+  "last_change_summary": "ENC-TSK-T66-0X (ENC-PLN-109 lane B2, found in the MCP-only walk ZNC-TSK-0IM): github.pr.status returns merged (true/false), merged_at and merge_commit_sha exactly as GitHub gives them, null when the pull request is not merged (GitHub's merge_commit_sha on an open pull request is a test merge and is not passed on), so checkout.advance to merged-main takes pr_id and merged_at from there; github.pr.list rows carry merged from the same list call (no extra call). The tracker.validation_rules preflight now answers from the lifecycle the live path enforces (committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed, the coding-updates re-entry, each arc's own statuses and shortcuts, every record type); it had kept the statuses from before ENC-FTR-035 (pushed, deployed) and called deploy-init -> deploy-success invalid. New entity mcp_server.preflight_table. Reads only: nothing accepted or refused changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10783,6 +10783,10 @@
         "deploy_lambda": {
           "type": "behavior",
           "definition": "GET /api/v1/github/deploy/lambda?repo=&job_id=&function_name= (ENC-TSK-T66-0P, lane D G1; desk_reads.py lambda_deploy_read, rules in desk_lambda.py). The Lambda deploy evidence an MCP-only agent passes as transition_evidence.lambda_deploy_evidence at deploy-success of a lambda_deploy task. Source: the Gen2 deploy job's own log, read once and streamed with only the lines that name the function kept (24 MB read cap); no AWS call and no grant (GetFunctionConfiguration is not used: it returns every environment variable of the function). The direct-alias line '+ <function> -> live:<version> (direct)' gives the version; the freshness line 'OK <function>: LastModified=<ts>' gives updated_at, else the live line's own timestamp (UTC, second precision). Refusals: the job must be completed with conclusion success (409 JOB_NOT_GREEN); its run's path must be .github/workflows/_deploy.yml (the run's own path, never a caller's name; else 403 NO_LAMBDA_SOURCE, which also answers another repo's own deploy workflow); event push, workflow_dispatch or workflow_call (403 RUN_EVENT_NOT_ALLOWED); not a fork (403 RUN_FROM_A_FORK); head branch the registry entry's working branch or the repo's default branch (403 BRANCH_NOT_ALLOWED); the function name matches in full, never by prefix; more than one version line for the function is 409 AMBIGUOUS_VERSION; a function not in the job is 404 FUNCTION_NOT_IN_DEPLOY; a function deployed through CodeDeploy (production's canary path) prints no version, so 409 NO_VERSION_IN_LOG and nothing is guessed; a log read that hit its cap is 502 LOG_READ_INCOMPLETE; a read-excluded repo is 403 CONTENT_WITHHELD. Answer: {success, repo, lambda_deploy_evidence {function_name, version, updated_at, status 'Success'}, head_sha, run_id, job_id, environment, source}; never log text. The object is accepted unchanged by the deploy-success validator."
+        },
+        "pr_status_merged": {
+          "type": "object",
+          "definition": "pr/status also returns merged (boolean), merged_at (string or null) and merge_commit_sha (string or null), exactly as GitHub gives them for the pull request: merged true with its merged_at and merge commit once merged; false, null, null otherwise (a closed-unmerged pull request included; GitHub's merge_commit_sha on an unmerged one is a test merge and is not returned). checkout.advance to merged-main takes pr_id and merged_at from here. No extra GitHub call. pr/list rows carry merged, computed from the list call (the list is open pull requests, so false)."
         }
       }
     },
@@ -10985,11 +10989,11 @@
       "fields": {
         "github.pr.status": {
           "type": "search_action",
-          "definition": "search(github.pr.status, {repo, number}) -> state, draft, base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit (with head_sha and head_branch), superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld). Optional include_body (default false) adds body, body_cut, body_note, review_state, reviews_complete (body_withheld on a read-excluded repo)."
+          "definition": "search(github.pr.status, {repo, number}) -> state, draft, merged, merged_at, merge_commit_sha (as GitHub gives them, null when not merged; merged-main takes pr_id and merged_at from here), base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit (with head_sha and head_branch), superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld). Optional include_body (default false) adds body, body_cut, body_note, review_state, reviews_complete (body_withheld on a read-excluded repo)."
         },
         "github.pr.list": {
           "type": "search_action",
-          "definition": "search(github.pr.list, {repo}) -> pull_requests [number, head, base, linked_task, title], count, complete, content_withheld."
+          "definition": "search(github.pr.list, {repo}) -> pull_requests [number, head, base, merged, linked_task, title], count, complete, content_withheld."
         },
         "github.ci.failure": {
           "type": "search_action",
@@ -11380,9 +11384,26 @@
           "definition": "A refusal with code SCI_REQUIRED or an sci_failure_mode (missing_sci, unknown_sci, wrong_token_type, session_mismatch, ...) is returned with failure_classification deterministic-governance and recommended_next_actions: call again with your own sci (the Session Claim ID coordination agent.claim returned to this session); if you have none, register and claim a session (agent.register, then agent.claim) and repeat the call; it is not an authority block and is not escalated. No key or sci is written to an answer or a log line."
         }
       }
+    },
+    "mcp_server.preflight_table": {
+      "description": "ENC-TSK-T66-0X: the table behind the tracker.validation_rules preflight (tools/enceladus-mcp-server/mcp_server/lifecycle_table.py). The MCP server cannot import the Lambdas, so the module mirrors the live tables and test_preflight_table_t66_0x.py holds the mirror equal to them. Reads only.",
+      "fields": {
+        "source_of_truth": {
+          "type": "constraint",
+          "definition": "tracker_mutation _VALID_TRANSITIONS and _REVERT_TRANSITIONS (lifecycle_service holds the same two), checkout_service ALLOWED_TRANSITIONS_BY_TYPE (transition_type_matrix) and mcp_lifecycle_gaps.REVERT_TARGETS, and the one extra forward step tracker_mutation gives a checkout-service request on two arcs (no_code coding-complete -> closed, code_only merged-main -> closed)."
+        },
+        "answer": {
+          "type": "behavior",
+          "definition": "For a task the preflight judges current -> target for the task's own transition_type (an empty or unknown value is github_pr_deploy, as at checkout): first the arc's statuses and the non-forward moves, then the tracker's forward and revert steps. status_rules returns valid_forward, valid_revert, path_to_terminal, the arc's statuses and the evidence each gate asks for. Other record types (feature, issue, lesson, plan) are judged by the tracker's table alone. Statuses from before ENC-FTR-035 (pushed, deployed as a path) are no longer a path."
+        },
+        "drift_test": {
+          "type": "constraint",
+          "definition": "test_preflight_table_t66_0x.py compares the mirror with the real tables, then judges every record type, every arc and every pair of statuses both ways; a change to one side only fails it."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation.",
+  "change_summary": "ENC-TSK-T66-0X (ENC-PLN-109 lane B2, found in the MCP-only walk ZNC-TSK-0IM): github.pr.status returns merged (true/false), merged_at and merge_commit_sha exactly as GitHub gives them, null when the pull request is not merged (GitHub's merge_commit_sha on an open pull request is a test merge and is not passed on), so checkout.advance to merged-main takes pr_id and merged_at from there; github.pr.list rows carry merged from the same list call (no extra call). The tracker.validation_rules preflight now answers from the lifecycle the live path enforces (committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed, the coding-updates re-entry, each arc's own statuses and shortcuts, every record type); it had kept the statuses from before ENC-FTR-035 (pushed, deployed) and called deploy-init -> deploy-success invalid. New entity mcp_server.preflight_table. Reads only: nothing accepted or refused changes.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12806,6 +12827,11 @@
       "version": "2026-12-23.29",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0V (ENC-PLN-109 lane D, found live on gamma): the MCP server rotates to the next internal key only when a service did not accept the key (a 401, a 403 with no typed body, or the key-scope 403). A refusal the service makes after it accepted the key, such as SCI_REQUIRED/missing_sci, is final and reaches the agent unchanged; if every key fails the most informative refusal is returned, never the keyless one over a typed one. An SCI refusal carries the next step (call again with your own sci from agent.claim, or register and claim a session) and no advice to go to io. New entity mcp_server.key_rotation."
+    },
+    {
+      "version": "2026-12-23.31",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0X (ENC-PLN-109 lane B2, found in the MCP-only walk ZNC-TSK-0IM): github.pr.status returns merged (true/false), merged_at and merge_commit_sha exactly as GitHub gives them, null when the pull request is not merged (GitHub's merge_commit_sha on an open pull request is a test merge and is not passed on), so checkout.advance to merged-main takes pr_id and merged_at from there; github.pr.list rows carry merged from the same list call (no extra call). The tracker.validation_rules preflight now answers from the lifecycle the live path enforces (committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed, the coding-updates re-entry, each arc's own statuses and shortcuts, every record type); it had kept the statuses from before ENC-FTR-035 (pushed, deployed) and called deploy-init -> deploy-success invalid. New entity mcp_server.preflight_table. Reads only: nothing accepted or refused changes."
     }
   ]
 }
