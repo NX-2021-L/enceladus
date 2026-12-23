@@ -68,11 +68,14 @@ RUNS_PAGE = 100
 RUNS_MAX_PAGES = 5
 LIST_MAX_PAGES = 3
 DEPLOY_RUNS_MAX = 10
+RUN_LIST_MAX = 30       # github.run.list: the newest runs of a branch or commit
+JOBS_MAX_PAGES = 3      # github.run.jobs: 100 jobs a page
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ID_RE = re.compile(r"^[0-9]{1,12}$")
+_WORKFLOW_RE = re.compile(r"^(?:[A-Za-z0-9_.-]{1,100}\.ya?ml|[0-9]{1,12})$")
 _LOG_HOST_SUFFIXES = (".github.com", ".githubusercontent.com", ".blob.core.windows.net")
 
 _TASK_TEXT_RE = re.compile(r"\b([A-Z]{2,5}-TSK-[A-Z0-9]{2,5}(?:-[0-9][A-Z0-9])?)\b")
@@ -637,10 +640,115 @@ def deploy_status(desk: Desk, ref: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 5. github.run.jobs  (ENC-TSK-T66-0R, closes ENC-ISS-944)
+# ---------------------------------------------------------------------------
+
+def _job_line(job: Mapping[str, Any], content: bool) -> Dict[str, Any]:
+    """One job, with EXACTLY the fields ``deploy-success`` validates (id, name, run_id, head_sha, status, conclusion,
+    started_at, completed_at) so one job object can be passed on unchanged as ``deploy_evidence``, plus the link
+    and the step names with their conclusions. No log text. A read-excluded repo that keeps the desk gets no step
+    names (D-28): they are text written by others."""
+    line: Dict[str, Any] = {
+        "id": job.get("id"),
+        "name": job.get("name"),
+        "run_id": job.get("run_id"),
+        "head_sha": _commit_id(job.get("head_sha")),
+        "status": job.get("status"),
+        "conclusion": job.get("conclusion"),
+        "started_at": job.get("started_at"),
+        "completed_at": job.get("completed_at"),
+        "html_url": job.get("html_url"),
+        "run_attempt": job.get("run_attempt"),
+    }
+    if content:
+        line["steps"] = [
+            {"number": st.get("number"), "name": st.get("name"), "status": st.get("status"), "conclusion": st.get("conclusion")}
+            for st in (job.get("steps") or [])
+            if isinstance(st, dict)
+        ]
+    return line
+
+
+def run_jobs(desk: Desk, run_id: Optional[int], job_id: Optional[int]) -> Dict[str, Any]:
+    if job_id is not None:
+        job = desk.get_json(f"/repos/{desk.repo}/actions/jobs/{job_id}", "the job")
+        jobs: List[Dict[str, Any]] = [job]
+        run_id = int(job.get("run_id") or 0) or None
+        complete = True
+    else:
+        jobs = []
+        total = 0
+        for page in range(1, JOBS_MAX_PAGES + 1):
+            data = desk.get_json(
+                f"/repos/{desk.repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}", "the jobs of the run"
+            )
+            total = int(data.get("total_count") or 0)
+            batch = data.get("jobs") or []
+            jobs.extend(batch)
+            if len(jobs) >= total or not batch:
+                break
+        complete = len(jobs) >= total
+    run_line = None
+    if run_id:
+        run_line = _run_line(desk.get_json(f"/repos/{desk.repo}/actions/runs/{run_id}", "the run"), desk.content)
+    return {
+        "success": True,
+        "repo": desk.repo,
+        "run": run_line,
+        "count": len(jobs),
+        "jobs_complete": complete,
+        "jobs": [_job_line(j, desk.content) for j in jobs],
+        "content_withheld": not desk.content,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 6. github.run.list  (ENC-TSK-T66-0R)
+# ---------------------------------------------------------------------------
+
+def run_list(desk: Desk, ref: str, head_sha: str, workflow: str) -> Dict[str, Any]:
+    if bool(ref) == bool(head_sha):
+        raise DeskError(400, "INVALID_INPUT", "give exactly one of ref (a branch or tag name) or head_sha (a 40-hex commit)")
+    if ref:
+        if not _REF_RE.match(ref) or ".." in ref or ref.startswith(("/", "-")):
+            raise DeskError(400, "INVALID_INPUT", "ref is not a plain branch or tag name")
+        selector = f"branch={urllib.parse.quote(ref, safe='')}"
+    else:
+        if not _SHA_RE.match(head_sha):
+            raise DeskError(400, "INVALID_INPUT", "head_sha must be a 40-hex commit")
+        selector = f"head_sha={head_sha}"
+    if workflow and not _WORKFLOW_RE.match(workflow):
+        raise DeskError(400, "INVALID_INPUT", "workflow must be a workflow file name such as deploy.yml, or its numeric id")
+    base = (
+        f"/repos/{desk.repo}/actions/workflows/{urllib.parse.quote(workflow, safe='')}/runs"
+        if workflow
+        else f"/repos/{desk.repo}/actions/runs"
+    )
+    data = desk.get_json(f"{base}?{selector}&per_page={RUN_LIST_MAX}", "the run list")
+    total = int(data.get("total_count") or 0)
+    rows = []
+    for run in (data.get("workflow_runs") or [])[:RUN_LIST_MAX]:
+        line = _run_line(run, desk.content)
+        line["created_at"] = run.get("created_at")
+        line["run_number"] = run.get("run_number")
+        line["workflow_file"] = str(run.get("path") or "").split("@", 1)[0] or None
+        rows.append(line)
+    return {
+        "success": True,
+        "repo": desk.repo,
+        "count": len(rows),
+        "total_count": total,
+        "complete": len(rows) >= total,
+        "runs": rows,
+        "content_withheld": not desk.content,
+    }
+
+
+# ---------------------------------------------------------------------------
 # The route entry
 # ---------------------------------------------------------------------------
 
-ROUTES = ("pr_status", "pr_list", "ci_failure", "deploy_status")
+ROUTES = ("pr_status", "pr_list", "ci_failure", "deploy_status", "run_jobs", "run_list")
 
 
 def _error_body(exc: DeskError) -> Dict[str, Any]:
@@ -674,8 +782,8 @@ def handle(
     query = query or {}
     try:
         repo, content = resolve_repo(code_repos, registry, query.get("repo"), gate_repo=gate_repo)
-        number = run_id = None
-        ref = ""
+        number = run_id = job_id = None
+        ref = head_sha = workflow = ""
         if route == "pr_status":
             number = _positive_int(query.get("number"), "number")
         elif route == "ci_failure":
@@ -688,6 +796,16 @@ def handle(
             ref = str(query.get("ref") or "").strip()
             if not ref:
                 raise DeskError(400, "INVALID_INPUT", "ref is required")
+        elif route == "run_jobs":
+            has_r, has_j = query.get("run_id") not in (None, ""), query.get("job_id") not in (None, "")
+            if has_r == has_j:
+                raise DeskError(400, "INVALID_INPUT", "give exactly one of run_id (a workflow run) or job_id (one job)")
+            run_id = _positive_int(query.get("run_id"), "run_id") if has_r else None
+            job_id = _positive_int(query.get("job_id"), "job_id") if has_j else None
+        elif route == "run_list":
+            ref = str(query.get("ref") or "").strip()
+            head_sha = str(query.get("head_sha") or "").strip().lower()
+            workflow = str(query.get("workflow") or "").strip()
         bare = repo.split("/", 1)[1]
         desk = Desk(api_base=api_base, transport=transport, token=mint(bare), repo=repo, content=content)
         deadline = time.time() + budget_seconds if budget_seconds else None
@@ -697,6 +815,10 @@ def handle(
             body = pr_list(desk)
         elif route == "ci_failure":
             body = ci_failure(desk, number, run_id, deadline=deadline)
+        elif route == "run_jobs":
+            body = run_jobs(desk, run_id, job_id)
+        elif route == "run_list":
+            body = run_list(desk, ref, head_sha, workflow)
         else:
             body = deploy_status(desk, ref)
         return 200, body

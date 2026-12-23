@@ -111,6 +111,7 @@ from enceladus_shared.github_app_auth import (
 )
 
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
+import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -5036,6 +5037,15 @@ def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> 
     return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
 
 
+def _handle_desk_run(verb: str, project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/run_rerun | run_start | run_dispatch (ENC-TSK-T66-0R). Same wiring as the pull request verbs."""
+    status, out = _desk_runs.run(verb, _desk_deps(), project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
 def _parse_path(raw_path: str) -> dict:
     """Parse route path into components."""
     path = unquote(raw_path).rstrip("/")
@@ -5128,6 +5138,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
         if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
             if method == "POST":
                 return _handle_desk_write(action, project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
+
+        if action in _desk_runs.VERBS:  # ENC-TSK-T66-0R
+            if method == "POST":
+                return _handle_desk_run(action, project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for {action}")
 
         if action == "status":
