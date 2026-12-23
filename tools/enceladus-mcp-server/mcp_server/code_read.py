@@ -47,6 +47,16 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     "code.tree": ("repo", "project_id", "ref", "path", "depth"),
     "code.get": ("repo", "project_id", "ref", "path", "line_start", "line_end"),
     "code.search": ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"),
+    # The pull request desk reads (ENC-TSK-T65-0B): same rule, same list.
+    "github.pr.status": ("repo", "number", "include_body"),
+    "github.pr.list": ("repo",),
+    "github.ci.failure": ("repo", "number", "run_id"),
+    "github.deploy.status": ("repo", "ref"),
+    # The Actions run reads (ENC-TSK-T66-0R).
+    "github.run.jobs": ("repo", "run_id", "job_id", "log_tail"),
+    "github.run.list": ("repo", "ref", "head_sha", "workflow"),
+    # The Lambda deploy evidence (ENC-TSK-T66-0P).
+    "github.deploy.lambda": ("repo", "job_id", "function_name"),
 }
 # A name a caller is likely to try. It is a hint in the refusal, never an alias: the call is still refused.
 NEAR_MISSES: Dict[str, str] = {
@@ -64,6 +74,22 @@ NEAR_MISSES: Dict[str, str] = {
     "directory": "path",
     "file": "path",
     "file_path": "path",
+    "pr": "number",
+    "pr_number": "number",
+    "pull_request": "number",
+    "pull_number": "number",
+    "run": "run_id",
+    "runid": "run_id",
+    "repository": "repo",
+    "tag": "ref",
+    "job": "job_id",
+    "jobid": "job_id",
+    "sha": "head_sha",
+    "commit": "head_sha",
+    "commit_sha": "head_sha",
+    "headsha": "head_sha",
+    "workflow_file": "workflow",
+    "workflow_name": "workflow",
 }
 
 # The next step a session is told when a document or map search finds nothing about code (ENC-TSK-T64-0K).
@@ -247,6 +273,23 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "Report it. A credential or resource policy between this server and the snapshot route or the read "
         "function was refused; that is the platform's step, not the session's.",
     ),
+    "NOT_FOUND": (
+        _RULE_3,
+        "caller",
+        "Check the number or run id (github.pr.list lists the open pull requests) and ask again; do not describe a "
+        "pull request or run that was not found.",
+    ),
+    "LOG_NOT_AVAILABLE": (
+        _RULE_3,
+        "caller",
+        "The log of that job is gone or has expired; the failing job and step names are still the answer. "
+        "Say that no log was available.",
+    ),
+    "DESK_READ_ERROR": (
+        _RULE_9,
+        "platform",
+        "Report it. The desk read could not be completed; do not read the pull request another way.",
+    ),
     "READ_UNAVAILABLE": (
         _RULE_9,
         "platform",
@@ -256,6 +299,72 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         _RULE_9,
         "caller",
         "Call again; if it repeats, narrow the request and report it.",
+    ),
+    # ENC-TSK-T66-0U: every code the Lambda deploy read (desk_lambda.py) and the run reads can raise, so that none of them
+    # reaches the agent as INTERNAL_ERROR. test_desk_error_codes_t66_0u.py lists every code in the modules and checks it is here.
+    "FUNCTION_NOT_IN_DEPLOY": (
+        _RULE_3,
+        "caller",
+        "The job log has no deploy line for that function. The job may be the wrong one: the deploy job of a Gen2 run has a name "
+        "that starts with \"Deploy\"; github.run.list {repo, head_sha: the merge commit} finds the run and github.run.jobs {repo, run_id} "
+        "lists its jobs. Check function_name is the full name. If the function was not part of that deploy, say so; do not guess a version.",
+    ),
+    "JOB_NOT_GREEN": (
+        _RULE_3,
+        "caller",
+        "The job is not finished and successful. Read it again with github.run.jobs when it has completed; a failed job is not evidence.",
+    ),
+    "JOB_NOT_FINISHED": (
+        _RULE_3,
+        "caller",
+        "A log tail is read from a finished job. Read it again with github.run.jobs when the job has completed.",
+    ),
+    "NO_LAMBDA_SOURCE": (
+        _RULE_3,
+        "caller",
+        "That job is not a run of the Gen2 Lambda deploy workflow (.github/workflows/_deploy.yml). github.run.list {repo, head_sha: the merge "
+        "commit} finds the deploy run; its job whose name starts with \"Deploy\" is the source.",
+    ),
+    "BRANCH_NOT_ALLOWED": (
+        _RULE_3,
+        "caller",
+        "Only a run on the repo's working branch or its production branch counts as a source of deploy evidence. Use the deploy run of the merge commit.",
+    ),
+    "RUN_FROM_A_FORK": (
+        _RULE_3,
+        "caller",
+        "A run from a fork is never a source of deploy evidence. Use the deploy run of the merge commit.",
+    ),
+    "RUN_EVENT_NOT_ALLOWED": (
+        _RULE_3,
+        "caller",
+        "Only a run started by a push or a dispatch of the deploy workflow counts. Use the deploy run of the merge commit.",
+    ),
+    "AMBIGUOUS_VERSION": (
+        _RULE_9,
+        "platform",
+        "The job printed more than one version line for that function, so none is returned. Report it; do not choose one.",
+    ),
+    "NO_VERSION_IN_LOG": (
+        _RULE_3,
+        "caller",
+        "That deploy went through CodeDeploy, whose log line prints no version. Nothing is guessed. A task in that position uses the "
+        "github_pr_deploy arc, with the job object from github.run.jobs as its deploy evidence.",
+    ),
+    "NO_TIMESTAMP_IN_LOG": (
+        _RULE_9,
+        "platform",
+        "The log printed the version with no time. Report it; do not supply a time yourself.",
+    ),
+    "LOG_READ_INCOMPLETE": (
+        _RULE_9,
+        "platform",
+        "The job log is larger than the desk reads, so the version cannot be proved from a part of it. Report it.",
+    ),
+    "CONTENT_WITHHELD": (
+        _RULE_8,
+        "io",
+        "This repo keeps the desk but not log reads, and this read comes from a job log. Say that it is withheld; do not read it another way.",
     ),
     "INTERNAL_ERROR": (
         _RULE_9,
@@ -665,6 +774,9 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "SNAPSHOT_TOO_LARGE": 413,
         "FILL_TIMEOUT": 504,
         "SNAPSHOT_NOT_FOUND": 404,
+        "NOT_FOUND": 404,
+        "LOG_NOT_AVAILABLE": 404,
+        "DESK_READ_ERROR": 500,
         "SNAPSHOT_REJECTED": 422,
         "LINK_NOT_READABLE": 422,
         "PLANE_UNKNOWN": 500,
