@@ -752,3 +752,126 @@ def test_the_briefing_pack_copies_are_wrappers_around_the_canonical_script():
     for pack in ("native-desktop-mcp-briefing", "native-terminal-mcp-briefing"):
         text = (packs / pack / "tools" / "enceladus-mcp-server" / "install_profile.sh").read_text(encoding="utf-8")
         assert "exec \"${CANONICAL_INSTALLER}\"" in text  # no copy of the heredocs to keep in step
+
+
+# --------------------------------------------------------------- a search that finds nothing about code says where code is read
+
+NEXT_STEP_NEEDLES = ("code.search", "repo or project_id", "pattern", "code.repos")
+
+
+def _assert_names_the_code_actions(text):
+    for needle in NEXT_STEP_NEEDLES:
+        assert needle in text, needle
+
+
+def test_the_next_step_names_only_live_actions():
+    from mcp_server.code_read import CODE_ACTIONS, CODE_NEXT_STEP
+
+    import re
+
+    assert set(re.findall(r"\bcode\.[a-z]+\b", CODE_NEXT_STEP)) <= set(CODE_ACTIONS)
+    assert "github.pr" not in CODE_NEXT_STEP
+
+
+def test_reference_search_with_no_match_carries_a_next_step_and_keeps_its_fields(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: ("# Title\nsome prose\n", {"source": "docstore"}, None))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "_code_read_invoke"}))[0].text)
+    assert out["success"] is True and out["match_count"] == 0 and out["snippets"] == []
+    _assert_names_the_code_actions(out["next_step"])
+    assert "not source code" in out["next_step"]
+    # existing fields are unchanged
+    assert {"project_id", "query", "search_mode", "match_count", "snippets", "document_info"} <= set(out)
+
+
+def test_reference_search_with_a_match_has_no_next_step(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: ("# Title\nthe needle is here\n", {"source": "docstore"}, None))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "needle"}))[0].text)
+    assert out["match_count"] == 1 and "next_step" not in out
+
+
+def test_reference_search_when_the_document_cannot_be_read_carries_a_next_step(server, monkeypatch):
+    import asyncio
+
+    err = server._error_payload("NOT_FOUND", "no reference document")
+    monkeypatch.setattr(server, "_fetch_reference_content", lambda pid: (None, None, err))
+    out = json.loads(asyncio.run(server._reference_search({"project_id": "enceladus", "query": "x"}))[0].text)
+    assert out["success"] is False and out["error"]["code"] == "NOT_FOUND"  # the error is as it was
+    _assert_names_the_code_actions(out["next_step"])
+
+
+def test_an_empty_code_map_carries_a_next_step_and_a_full_one_does_not(server, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(server, "_coordination_api_request", lambda *a, **k: {"components": []})
+    out = json.loads(asyncio.run(server._get_code_map({"project_id": "enceladus"}))[0].text)
+    assert out["components"] == []
+    _assert_names_the_code_actions(out["next_step"])
+    monkeypatch.setattr(
+        server, "_coordination_api_request",
+        lambda *a, **k: {"components": [{"component_id": "comp-x", "category": "c", "transition_type": "t", "source_paths": {"primary": "p"}}]},
+    )
+    out = json.loads(asyncio.run(server._get_code_map({"project_id": "enceladus"}))[0].text)
+    assert len(out["components"]) == 1 and "next_step" not in out
+
+
+def test_compact_context_says_where_code_is_read_when_the_code_map_is_unavailable(server, monkeypatch):
+    import asyncio
+
+    from mcp_server.runtime import RUNTIME, bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE,
+        invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed,
+        result_text=server._result_text,
+        error_payload=server._error_payload,
+        action_catalog=server._action_catalog,
+    )
+
+    async def fake_invoke(tool, tool_args):
+        if tool == "get_code_map":
+            return {"tool": tool, "status": "error", "error_code": "tool_error", "payload": {}, "arguments": tool_args}
+        return {"tool": tool, "status": "success", "payload": {"project_id": "enceladus", "documents": []}, "arguments": tool_args}
+
+    monkeypatch.setattr(RUNTIME, "invoke_raw_tool", fake_invoke)
+    out = json.loads(asyncio.run(server.get_compact_context_meta({"mode": "project", "project_id": "enceladus", "include_related_documents": False, "include_governance": False}))[0].text)
+    blob = json.dumps(out)
+    assert "code map unavailable" in blob
+    _assert_names_the_code_actions(blob)
+
+
+def test_the_search_description_names_source_code_and_how_to_ask_for_fewer_schemas(server):
+    tool = next(t for t in server._code_mode_tool_catalog() if t.name == "search")
+    text = tool.description
+    for needle in ("code.repos", "code.get", "names", "via", "fewer"):
+        assert needle in text, needle
+    # the two filters it names are real
+    import mcp_server.catalog as catalog
+
+    assert {"search", "execute", "coordination"} <= set(catalog.VIA_ORDER)
+
+
+def test_actions_schemas_can_already_be_narrowed_by_names_or_by_via(server):
+    import asyncio
+
+    from mcp_server.runtime import bind_runtime
+
+    bind_runtime(
+        interface_mode=server.INTERFACE_MODE, invoke_raw_tool=server._invoke_raw_tool,
+        raw_tool_allowed=server._raw_tool_allowed, result_text=server._result_text,
+        error_payload=server._error_payload, action_catalog=server._action_catalog,
+    )
+
+    def call(**arguments):
+        out = asyncio.run(server.search({"action": "actions.schemas", "arguments": arguments}))
+        return json.loads(out[0].text)["result"]
+
+    everything = call()
+    one = call(names=["code.get"])
+    assert one["count"] == 1 and one["actions"][0]["name"] == "code.get"
+    assert 0 < call(via="search")["count"] < everything["count"]
+    assert len(json.dumps(one)) < len(json.dumps(everything)) / 20

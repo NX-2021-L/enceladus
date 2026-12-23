@@ -66,6 +66,13 @@ NEAR_MISSES: Dict[str, str] = {
     "file_path": "path",
 }
 
+# The next step a session is told when a document or map search finds nothing about code (ENC-TSK-T64-0K).
+# Additive text on responses that already exist; it names only actions that are live.
+CODE_NEXT_STEP = (
+    "To read or search source code, call the search tool with action code.search "
+    "(arguments: repo or project_id, and pattern); code.repos lists the repos."
+)
+
 MAX_GET_LINES = 400
 MAX_TREE_DEPTH = 4
 DEFAULT_MAX_RESULTS = 50

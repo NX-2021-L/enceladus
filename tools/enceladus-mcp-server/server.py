@@ -4142,7 +4142,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
                 "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
                 "and health lookups. "
-                "action=actions.schemas lists every action's schemas and annotations."
+                "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
+                "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
             ),
             inputSchema={
                 "type": "object",
@@ -8433,6 +8434,10 @@ async def _reference_search(args: dict) -> list[TextContent]:
     # Fetch reference document (ENC-ISS-108: document store first, S3 fallback)
     content, source_info, error = _fetch_reference_content(project_id)
     if error:
+        if isinstance(error, dict):
+            from mcp_server.code_read import CODE_NEXT_STEP
+
+            error = {**error, "next_step": f"The reference document could not be read. {CODE_NEXT_STEP}"}
         return _result_text(error)
 
     lines = content.splitlines()
@@ -8503,7 +8508,7 @@ async def _reference_search(args: dict) -> list[TextContent]:
         if len(snippets) >= max_results:
             break
 
-    return _result_text({
+    response: Dict[str, Any] = {
         "success": True,
         "project_id": project_id,
         "query": query,
@@ -8514,7 +8519,14 @@ async def _reference_search(args: dict) -> list[TextContent]:
             "total_lines": total_lines,
             **source_info,
         },
-    })
+    }
+    if not snippets:
+        # ENC-TSK-T64-0K: this searches a project reference document, not source code. A session that
+        # asked for a function name and got nothing is told where code is read (additive field).
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        response["next_step"] = f"This searches the project reference document, not source code. {CODE_NEXT_STEP}"
+    return _result_text(response)
 
 
 # --- Code Navigation (ENC-TSK-805) ---
@@ -8577,6 +8589,11 @@ async def _get_code_map(args: dict) -> list[TextContent]:
             entry["architecture_sections"] = source_paths["architecture_sections"]
         result["components"].append(entry)
 
+    if not result["components"]:
+        # ENC-TSK-T64-0K: an empty map is not an empty repo. Additive field.
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        result["next_step"] = f"No components with source paths were found for this project. {CODE_NEXT_STEP}"
     return _result_text(result)
 
 
