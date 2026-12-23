@@ -184,3 +184,21 @@ def test_falkordb_binding_delegates_to_layer(monkeypatch):
     assert graph_repo.bind_repository("H", batching=False) == "bound"
     assert seen["bind"] == ("H", {"engine": None, "batching": False})
     assert graph_repo.as_repository("H") == "bound"
+
+
+def test_no_graph_driver_is_opened_outside_the_repository():
+    """ENC-TSK-T83-0G/0H: GraphDatabase.driver( appears only in graph_repo.py."""
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    offenders = []
+    for base in ("backend/lambda", "tools"):
+        for dirpath, dirs, files in os.walk(os.path.join(root, base)):
+            dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "__pycache__")]
+            for f in files:
+                if not f.endswith(".py") or f.startswith("test_"):
+                    continue
+                p = os.path.join(dirpath, f)
+                if os.path.basename(p) == "graph_repo.py":
+                    continue
+                if "GraphDatabase.driver(" in open(p, errors="ignore").read():
+                    offenders.append(os.path.relpath(p, root))
+    assert offenders == []

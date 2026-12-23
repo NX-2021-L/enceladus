@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.09",
-  "updated_at": "2026-12-23T04:50:00Z",
-  "last_change_summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendment A3 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded) and vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); _hybrid_vector_ranks and dedup_convergence no longer name a vector index. _query_adjacency, _query_sheaf_cohomology, the three laplacian reads, dedup_convergence, inproc_ppr and flow_weight_refresh watermark read through repo.session(). Pathway-telemetry edge ids (edge_participation[].edge_id, edges_traversed[].edge_id) are now the stable triple source|TYPE|target instead of an elementId; flow_weight_refresh matches relationships on that triple, and legacy elementId ids are still matched on Neo4j only. _query_path reads the relationship type as r.type. Behaviour on Aura unchanged.",
+  "version": "2026-12-23.10",
+  "updated_at": "2026-12-23T05:10:00Z",
+  "last_change_summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12016,6 +12016,11 @@
       "version": "2026-12-23.09",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendment A3 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded) and vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); _hybrid_vector_ranks and dedup_convergence no longer name a vector index. _query_adjacency, _query_sheaf_cohomology, the three laplacian reads, dedup_convergence, inproc_ppr and flow_weight_refresh watermark read through repo.session(). Pathway-telemetry edge ids (edge_participation[].edge_id, edges_traversed[].edge_id) are now the stable triple source|TYPE|target instead of an elementId; flow_weight_refresh matches relationships on that triple, and legacy elementId ids are still matched on Neo4j only. _query_path reads the relationship type as r.type. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.10",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
     }
   ]
 }
