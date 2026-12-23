@@ -214,3 +214,67 @@ def test_all_committed_specs_validate_and_only_use_managed_ids():
             if s["bucket"] == "jreese-net":
                 p = mod.filter_prefix(r)
                 assert p and not p.startswith("agent-documents/") and not "agent-documents/".startswith(p)
+
+
+# ---------------------------------------------------------------- code snapshots on a versioned bucket
+SNAPSHOT_PREFIXES = ("code-snapshots/", "gamma/code-snapshots/")
+
+
+def _jreese_net_rules():
+    specs = [s for s in mod.load_specs(mod.DEFAULT_SPEC_DIR) if s["bucket"] == "jreese-net"]
+    assert len(specs) == 1
+    return specs[0]["rules"]
+
+
+def _snapshot_rules_missing_the_noncurrent_part(rules):
+    """For each snapshot prefix: one rule that expires the current version after 30 days AND the
+    noncurrent version after 1 day, and one that cleans up the expired delete marker. Returns the
+    list of what is missing. jreese-net is versioned, so a current-only rule leaves a delete marker
+    and keeps every expired tarball (about 24 MB each) as a noncurrent version forever."""
+    missing = []
+    for prefix in SNAPSHOT_PREFIXES:
+        on_prefix = [r for r in rules if mod.filter_prefix(r) == prefix]
+        current = [
+            r for r in on_prefix
+            if r.get("Expiration", {}).get("Days") == 30
+            and r.get("NoncurrentVersionExpiration", {}).get("NoncurrentDays") == 1
+        ]
+        marker = [r for r in on_prefix if r.get("Expiration", {}).get("ExpiredObjectDeleteMarker") is True]
+        if not current:
+            missing.append(f"{prefix}: current 30 d plus noncurrent 1 d")
+        if not marker:
+            missing.append(f"{prefix}: expired delete marker cleanup")
+    return missing
+
+
+def test_committed_snapshot_rules_expire_noncurrent_versions_and_clean_delete_markers():
+    assert _snapshot_rules_missing_the_noncurrent_part(_jreese_net_rules()) == []
+
+
+def test_a_snapshot_rule_without_the_noncurrent_part_is_caught():
+    rules = copy.deepcopy(_jreese_net_rules())
+    for r in rules:
+        if mod.filter_prefix(r) == "gamma/code-snapshots/" and "NoncurrentVersionExpiration" in r:
+            del r["NoncurrentVersionExpiration"]
+    assert _snapshot_rules_missing_the_noncurrent_part(rules) == ["gamma/code-snapshots/: current 30 d plus noncurrent 1 d"]
+    rules = [r for r in _jreese_net_rules() if r["ID"] != "enc-pln100-code-snapshots-delete-marker-cleanup"]
+    assert _snapshot_rules_missing_the_noncurrent_part(rules) == ["code-snapshots/: expired delete marker cleanup"]
+
+
+def test_the_snapshot_rules_validate_and_never_match_agent_documents():
+    for r in _jreese_net_rules():
+        p = mod.filter_prefix(r)
+        assert p and not p.startswith("agent-documents/") and not "agent-documents/".startswith(p)
+    spec_ = {"bucket": "jreese-net", "region": "us-west-1", "rules": _jreese_net_rules()}
+    mod.validate_spec(spec_)  # raises on any unsupported shape
+
+
+def test_merge_with_the_new_rules_keeps_every_unmanaged_rule_and_adds_only_managed_ones():
+    live = [Q20, RHYTHM, ROLLBACK]
+    merged = mod.merge_rules(live, _jreese_net_rules())
+    assert [r for r in merged if not mod.is_managed(r)] == live
+    ids = {r["ID"] for r in merged if mod.is_managed(r)}
+    assert {
+        "enc-pln100-code-snapshots-current-30d", "enc-pln100-code-snapshots-delete-marker-cleanup",
+        "enc-pln100-gamma-code-snapshots-current-30d", "enc-pln100-gamma-code-snapshots-delete-marker-cleanup",
+    } <= ids
