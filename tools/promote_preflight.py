@@ -80,6 +80,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     commit_sha = (args.commit_sha or "").strip()
+    # An empty gamma_sha (a surgical fix merge, ENC-TSK-T84-0X, or a hand dispatch) skips the two gamma checks below; the ancestry
+    # check against main (commit_sha must be on main) always runs. The environment is named prod here.
     gamma_sha = (args.gamma_sha or "").strip()
     main_ref = args.main_ref
 
