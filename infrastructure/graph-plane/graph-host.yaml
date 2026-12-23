@@ -1,0 +1,452 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Enceladus graph plane host (ENC-TSK-T84-0H, BRD V5-FR-5, V5-FR-10, V5-NFR-1). One t4g.small instance running a
+  pinned FalkorDB image with RDB and AOF persistence on a retained data volume, 36 GB of disk in total (8 GB root,
+  up to 28 GB data), the result-set limit removed and the pinned timeouts applied at first boot by the instance's
+  own start-up, a daily backup to S3 from a host systemd timer, and a 26-hour backup-freshness alarm. The plane
+  network has no NAT, no public address and no interface endpoint, so the host reaches only S3: the engine image is
+  loaded from a docker-save tarball in the plane bucket, nothing is pulled from a registry, no SSM association is
+  used and no metric is published from the host. Deploy as its own stack, enceladus-graph-host-<plane>, after
+  enceladus-graph-network-<plane>. Parameterised by plane; nothing in it names an account, a person or a fixed resource.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Plane }
+        Parameters: [Plane]
+      - Label: { default: Host }
+        Parameters: [AmiId, AmiSsmParameter, DataVolumeSizeGiB]
+      - Label: { default: "Engine image, pinned and never latest" }
+        Parameters: [EngineImageTag, ImageTarballKey, ImageTarballSha256, ExpectedImageId, FalkorDbArgs]
+      - Label: { default: Backup and alarm }
+        Parameters: [BackupHourUtc, AlarmTopicArn]
+
+Parameters:
+  Plane:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{1,11}$'
+    Description: Plane this host serves. The network stack enceladus-graph-network-<plane> must exist.
+  AmiId:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(ami-[0-9a-f]{8,17})?$'
+    Description: Pinned Amazon Linux 2023 arm64 AMI id. Pin it once the host has booted, because a stack update that resolves a newer AMI replaces the instance. Empty boots from AmiSsmParameter.
+  AmiSsmParameter:
+    Type: String
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    AllowedPattern: '^/[A-Za-z0-9._/-]+$'
+    Description: Public SSM parameter holding the current Amazon Linux 2023 arm64 AMI. Read only when AmiId is empty.
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 28
+    MinValue: 10
+    MaxValue: 28
+    Description: Retained data volume that holds the Redis dir (RDB and AOF). With the 8 GB root disk the host's disk total cannot exceed 36 GB.
+  EngineImageTag:
+    Type: String
+    AllowedPattern: '^v?(6\.(0\.([3-9]|[1-9][0-9]+)|[1-9][0-9]*\.[0-9]+)|[7-9]\.[0-9]+\.[0-9]+)$'
+    ConstraintDescription: an explicit release tag at or above 6.0.3, such as 6.0.3 or v6.1.0. latest and any floating tag are refused.
+    Description: Engine release tag, no default. Boot refuses to run an image whose repository tags do not include it.
+  ImageTarballKey:
+    Type: String
+    AllowedPattern: '^image/[A-Za-z0-9._/-]+\.tar\.gz$'
+    Description: Key, in this plane's bucket, of the engine image as `docker save | gzip` (the bucket is enceladus-graph-<plane>-backup-<account>). Upload it before deploying the host; the instance role may read only this object.
+  ImageTarballSha256:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: sha256 of the tarball file. Boot refuses a tarball that does not match.
+  ExpectedImageId:
+    Type: String
+    AllowedPattern: '^sha256:[0-9a-f]{64}$'
+    Description: Image id (docker image inspect --format {{.Id}}) the loaded image must have. The container runs by this id.
+  FalkorDbArgs:
+    Type: String
+    Default: MAX_QUEUED_QUERIES 25 RESULTSET_SIZE -1 TIMEOUT_DEFAULT 10000 TIMEOUT_MAX 15000
+    AllowedPattern: '^[A-Z_]+ -?[0-9]+( [A-Z_]+ -?[0-9]+)*$'
+    Description: The one place the graph module settings are pinned (BRD V5-FR-5). RESULTSET_SIZE -1 removes the 10000-row default that truncates reads silently. Passed to the container at first boot and checked with GRAPH.CONFIG GET before the host reports ready.
+  BackupHourUtc:
+    Type: Number
+    Default: 3
+    MinValue: 0
+    MaxValue: 23
+    Description: Hour (UTC) of the daily backup. The host timer adds up to 20 minutes of jitter.
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^(arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+)?$'
+    Description: Optional SNS topic for the alarm action. Empty creates the alarm without an action.
+
+Conditions:
+  HasAmiId: !Not [!Equals [!Ref AmiId, ""]]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+
+Resources:
+  # One bucket per plane: backups under backup/, the engine image under image/, the generated engine password under auth/.
+  # It is retained on delete. Unversioned, and backup keys are overwritten in place (latest.rdb and daily/<Mon..Sun>.rdb),
+  # so the footprint is bounded; only stray multipart uploads need an expiry.
+  PlaneBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-stale-multipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+      # Request metrics for the backup prefix only. The 26-hour alarm reads PutRequests from here, because a host with no
+      # route to CloudWatch cannot publish a metric of its own.
+      MetricsConfigurations:
+        - Id: backup
+          Prefix: backup/
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-host-${Plane}" }
+
+  PlaneBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PlaneBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt PlaneBucket.Arn
+              - !Sub "${PlaneBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+          # The engine password is readable only by this plane's host role and by the plane's function role.
+          - Sid: AuthObjectOnlyHostAndFunction
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:GetObject"
+            Resource: !Sub "${PlaneBucket.Arn}/auth/*"
+            Condition:
+              StringNotLike:
+                "aws:PrincipalArn":
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-host-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-fn-*"
+
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "enceladus-graph-${Plane}-host-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: graph-host
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ImageRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${PlaneBucket.Arn}/${ImageTarballKey}"
+              - Sid: BackupAndAuthWrite
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub "${PlaneBucket.Arn}/backup/*"
+                  - !Sub "${PlaneBucket.Arn}/auth/engine"
+              - Sid: AuthRead
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${PlaneBucket.Arn}/auth/engine"
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+
+  HostInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+
+  # The Redis dir lives here. Retain on delete and on replace so a stack mistake never drops the graph.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-HostAvailabilityZone" }
+      Size: !Ref DataVolumeSizeGiB
+      VolumeType: gp3
+      Encrypted: true
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-data" }
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-host-${Plane}" }
+
+  FalkorDbHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !If [HasAmiId, !Ref AmiId, !Sub "{{resolve:ssm:${AmiSsmParameter}}}"]
+      InstanceType: t4g.small
+      SubnetId: { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-HostSubnetId" }
+      SecurityGroupIds:
+        - { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-HostSecurityGroupId" }
+      IamInstanceProfile: !Ref HostInstanceProfile
+      DisableApiTermination: true
+      Monitoring: false
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 8
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - { Key: Name, Value: !Sub "enceladus-graph-${Plane}-host" }
+        - { Key: plane, Value: !Ref Plane }
+        - { Key: cost-stack, Value: !Sub "enceladus-graph-host-${Plane}" }
+        - { Key: EngineImageTag, Value: !Ref EngineImageTag }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # Graph host first boot. Reports ready to CloudFormation only when every check below passes.
+          # No secret is ever echoed: the engine password is generated here, kept on the data volume (mode 0600) and
+          # copied to the plane bucket for the function. This script never runs with set -x.
+          set -uo pipefail
+          exec > >(tee -a /var/log/graph-host-bootstrap.log) 2>&1
+
+          # Plain PUT of the wait-condition JSON to the presigned handle (reachable through the S3 gateway endpoint).
+          signal() {
+            curl -sS --retry 5 --retry-delay 3 -X PUT -H 'Content-Type:' \
+              --data-binary "{\"Status\":\"$1\",\"Reason\":\"$2\",\"UniqueId\":\"host\",\"Data\":\"$3\"}" '${HostReadyHandle}'
+          }
+
+          bootstrap() {
+            BUCKET='${PlaneBucket}'
+            TARBALL_KEY='${ImageTarballKey}'
+            TARBALL_SHA256='${ImageTarballSha256}'
+            IMAGE='${ExpectedImageId}'
+            TAG='${EngineImageTag}'
+            VOLUME_ID='${DataVolume}'
+            GRAPH_ARGS='${FalkorDbArgs}'
+
+            # BGSAVE forks; Redis needs overcommit to do that on a loaded host.
+            echo 'vm.overcommit_memory = 1' > /etc/sysctl.d/90-falkordb.conf
+            sysctl -w vm.overcommit_memory=1
+
+            dnf -y install docker
+
+            # Mount the EBS data volume at /data (the Redis dir).
+            dev="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$VOLUME_ID" | tr -d -)"
+            for i in $(seq 1 60); do [ -e "$dev" ] && break; sleep 5; done
+            [ -e "$dev" ]
+            blkid "$dev" > /dev/null 2>&1 || mkfs -t xfs -L graph-data "$dev"
+            mkdir -p /data
+            uuid=$(blkid -s UUID -o value "$dev")
+            grep -q "$uuid" /etc/fstab || echo "UUID=$uuid /data xfs defaults,nofail 0 2" >> /etc/fstab
+            mountpoint -q /data || mount /data
+            mountpoint -q /data
+
+            # Docker must never start before the data volume is mounted, or Redis would write to the root disk.
+            mkdir -p /etc/systemd/system/docker.service.d
+            printf '[Unit]\nRequiresMountsFor=/data\n' > /etc/systemd/system/docker.service.d/10-data-mount.conf
+            systemctl daemon-reload
+            systemctl enable --now docker
+
+            # Load the engine image from the S3 tarball. No registry of any kind.
+            tarfile=/var/tmp/engine-image.tar.gz
+            # The plane bucket is created by this stack, so on a first deploy the tarball is uploaded while the stack
+            # is creating. Wait up to 20 minutes for it (the wait condition allows 30).
+            got=0
+            for i in $(seq 1 60); do
+              if aws s3 cp "s3://$BUCKET/$TARBALL_KEY" "$tarfile" --only-show-errors 2> /dev/null; then got=1; break; fi
+              sleep 20
+            done
+            [ "$got" = 1 ]
+            echo "$TARBALL_SHA256  $tarfile" | sha256sum -c -
+            docker load -i "$tarfile"
+            rm -f "$tarfile"
+            loaded=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+            [ "$loaded" = "$IMAGE" ]
+            # The pinned tag must be one of the image's own repository tags.
+            docker image inspect --format '{{json .RepoTags}}' "$IMAGE" | grep -q ":$TAG\""
+
+            # Engine password: generated here once, persisted on the data volume, never printed.
+            umask 077
+            if [ ! -s /data/.engine-auth ]; then
+              head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /data/.engine-auth
+            fi
+            pw=$(cat /data/.engine-auth)
+            [ "$(printf %s "$pw" | wc -c)" -ge 32 ] || { echo "engine password file is short" >&2; return 1; }
+            aws s3 cp /data/.engine-auth "s3://$BUCKET/auth/engine" --only-show-errors --sse AES256
+
+            # Redis dir on the EBS volume, RDB and AOF both on, password required. The env file is root-only.
+            redis_args='--appendonly yes --appendfsync everysec --save 900 1 --save 300 10 --save 60 10000'
+            printf 'REDIS_ARGS=%s --requirepass %s\nREDISCLI_AUTH=%s\nFALKORDB_ARGS=%s\nBROWSER=0\n' \
+              "$redis_args" "$pw" "$pw" "$GRAPH_ARGS" > /etc/graph-engine.env
+            chmod 0600 /etc/graph-engine.env
+            unset pw
+
+            docker rm -f falkordb > /dev/null 2>&1 || true
+            docker run -d --name falkordb --restart unless-stopped -p 6379:6379 \
+              -v /data:/var/lib/falkordb/data --env-file /etc/graph-engine.env "$IMAGE" > /dev/null
+
+            rcli() { docker exec falkordb redis-cli "$@"; }
+            ok=0
+            for i in $(seq 1 60); do
+              if [ "$(rcli PING 2> /dev/null | tr -d '\r')" = PONG ]; then ok=1; break; fi
+              sleep 5
+            done
+            [ "$ok" = 1 ]
+
+            # Verify, do not assume: version floor, persistence, password, and every pinned graph setting.
+            ver=$(rcli MODULE LIST | tr -d '\r' | awk 'f && /^ver$/ {getline; print; exit} /^graph$/ {f=1}')
+            echo "graph module ver=$ver"
+            [ -n "$ver" ] && [ "$ver" -ge 60003 ]
+            [ "$(rcli CONFIG GET dir | tr -d '\r' | sed -n 2p)" = /var/lib/falkordb/data ]
+            [ "$(rcli CONFIG GET appendonly | tr -d '\r' | sed -n 2p)" = yes ]
+            out=$(docker exec falkordb env -u REDISCLI_AUTH redis-cli PING 2>&1 || true)
+            case "$out" in *NOAUTH*) ;; *) echo "unauthenticated PING was not refused" >&2; return 1;; esac
+            set -- $GRAPH_ARGS
+            while [ "$#" -ge 2 ]; do
+              key=$1; want=$2; shift 2
+              got=$(rcli GRAPH.CONFIG GET "$key" | tr -d '\r' | sed -n 2p)
+              echo "graph config $key=$got (pinned $want)"
+              [ "$got" = "$want" ]
+            done
+            rcli GRAPH.QUERY smoke "CREATE (:Smoke {ok: 1})" > /dev/null
+            rcli GRAPH.QUERY smoke "MATCH (s:Smoke) RETURN count(s)" | tr -d '\r' | grep -qx 1
+            rcli GRAPH.DELETE smoke > /dev/null
+
+            # Daily backup, run by a host systemd timer. The backup is the only thing the freshness alarm watches.
+            cat > /etc/graph-host.env <<'EOENV'
+          CONTAINER=falkordb
+          BACKUP_BUCKET=${PlaneBucket}
+          EOENV
+            cat > /usr/local/bin/graph-backup.sh <<'EOBACKUP'
+          #!/bin/bash
+          # BGSAVE, wait for it to finish, copy the RDB to S3 under backup/.
+          set -euo pipefail
+          . /etc/graph-host.env
+          rcli() { docker exec "$CONTAINER" redis-cli "$@"; }
+          before=$(rcli LASTSAVE | tr -d '\r')
+          rcli BGSAVE > /dev/null || true
+          i=0
+          while [ "$(rcli LASTSAVE | tr -d '\r')" = "$before" ]; do
+            i=$((i + 1))
+            [ "$i" -le 360 ] || { echo "BGSAVE did not finish in 30 minutes" >&2; exit 1; }
+            sleep 5
+          done
+          status=$(rcli INFO persistence | tr -d '\r' | awk -F: '$1=="rdb_last_bgsave_status"{print $2}')
+          [ "$status" = ok ] || { echo "rdb_last_bgsave_status=$status" >&2; exit 1; }
+          dest="s3://$BACKUP_BUCKET/backup"
+          aws s3 cp /data/dump.rdb "$dest/latest.rdb" --only-show-errors
+          aws s3 cp /data/dump.rdb "$dest/daily/$(date -u +%a).rdb" --only-show-errors
+          echo "backup ok $(date -u +%FT%TZ)"
+          EOBACKUP
+            chmod 0755 /usr/local/bin/graph-backup.sh
+            cat > /etc/systemd/system/graph-backup.service <<'EOSVC'
+          [Unit]
+          Description=Graph host backup to S3
+          After=docker.service
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/graph-backup.sh
+          EOSVC
+            cat > /etc/systemd/system/graph-backup.timer <<'EOTMR'
+          [Unit]
+          Description=Daily graph host backup
+          [Timer]
+          OnCalendar=*-*-* ${BackupHourUtc}:17:00 UTC
+          RandomizedDelaySec=1200
+          Persistent=true
+          [Install]
+          WantedBy=timers.target
+          EOTMR
+            systemctl daemon-reload
+            systemctl enable --now graph-backup.timer
+            # First backup proves the S3 path and starts the freshness alarm's clock. The host stays up if it fails.
+            /usr/local/bin/graph-backup.sh || echo "first backup failed; the freshness alarm will fire"
+          }
+
+          ( set -euo pipefail; bootstrap )
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            signal SUCCESS "graph host answered PING, pinned settings verified, smoke query passed" "ok"
+          else
+            signal FAILURE "bootstrap failed rc=$rc, see /var/log/graph-host-bootstrap.log" "rc=$rc"
+          fi
+          exit "$rc"
+
+  # Replaces CreationPolicy and cfn-signal: the CloudFormation interface endpoint does not exist in the plane network.
+  HostReadyHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  HostReady:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: FalkorDbHost
+    Properties:
+      Handle: !Ref HostReadyHandle
+      Timeout: 1800
+      Count: 1
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      InstanceId: !Ref FalkorDbHost
+      VolumeId: !Ref DataVolume
+      Device: /dev/sdf
+
+  # No object put under backup/ in any of the last 26 hourly periods. Missing data counts as breaching so a dead host
+  # alarms. A good backup puts two objects (latest and daily), so the hourly sum is 2 or more on the backup hour.
+  BackupFreshnessAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "enceladus-graph-${Plane}-backup-stale-26h"
+      AlarmDescription: No graph backup written to the plane bucket for 26 hours
+      Namespace: AWS/S3
+      MetricName: PutRequests
+      Dimensions:
+        - { Name: BucketName, Value: !Ref PlaneBucket }
+        - { Name: FilterId, Value: backup }
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 26
+      DatapointsToAlarm: 26
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref "AWS::NoValue"]
+
+Outputs:
+  InstanceId:
+    Value: !Ref FalkorDbHost
+  PrivateIp:
+    Value: !GetAtt FalkorDbHost.PrivateIp
+  PrivateDnsName:
+    Description: Host name the function stack takes as its HostEndpoint parameter.
+    Value: !GetAtt FalkorDbHost.PrivateDnsName
+  DataVolumeId:
+    Description: Retained on stack delete and replace. Snapshot it before any manual cleanup.
+    Value: !Ref DataVolume
+  PlaneBucketName:
+    Value: !Ref PlaneBucket
+  EngineAuthObjectKey:
+    Description: Key of the generated engine password object in the plane bucket. Never print its value.
+    Value: auth/engine
