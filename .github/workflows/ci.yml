@@ -438,6 +438,16 @@ jobs:
           python3 -m pip install --quiet pytest
           python3 -m pytest backend/lambda/code_read -q -p no:cacheprovider
 
+      # ENC-TSK-T66-0B (BRD DOC-DAA271DB76AF 5.5, T-8, T-9, T-21): the pull request desk writes in checkout_service.
+      # Every caller case is refused, the merge is pinned and refused while a run fails, and the token scopes never
+      # hold workflows. Fakes only; no AWS or GitHub call. Run from the function directory, like its own suites.
+      - name: pull request desk writes (ENC-TSK-T66-0B)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          cd backend/lambda/checkout_service
+          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+
   frontend-ui-tests:
     name: Frontend UI Tests
     runs-on: ubuntu-latest

@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.14",
+  "version": "2026-12-23.15",
   "updated_at": "2026-12-23T07:40:00Z",
-  "last_change_summary": "ENC-TSK-T65-0A (ENC-PLN-109 W2-A, BRD DOC-DAA271DB76AF 5.4): new entity github.desk_reads for the four pull request desk reads on github_integration (GET /api/v1/github/pr/status, /pr/list, /ci/failure, /deploy/status). Read-only, one repo per call from the registry, one token with pull_requests read and actions read. Two deviations from 5.4, both forced by the token scope: behind instead of behind_by, and annotations taken from the job log instead of the Checks API. No schema change elsewhere. Previous: ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB).",
+  "last_change_summary": "ENC-TSK-T66-0B (ENC-PLN-109 W3-B, BRD DOC-DAA271DB76AF 5.5, design DOC-2C740F24C6C6): checkout_service gains the pull request desk writes POST /api/v1/checkout/{project}/task/{taskId}/pr_open, pr_merge and pr_update_branch (desk_writes.py). Caller checks in order: an ENC-SES provider with a valid Session Claim ID (no pass for older sessions), the active checkout on the task, a registered repo with the write flag, the delivery lease on repos in DELIVERY_LEASE_REPOS (read from the coordination route; a failed read refuses), and never a production base. open finds the head branch by the task's committed sha, writes the CCI into the body, labels target:<deploy_target> and advances to pr; merge is a merge commit pinned to the checked head, refused while the newest run of any workflow and event is not green, and on a repo marked io's word only while the live lease says merge_when_green. Tokens: pull_requests write and contents write, or pull_requests read and actions read; never workflows.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10894,6 +10894,39 @@
         "next_step_on_empty_code_search": {
           "type": "behavior",
           "definition": "Responses that already exist gain an additive next_step (no existing field changes): reference.search with match_count 0 or with an unreadable document, get_code_map with no components, and the 'code map unavailable' warning of get_compact_context. The text is CODE_NEXT_STEP in mcp_server/code_read.py: 'To read or search source code, call the search tool with action code.search (arguments: repo or project_id, and pattern); code.repos lists the repos.' It names only live actions (unit test)."
+        }
+      }
+    },
+    "checkout_service.desk_writes": {
+      "description": "ENC-TSK-T66-0B / BRD DOC-DAA271DB76AF 5.5 (D-03, D-11, D-13, D-18, D-26, D-28; T-8, T-9, T-21): the pull request desk writes in checkout_service. No new function, table or IAM grant. Responses carry numbers, states, branch names, shas and links; never a title, a body, a log or a credential.",
+      "fields": {
+        "route": {
+          "type": "string",
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? (open)."
+        },
+        "caller_checks": {
+          "type": "array",
+          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo or the project's own single writable entry, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS)."
+        },
+        "pr_open": {
+          "type": "object",
+          "definition": "The task must be committed with commit_sha and commit_complete_id on record (409 NOT_COMMITTED; the message says when the branch tip has moved past the task's commit). Head branch: the one non-base branch ending at the sha (409 HEAD_AMBIGUOUS otherwise). Base from deploy_target: gamma gives the registry default_ref else the repo default branch, prod gives the default branch, undeclared is 422 BASE_UNRESOLVED. The body carries the CCI on its own line so the commit gate passes with no edit; the label target:<deploy_target> is added; the task is advanced to pr in process. An existing PR of another task is 409 PR_EXISTS; if the PR opened and the advance failed the answer is 502 PR_OPENED_ADVANCE_FAILED and a retry resumes at the advance and creates nothing."
+        },
+        "pr_merge": {
+          "type": "object",
+          "definition": "Merge commit, branch kept, sha pinned to the head that was checked (409 HEAD_MOVED if it moved; nothing merges). Refused (409 CHECKS_NOT_GREEN) while the newest run of any workflow and event on the head is unfinished or ended failure, timed_out, cancelled, action_required, startup_failure or stale, when no run exists, or when the run list is incomplete. GitHub decides mergeability (409 NOT_MERGEABLE with its reason). The pull request must carry this task's CCI (403 PR_NOT_THIS_TASKS). On a repo whose merge mark is io's word the live lease must say merge_when_green true (403 MERGE_NEEDS_IO_WORD). The task is not advanced."
+        },
+        "pr_update_branch": {
+          "type": "object",
+          "definition": "Brings the head up to date with its base with expected_head_sha pinned to the head read. Same caller checks as merge."
+        },
+        "token_scope": {
+          "type": "object",
+          "definition": "One token per call, for the one repo, with exactly pull_requests write and contents write (every write and the head lookups) or pull_requests read and actions read (run lists and pull request reads). Never workflows. A merge or update that changes a .github/workflows file is refused by GitHub and answered 409 WORKFLOW_CHANGE_NEEDS_HUMAN; a human merges those."
+        },
+        "config": {
+          "type": "object",
+          "definition": "Environment on the checkout function: DELIVERY_LEASE_REPOS (comma list of owner/name that need a lease) and DELIVERY_LEASE_API_BASE (the plane's coordination API base for the lease read; defaults to COORDINATION_API_BASE)."
         }
       }
     }
