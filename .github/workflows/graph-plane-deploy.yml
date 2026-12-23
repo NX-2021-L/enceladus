@@ -1,0 +1,337 @@
+name: Graph Plane Deploy
+
+# ENC-TSK-T84-0M / ENC-PLN-111. The only lane that deploys the graph plane stacks in infrastructure/graph-plane/.
+# No session runs `aws cloudformation deploy` by hand. One part per dispatch, in order:
+#   network  -> enceladus-graph-network-<plane>   (VPC, S3 gateway endpoint, plane bucket)
+#   image    -> copies the pinned engine image (an asset of the io-kit release) into the plane bucket, sha256 checked
+#   host     -> enceladus-graph-host-<plane>      (needs the image object; refused without io's cost-approved label)
+#   function -> enceladus-graph-function-<plane>  (needs the host stack and the io-kit layer version)
+# Plan and apply are split. Apply runs inside the GitHub Environment of the plane: v4-gamma for gamma, v3-prod for
+# production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
+#
+# Cost: the parts that create billed resources (network: bucket request-metrics filter; host: instance, volume, alarm)
+# need the pull request number that carries io's `cost-approved` label, applied by a person and not removed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      plane:
+        description: "Plane to deploy (gamma or prod)"
+        type: choice
+        required: true
+        options: [gamma, prod]
+      part:
+        description: "Which part: network, image, host or function. One per run, in that order."
+        type: choice
+        required: true
+        options: [network, image, host, function]
+      cost_pr:
+        description: "Pull request number carrying io's cost-approved label (required for network and host)"
+        type: string
+        required: false
+        default: ""
+      engine_image_tag:
+        description: "Engine release tag, 6.0.3 or later, never latest (image and host)"
+        type: string
+        required: false
+        default: ""
+      image_sha256:
+        description: "sha256 of the engine image tarball (image and host)"
+        type: string
+        required: false
+        default: ""
+      expected_image_id:
+        description: "Docker image id the tarball must load as, sha256:... (host)"
+        type: string
+        required: false
+        default: ""
+      release_tag:
+        description: "io-kit release holding the engine image asset, e.g. iokit-graph-v0.3.2 (image)"
+        type: string
+        required: false
+        default: ""
+      asset_name:
+        description: "Release asset file name, a .tar.gz (image and host)"
+        type: string
+        required: false
+        default: "falkordb-engine-arm64.tar.gz"
+      ami_id:
+        description: "Pinned Amazon Linux 2023 arm64 AMI id (host); empty resolves the public parameter"
+        type: string
+        required: false
+        default: ""
+      alarm_topic_arn:
+        description: "SNS topic for the backup alarm action (host); empty for none"
+        type: string
+        required: false
+        default: ""
+      layer_arn:
+        description: "io-kit-graph layer version ARN (function)"
+        type: string
+        required: false
+        default: ""
+      caller_roles:
+        description: "Comma separated role NAMES (not ARNs) that may invoke the function, 1 to 6 (function)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graph-plane-deploy-${{ github.event.inputs.plane }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  HELPER: infrastructure/graph-plane/graph_plane_deploy.py
+
+jobs:
+  prepare:
+    name: Validate inputs, label and templates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      stack_name: ${{ steps.names.outputs.stack_name }}
+      template: ${{ steps.names.outputs.template }}
+      environment: ${{ steps.names.outputs.environment }}
+    env:
+      PLANE: ${{ github.event.inputs.plane }}
+      PART: ${{ github.event.inputs.part }}
+      COST_PR: ${{ github.event.inputs.cost_pr }}
+      ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
+      IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
+      EXPECTED_IMAGE_ID: ${{ github.event.inputs.expected_image_id }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      ASSET_NAME: ${{ github.event.inputs.asset_name }}
+      LAYER_ARN: ${{ github.event.inputs.layer_arn }}
+      CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
+    steps:
+      - name: Refuse refs other than v4/main and main
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF}" in
+            refs/heads/v4/main|refs/heads/main) ;;
+            *) echo "::error::graph plane deploys run only from v4/main or main, not ${GITHUB_REF}"; exit 1 ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate every input
+        run: |
+          set -euo pipefail
+          python3 "${HELPER}" validate --part "${PART}" --plane "${PLANE}" --cost-pr "${COST_PR}" \
+            --engine-image-tag "${ENGINE_IMAGE_TAG}" --image-sha256 "${IMAGE_SHA256}" \
+            --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --asset-name "${ASSET_NAME}" \
+            --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
+
+      - name: Require io's cost-approved label (network and host)
+        if: github.event.inputs.part == 'network' || github.event.inputs.part == 'host'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}"
+
+      - name: Persistent-cost scan of the templates
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 tools/cost_resource_guard.py --scan-nonprod
+
+      - name: Lint the graph plane templates
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet cfn-lint
+          cfn-lint infrastructure/graph-plane/graph-network.yaml infrastructure/graph-plane/graph-host.yaml infrastructure/graph-plane/graph-function.yaml
+
+      - name: Resolve stack, template and environment
+        id: names
+        run: |
+          set -euo pipefail
+          part="${PART}"
+          if [ "${part}" = "image" ]; then
+            echo "stack_name=enceladus-graph-network-${PLANE}" >> "${GITHUB_OUTPUT}"
+            echo "template=" >> "${GITHUB_OUTPUT}"
+          else
+            echo "stack_name=enceladus-graph-${part}-${PLANE}" >> "${GITHUB_OUTPUT}"
+            echo "template=infrastructure/graph-plane/graph-${part}.yaml" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ "${PLANE}" = "gamma" ]; then env_name="v4-gamma"; else env_name="v3-prod"; fi
+          echo "environment=${env_name}" >> "${GITHUB_OUTPUT}"
+
+  plan:
+    name: Plan (change set, no execute)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      has_changes: ${{ steps.cs.outputs.has_changes }}
+      changeset_arn: ${{ steps.cs.outputs.changeset_arn }}
+    env:
+      PLANE: ${{ github.event.inputs.plane }}
+      PART: ${{ github.event.inputs.part }}
+      ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
+      IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
+      EXPECTED_IMAGE_ID: ${{ github.event.inputs.expected_image_id }}
+      ASSET_NAME: ${{ github.event.inputs.asset_name }}
+      AMI_ID: ${{ github.event.inputs.ami_id }}
+      ALARM_TOPIC_ARN: ${{ github.event.inputs.alarm_topic_arn }}
+      LAYER_ARN: ${{ github.event.inputs.layer_arn }}
+      CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
+      STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
+      TEMPLATE: ${{ needs.prepare.outputs.template }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check the order of parts
+        run: |
+          set -euo pipefail
+          status() { aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "$1" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE; }
+          ok() { case "$1" in CREATE_COMPLETE|UPDATE_COMPLETE) return 0;; *) return 1;; esac; }
+          net="enceladus-graph-network-${PLANE}"
+          bucket="enceladus-graph-${PLANE}-backup-$(aws sts get-caller-identity --query Account --output text)"
+          key="image/falkordb-engine-${ENGINE_IMAGE_TAG#v}-${IMAGE_SHA256:0:12}-${ASSET_NAME}"
+          case "${PART}" in
+            network) : ;;
+            image)
+              ok "$(status "${net}")" || { echo "::error::the network stack ${net} is not complete; deploy part network first"; exit 1; } ;;
+            host)
+              ok "$(status "${net}")" || { echo "::error::the network stack ${net} is not complete"; exit 1; }
+              aws s3api head-object --region "${AWS_REGION}" --bucket "${bucket}" --key "${key}" > /dev/null \
+                || { echo "::error::engine image s3://${bucket}/${key} is not in the plane bucket; deploy part image first"; exit 1; } ;;
+            function)
+              ok "$(status "enceladus-graph-host-${PLANE}")" || { echo "::error::the host stack is not complete; deploy part host first"; exit 1; } ;;
+          esac
+
+      - name: Create change set (no execute)
+        id: cs
+        run: |
+          set -euo pipefail
+          if [ "${PART}" = "image" ]; then
+            echo "has_changes=true" >> "${GITHUB_OUTPUT}"
+            echo "changeset_arn=" >> "${GITHUB_OUTPUT}"
+            echo "## graph plane ${PLANE}: copy engine image into the plane bucket" >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          mapfile -t overrides < <(python3 "${HELPER}" params --part "${PART}" --plane "${PLANE}" \
+            --engine-image-tag "${ENGINE_IMAGE_TAG}" --image-sha256 "${IMAGE_SHA256}" --expected-image-id "${EXPECTED_IMAGE_ID}" \
+            --asset-name "${ASSET_NAME}" --ami-id "${AMI_ID}" --alarm-topic-arn "${ALARM_TOPIC_ARN}" \
+            --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}" \
+            --host-endpoint "$(aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "enceladus-graph-host-${PLANE}" --query "Stacks[0].Outputs[?OutputKey=='PrivateDnsName'].OutputValue" --output text 2>/dev/null || true)")
+          aws cloudformation deploy \
+            --region "${AWS_REGION}" \
+            --stack-name "${STACK_NAME}" \
+            --template-file "${TEMPLATE}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides "${overrides[@]}" \
+            --tags plane="${PLANE}" project=enceladus plan=ENC-PLN-111 \
+            --no-fail-on-empty-changeset --no-execute-changeset 2>&1 | tee /tmp/plan.log
+          if grep -q "No changes to deploy" /tmp/plan.log; then
+            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
+            echo "changeset_arn=" >> "${GITHUB_OUTPUT}"
+            echo "No changes to deploy for ${STACK_NAME}." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+          arn=$(grep -oE 'arn:aws:cloudformation:[^ "]*changeSet/[^ "]*' /tmp/plan.log | head -1)
+          [ -n "${arn}" ] || { echo "::error::no change-set ARN in the plan output"; exit 1; }
+          echo "has_changes=true" >> "${GITHUB_OUTPUT}"
+          echo "changeset_arn=${arn}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "## ${STACK_NAME} plan"
+            echo '```'
+            aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
+              --query 'Changes[].{Action:ResourceChange.Action,Resource:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          # A replacement or removal of the host or its data volume is never applied by this lane.
+          if aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
+              --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True'].ResourceChange.LogicalResourceId" --output text | grep -Eq 'FalkorDbHost|DataVolume|PlaneBucket'; then
+            echo "::error::the change set would replace or remove the host, its data volume or the plane bucket; refused"
+            exit 1
+          fi
+
+  apply:
+    name: Apply inside the plane's environment gate
+    needs: [prepare, plan]
+    if: needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ needs.prepare.outputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PLANE: ${{ github.event.inputs.plane }}
+      PART: ${{ github.event.inputs.part }}
+      ENGINE_IMAGE_TAG: ${{ github.event.inputs.engine_image_tag }}
+      IMAGE_SHA256: ${{ github.event.inputs.image_sha256 }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      ASSET_NAME: ${{ github.event.inputs.asset_name }}
+      STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
+      CHANGESET_ARN: ${{ needs.plan.outputs.changeset_arn }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Execute the reviewed change set
+        if: github.event.inputs.part != 'image'
+        run: |
+          set -euo pipefail
+          type=$(aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${CHANGESET_ARN}" --query ChangeSetType --output text 2>/dev/null || echo UPDATE)
+          aws cloudformation execute-change-set --region "${AWS_REGION}" --change-set-name "${CHANGESET_ARN}"
+          if [ "${type}" = "CREATE" ]; then
+            aws cloudformation wait stack-create-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+          else
+            aws cloudformation wait stack-update-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+          fi
+          if [ "${PART}" = "network" ] || [ "${PART}" = "host" ]; then
+            aws cloudformation update-termination-protection --region "${AWS_REGION}" --stack-name "${STACK_NAME}" --enable-termination-protection
+          fi
+          aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" \
+            --query 'Stacks[0].{Name:StackName,Status:StackStatus}' --output table
+
+      - name: Copy the engine image into the plane bucket, sha256 checked
+        if: github.event.inputs.part == 'image'
+        env:
+          # A read token for the private io-kit repository. This repository has none today; io adds the secret.
+          # Without it this step fails closed and nothing is copied.
+          IO_KIT_TOKEN: ${{ secrets.IO_KIT_RELEASE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${IO_KIT_TOKEN}" ] || { echo "::error::secret IO_KIT_RELEASE_READ_TOKEN is not set; io adds a read token for the io-kit repository"; exit 1; }
+          work="$(mktemp -d)"
+          GH_TOKEN="${IO_KIT_TOKEN}" gh release download "${RELEASE_TAG}" --repo NX-2021-L/io-kit --pattern "${ASSET_NAME}" --dir "${work}"
+          got=$(python3 "${HELPER}" sha256 "${work}/${ASSET_NAME}")
+          if [ "${got}" != "${IMAGE_SHA256}" ]; then
+            echo "::error::downloaded asset sha256 ${got} does not match the input ${IMAGE_SHA256}; nothing copied"; exit 1
+          fi
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          bucket="enceladus-graph-${PLANE}-backup-${account}"
+          key="image/falkordb-engine-${ENGINE_IMAGE_TAG#v}-${IMAGE_SHA256:0:12}-${ASSET_NAME}"
+          aws s3 cp "${work}/${ASSET_NAME}" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
+          back=$(aws s3 cp "s3://${bucket}/${key}" - --only-show-errors | sha256sum | cut -d' ' -f1)
+          if [ "${back}" != "${IMAGE_SHA256}" ]; then
+            echo "::error::object in the bucket does not match the sha256 after upload"; exit 1
+          fi
+          echo "engine image verified in the plane bucket at ${key}" >> "${GITHUB_STEP_SUMMARY}"
