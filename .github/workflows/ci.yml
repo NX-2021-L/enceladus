@@ -304,6 +304,16 @@ jobs:
           python3 tools/verify_layer_arch_coherence.py --plane gamma --offline --scope declared
           python3 -m unittest tools.test_verify_layer_arch_coherence
 
+      - name: Graph engine contract (ENC-TSK-T84-0T; DOC-3E8A49AA7305 section 3)
+        run: |
+          set -euo pipefail
+          # Credential-free: both planes' renders must agree with expected_graph_engine in lambda_workflow_manifest.json, and the
+          # negative control proves the gate still fails a poisoned production render.
+          python3 tools/verify_graph_engine_contract.py --negative-control
+          python3 -m unittest tools.test_verify_graph_engine_contract
+          # The graph plane deploy lane's helper and the static assertions on its job conditions.
+          python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail

@@ -372,6 +372,25 @@ else
     ERRORS=$((ERRORS + 1))
 fi
 
+# --- Check 10: graph engine contract (ENC-TSK-T84-0T / DOC-3E8A49AA7305 section 3) ---
+# Production stays on Neo4j until FalkorDB is proven on gamma. expected_graph_engine in lambda_workflow_manifest.json is the
+# arbiter: the rendered templates for both planes, and (when credentials work) the live functions, must carry exactly the
+# engine signals it names. A plane that disagrees fails the gate; the negative control proves the gate still bites.
+echo ""
+echo "[CHECK 10/10] Validating the graph engine contract (expected_graph_engine)..."
+GRAPH_ENGINE_ARGS=(--negative-control)
+if aws sts get-caller-identity > /dev/null 2>&1; then
+    GRAPH_ENGINE_ARGS+=(--live)
+else
+    echo "[INFO] no AWS credentials: checking the rendered templates only"
+fi
+if python3 "${REPO_ROOT}/tools/verify_graph_engine_contract.py" "${GRAPH_ENGINE_ARGS[@]}"; then
+    echo "[PASS] Both planes agree with expected_graph_engine"
+else
+    echo "[FAIL] A plane does not carry the graph engine the manifest names -- production must stay on neo4j until the cutover commit"
+    ERRORS=$((ERRORS + 1))
+fi
+
 # --- Summary ---
 echo ""
 echo "============================================================"
