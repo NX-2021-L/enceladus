@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.10",
-  "updated_at": "2026-12-23T05:35:00Z",
-  "last_change_summary": "ENC-TSK-T64-0D (ENC-PLN-109 W1-D, BRD DOC-DAA271DB76AF 5.3, A-3): the code read function enceladus-code-read answers code.get, code.search and code.tree from a stored per-commit snapshot. It is invoked directly through Lambda invoke by the MCP server after the snapshot fill (no HTTP route, no key); it builds the S3 key itself from repo and a 40-hex commit under its own plane prefix, unpacks with absolute path, parent reference, device and size refusals, skips and counts links, and runs search in a bounded subprocess with an empty environment. Its role is s3:GetObject on the code-snapshots prefix and its own logs; only devops-coordination-api-lambda-role may invoke it.",
+  "version": "2026-12-23.12",
+  "updated_at": "2026-12-23T06:10:00Z",
+  "last_change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2706,7 +2706,7 @@
         },
         "server_instructions": {
           "type": "string",
-          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W0 form: what the connector is, the four tools, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request.",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W1 form (ENC-TSK-T64-0E): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
           "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
         },
         "server_instructions_rule_block_version": {
@@ -10789,9 +10789,46 @@
           "definition": "s3:GetObject on the plane's code-snapshots prefix and its own log stream writes; no Secrets Manager, no DynamoDB, no other function. Only devops-coordination-api-lambda-role may invoke it (resource policy CodeReadInvokeByMcp in 02-compute.yaml)."
         }
       }
+    },
+    "mcp_server.code_read_actions": {
+      "description": "ENC-FTR-155 / ENC-TSK-T64-0E (BRD DOC-DAA271DB76AF 5.3): code-mode MCP surface for reading source code. Four read-only actions under the search tool, named code.* so the provider can change without renaming them (D-15). Unflagged: they read a snapshot of a repo the registry marks readable and refuse everything else. Flow for tree, get and search: (1) POST /api/v1/github/code/snapshot on github_integration with the internal key the server holds (it resolves the repo from the registry, refuses unclassified and excluded repos before any GitHub call, resolves the ref to a commit and fills the snapshot when it is missing); (2) a direct boto3 invoke, RequestResponse, of enceladus-code-read (enceladus-code-read-gamma on gamma) with {action: get|search|tree, repo, ref, commit, args}. Only repo, ref and commit come from the fill's answer; the snapshot location is never passed on and never returned, and every response is scrubbed of token-shaped text (T-5). Implemented in tools/enceladus-mcp-server/mcp_server/code_read.py.",
+      "fields": {
+        "code.repos": {
+          "type": "search_action",
+          "definition": "search(code.repos) -> every repo with its state: readable, excluded or unclassified, its default read ref and its project. Registry from GET /api/v1/coordination/code-repos; unclassified repos come from the installation's repo list (GET /api/v1/github/code/installation-repos, internal key, {repos: [owner/name]}), which is feature-detected. Without it counts.unclassified is null and unclassified_known is false: unknown is never reported as zero (ENC-TSK-T98 adds the route)."
+        },
+        "code.tree": {
+          "type": "search_action",
+          "definition": "search(code.tree, {repo | project_id, ref?, path?, depth?}) -> entries [{path, name, type file|dir|link, size?}], depth (cap 4; depth_applied is returned when clamped), truncated, links_skipped?; plus repo, ref, commit."
+        },
+        "code.get": {
+          "type": "search_action",
+          "definition": "search(code.get, {repo | project_id, ref?, path, line_start?, line_end?}) -> text, line_start, line_end, total_lines, blob_id, size, truncated, next_line_start?; plus repo, ref, commit. At most 400 lines or 64 KB a call; a larger range is refused 413 RANGE_TOO_LARGE before any call is spent."
+        },
+        "code.search": {
+          "type": "search_action",
+          "definition": "search(code.search, {repo | project_id, ref?, pattern, regex?, path_glob?, context_lines? 0-5, max_results? default 50, cap 200}) -> matches [{path, line, text, before, after}], count, count_exact, count_bound, files_scanned, truncated; plus repo, ref, commit. Literal unless regex is true. The read function bounds a search at 8 s; on SEARCH_TIMEOUT the partial matches come back with truncated true and a notice. max_results_applied is returned when clamped."
+        },
+        "time_budget": {
+          "type": "behavior",
+          "definition": "The MCP function has 30 s. The server budgets 27 s: the fill is bounded at 17 s (15 s for a search), and the read needs 6 s left (12 s for a search: 8 s search plus unpack). A first fill that does not finish in its bound returns 504 SNAPSHOT_PREPARING, retryable, 'the snapshot is being prepared'; the fill keeps running in github_integration, so the second call hits the cache. SNAPSHOT_NOT_FOUND from the read function right after a successful fill refills once, then returns a retryable error."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
+        },
+        "no_token_no_location": {
+          "type": "behavior",
+          "definition": "No code action response carries a token or a snapshot location (T-5, second half). Keys named snapshot, bucket, key, s3_key, s3_uri, location, token, authorization and credentials are dropped at any depth; token-shaped text (ghp_/ghs_/gho_/ghu_/ghr_, github_pat_, AKIA keys, Bearer values, private key headers) is replaced by [redacted-token] and counted in redacted_token_matches."
+        },
+        "connection_health.code_capabilities": {
+          "type": "object",
+          "definition": "search(system.connection_health) gains code_capabilities: {actions: the code.* actions present in the registry, unclassified_repo_count: integer or null when unknown, rule_block_version: GITHUB_RULE_BLOCK_VERSION}. The count is cached per container for 5 minutes and health waits at most 2.5 s for it, so a slow answer is reported as null and lands in the cache for the next call (T-20)."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T83-0A (ENC-PLN-111 W2.1): the graph repository seam gains a read surface (read, health, verify_connectivity, close) and one adapter factory, graph_repo.open_repository(creds, engine=None, driver_options=None); engine from arg or env GRAPH_ENGINE (default neo4j; falkordb is a slot for the io-kit layer DVP-TSK-M98 and raises GraphEngineUnavailable until it is attached). The eight driver opens (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup, probe_standing_projection, tools/backfill_graph.py) now open through it with their existing driver options; no behaviour change on Aura. graph_repo.py ships to the other functions through .build_extras.",
+  "change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12155,6 +12192,11 @@
       "version": "2026-12-23.07",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T64-0I (ENC-PLN-109 W1-A3): project_service create adopts a same-name tracker reference row left by an earlier copy (initialization.tracker_reference_row = adopted) instead of failing step 7; the adopted row is never overwritten and a step 8 failure after an adoption rolls back the projects entry only. A conflicting row fails as before."
+    },
+    {
+      "version": "2026-12-23.12",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated."
     }
   ]
 }
