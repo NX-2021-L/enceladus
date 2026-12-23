@@ -110,5 +110,87 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("HostEndpoint=h.internal", out)
 
 
+class WorkflowConditionTests(unittest.TestCase):
+    """A job whose needs chain contains a job that can be skipped (it has an `if`) is itself skipped by the implicit
+    success() unless its own `if` carries an explicit status function. That made the apply job skip on every gamma run,
+    because health_gate (production only) is always skipped there (ENC-TSK-T84-0S)."""
+
+    STATUS = ("always()", "!cancelled()", "success()", "failure()")
+
+    def test_jobs_downstream_of_skippable_jobs_have_a_status_function(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyYAML not installed")
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml"
+        jobs = yaml.safe_load(path.read_text())["jobs"]
+
+        def needs(name):
+            n = jobs[name].get("needs", [])
+            return [n] if isinstance(n, str) else list(n)
+
+        def closure(name, seen=None):
+            seen = set() if seen is None else seen
+            for d in needs(name):
+                if d not in seen:
+                    seen.add(d)
+                    closure(d, seen)
+            return seen
+
+        for name in jobs:
+            if any("if" in jobs[d] for d in closure(name)):
+                cond = str(jobs[name].get("if", ""))
+                self.assertTrue(any(s in cond for s in self.STATUS), f"job {name} needs a skippable job but has no status function in its if")
+
+    def test_apply_does_not_read_the_string_form_of_plan_only(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyYAML not installed")
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml"
+        apply_if = str(yaml.safe_load(path.read_text())["jobs"]["apply"]["if"])
+        self.assertIn("!inputs.plan_only", apply_if)
+        self.assertNotIn("github.event.inputs.plan_only", apply_if)
+
+
+    def _jobs(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyYAML not installed")
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml"
+        return yaml.safe_load(path.read_text())["jobs"]
+
+    def test_health_gate_result_is_named_by_plan_and_apply(self):
+        jobs = self._jobs()
+        self.assertIn("health_gate", jobs["apply"]["needs"])
+        for name in ("plan", "apply"):
+            cond = str(jobs[name]["if"])
+            # success always passes the gate; skipped passes only on gamma; failed, cancelled and skipped-on-prod do not
+            self.assertIn("needs.health_gate.result == 'success'", cond, name)
+            self.assertIn("(inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')", cond, name)
+            self.assertNotIn("needs.health_gate.result == 'skipped')", cond.replace("(inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')", ""), name)
+
+    def test_apply_names_every_other_result(self):
+        cond = str(self._jobs()["apply"]["if"])
+        for part in ("!cancelled()", "needs.prepare.result == 'success'", "needs.plan.result == 'success'",
+                     "needs.plan.outputs.has_changes == 'true'", "!inputs.plan_only"):
+            self.assertIn(part, cond)
+
+    def test_no_condition_reads_the_string_form_of_an_input(self):
+        def walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k == "if":
+                        yield str(v)
+                    yield from walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    yield from walk(v)
+
+        for cond in walk(self._jobs()):
+            self.assertNotIn("github.event.inputs", cond, cond)
+
+
 if __name__ == "__main__":
     unittest.main()
