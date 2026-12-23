@@ -1,5 +1,8 @@
 # Native Desktop MCP Briefing (Minimal)
 
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
+
 This folder contains the minimum files needed to initialize MCP-only native desktop UI sessions.
 
 ## Required Files

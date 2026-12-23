@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-22T18:40:50Z",
+  "generatedAt": "2026-12-23T05:12:08Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -603,6 +603,189 @@
       "requiresGovernanceHash": true,
       "via": "execute",
       "dryRun": true
+    },
+    {
+      "name": "code.get",
+      "title": "Read a code file",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name. Give repo or project_id."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "Project whose single readable repo to read; name repo when it lists several."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit. Default: the repo's default read ref."
+          },
+          "path": {
+            "type": "string",
+            "description": "File path under the repo root."
+          },
+          "line_start": {
+            "type": "number",
+            "description": "First line, 1-based (default 1)."
+          },
+          "line_end": {
+            "type": "number",
+            "description": "Last line, inclusive. At most 400 lines or 64 KB a call."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo",
+              "path"
+            ]
+          },
+          {
+            "required": [
+              "project_id",
+              "path"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "code.repos",
+      "title": "List code repos",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "code.search",
+      "title": "Search code",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name. Give repo or project_id."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "Project whose single readable repo to read; name repo when it lists several."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit. Default: the repo's default read ref."
+          },
+          "pattern": {
+            "type": "string",
+            "description": "Text to find. Literal unless regex is true."
+          },
+          "regex": {
+            "type": "boolean",
+            "description": "Treat pattern as a regular expression (default false)."
+          },
+          "path_glob": {
+            "type": "string",
+            "description": "Only search paths matching this glob, for example 'backend/**/*.py'."
+          },
+          "context_lines": {
+            "type": "number",
+            "description": "Lines of context around each match, 0 to 5 (default 0)."
+          },
+          "max_results": {
+            "type": "number",
+            "description": "Most matches to return (default 50, cap 200)."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo",
+              "pattern"
+            ]
+          },
+          {
+            "required": [
+              "project_id",
+              "pattern"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "code.tree",
+      "title": "List a code directory",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name. Give repo or project_id."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "Project whose single readable repo to read; name repo when it lists several."
+          },
+          "ref": {
+            "type": "string",
+            "description": "Branch, tag or commit. Default: the repo's default read ref."
+          },
+          "path": {
+            "type": "string",
+            "description": "Directory under the repo root. Default: the root."
+          },
+          "depth": {
+            "type": "number",
+            "description": "Levels to list, 1 to 4 (default 1)."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo"
+            ]
+          },
+          {
+            "required": [
+              "project_id"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
     },
     {
       "name": "component.add_edge",
