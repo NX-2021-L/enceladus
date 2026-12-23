@@ -300,16 +300,33 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
             triples.append((eid, parts))
         elif ":" in str(eid) and legacy_ok:
             legacy.append(eid)
+    def _matched(summary: Any) -> int:
+        # SET r.flow_weight on each matched relationship: properties_set counts them.
+        try:
+            return int(getattr(getattr(summary, "counters", None), "properties_set", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    triple_matched = legacy_matched = 0
     try:
         with repo.session() as session:
             for i in range(0, len(triples), chunk_size):
                 rows = [{"src": p[0], "rtype": p[1], "dst": p[2], "flow": flow_by_edge[eid]}
                         for eid, p in triples[i:i + chunk_size]]
-                session.run(cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT).consume()
+                triple_matched += _matched(session.run(
+                    cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT).consume())
             for i in range(0, len(legacy), chunk_size):
                 rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in legacy[i:i + chunk_size]]
-                session.run(legacy_cypher, rows=rows, delta=delta, mu=mu,
-                            default=FLOW_WEIGHT_DEFAULT).consume()
+                legacy_matched += _matched(session.run(
+                    legacy_cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT).consume())
+        # ENC-TSK-T83-0F: counts for the post-deploy reading (matched vs submitted, legacy apart).
+        logger.info(
+            "[INFO] flow_weight reinforcement: triple_submitted=%d triple_matched=%d "
+            "legacy_submitted=%d legacy_matched=%d unmatched=%d skipped_unrecognised=%d",
+            len(triples), triple_matched, len(legacy), legacy_matched,
+            max(0, len(triples) - triple_matched) + max(0, len(legacy) - legacy_matched),
+            len(edge_ids) - len(triples) - len(legacy),
+        )
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return []
