@@ -1003,6 +1003,11 @@ Resources:
           # so a stack apply that strips this silently repoints the gamma SCI gate at prod --
           # the ENC-ISS-640 write path, re-armed by our own deploy.
           AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
+          # ENC-TSK-T66-0I: the code default is the unsuffixed PROD table ("projects"), so gamma read production's
+          # table by accident of the default and the gamma role (rightly) cannot read it: every desk verb answered
+          # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
+          # to "projects" exactly as before (EnvironmentSuffix is empty there).
+          PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1102,6 +1107,15 @@ Resources:
             # require Query/Scan, so no index ARN is included. Do not broaden without confirming
             # the role actually needs index access.
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+          # ENC-TSK-T66-0I: the desk reads the repo registry (code_repos on the project records: a Scan of the base
+          # table, a GetItem for one project). Base table only, gamma's own table; no Query, no index, no write.
+          # Production's role already reads its table: this policy is IsGamma, so nothing changes there.
+          - Sid: ProjectsGammaRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:Scan
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same
