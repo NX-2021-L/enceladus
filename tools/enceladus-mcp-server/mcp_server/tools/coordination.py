@@ -8,10 +8,12 @@ from typing import Any, Dict, List
 from mcp.types import TextContent
 
 from mcp_server.meta_support import (
+    echo_arguments,
     merge_meta_tool_arguments,
     meta_tool_error,
     meta_tool_success,
     raw_call_summary,
+    redact_text,
     result_metadata,
 )
 from mcp_server.runtime import RUNTIME
@@ -21,6 +23,7 @@ from mcp_server.tools.execute import (
     _action_contract,
     _first_arg,
     _sha256,
+    _truthy_dry_run,
     _with_problem,
     problem_details,
     resolve_call,
@@ -58,17 +61,21 @@ async def coordination_meta(args: dict) -> list[TextContent]:
 
     raw_args = merge_meta_tool_arguments(args, {"action", "arguments"})
 
-    # DVP-TSK-892 follow-up (ruling E2-R16): dry_run:true on a WRITE action returns a
-    # ResolvedCall v1 and dispatches nothing.  A dry_run nested inside `arguments` is the
-    # underlying tool's own native option (e.g. agent.checkout_release_backfill) and still
-    # passes through untouched, as does dry_run on read-only actions.
+    # DVP-TSK-892 follow-up (ruling E2-R16): dry_run on a WRITE action returns a ResolvedCall v1 and dispatches nothing.
+    # ENC-ISS-945: a dry run must never reach a tool that would ignore the key and write. So:
+    #   * a truthy top-level dry_run in ANY form ("true", 1, True) is always answered here, whatever `arguments` holds;
+    #   * a dry_run nested inside `arguments` is the underlying tool's own option and travels to it ONLY when that
+    #     action's input schema declares dry_run (agent.checkout_release_backfill, agent.register, ...); for every other
+    #     write action the server answers it here and the key is never forwarded;
+    #   * dry_run on read-only actions passes through untouched.
     nested = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
-    if (
-        args.get("dry_run") is True
-        and "dry_run" not in nested
-        and not (entry.get("annotations") or {}).get("readOnlyHint")
-    ):
-        return _coordination_dry_run(args, action, entry, raw_args)
+    if not (entry.get("annotations") or {}).get("readOnlyHint"):
+        top_dry = "dry_run" in args and _truthy_dry_run(args.get("dry_run"))
+        nested_dry = "dry_run" in nested and _truthy_dry_run(nested.get("dry_run"))
+        contract = _action_contract(action, "coordination") or {}
+        native = "dry_run" in ((contract.get("inputSchema") or {}).get("properties") or {})
+        if top_dry or (nested_dry and not native):
+            return _coordination_dry_run(args, action, entry, raw_args)
 
     try:
         raw_call = await RUNTIME.invoke_raw_tool(entry["tool"], raw_args)
@@ -76,14 +83,14 @@ async def coordination_meta(args: dict) -> list[TextContent]:
         return meta_tool_error(
             "coordination",
             code="boundary_denied",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
     except Exception as exc:
         return meta_tool_error(
             "coordination",
             code="tool_resolution_failed",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
 
@@ -147,7 +154,7 @@ def _coordination_dry_run(args: dict, action: str, entry: Dict[str, Any], raw_ar
         contract=contract,
         warnings=warnings,
     )
-    summary = {"tool": entry["tool"], "arguments": step_args, "status": "dry_run"}
+    summary = {"tool": entry["tool"], "arguments": echo_arguments(entry["tool"], step_args), "status": "dry_run"}
     return RUNTIME.result_text({
         "success": True,
         "interface_mode": RUNTIME.interface_mode,

@@ -34,6 +34,7 @@ import re
 import ssl
 import sys
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -361,61 +362,12 @@ TRACKER_VALID_CATEGORIES = {
     "task": {"implementation", "investigation", "documentation", "maintenance", "validation"},
     "issue": {"bug", "debt", "risk", "security", "performance"},
 }
-TRACKER_VALID_TRANSITIONS = {
-    "feature": {
-        "planned": {"in-progress"},
-        "in-progress": {"completed"},
-        "completed": {"production"},
-        "production": {"deprecated"},
-    },
-    "task": {
-        "open": {"in-progress"},
-        "in-progress": {"coding-complete"},
-        "coding-complete": {"committed"},
-        "committed": {"pushed"},
-        "pushed": {"merged-main"},
-        "merged-main": {"deployed"},
-        "deployed": {"closed"},
-    },
-    "issue": {
-        "open": {"in-progress", "closed"},
-        "in-progress": {"closed"},
-    },
-}
-TRACKER_REVERT_TRANSITIONS = {
-    "feature": {
-        "in-progress": {"planned"},
-        "completed": {"in-progress"},
-        "production": {"completed"},
-        "deprecated": {"production"},
-    },
-    "task": {
-        "in-progress": {"open"},
-        "coding-complete": {"in-progress"},
-        "committed": {"coding-complete"},
-        "pushed": {"committed"},
-        "merged-main": {"pushed"},
-    },
-    "issue": {
-        "in-progress": {"open"},
-    },
-}
-TRACKER_STATUS_EVIDENCE_REQUIREMENTS = {
-    "task": {
-        "pushed": {
-            "required": ["transition_evidence.commit_sha"],
-            "notes": "commit_sha must be a 40-char lowercase/uppercase hex SHA.",
-        },
-        "merged-main": {
-            "required": ["transition_evidence.merge_evidence"],
-            "notes": "merge_evidence should describe merge confirmation.",
-        },
-        "deployed": {
-            "required": ["transition_evidence.deployment_ref"],
-            "notes": "deployment_ref should point to deployment proof/spec/run.",
-        },
-    }
-}
+# ENC-TSK-T66-0X: the status tables live in mcp_server/lifecycle_table.py, the one place the preflight reads and the one a
+# test (test_preflight_table_t66_0x.py) holds equal to tracker_mutation, lifecycle_service and checkout_service.
+from mcp_server import lifecycle_table as _lifecycle_table  # noqa: E402
+
+TRACKER_VALID_TRANSITIONS = _lifecycle_table.VALID_TRANSITIONS
+TRACKER_REVERT_TRANSITIONS = _lifecycle_table.REVERT_TRANSITIONS
 TRACKER_PRIORITY_ENUM = ("P0", "P1", "P2", "P3")
 
 # GSI names
@@ -557,7 +509,7 @@ def _tool_namespace(tool_name: str) -> str:
         return "projects"
     if name.startswith("tracker_"):
         return "tracker"
-    if name in {"checkout_task", "release_task", "advance_task_status", "append_worklog", "validate_commit_complete"}:
+    if name in {"checkout_task", "release_task", "checkout_recover", "web_verify", "advance_task_status", "append_worklog", "validate_commit_complete"}:
         return "checkout"
     if name.startswith("documents_") or name == "check_document_policy":
         return "documents"
@@ -1690,6 +1642,11 @@ CLIENT_AUDIT_HEADERS = {
 WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
+    "checkout_recover",  # ENC-TSK-T66-0P
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
+    "github_commit_create",  # ENC-TSK-T66-0O
+    "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -2241,6 +2198,97 @@ def _error_code_from_http_status(status_code: int) -> str:
     return "UPSTREAM_ERROR"
 
 
+# ENC-TSK-T66-0V: key rotation is only for a key the service did not accept.
+# Every service of this family answers an unknown or missing key with 401 (checkout _is_authenticated,
+# tracker/document/deploy/project/coordination _authenticate). A 403 means one of three things: the key was
+# accepted but its scope is too narrow (another key may hold the scope, so that one still rotates), a gateway
+# refusal with no typed body (rotates, as before), or the service's own typed refusal after it accepted the key
+# (SCI_REQUIRED, a Cognito-only guard, ...). The last is final: trying another key cannot change it.
+_KEY_SCOPE_REFUSAL = "internal key scope is insufficient"
+
+
+def _refusal_envelope(body: Any) -> Dict[str, Any]:
+    if isinstance(body, dict):
+        envelope = body.get("error_envelope")
+        if isinstance(envelope, dict):
+            return envelope
+        error = body.get("error")
+        if isinstance(error, dict):
+            return error
+    return {}
+
+
+def _refusal_text(body: Any) -> str:
+    envelope = _refusal_envelope(body)
+    text = envelope.get("message")
+    if not text and isinstance(body, dict):
+        text = body.get("error") if isinstance(body.get("error"), str) else body.get("message")
+    return str(text or "").lower()
+
+
+def _refusal_is_typed(body: Any) -> bool:
+    """True when the service itself named the refusal (a code in its envelope, or an SCI failure mode)."""
+    if _refusal_envelope(body).get("code"):
+        return True
+    return isinstance(body, dict) and bool(body.get("sci_failure_mode"))
+
+
+def _key_not_accepted(status: int, body: Any) -> bool:
+    """True when the next key is worth trying; False when this answer is the service's own and final."""
+    if status == 401:
+        return True
+    if status != 403:
+        return False
+    if _KEY_SCOPE_REFUSAL in _refusal_text(body):
+        return True
+    return not _refusal_is_typed(body)
+
+
+def _refusal_rank(status: int, body: Any) -> int:
+    if status == 403 and _refusal_is_typed(body):
+        return 2
+    if status == 403:
+        return 1
+    return 0
+
+
+def _best_refusal(refusals: List[Tuple[Any, ...]]) -> Tuple[Any, ...]:
+    """The most informative of the refusals (status, body, ...): a typed one over a bare 403 over a 401.
+    A tie keeps the earliest, so a keyed answer is never replaced by the keyless one."""
+    best = refusals[0]
+    for item in refusals[1:]:
+        if _refusal_rank(item[0], item[1]) > _refusal_rank(best[0], best[1]):
+            best = item
+    return best
+
+
+def _parse_refusal_text(text: str) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(text) if text else {}
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+_SCI_NEXT_STEPS = [
+    "Call again with your own sci: the Session Claim ID that coordination agent.claim returned to this session.",
+    "If you have no sci, register and claim a session (coordination agent.register, then agent.claim), then repeat the call with the sci it returns.",
+    "The call is missing something this agent holds, so it is not an authority block: do not escalate it.",
+]
+
+
+def _with_sci_next_steps(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """An SCI refusal is the agent's to fix: replace the generic advice (which can say to go to io)."""
+    details = envelope.get("details") if isinstance(envelope.get("details"), dict) else {}
+    if str(envelope.get("code") or "").upper() != "SCI_REQUIRED" and not details.get("sci_failure_mode"):
+        return envelope
+    fixed = dict(envelope)
+    fixed["failure_classification"] = "deterministic-governance"
+    fixed["recommended_next_actions"] = list(_SCI_NEXT_STEPS)
+    return fixed
+
+
+
 def _normalize_legacy_error_payload(
     response_body: Any,
     status_code: int,
@@ -2284,6 +2332,7 @@ def _normalize_legacy_error_payload(
                     "details": merged_details,
                 }
             )
+            normalized_envelope = _with_sci_next_steps(normalized_envelope)
             return {
                 "success": False,
                 "error": message,
@@ -2360,6 +2409,7 @@ def _deploy_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2375,8 +2425,12 @@ def _deploy_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Deployment API unreachable: {exc}", retryable=True)
@@ -2418,6 +2472,7 @@ def _changelog_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2433,8 +2488,12 @@ def _changelog_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Changelog API unreachable: {exc}", retryable=True)
@@ -2781,14 +2840,22 @@ def _try_direct_tool_call(
     _t_invoke = time.perf_counter()
     try:
         keys = key_candidates or [""]
+        refusals: List[Tuple[int, Dict[str, Any], str]] = []
         for idx, key in enumerate(keys):
             attempt_headers = dict(headers)
             if key:
                 attempt_headers["X-Coordination-Internal-Key"] = key
             event = _build_tool_event(method, path, payload, attempt_headers, query)
             status, text = _invoke_tool_lambda_raw(function_name, event)
-            if status in (401, 403) and key and idx < len(keys) - 1:
-                continue
+            # ENC-TSK-T66-0V: only an answer that says the key was not accepted rotates; the service ran
+            # nothing for it, so the next key cannot repeat a write. Its own typed refusal is final.
+            if status in (401, 403):
+                body = _parse_refusal_text(text)
+                if _key_not_accepted(status, body):
+                    refusals.append((status, body, text))
+                    if key and idx < len(keys) - 1:
+                        continue
+                    status, _body, text = _best_refusal(refusals)
             _note_invoke_mode("direct")
             return _translate_tool_response(status, text)
     except _ToolInvokeUnavailable as exc:
@@ -2928,6 +2995,7 @@ def _tracker_api_request(
     if direct is not None:
         return direct
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -2944,8 +3012,12 @@ def _tracker_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Tracker API unreachable: {exc}", retryable=True)
@@ -2955,6 +3027,17 @@ def _tracker_api_request(
             _note_invoke((time.perf_counter() - _t_invoke) * 1000)
 
     return _error_payload("PERMISSION_DENIED", "Authentication required", retryable=False)
+
+
+def _checkout_key_candidates() -> List[str]:
+    """The checkout service's keys in order, each once; the keyless attempt is always the last."""
+    keys: List[str] = []
+    for candidate in (TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS):
+        key = str(candidate or "").strip()
+        if key and key not in keys:
+            keys.append(key)
+    keys.append("")
+    return keys
 
 
 def _checkout_api_request(
@@ -2980,20 +3063,14 @@ def _checkout_api_request(
     # ENC-TSK-S28-0F: direct qualified (:live) invoke on the write path; None -> HTTP below.
     direct = _try_direct_tool_call(
         "checkout", method, CHECKOUT_SERVICE_API_BASE, route, payload, None, headers,
-        [str(c or "").strip() for c in (
-            TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
-        )],
+        _checkout_key_candidates(),
     )
     if direct is not None:
         return direct
 
-    for candidate in (
-        TRACKER_API_INTERNAL_API_KEY,
-        *TRACKER_API_INTERNAL_API_KEYS,
-        *COMMON_INTERNAL_API_KEYS,
-        "",
-    ):
-        key = str(candidate or "").strip()
+    checkout_keys = _checkout_key_candidates()
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
+    for idx, key in enumerate(checkout_keys):
         attempt_headers = dict(headers)
         if key:
             attempt_headers["X-Coordination-Internal-Key"] = key
@@ -3009,8 +3086,12 @@ def _checkout_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and key:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(checkout_keys) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Checkout service unreachable: {exc}", retryable=True)
@@ -3018,7 +3099,6 @@ def _checkout_api_request(
             return _error_payload("INTERNAL_ERROR", f"Checkout API request failed: {exc}", retryable=False)
         finally:
             _note_invoke((time.perf_counter() - _t_invoke) * 1000)
-        break
 
     return _error_payload("PERMISSION_DENIED", "Authentication required", retryable=False)
 
@@ -3090,6 +3170,7 @@ def _projects_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -3105,8 +3186,12 @@ def _projects_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Projects API unreachable: {exc}", retryable=True)
@@ -3153,6 +3238,7 @@ def _coordination_api_request(
     if not key_candidates:
         key_candidates.append("")
 
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
     for idx, key in enumerate(key_candidates):
         attempt_headers = dict(headers)
         if key:
@@ -3168,8 +3254,12 @@ def _coordination_api_request(
                 parsed = json.loads(raw) if raw else {}
             except json.JSONDecodeError:
                 parsed = {"error": raw or str(exc)}
-            if exc.code in (401, 403) and idx < len(key_candidates) - 1:
-                continue
+            if _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))
+                if idx < len(key_candidates) - 1:
+                    continue
+                status, parsed = _best_refusal(refusals)
+                return _normalize_legacy_error_payload(parsed, status)
             return _normalize_legacy_error_payload(parsed, exc.code)
         except urllib.error.URLError as exc:
             return _error_payload("UPSTREAM_ERROR", f"Coordination API unreachable: {exc}", retryable=True)
@@ -4140,7 +4230,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
             description=(
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
-                "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
+                "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
+                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), "
+                "Actions runs (github.run.list, github.run.jobs, github.deploy.lambda for a Lambda deploy's evidence) "
                 "and health lookups. "
                 "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
                 "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
@@ -4154,7 +4246,7 @@ def _code_mode_tool_catalog() -> list[Tool]:
                             "Read action identifier such as projects.list, tracker.get, "
                             "tracker.graphsearch, tracker.sheaf_cohomology, documents.search, "
                             "deploy.history, changelog.version, governance.dictionary, "
-                            "reference.search, code.get, or system.connection_health."
+                            "reference.search, code.get, github.pr.status, or system.connection_health."
                         ),
                     },
                     "arguments": {
@@ -4304,7 +4396,14 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "never invokes the underlying tool and returns a ResolvedCall. Failures carry "
                 "RFC 9457 problem details (errors[].pointer). All steps are validated before the first "
                 "write. Steps may carry id and depends_on: a declared graph runs on a pool of eight "
-                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch."
+                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
+                "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
+                "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
+                "github.pr.update_branch brings its head up to date, "
+                "github.pr.update sets its title and description (the desk keeps its own CCI block), "
+                "github.pr.close and github.pr.reopen close and reopen it. "
+                "Runs: github.run.rerun re-runs a finished run, github.run.start starts one GitHub holds as action_required, "
+                "github.run.dispatch starts a workflow_dispatch workflow; an Environment gate is always io's."
             ),
             inputSchema={
                 "type": "object",
@@ -6236,6 +6335,60 @@ def _raw_tool_definitions() -> list[Tool]:
             },
         ),
         Tool(
+            name="checkout_recover",
+            description=(
+                "Clear a task's checkout that is stuck behind a dead agent session (ENC-TSK-T66-0P). "
+                "Pass your own ENC-SES id as provider and its Session Claim ID as sci. The checkout service clears "
+                "it only when the holder's session is verifiably ended (absent, retired, or past its claim TTL); a live "
+                "holder's checkout is never touched, and a holder that is not an agent session is refused. "
+                "If you hold the checkout yourself this is an ordinary release."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {
+                        "type": "string",
+                        "description": "The task record ID whose checkout is stuck.",
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Your own agent session id (ENC-SES-...).",
+                    },
+                    "sci": {
+                        "type": "string",
+                        "description": "Your Session Claim ID returned by agent.claim.",
+                    },
+                    "governance_hash": {
+                        "type": "string",
+                        "description": "Current governance hash for write authorization.",
+                    },
+                },
+                "required": ["record_id", "provider", "sci", "governance_hash"],
+            },
+        ),
+        Tool(
+            name="web_verify",
+            description=(
+                "Check that a deployed site answers, and get the web_deploy_evidence for deploy-success (ENC-TSK-T66-0S). "
+                "The checkout service makes one GET over https to a host registered on the task's own components "
+                "(a component whose component_address_class is https_url) and returns only url, http_status and "
+                "checked_at: pass those three as transition_evidence.web_deploy_evidence. No redirect is followed, "
+                "no request header of yours is sent, and addresses that are not publicly routable are refused. "
+                "Needs your ENC-SES id, its Session Claim ID, and the active checkout on the task."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "description": "The task you hold the checkout on."},
+                    "url": {"type": "string", "description": "The https URL to check; its host must be registered on one of the task's components."},
+                    "provider": {"type": "string", "description": "Your own agent session id (ENC-SES-...)."},
+                    "sci": {"type": "string", "description": "Your Session Claim ID returned by agent.claim."},
+                    "governance_hash": {"type": "string", "description": "Current governance hash for write authorization."},
+                },
+                "required": ["record_id", "url", "provider", "sci", "governance_hash"],
+            },
+        ),
+        Tool(
             name="advance_task_status",
             description=(
                 "Advances a task's status along the lifecycle arc; the only tool that changes task status. "
@@ -6778,26 +6931,8 @@ def _normalized_status(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
-def _build_forward_path(record_type: str, current_status: str, terminal_status: str) -> List[str]:
-    transitions = TRACKER_VALID_TRANSITIONS.get(record_type, {})
-    path: List[str] = []
-    seen = {current_status}
-    cursor = current_status
-    while cursor != terminal_status:
-        next_options = sorted(transitions.get(cursor, set()))
-        if not next_options:
-            break
-        nxt = next_options[0]
-        path.append(nxt)
-        if nxt in seen:
-            break
-        seen.add(nxt)
-        cursor = nxt
-    if path and path[-1] == terminal_status:
-        return path
-    if current_status == terminal_status:
-        return []
-    return []
+def _build_forward_path(record_type: str, current_status: str, terminal_status: str, arc: Optional[str] = None) -> List[str]:
+    return _lifecycle_table.path_to_terminal(record_type, current_status, terminal_status, arc)
 
 
 async def _tracker_validation_rules(args: dict) -> list[TextContent]:
@@ -6817,10 +6952,18 @@ async def _tracker_validation_rules(args: dict) -> list[TextContent]:
     record = _unwrap_tracker_envelope(resp, record_type)
 
     current_status = _normalized_status(record.get("status"))
-    valid_forward = sorted(TRACKER_VALID_TRANSITIONS.get(record_type, {}).get(current_status, set()))
-    valid_revert = sorted(TRACKER_REVERT_TRANSITIONS.get(record_type, {}).get(current_status, set()))
-    terminal_status = "completed" if record_type == "feature" else "closed"
-    close_path = _build_forward_path(record_type, current_status, terminal_status)
+    # ENC-TSK-T66-0X: answered from the table the live path enforces (mcp_server/lifecycle_table.py), for the task's own arc.
+    arc = _lifecycle_table.arc_of(record) if record_type == "task" else None
+    valid_forward = sorted(
+        t for t in _lifecycle_table.forward_targets(record_type, current_status, arc)
+        if _lifecycle_table.judge(record_type, current_status, t, arc)["allowed"]
+    )
+    valid_revert = sorted(
+        t for t in _lifecycle_table.revert_targets(record_type, current_status)
+        if _lifecycle_table.judge(record_type, current_status, t, arc)["allowed"]
+    )
+    terminal_status = {"feature": "completed", "lesson": "archived", "plan": "complete"}.get(record_type, "closed")
+    close_path = _build_forward_path(record_type, current_status, terminal_status, arc)
 
     checkout_state = {
         "active_agent_session": bool(record.get("active_agent_session")),
@@ -6833,8 +6976,13 @@ async def _tracker_validation_rules(args: dict) -> list[TextContent]:
         "provider_required_for_task_status_change": (record_type == "task"),
         "active_checkout_required_for_task_status_change": (record_type == "task"),
         "owner_match_required_for_task_status_change": (record_type == "task"),
-        "transition_evidence_requirements": TRACKER_STATUS_EVIDENCE_REQUIREMENTS.get(record_type, {}),
+        "transition_evidence_requirements": (
+            _lifecycle_table.evidence_requirements(arc) if record_type == "task" else {}
+        ),
     }
+    if record_type == "task":
+        status_requirements["transition_type"] = arc
+        status_requirements["statuses_of_this_arc"] = list(_lifecycle_table.ARC_STATUSES[arc])
 
     preflight: Dict[str, Any] = {
         "target_status": target_status or None,
@@ -6842,26 +6990,13 @@ async def _tracker_validation_rules(args: dict) -> list[TextContent]:
         "reasons": [],
     }
     if target_status:
-        if target_status == current_status:
-            preflight["allowed"] = True
-            preflight["reasons"].append("No status change required.")
-        elif target_status in valid_forward:
-            preflight["allowed"] = True
-            if target_status in TRACKER_STATUS_EVIDENCE_REQUIREMENTS.get(record_type, {}):
-                req = TRACKER_STATUS_EVIDENCE_REQUIREMENTS[record_type][target_status]
-                preflight["reasons"].append(
-                    f"Transition requires evidence fields: {', '.join(req['required'])}."
-                )
-        elif target_status in valid_revert:
-            preflight["allowed"] = True
-            preflight["reasons"].append(
-                "Revert transition requires transition_evidence.revert_reason."
-            )
-        else:
-            preflight["allowed"] = False
-            preflight["reasons"].append(
-                f"Invalid transition from '{current_status}' to '{target_status}'."
-            )
+        verdict = _lifecycle_table.judge(record_type, current_status, target_status, arc)
+        preflight["allowed"] = verdict["allowed"]
+        preflight["reasons"].extend(verdict["reasons"])
+        if verdict["allowed"] and verdict["kind"] == "forward" and record_type == "task":
+            req = _lifecycle_table.evidence_requirements(arc).get(target_status)
+            if req:
+                preflight["reasons"].append(f"Transition requires evidence fields: {', '.join(req['required'])}.")
 
         if record_type == "task" and target_status != current_status:
             if not provider:
@@ -10639,6 +10774,76 @@ async def _release_task(args: dict) -> list[TextContent]:
     return _result_text(resp)
 
 
+async def _checkout_recover(args: dict) -> list[TextContent]:
+    """checkout_recover -- clear a checkout stuck behind a dead session (ENC-TSK-T66-0P; the route is ENC-TSK-O37).
+
+    A thin client of POST .../task/{id}/recover. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID; only a verifiably ended holder's checkout is cleared; a live holder is
+    refused with 409."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    record_id = args["record_id"]
+    try:
+        project_id, record_type, rid = _parse_record_id(record_id)
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"checkout.recover only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    if not provider or not sci:
+        return _result_text({
+            "error": "provider (your own ENC-SES id) and sci (your Session Claim ID) are required for checkout.recover",
+            "required_fields": ["provider", "sci"],
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/recover", payload=payload)
+    return _result_text(resp)
+
+
+async def _web_verify(args: dict) -> list[TextContent]:
+    """web_verify -- web_deploy_evidence for a task that deploys a site (ENC-TSK-T66-0S, lane D gap G2).
+
+    A thin client of POST .../task/{id}/web_verify. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID that holds the checkout, the host is registered on the task's own components,
+    the address must be publicly routable, and only url, http_status and checked_at come back."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    try:
+        project_id, record_type, rid = _parse_record_id(args["record_id"])
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"web.verify only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    url = args.get("url")
+    missing = [n for n, v in (("provider", provider), ("sci", sci), ("url", url if isinstance(url, str) and url.strip() else "")) if not v]
+    if missing:
+        return _result_text({
+            "error": "provider (your own ENC-SES id), sci (your Session Claim ID) and url are required for web.verify",
+            "required_fields": missing,
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "url": url,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/web_verify", payload=payload)
+    return _result_text(resp)
+
+
 async def _advance_task_status(args: dict) -> list[TextContent]:
     """advance_task_status — Advance a task's lifecycle status via the checkout service."""
     governance_error = _require_governance_hash(args)
@@ -11465,6 +11670,235 @@ async def _code_search(args: dict) -> list[TextContent]:
     return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", passed)))
 
 
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T65-0B: the pull request desk reads (BRD DOC-DAA271DB76AF 5.4).
+# github.pr.status, github.pr.list, github.ci.failure and github.deploy.status under the search tool.
+# The logic is in mcp_server/desk_read.py; this is the transport: one GET on the github_integration API
+# with the internal key the server already holds. That function mints the one narrowed token; none comes back.
+# ============================================================================
+
+def _desk_read_request(path: str, query: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """GET /api/v1/github<path>?<query>. Raises SnapshotTimeout when it does not answer in time."""
+    from mcp_server.code_read import SnapshotTimeout
+
+    url = f"{GITHUB_API_BASE.rstrip('/')}{path}?{urllib.parse.urlencode(query)}"
+    headers = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT}
+    if GITHUB_API_INTERNAL_API_KEY:
+        headers["X-Coordination-Internal-Key"] = GITHUB_API_INTERNAL_API_KEY
+    req = urllib.request.Request(url=url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, (json.loads(text) if text else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        if exc.code in (502, 503, 504) and not parsed:
+            raise SnapshotTimeout() from None  # a gateway or function timeout answers with no body
+        return exc.code, parsed if isinstance(parsed, dict) else {}
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise SnapshotTimeout() from None
+        return 502, {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "the desk route was unreachable"}}
+
+
+def _desk_read_client():
+    from mcp_server.desk_read import DeskReadClient
+
+    return DeskReadClient(fetch=_desk_read_request)
+
+
+async def _github_pr_status(args: dict) -> list[TextContent]:
+    """github.pr.status: state, base, head, mergeable and one line per Actions run on the head commit."""
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.status", passed)))
+
+
+async def _github_pr_list(args: dict) -> list[TextContent]:
+    """github.pr.list: open pull requests with head, base and linked task."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.list", passed)))
+
+
+async def _github_ci_failure(args: dict) -> list[TextContent]:
+    """github.ci.failure: failing job, failing step, the tail of its log (6 KB at most) and annotations."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.ci.failure", passed)))
+
+
+async def _github_deploy_status(args: dict) -> list[TextContent]:
+    """github.deploy.status: recent deploy runs for a ref with conclusion and run link."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.status", passed)))
+
+
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T66-0C: the pull request desk writes (BRD DOC-DAA271DB76AF 5.5).
+# github.pr.open, github.pr.merge and github.pr.update_branch under the execute tool.
+# The logic is in mcp_server/desk_write.py; this is the transport: one POST on the checkout-service API with the
+# internal key the server already holds. The route checks the caller, the registry, the lease and the checks, and
+# mints the one narrowed write token; none comes back, and no title or body.
+# ============================================================================
+
+def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/v1/checkout<path>, once. Raises WriteOutcomeUnknown when the request was sent and no answer came.
+
+    A merge must never be sent twice by this layer, so there is no retry and no fallback to another route: the only
+    second attempt is with the next internal key, and only after an answer that is plainly an authentication refusal
+    (a 401 or 403 that is not the desk's own: the desk's answers carry a ``verb``)."""
+    from mcp_server.desk_write import WriteOutcomeUnknown
+
+    url = f"{CHECKOUT_SERVICE_API_BASE.rstrip('/')}{path}"
+    headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT, "Content-Type": "application/json"}
+    payload = _with_correlation(headers, payload, "POST") or payload
+    body = json.dumps(payload).encode("utf-8")
+    keys = [str(c or "").strip() for c in (
+        TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
+    )]
+    seen: set = set()
+    refusals: List[Tuple[int, Dict[str, Any]]] = []
+    for key in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        attempt = dict(headers)
+        if key:
+            attempt["X-Coordination-Internal-Key"] = key
+        req = urllib.request.Request(url=url, method="POST", headers=attempt, data=body)
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+                try:
+                    parsed_ok = json.loads(resp.read().decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    parsed_ok = {}  # a 2xx that cannot be read: the client answers WRITE_OUTCOME_UNKNOWN
+                return resp.status, (parsed_ok if isinstance(parsed_ok, dict) else {})
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+                parsed = json.loads(raw) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                parsed = {}
+            parsed = parsed if isinstance(parsed, dict) else {}
+            desk_answer = "verb" in parsed or "verb" in (parsed.get("error_envelope") or {}).get("details", {})
+            if not desk_answer and _key_not_accepted(exc.code, parsed):
+                refusals.append((exc.code, parsed))  # the key was not accepted and nothing ran
+                if key:
+                    continue  # the next key may be the right one
+                return _best_refusal(refusals)  # the keyless attempt is last: the most informative answer wins
+            return exc.code, parsed  # the service's own answer, final
+        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException) as exc:
+            # The request left. Whether it ran is not known, so it is never repeated here.
+            raise WriteOutcomeUnknown() from exc
+        finally:
+            _note_invoke((time.perf_counter() - t0) * 1000)
+    if refusals:
+        return _best_refusal(refusals)
+    return 403, {"success": False, "error": {"code": "PERMISSION_DENIED", "message": "the desk write route did not accept the server's credential"}}
+
+
+def _desk_write_client():
+    from mcp_server.desk_write import DeskWriteClient
+
+    return DeskWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _desk_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    # Always checked, here as well as at the dispatcher: the route advances the task after it opens the pull request,
+    # and a stale or missing hash must stop the call before anything is written.
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _desk_write_client().write(action, passed)))
+
+
+async def _github_pr_open(args: dict) -> list[TextContent]:
+    """github.pr.open: open the committed task's pull request with its CCI and advance the task to pr."""
+    return await _desk_write("github.pr.open", args)
+
+
+async def _github_pr_merge(args: dict) -> list[TextContent]:
+    """github.pr.merge: merge commit, branch kept; never retried automatically."""
+    return await _desk_write("github.pr.merge", args)
+
+
+async def _github_pr_update_branch(args: dict) -> list[TextContent]:
+    """github.pr.update_branch: bring the head up to date with its base when there is no conflict."""
+    return await _desk_write("github.pr.update_branch", args)
+
+
+async def _github_commit_create(args: dict) -> list[TextContent]:
+    """github.commit.create (ENC-TSK-T66-0O): commit files, or the inverse of one commit, to an agent/* branch; never forced."""
+    return await _desk_write("github.commit.create", args)
+async def _github_run_jobs(args: dict) -> list[TextContent]:
+    """github.run.jobs: every job of a run (or one job) with the fields deploy-success validates; no log text."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.jobs", passed)))
+
+
+async def _github_deploy_lambda(args: dict) -> list[TextContent]:
+    """github.deploy.lambda (ENC-TSK-T66-0P): the Lambda deploy evidence of a Gen2 deploy job, read from its log."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.lambda", passed)))
+
+
+async def _github_run_list(args: dict) -> list[TextContent]:
+    """github.run.list: the Actions runs of a branch or a bare commit, optionally one workflow file."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.list", passed)))
+
+
+# ENC-TSK-T66-0R: the Actions run desk writes (github.run.rerun, github.run.start, github.run.dispatch). The logic is in
+# mcp_server/desk_runs.py; the transport is the pull request verbs' own (one POST on the checkout-service API, never retried).
+def _run_write_client():
+    from mcp_server.desk_runs import RunWriteClient
+
+    return RunWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _run_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _run_write_client().write(action, passed)))
+
+
+async def _github_run_rerun(args: dict) -> list[TextContent]:
+    """github.run.rerun: re-run a finished run (its failed jobs by default); never retried automatically."""
+    return await _run_write("github.run.rerun", args)
+
+
+async def _github_run_start(args: dict) -> list[TextContent]:
+    """github.run.start: start a run GitHub holds as action_required. Never an Environment approval."""
+    return await _run_write("github.run.start", args)
+
+
+async def _github_run_dispatch(args: dict) -> list[TextContent]:
+    """github.run.dispatch: start a workflow_dispatch workflow on a ref; returns the run it started when it can be found."""
+    return await _run_write("github.run.dispatch", args)
+
+
+async def _github_pr_update(args: dict) -> list[TextContent]:
+    """github.pr.update: the title and description of the task's own open pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.update", args)
+
+
+async def _github_pr_close(args: dict) -> list[TextContent]:
+    """github.pr.close: close the task's own pull request; its branch is kept (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.close", args)
+
+
+async def _github_pr_reopen(args: dict) -> list[TextContent]:
+    """github.pr.reopen: reopen the task's own closed, unmerged pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.reopen", args)
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -11852,6 +12286,8 @@ _TOOL_HANDLERS = {
     # ENC-FTR-037: Checkout service tools
     "checkout_task": _checkout_task,
     "release_task": _release_task,
+    "checkout_recover": _checkout_recover,
+    "web_verify": _web_verify,
     "advance_task_status": _advance_task_status,
     "append_worklog": _append_worklog,
     "validate_commit_complete": _validate_commit_complete,
@@ -11888,6 +12324,23 @@ _TOOL_HANDLERS = {
     "code_tree": _code_tree,
     "code_get": _code_get,
     "code_search": _code_search,
+    "github_pr_status": _github_pr_status,
+    "github_pr_list": _github_pr_list,
+    "github_ci_failure": _github_ci_failure,
+    "github_deploy_status": _github_deploy_status,
+    "github_pr_open": _github_pr_open,
+    "github_pr_merge": _github_pr_merge,
+    "github_pr_update_branch": _github_pr_update_branch,
+    "github_commit_create": _github_commit_create,
+    "github_run_jobs": _github_run_jobs,
+    "github_run_list": _github_run_list,
+    "github_deploy_lambda": _github_deploy_lambda,
+    "github_run_rerun": _github_run_rerun,
+    "github_run_start": _github_run_start,
+    "github_run_dispatch": _github_run_dispatch,
+    "github_pr_update": _github_pr_update,
+    "github_pr_close": _github_pr_close,
+    "github_pr_reopen": _github_pr_reopen,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

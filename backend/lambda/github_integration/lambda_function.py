@@ -214,6 +214,7 @@ def _get_webhook_secret() -> str:
 
 from enceladus_shared.github_app_auth import LIST_INSTALLATION_SCOPE, GitHubAppConfig, get_installation_token
 import code_snapshot  # ENC-TSK-T64-0C: the snapshot fill (its own module)
+import desk_reads  # ENC-TSK-T65-0A: the four pull request desk reads (its own module)
 import installation_repos  # ENC-TSK-T98: the installation repo list (its own module)
 
 _GITHUB_APP_CONFIG = GitHubAppConfig(
@@ -2046,6 +2047,38 @@ def _handle_code_snapshot(event: Dict, claims: Dict, context: Any) -> Dict:
     return _response(status, payload)
 
 
+_DESK_ROUTES = (
+    ("/github/pr/status", "pr_status"),
+    ("/github/pr/list", "pr_list"),
+    ("/github/ci/failure", "ci_failure"),
+    ("/github/deploy/status", "deploy_status"),
+    ("/github/run/jobs", "run_jobs"),  # ENC-TSK-T66-0R
+    ("/github/run/list", "run_list"),
+    ("/github/deploy/lambda", "lambda_deploy"),  # ENC-TSK-T66-0P
+)
+
+
+def _handle_desk_read(route: str, event: Dict, claims: Dict, context: Any) -> Dict:
+    """GET /api/v1/github/{pr/status,pr/list,ci/failure,deploy/status} (ENC-TSK-T65-0A). The work is in
+    desk_reads.py. One token per request, pull_requests read and actions read on the one repo it names,
+    minted after the registry check."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    budget = max(1.0, remaining() / 1000.0 - 4.0) if callable(remaining) else None
+    status, payload = desk_reads.handle(
+        route,
+        event.get("queryStringParameters") or {},
+        claims,
+        mint=lambda bare: _get_installation_token([bare], desk_reads.DESK_READ_PERMISSIONS),
+        registry=_load_registry(),
+        code_repos=_code_repos,
+        gate_repo=GATE_REPO,
+        transport=code_snapshot.UrllibTransport(),
+        api_base=GITHUB_API_BASE,
+        budget_seconds=budget,
+    )
+    return _response(status, payload)
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     method, path = _path_method(event)
 
@@ -2075,6 +2108,9 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
         return _handle_installation_repos(event, claims)
     elif method == "POST" and "/github/code/snapshot" in path:
         return _handle_code_snapshot(event, claims, context)
+    elif method == "GET" and any(frag in path for frag, _ in _DESK_ROUTES):
+        route = next(name for frag, name in _DESK_ROUTES if frag in path)
+        return _handle_desk_read(route, event, claims, context)
     elif method == "POST" and "/github/issues" in path:
         return _handle_create_issue(event, claims)
     elif method == "POST" and "/github/deploy/gamma-success/" in path:
