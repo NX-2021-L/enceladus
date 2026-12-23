@@ -56,7 +56,8 @@ IMPLICIT_ENGINE = "neo4j"
 # Functions that open the graph through open_repository and read GRAPH_ENGINE (ENC-TSK-T84-0U): the engine sites exist on
 # exactly these resources in 02-compute.yaml. coordination_api invokes graph_query_api and opens no graph.
 GRAPH_CALLERS = frozenset(
-    {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"}
+    {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction",
+     "TitanEmbeddingBackfillFunction"}
 )
 
 

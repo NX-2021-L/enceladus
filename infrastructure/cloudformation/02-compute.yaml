@@ -1112,7 +1112,57 @@ Resources:
   # AgentSessionsGammaAccess is now REDUNDANT drift: io can delete it at any time, with zero
   # access risk, because this CFN-managed policy already grants the same actions on the same
   # resource. Deleting it is the step that actually retires the drift; until then both exist.
-  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the five graph callers' roles. Condition
+  # ENC-TSK-T84-0W (ENC-PLN-111): the sixth graph caller (it opens the graph through open_repository), declared so the
+  # engine switch can reach it. GAMMA ONLY (Condition IsGamma): production is untouched, its function stays outside this
+  # template exactly as today. The live gamma function exists already, so the FIRST deploy that carries this resource
+  # must IMPORT it (name collision otherwise); the code, role and environment below copy the live function so the import
+  # changes nothing. Code is deployed by the Gen2 lane (manifest cfn_managed false is kept for the same reason as the
+  # other Gen2-deployed functions); the placeholder here is never shipped over it.
+  TitanEmbeddingBackfillFunction:
+    Type: AWS::Lambda::Function
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      FunctionName: !Sub "devops-titan-embedding-backfill${EnvironmentSuffix}"
+      Code:
+        ZipFile: "# managed outside CloudFormation"
+      Runtime: python3.12
+      Handler: lambda_function.lambda_handler
+      MemorySize: 1024
+      Timeout: 900
+      Architectures:
+        - arm64
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/devops-titan-embedding-backfill-lambda-role${EnvironmentSuffix}"
+      Layers:
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          # Values copied from the live gamma function (read 2026-12-23) so the import is a no-op; note TRACKER_TABLE and
+          # DOCUMENTS_TABLE carry the unsuffixed names there. Not changed here.
+          TRACKER_TABLE: devops-project-tracker
+          DOCUMENTS_TABLE: documents
+          DDB_REGION: !Ref AWS::Region
+          SECRETS_REGION: !Ref AWS::Region
+          BEDROCK_REGION: !Ref AWS::Region
+          NEO4J_SECRET_NAME: enceladus/neo4j/auradb-credentials
+          CONTENT_STORE_MODE: dual
+          CONTENT_STORE_READ: legacy
+          CONTENT_BUCKET: !Sub "enceladus-content-gamma-${AWS::AccountId}-${AWS::Region}"
+          S3_ENV_PREFIX: "gamma/"
+          # ENC-TSK-T84-0W: engine sites, all on FalkorDBStageOn.
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+      Tags:
+        - Key: Project
+          Value: enceladus
+        - Key: Component
+          Value: graph
+
+  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the six graph callers' roles. Condition
   # FalkorDBStageOn: absent on production and on gamma at stage neo4j.
   GraphCallersInvokeGraphFunction:
     Type: AWS::IAM::Policy
@@ -1125,6 +1175,7 @@ Resources:
         - !Sub "enceladus-prod-health-monitor-role${EnvironmentSuffix}"
         - !Sub "enceladus-graph-health-metrics-role${EnvironmentSuffix}"
         - !Sub "enceladus-neo4j-backup-lambda-role${EnvironmentSuffix}"
+        - !Sub "devops-titan-embedding-backfill-lambda-role${EnvironmentSuffix}"
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
