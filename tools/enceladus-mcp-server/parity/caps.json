@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:05:25Z",
+  "generatedAt": "2026-12-23T11:17:00Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -6447,6 +6447,51 @@
       },
       "requiresGovernanceHash": false,
       "via": "search"
+    },
+    {
+      "name": "web.verify",
+      "title": "Verify a deployed site answers (web_deploy_evidence)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "description": "The task you hold the checkout on."
+          },
+          "url": {
+            "type": "string",
+            "description": "The https URL to check; its host must be registered on one of the task's components."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Your own agent session id (ENC-SES-...)."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Your Session Claim ID returned by agent.claim."
+          },
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash for write authorization."
+          }
+        },
+        "required": [
+          "record_id",
+          "url",
+          "provider",
+          "sci",
+          "governance_hash"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
     }
   ]
 }

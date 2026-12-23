@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.23",
-  "updated_at": "2026-12-23T11:05:25Z",
-  "last_change_summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main).",
+  "version": "2026-12-23.24",
+  "updated_at": "2026-12-23T11:17:28Z",
+  "last_change_summary": "ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gap G2): web.verify, the web_deploy_evidence an MCP-only agent can get. New entity checkout_service.web_verify: POST /api/v1/checkout/{project}/task/{taskId}/web_verify makes one GET over https to a host registered (component_address, class https_url) on the task's own components, refuses any host or address that is not registered and publicly routable, follows no redirect, sends none of the caller's headers, and returns only url, http_status and checked_at. New entity mcp_server.web_verify_action: execute action web.verify over that route. Two API routes (POST and OPTIONS) in 03-api.yaml; no IAM or environment change.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11087,9 +11087,47 @@
           "definition": "execute(checkout.recover, {record_id, provider, sci, governance_hash}) -> the checkout service's answer for POST /api/v1/checkout/{project}/task/{id}/recover (recovered, reason, prior holder). record_id must be a task. provider is the caller's own ENC-SES id and sci its Session Claim ID, both required here as at the service; governance_hash is validated before any call. Nothing else the caller passes reaches the service. A live holder is refused 409, a non-session holder is refused, a bad SCI is refused 403; the service's words come back unchanged."
         }
       }
+    },
+    "checkout_service.web_verify": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0S (BRD DOC-DAA271DB76AF, lane D G2): POST /api/v1/checkout/{project}/task/{taskId}/web_verify (web_verify.py, _handle_web_verify). The web_deploy_evidence an agent with only the MCP can get: the deploy-success gate of a web_deploy task checks only the shape of {url, http_status 200, checked_at}, so this verb makes the request itself and returns exactly those three values. Writes nothing; adds no IAM statement, table or environment variable (it reads the component registry the function already reads and makes an outbound GET).",
+      "fields": {
+        "caller_checks": {
+          "type": "behavior",
+          "definition": "The desk verbs' checks, before any read of the registry or the network: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION), a valid Session Claim ID under the strict SCI gate (403, the gate's own failure mode), and provider holds the active checkout on the task (403 CHECKOUT_REQUIRED with checkout_holder)."
+        },
+        "url_rules": {
+          "type": "behavior",
+          "definition": "body.url must be https (400 URL_NOT_HTTPS), port 443 only (URL_PORT_NOT_ALLOWED), no user name or password (URL_HAS_USERINFO), a host name and not an IP address (URL_HOST_IS_AN_ADDRESS), plain ASCII with no space or control character and at most 2000 characters (URL_INVALID). The fragment is dropped; the normalised https URL is what comes back."
+        },
+        "registered_host": {
+          "type": "behavior",
+          "definition": "The host must equal, exactly (no subdomain, no suffix match), the host of the component_address of a component of the task's OWN components whose component_address_class is https_url (component_address an https URL on 443 with no userinfo). A task with no components, or whose components have no such address, is refused 409 NO_REGISTERED_HOST with a message that says the registry has no usable host and how to get one; a host that is not registered is refused 403 HOST_NOT_REGISTERED and the registered hosts are named."
+        },
+        "address_rules": {
+          "type": "behavior",
+          "definition": "The name is resolved once. Every answer must be a publicly routable address: private, loopback, link-local (including 169.254.169.254), carrier-grade NAT, multicast, reserved, unspecified, 6to4 and Teredo forms, and IPv4-mapped forms of any of these are refused whole (403 ADDRESS_NOT_ALLOWED with blocked_addresses), including when only one of several answers is bad. The connection is then made to a checked address itself with the certificate verified for the host name, so a second lookup cannot change the destination."
+        },
+        "request": {
+          "type": "behavior",
+          "definition": "One GET over TLS 1.2 or newer, connect and read timeouts of 4 s and an overall deadline of 8 s. Request headers: Host, a fixed User-Agent, Accept and Connection: close, and nothing from the caller. Only the status line and headers are read, at most 8192 bytes, then the connection is closed. A redirect is not followed: a 3xx comes back as http_status 3xx, which the gate does not accept as 200. No answer from any checked address is 502 FETCH_FAILED (resolution failure 502 HOST_UNRESOLVED)."
+        },
+        "answer": {
+          "type": "behavior",
+          "definition": "200 {success, verb: web_verify, url, http_status, checked_at}. checked_at is UTC, YYYY-MM-DDTHH:MM:SSZ. Nothing else about the response comes back (no header, body or certificate detail). The agent passes url, http_status and checked_at as transition_evidence.web_deploy_evidence at deploy-success."
+        }
+      }
+    },
+    "mcp_server.web_verify_action": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0S (BRD DOC-DAA271DB76AF, lane D G2): execute action web.verify, the MCP form of checkout_service.web_verify. A thin client; every rule is the service's.",
+      "fields": {
+        "web.verify": {
+          "type": "execute_action",
+          "definition": "execute(web.verify, {record_id, url, provider, sci, governance_hash}) -> {url, http_status, checked_at} as checkout_service.web_verify. record_id must be a task. provider (your own ENC-SES id), sci and url are required here as at the service; governance_hash is validated before any call. Nothing else the caller passes (headers, method, redirect settings) reaches the service. The service's refusals come back in its own words."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main).",
+  "change_summary": "ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gap G2): web.verify, the web_deploy_evidence an MCP-only agent can get. New entity checkout_service.web_verify: POST /api/v1/checkout/{project}/task/{taskId}/web_verify makes one GET over https to a host registered (component_address, class https_url) on the task's own components, refuses any host or address that is not registered and publicly routable, follows no redirect, sends none of the caller's headers, and returns only url, http_status and checked_at. New entity mcp_server.web_verify_action: execute action web.verify over that route. Two API routes (POST and OPTIONS) in 03-api.yaml; no IAM or environment change.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12483,6 +12521,11 @@
       "version": "2026-12-23.23",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0P (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G4, G5, G7): an agent with only the MCP can go back, recover a dead session's checkout, and close a gamma-only code_only task. New entity checkout_service.nonforward_moves: checkout.advance accepts deploy-success -> coding-updates and the tracker's backward moves for the checkout holder, with transition_evidence.revert_reason forwarded, CAI and CCI cleared and a fresh CAI issued where the pass resets, and the earlier pass's merge and deploy evidence refused by later gates. New entity mcp_server.checkout_recover_action: execute action checkout.recover over the unchanged ENC-TSK-O37 route. checkout_service.transition_type_matrix code_only closed gate: the base branch follows deploy_target (gamma: the registry working branch; anything else: main)."
+    },
+    {
+      "version": "2026-12-23.24",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gap G2): web.verify, the web_deploy_evidence an MCP-only agent can get. New entity checkout_service.web_verify: POST /api/v1/checkout/{project}/task/{taskId}/web_verify makes one GET over https to a host registered (component_address, class https_url) on the task's own components, refuses any host or address that is not registered and publicly routable, follows no redirect, sends none of the caller's headers, and returns only url, http_status and checked_at. New entity mcp_server.web_verify_action: execute action web.verify over that route. Two API routes (POST and OPTIONS) in 03-api.yaml; no IAM or environment change."
     }
   ]
 }

@@ -558,7 +558,7 @@ def _tool_namespace(tool_name: str) -> str:
         return "projects"
     if name.startswith("tracker_"):
         return "tracker"
-    if name in {"checkout_task", "release_task", "checkout_recover", "advance_task_status", "append_worklog", "validate_commit_complete"}:
+    if name in {"checkout_task", "release_task", "checkout_recover", "web_verify", "advance_task_status", "append_worklog", "validate_commit_complete"}:
         return "checkout"
     if name.startswith("documents_") or name == "check_document_policy":
         return "documents"
@@ -6275,6 +6275,28 @@ def _raw_tool_definitions() -> list[Tool]:
             },
         ),
         Tool(
+            name="web_verify",
+            description=(
+                "Check that a deployed site answers, and get the web_deploy_evidence for deploy-success (ENC-TSK-T66-0S). "
+                "The checkout service makes one GET over https to a host registered on the task's own components "
+                "(a component whose component_address_class is https_url) and returns only url, http_status and "
+                "checked_at: pass those three as transition_evidence.web_deploy_evidence. No redirect is followed, "
+                "no request header of yours is sent, and addresses that are not publicly routable are refused. "
+                "Needs your ENC-SES id, its Session Claim ID, and the active checkout on the task."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "description": "The task you hold the checkout on."},
+                    "url": {"type": "string", "description": "The https URL to check; its host must be registered on one of the task's components."},
+                    "provider": {"type": "string", "description": "Your own agent session id (ENC-SES-...)."},
+                    "sci": {"type": "string", "description": "Your Session Claim ID returned by agent.claim."},
+                    "governance_hash": {"type": "string", "description": "Current governance hash for write authorization."},
+                },
+                "required": ["record_id", "url", "provider", "sci", "governance_hash"],
+            },
+        ),
+        Tool(
             name="advance_task_status",
             description=(
                 "Advances a task's status along the lifecycle arc; the only tool that changes task status. "
@@ -10712,6 +10734,42 @@ async def _checkout_recover(args: dict) -> list[TextContent]:
     return _result_text(resp)
 
 
+async def _web_verify(args: dict) -> list[TextContent]:
+    """web_verify -- web_deploy_evidence for a task that deploys a site (ENC-TSK-T66-0S, lane D gap G2).
+
+    A thin client of POST .../task/{id}/web_verify. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID that holds the checkout, the host is registered on the task's own components,
+    the address must be publicly routable, and only url, http_status and checked_at come back."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    try:
+        project_id, record_type, rid = _parse_record_id(args["record_id"])
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"web.verify only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    url = args.get("url")
+    missing = [n for n, v in (("provider", provider), ("sci", sci), ("url", url if isinstance(url, str) and url.strip() else "")) if not v]
+    if missing:
+        return _result_text({
+            "error": "provider (your own ENC-SES id), sci (your Session Claim ID) and url are required for web.verify",
+            "required_fields": missing,
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "url": url,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/web_verify", payload=payload)
+    return _result_text(resp)
+
+
 async def _advance_task_status(args: dict) -> list[TextContent]:
     """advance_task_status — Advance a task's lifecycle status via the checkout service."""
     governance_error = _require_governance_hash(args)
@@ -12082,6 +12140,7 @@ _TOOL_HANDLERS = {
     "checkout_task": _checkout_task,
     "release_task": _release_task,
     "checkout_recover": _checkout_recover,
+    "web_verify": _web_verify,
     "advance_task_status": _advance_task_status,
     "append_worklog": _append_worklog,
     "validate_commit_complete": _validate_commit_complete,

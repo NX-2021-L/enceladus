@@ -224,6 +224,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "checkout.release": _entry("release_task", "Release task checkout", TRANSITION, gov=True),
         # ENC-TSK-T66-0P (lane D, G5): the governed stale-holder recovery route of ENC-TSK-O37, unchanged.
         "checkout.recover": _entry("checkout_recover", "Recover a dead session's task checkout", TRANSITION, gov=True),
+        # ENC-TSK-T66-0S (lane D, G2): web_deploy_evidence for a task that deploys a site, made by the checkout service.
+        "web.verify": _entry("web_verify", "Verify a deployed site answers (web_deploy_evidence)", TRANSITION, gov=True),
         "checkout.advance": _entry(
             "advance_task_status", "Advance task status", TRANSITION, gov=True,
             output=_minted(

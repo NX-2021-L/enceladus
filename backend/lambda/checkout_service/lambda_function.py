@@ -112,6 +112,7 @@ from enceladus_shared.github_app_auth import (
 
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
 import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
+import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -5140,6 +5141,53 @@ def _desk_deps() -> "_desk_writes.Deps":
     )
 
 
+def _web_verify_strict_claim(session_id: str, sci: Any) -> None:
+    """The desk's strict claim check, re-raised as web.verify's own typed refusal."""
+    try:
+        _desk_strict_claim(session_id, sci)
+    except _desk_writes.DeskWriteError as exc:
+        raise _web_verify.WebVerifyError(exc.status, exc.code, exc.message, **dict(exc.details)) from None
+
+
+def _web_verify_components(component_ids: Any) -> list:
+    """The registry rows of the task's components, reduced to the two address fields. Missing rows are left out."""
+    out = []
+    for cid in component_ids or []:
+        resp = _ddb.get_item(
+            TableName=COMPONENTS_TABLE,
+            Key={"component_id": {"S": str(cid)}},
+            ProjectionExpression="component_id, component_address, component_address_class",
+        )
+        item = resp.get("Item")
+        if not item:
+            continue
+        out.append({
+            "component_id": str(cid),
+            "component_address": (item.get("component_address") or {}).get("S", ""),
+            "component_address_class": (item.get("component_address_class") or {}).get("S", ""),
+        })
+    return out
+
+
+def _web_verify_deps() -> "_web_verify.Deps":
+    return _web_verify.Deps(
+        get_task=_get_task,
+        strict_claim=_web_verify_strict_claim,
+        load_components=_web_verify_components,
+        resolve=_web_verify.system_resolve,
+        fetch=_web_verify.pinned_get,
+    )
+
+
+def _handle_web_verify(project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/web_verify (ENC-TSK-T66-0S): the three values of web_deploy_evidence, fetched here."""
+    status, out = _web_verify.run(_web_verify_deps(), project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
 def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
     """POST .../task/{id}/pr_open | pr_merge | pr_update_branch."""
     status, out = _desk_writes.run(verb, _desk_deps(), project_id, task_id, body)
@@ -5237,6 +5285,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             if method == "POST":
                 return _handle_log(project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for log")
+
+        if action == _web_verify.VERB:  # ENC-TSK-T66-0S
+            if method == "POST":
+                return _handle_web_verify(project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
 
         if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
             if method == "POST":

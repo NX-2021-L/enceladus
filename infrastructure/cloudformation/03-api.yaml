@@ -2273,6 +2273,23 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
+  RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   RoutePostCoordinationAuthCognitoSession:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsProduction
