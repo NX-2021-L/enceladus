@@ -174,6 +174,17 @@ class TestBatchedWrites(unittest.TestCase):
         self.assertTrue(any("type(r) = row.rtype" in q for q in stmts))
         self.assertTrue(any("elementId(r) = row.edge_id" in q for q in stmts))
 
+    def test_reinforcement_logs_matched_and_legacy_counts(self):
+        import logging
+        driver = _FakeDriver()
+        with self.assertLogs(fwr.logger, level=logging.INFO) as cm:
+            fwr._apply_reinforcement(driver, {"S1|RELATED_TO|D1": 2, "4:abc:7": 3, "weird": 1},
+                                     delta=0.2, mu=0.2)
+        line = [m for m in cm.output if "flow_weight reinforcement:" in m][0]
+        self.assertIn("triple_submitted=1", line)
+        self.assertIn("legacy_submitted=1", line)
+        self.assertIn("skipped_unrecognised=1", line)
+
     def test_reinforcement_chunks_large_batches(self):
         driver = _FakeDriver()
         flow_by_edge = {f"S{i}|RELATED_TO|D{i}": 1 for i in range(1250)}
