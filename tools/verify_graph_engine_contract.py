@@ -53,6 +53,11 @@ GRAPH_LAYER_MARKER = "io-kit-graph"
 ENGINE_VAR = "GRAPH_ENGINE"
 CONNECTION_PREFIX = "FALKORDB_"
 IMPLICIT_ENGINE = "neo4j"
+# Functions that open the graph through open_repository and read GRAPH_ENGINE (ENC-TSK-T84-0U): the engine sites exist on
+# exactly these resources in 02-compute.yaml. coordination_api invokes graph_query_api and opens no graph.
+GRAPH_CALLERS = frozenset(
+    {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"}
+)
 
 
 def signals(env: Dict[str, str], layers: List[str]) -> Dict[str, Any]:
@@ -195,10 +200,19 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
         elif isinstance(node, str) and GRAPH_LAYER_MARKER in node and not guarded:
             failures.append(f"{where}: the {GRAPH_LAYER_MARKER} layer is attached outside a plane-keyed condition")
 
+    carriers = set()
     for lid, res in (template.get("Resources") or {}).items():
         if isinstance(res, dict):
             res_guarded = res.get("Condition") in allowed
             walk(res.get("Properties"), res_guarded, lid)
+            variables = (((res.get("Properties") or {}).get("Environment") or {}).get("Variables") or {})
+            if res.get("Type") == "AWS::Lambda::Function" and ENGINE_VAR in variables:
+                carriers.add(lid)
+    if carriers != GRAPH_CALLERS:
+        failures.append(
+            f"GRAPH_ENGINE sites are on {sorted(carriers)} but the graph callers are {sorted(GRAPH_CALLERS)}; "
+            f"missing={sorted(GRAPH_CALLERS - carriers)} extra={sorted(carriers - GRAPH_CALLERS)}"
+        )
     return failures
 
 
