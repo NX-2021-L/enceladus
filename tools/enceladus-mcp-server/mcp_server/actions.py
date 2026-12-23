@@ -240,6 +240,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
         "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
         "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
+        # ENC-TSK-T66-0O: a commit through the MCP (BRD 3.2, io's ask): blobs, tree, commit and a fast-forward-only ref on an agent/* branch.
+        "github.commit.create": _entry("github_commit_create", "Commit files to an agent branch", TRANSITION, gov=True),
         # ENC-TSK-T66-0R: the Actions run desk writes. Same caller checks as the pull request verbs, one actions:write token,
         # one audit line on the task first, never retried; none of the three can approve an Environment gate.
         "github.run.rerun": _entry("github_run_rerun", "Re-run a finished Actions run", TRANSITION, gov=True),

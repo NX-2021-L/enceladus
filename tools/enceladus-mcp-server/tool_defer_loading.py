@@ -47,6 +47,7 @@ BM25_REPRESENTATIVE_QUERIES: Tuple[str, ...] = (
     "which pull requests are open and what is their status",
     "open the pull request for my committed task",
     "merge a pull request when its checks are green",
+    "commit my file changes to a branch without git",
 )
 
 # ENC-TSK-T63-0A (BRD DOC-DAA271DB76AF section 5.8, surface S1): the text a client reads at
@@ -62,17 +63,17 @@ Enceladus: io's governed delivery system. Four tools.
 search: read-only. Records, docs, governance, deploys; code: code.repos, code.tree,
 code.search, code.get (registered repos, any ref); pull requests: github.pr.status,
 github.pr.list, github.ci.failure, github.deploy.status. actions.schemas lists actions.
-get_compact_context: record or topic context.
-execute: governed writes (tracker.*, checkout.*, documents.*); pull
-request desk: github.pr.open (writes the CCI), github.pr.merge,
-github.pr.update_branch. On enceladus they need io's delivery lease.
-coordination: dispatch plans, capabilities, agent identity.
+get_compact_context: context for a record.
+execute: governed writes (tracker.*, checkout.*, documents.*); GitHub desk:
+github.commit.create (no git), github.pr.open (writes the CCI),
+github.pr.merge, github.pr.update_branch. On enceladus they need io's delivery lease.
+coordination: dispatch, capabilities, agent identity.
 Start: search system.connection_health (governance hash).
 GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): GitHub only as the
-enceladus-integration App, via Enceladus or a delivery host's own mint: no GitHub app, gh login or
-token; never ask for or store one. Before saying a repo cannot be read, call code.repos. Cite path and commit for code
-claims. A change is a commit on a checked-out task, in a pull request with its CCI. A merge
-needs io's word and is not a deploy. Gates, branch protection, repo settings: io's. Report a
+enceladus-integration App, via Enceladus or a delivery host's own mint: no GitHub app, gh login
+or token; never ask for or store one. Before saying a repo cannot be read, call code.repos. Cite path and commit for code
+claims. A change: a commit on a checked-out task, in a PR with its CCI. A merge
+needs io's word and is not a deploy. Gates and repo settings: io's. Report a
 refusal; never route around it. If unsure, ask io.
 """.strip()
 

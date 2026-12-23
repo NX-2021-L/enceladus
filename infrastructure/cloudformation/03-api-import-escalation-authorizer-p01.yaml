@@ -2015,6 +2015,7 @@ Resources:
 
   # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
   RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
+  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
   RoutePostCheckoutByProjectTaskByTaskIdPrUpdate:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
@@ -2024,6 +2025,10 @@ Resources:
       Target: !Sub integrations/${CheckoutApiIntegration}
 
   RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
       RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update
       Target: !Sub integrations/${CheckoutApiIntegration}
 
@@ -2033,6 +2038,7 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
       Target: !Sub integrations/${CheckoutApiIntegration}
 
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update

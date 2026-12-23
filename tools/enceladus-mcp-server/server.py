@@ -1693,6 +1693,7 @@ WRITE_AUDIT_TOOLS = frozenset({
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
     "checkout_recover",  # ENC-TSK-T66-0P
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
+    "github_commit_create",  # ENC-TSK-T66-0O
     "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
 })
@@ -11759,6 +11760,9 @@ async def _github_pr_update_branch(args: dict) -> list[TextContent]:
     return await _desk_write("github.pr.update_branch", args)
 
 
+async def _github_commit_create(args: dict) -> list[TextContent]:
+    """github.commit.create (ENC-TSK-T66-0O): commit files, or the inverse of one commit, to an agent/* branch; never forced."""
+    return await _desk_write("github.commit.create", args)
 async def _github_run_jobs(args: dict) -> list[TextContent]:
     """github.run.jobs: every job of a run (or one job) with the fields deploy-success validates; no log text."""
     passed = dict(args)
@@ -12249,6 +12253,7 @@ _TOOL_HANDLERS = {
     "github_pr_open": _github_pr_open,
     "github_pr_merge": _github_pr_merge,
     "github_pr_update_branch": _github_pr_update_branch,
+    "github_commit_create": _github_commit_create,
     "github_run_jobs": _github_run_jobs,
     "github_run_list": _github_run_list,
     "github_run_rerun": _github_run_rerun,
