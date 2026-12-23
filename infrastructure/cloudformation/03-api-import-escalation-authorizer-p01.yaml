@@ -535,7 +535,7 @@ Resources:
       Target: !Sub integrations/${TrackerMutationGammaLiveIntegration}
 
   # Dedup tier-review surface (ENC-TSK-I08 / FTR-115 P4) ? POST op=propose|approve.
-  # Makes the deploy-success dedup-review Lambda HTTP-reachable on v4-gamma.
+  # Makes the deploy-success dedup-review Lambda HTTP-reachable on gamma.
   RouteTrackerDedupReviewGamma:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsGamma
@@ -2973,7 +2973,7 @@ Resources:
       Target: !Sub integrations/${CoordinationApiIntegration}
 
   # ENC-TSK-J46 / ENC-FTR-096 Ph2: lesson-candidate curation (gamma-only per
-  # DOC-499FA089EC30 -- v3-prod is frozen pending the io-gated cutover).
+  # DOC-499FA089EC30 -- prod is frozen pending the io-gated cutover).
   RouteLessonCandidatesApprove:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsGamma
@@ -2991,7 +2991,7 @@ Resources:
       Target: !Sub integrations/${CoordinationApiIntegration}
 
   # ENC-TSK-J70 / ENC-FTR-121 Ph3: Escalations approval surface (gamma-only per
-  # DOC-499FA089EC30 -- v3-prod promotion is io-gated per DOC-B716E8FB10B6).
+  # DOC-499FA089EC30 -- prod promotion is io-gated per DOC-B716E8FB10B6).
   # GET feed + Cognito-gated approve/deny on coordination_api; the tracker apply
   # route is the HTTP lane to applyEscalatedMutation (ENC-TSK-J69) -- idempotent,
   # only actionable while the escalation is io-approved and unapplied.
@@ -3036,10 +3036,10 @@ Resources:
       RouteKey: "POST /api/v1/tracker/{projectId}/{recordType}/{recordId}/apply"
       Target: !Sub integrations/${TrackerMutationIntegration}
 
-  # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness ? paused v3-prod Environment
+  # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness ? paused prod Environment
   # approvals + stale-checkout locks. Read-only, Cognito-gated inside the
   # handlers (same posture as the Escalations feed above). Gamma-only for now,
-  # matching this task's scope; a v3-prod promotion of this surface would need
+  # matching this task's scope; a prod promotion of this surface would need
   # its own io-gated follow-up, same as escalations' DOC-B716E8FB10B6 note.
   RouteQueuePausedApprovals:
     Type: AWS::ApiGatewayV2::Route

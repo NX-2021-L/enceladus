@@ -1,7 +1,7 @@
 name: CloudFormation OpenSearch Node Stack Deploy
 
 # ENC-TSK-L39 — gamma-only self-hosted OpenSearch node (t4g.small / single-AZ).
-# DEPLOY TARGET: gamma (v4) ONLY. v3-prod is FROZEN (DOC-499FA089EC30).
+# DEPLOY TARGET: gamma (v4) ONLY. prod is FROZEN (DOC-499FA089EC30).
 # EscalatedPrereq: CFN deploy role needs ec2:RunInstances + iam:PassRole (DOC-359655466119).
 
 on:
@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${ENVIRONMENT_SUFFIX}" != "-gamma" ]; then
-            echo "::error::OpenSearch node stack is gamma-only (v3-prod is FROZEN, DOC-499FA089EC30)."
+            echo "::error::OpenSearch node stack is gamma-only (prod is FROZEN, DOC-499FA089EC30)."
             exit 1
           fi
           echo "Gamma target confirmed (ENVIRONMENT_SUFFIX=${ENVIRONMENT_SUFFIX})."
@@ -166,7 +166,7 @@ jobs:
     if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: v4-gamma
+    environment: gamma
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

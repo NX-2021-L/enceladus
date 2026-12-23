@@ -162,7 +162,7 @@ def evidence_from_lines(lines: Sequence[str], function_name: str) -> Dict[str, A
 
 def environment_of(function_name: str) -> str:
     """Derived from the function name (gamma functions end in -gamma; production's have no suffix)."""
-    return "v4-gamma" if function_name.endswith("-gamma") else "v3-prod"
+    return "gamma" if function_name.endswith("-gamma") else "prod"
 
 
 def check_job(job: Mapping[str, Any], run: Mapping[str, Any], repo: str, allowed_branches: Sequence[str]) -> None:

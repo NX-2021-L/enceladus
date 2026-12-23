@@ -203,7 +203,7 @@ COORDINATION_TABLE = os.environ.get("COORDINATION_TABLE", "coordination-requests
 TRACKER_TABLE = os.environ.get("TRACKER_TABLE", "devops-project-tracker")
 PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE", "projects")
 # ENC-TSK-M27 deploy-nudge (2026-07-08): the queue-read surfaces below merged in
-# #958 but the v4-gamma affected-set detector (tools/compute_affected_targets.py
+# #958 but the gamma affected-set detector (tools/compute_affected_targets.py
 # resolve_last_deployed_sha) raced a concurrent CFN stack deploy that posted its
 # own success Deployment record for the same commit, so base_sha==head_sha and
 # the Lambda deploy step skipped this function (0 functions deployed). This
@@ -11482,7 +11482,7 @@ def _handle_queue_paused_approvals(event: Dict[str, Any], claims: Dict[str, Any]
     """GET /api/v1/coordination/queue/paused-approvals -- ENC-TSK-M27 AC1.
 
     Surfaces GitHub Actions workflow runs currently blocked on a required
-    reviewer for the v3-prod Environment (the promote-gamma-to-prod lane's
+    reviewer for the prod Environment (the promote-gamma-to-prod lane's
     manual approval gate). Cognito-only, same as the escalations feed --
     this is the human "Requires io" queue view, not an agent surface.
     Read-only: two GitHub GET calls per request (list + pending_deployments
@@ -11519,10 +11519,12 @@ def _handle_queue_paused_approvals(event: Dict[str, Any], claims: Dict[str, Any]
                 str((dep.get("environment") or {}).get("name") or "")
                 for dep in deployments
             ]
-        # Only surface runs actually paused on the v3-prod Environment gate;
+        # Only surface runs actually paused on the prod Environment gate;
         # if pending_deployments couldn't be read, fall back to including the
         # run rather than silently dropping a real approval need.
-        if environments and not any(env.lower() == "v3-prod" for env in environments):
+        # ENC-TSK-T84: the environment was renamed v3-prod -> prod; runs paused before the rename still report the old
+        # name, so both are accepted (deprecated: drop the old one once no such run can exist).
+        if environments and not any(env.lower() in ("prod", "v3-prod") for env in environments):
             continue
         paused.append({
             "id": run_id,
@@ -19857,7 +19859,7 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     if method == "GET" and path == "/api/v1/coordination/escalations":
         return _handle_escalations_feed(event, claims or {})
 
-    # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness — paused v3-prod
+    # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness — paused prod
     # Environment approvals + stale-checkout locks. Read-only, Cognito-gated.
     if method == "GET" and path == "/api/v1/coordination/queue/paused-approvals":
         return _handle_queue_paused_approvals(event, claims or {})

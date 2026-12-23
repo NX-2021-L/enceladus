@@ -4,8 +4,8 @@ name: OIDC Trust Probe
 # OIDC token (sub=repo:...:environment:<name>) can assume the CFN deploy role
 # after the trust-policy extension. Read-only: decodes its own token's claims
 # and calls sts get-caller-identity. Dispatch with the environment to probe;
-# v3-prod dispatches pause on the required-reviewer gate like any other
-# v3-prod job, which is itself part of what this workflow proves.
+# prod dispatches pause on the required-reviewer gate like any other
+# prod job, which is itself part of what this workflow proves.
 
 on:
   workflow_dispatch:
@@ -13,9 +13,9 @@ on:
       target_environment:
         description: "GitHub Environment whose OIDC sub to probe"
         type: choice
-        options: [v4-gamma, v3-prod]
+        options: [gamma, prod]
         required: true
-        default: v4-gamma
+        default: gamma
 
 permissions:
   contents: read

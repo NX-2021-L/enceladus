@@ -75,7 +75,7 @@ class HappyPath(unittest.TestCase):
         out = Fakes().go()
         self.assertEqual(out["lambda_deploy_evidence"], {
             "function_name": FN, "version": "716", "updated_at": "2026-12-23T10:46:06+00:00", "status": "Success"})
-        self.assertEqual((out["head_sha"], out["run_id"], out["job_id"], out["environment"]), ("a" * 40, 77, 158515181630, "v4-gamma"))
+        self.assertEqual((out["head_sha"], out["run_id"], out["job_id"], out["environment"]), ("a" * 40, 77, 158515181630, "gamma"))
 
     def test_the_evidence_passes_the_real_deploy_success_validator_unchanged(self):
         ok, msg = checkout_service._validate_lambda_deploy_evidence(Fakes().go()["lambda_deploy_evidence"])
@@ -103,8 +103,8 @@ class HappyPath(unittest.TestCase):
         self.assertEqual(sorted(Fakes().go()), ["environment", "head_sha", "job_id", "lambda_deploy_evidence", "repo", "run_id", "source", "success"])
 
     def test_the_environment_follows_the_function_name(self):
-        self.assertEqual(dl.environment_of("enceladus-x-gamma"), "v4-gamma")
-        self.assertEqual(dl.environment_of("enceladus-x"), "v3-prod")
+        self.assertEqual(dl.environment_of("enceladus-x-gamma"), "gamma")
+        self.assertEqual(dl.environment_of("enceladus-x"), "prod")
 
 
 class Refusals(unittest.TestCase):

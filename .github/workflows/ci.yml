@@ -179,7 +179,7 @@ jobs:
           python3 -m unittest tools.test_write_kind_stamp_guard_s47_0b -v
 
       # ENC-TSK-J65 / ENC-FTR-120: no agent-reachable git operation may mutate
-      # v3-prod without the environment reviewer gate. Fail-closed: unclassified
+      # prod without the environment reviewer gate. Fail-closed: unclassified
       # workflows and ungated prod-mutating jobs fail CI here.
       # ENC-TSK-O99 / ENC-ISS-660: nothing in CI had any notion of IAM REACH.
       # ENC-TSK-O80 introduced an AWS::Glue::Database the CloudFormation deploy
@@ -319,6 +319,19 @@ jobs:
           set -euo pipefail
           python3 -m unittest tools.test_production_freeze -v
 
+      - name: Environment names are prod and gamma (ENC-TSK-T84)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 tools/check_environment_names.py
+          python3 -m unittest tools.test_check_environment_names tools.test_planes_declaration -v
+
+      - name: Surgical fix decision tool and workflow guard (ENC-TSK-T84-0X)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest tools.test_surgical_fix tools.test_surgical_workflows -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
@@ -328,7 +341,7 @@ jobs:
       - name: UI CDN stack recovery is prod fail-closed (ENC-ISS-816)
         run: python3 -m unittest tools.test_ui_cdn_stack_recovery -v
 
-      - name: v3-prod promote preflight self-tests (ENC-TSK-Q21 FR-8)
+      - name: prod promote preflight self-tests (ENC-TSK-Q21 FR-8)
         run: |
           set -euo pipefail
           python3 -m unittest tools.test_promote_preflight -v

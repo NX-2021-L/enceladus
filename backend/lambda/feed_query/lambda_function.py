@@ -29,7 +29,7 @@ Environment variables:
     DOCUMENTS_TABLE           default: documents
     GRAPH_QUERY_API_FUNCTION  default: "" (unset disables the OpenSearch tier,
                               ENC-TSK-M39 -- full refresh falls back to the DDB
-                              fan-out unconditionally, e.g. on v3-prod where
+                              fan-out unconditionally, e.g. on prod where
                               graph_query_api has no OpenSearch/VPC access)
 """
 
@@ -91,7 +91,7 @@ COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "")
 FEED_PUBLISHER_FUNCTION = os.environ.get("FEED_PUBLISHER_FUNCTION", "devops-feed-publisher")
 # ENC-TSK-M39: graph_query_api is already VPC-attached with OpenSearch access;
 # feed_query invokes it as a selection-tier proxy instead of joining the VPC
-# itself. Empty/unset means the OpenSearch tier is unavailable (e.g. v3-prod).
+# itself. Empty/unset means the OpenSearch tier is unavailable (e.g. prod).
 GRAPH_QUERY_API_FUNCTION = os.environ.get("GRAPH_QUERY_API_FUNCTION", "")
 OPENSEARCH_TIER_INVOKE_TIMEOUT_S = 5
 CORS_ORIGIN = "https://enceladus.jreese.net"

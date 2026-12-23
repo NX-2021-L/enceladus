@@ -11,10 +11,11 @@ long-lived AWS access keys live in GitHub secrets under Gen2.
 
 - `github-actions-v3-prod-deploy-role-trust-policy.json` \u2014 trust policy for
   `GitHubActions-V3Prod-DeployRole`. Allows `sts:AssumeRoleWithWebIdentity` from the
-  GitHub OIDC provider ONLY for workflow runs that target the `v3-prod` environment.
+  GitHub OIDC provider ONLY for workflow runs that target the `prod` environment.
 
-- `github-actions-v4-prod-deploy-role-trust-policy.json` \u2014 trust policy for
-  `GitHubActions-V4Prod-DeployRole`. Same pattern, scoped to `v4-prod`.
+- `github-actions-ui-deploy-role-trust-policy.json` \u2014 trust policy for
+  `enceladus-ui-deploy-github-role` (ref main, main:*, and the environments prod, gamma and, until the old ones are retired, their old names).
+  Mirrors the live role as read back 2026-12-23 (ENC-TSK-T84).
 
 - `release-bot-installation-README.md` \u2014 AC-2 prerequisite runbook for installing
   the release-bot GitHub App. Installation is a GitHub UI action performed by the
@@ -32,7 +33,7 @@ The `sub` claim format produced by GitHub OIDC is:
 repo:<owner>/<repo>:environment:<environment-name>
 ```
 
-For Gen2, environments `v3-prod` and `v4-prod` are GitHub-configured environments
+For Gen2, the environments `prod` and `gamma` (the old names are still trusted until those environments are retired) are GitHub-configured environments
 with a required-reviewer rule. A workflow can only produce that `sub` if it is
 already gated by the environment's required-reviewer approval. The OIDC trust
 policy is the second gate \u2014 AWS side.
@@ -44,10 +45,6 @@ aws iam create-role \
   --role-name GitHubActions-V3Prod-DeployRole \
   --assume-role-policy-document \
     file://infrastructure/iam/github-actions-v3-prod-deploy-role-trust-policy.json
-aws iam create-role \
-  --role-name GitHubActions-V4Prod-DeployRole \
-  --assume-role-policy-document \
-    file://infrastructure/iam/github-actions-v4-prod-deploy-role-trust-policy.json
 ```
 
 Permissions policies are attached in Phase 2 / F60 when the reusable deploy workflow

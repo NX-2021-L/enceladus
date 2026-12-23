@@ -172,7 +172,7 @@ class TestBuildWorkflowSingleMcpProducer(unittest.TestCase):
 
     def test_guard_is_invoked_via_guard_tools_path_not_bare_tools_path(self):
         # ENC-TSK-Q07 follow-up 2 (ENC-ISS-778 P0, run 35178646448): a real
-        # v3-prod promote checks out a PROMOTED (v4/main) tree in this job's
+        # prod promote checks out a PROMOTED (v4/main) tree in this job's
         # primary checkout, which does not contain
         # tools/assert_lambda_artifact_contents.py (that script exists only
         # on main). The guard MUST be invoked from the separate workflow-

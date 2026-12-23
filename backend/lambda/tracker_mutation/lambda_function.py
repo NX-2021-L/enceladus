@@ -3736,7 +3736,7 @@ def _add_checkout_state_ne_filter(checkout_state_ne: str, filter_parts: List[str
 # ENC-TSK-R35 (ENC-PLN-100 C3.2 / BRD FR-24 / ruling A11): compact default
 # projection for the list route.
 #
-# Behind TRACKER_LIST_COMPACT ("false" == today's behavior; "true" on v4-gamma
+# Behind TRACKER_LIST_COMPACT ("false" == today's behavior; "true" on gamma
 # via 02-compute.yaml). When ON and the caller passes no `fields=`, each list
 # row carries only the _LIST_COMPACT_FIELDS summary attributes -- description,
 # every *evidence* field, history/worklog, technical_notes etc. are NOT read

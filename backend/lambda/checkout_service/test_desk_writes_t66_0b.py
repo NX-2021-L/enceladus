@@ -419,7 +419,9 @@ def test_merge_of_a_pr_that_changes_a_workflow_file_is_named_for_a_human():
     files = [{"filename": "backend/x.py"}, {"filename": ".github/workflows/ci.yml"}]
     env = merge_env(merge_status=403, merge_data={"message": msg}, pr_files=files)
     st, out = call("pr_merge", env)
-    assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN" and msg in out["message"]
+    # ENC-TSK-U03: the files are read BEFORE the merge, so a merge without io's word is refused without a PUT
+    assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN" and "io_word true with head_sha" in out["message"]
+    assert not [c for c in env.calls if c[0] == "PUT"]
     env = Env(task=task(status="pr"), update_status=403, update_data={"message": msg}, pr_files=files)
     st, out = call("pr_update_branch", env)
     assert st == 409 and out["code"] == "WORKFLOW_CHANGE_NEEDS_HUMAN"

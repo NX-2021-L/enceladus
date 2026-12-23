@@ -3,11 +3,11 @@
 # the ENC-PLN-082 cutover commit — io GO 2026-08-26).
 # Schema validated by tools/cfn-guard/manifest-shape.guard.
 #
-# Gen2 is now the SOLE deploy path for v3-prod. All 31 legacy deploy.sh scripts
+# Gen2 is now the SOLE deploy path for prod. All 31 legacy deploy.sh scripts
 # are tombstoned (F59 AC-3). All per-Lambda deploy workflows are deleted (F60 AC-3).
-# This manifest is the canonical state declaration for v3-prod post-cutover.
+# This manifest is the canonical state declaration for prod post-cutover.
 
-env_name: v3-prod
+env_name: prod
 # ENC-TSK-Q19 FR-1: architecture/runtime are no longer declared per-env.
 # See envs/architecture.yaml (the ONE declaration) -- this env resolves to
 # the "prod" plane there.
@@ -35,8 +35,8 @@ runner_label: ubuntu-24.04-arm
 # GitHub Environment name. The environment's required-reviewer rule is the
 # human approval gate; OIDC trust policy
 # (infrastructure/iam/github-actions-v3-prod-deploy-role-trust-policy.json,
-# landed in PR #407) scopes sub=environment:v3-prod.
-environment: v3-prod
+# landed in PR #407) scopes sub=environment:prod.
+environment: prod
 
 # ENC-TSK-F63 AC-1: AppConfig IDs for runtime feature flag control.
 # Populated after the 06-feature-flags stack is deployed to prod.
@@ -46,7 +46,7 @@ appconfig_application_id: ""
 appconfig_environment_id: ""
 
 # ENC-TSK-F63 AC-2/AC-3: SnapStart and CodeDeploy settings.
-# v3-prod is arm64/py3.12 (SnapStart-eligible territory per 02-compute.yaml), but
+# prod is arm64/py3.12 (SnapStart-eligible territory per 02-compute.yaml), but
 # SnapStart intent remains "false" — zero account functions carry SnapStart.ApplyOn
 # and enabling it is a separate io decision (ENC-TSK-P38 AC-8). Canary via CodeDeploy.
 enable_snapstart: "false"
@@ -62,7 +62,7 @@ artifact_version_ids: {}
 # ENC-TSK-F65 Phase 7 -- directory-name to deployed Lambda function name mapping.
 # _deploy.yml resolve step outputs this as function_name_map_json; deploy step uses
 # the mapped name in `aws lambda update-function-code --function-name`.
-# v3-prod uses no EnvironmentSuffix (prod stack suffix = "").
+# prod uses no EnvironmentSuffix (prod stack suffix = "").
 # Excluded: auth_edge (Lambda@Edge -- CloudFront deployment, separate path),
 #           deploy_capability_auditor (retired; replaced by deploy_parity_validator),
 #           shared_layer (Lambda Layer -- not a function).
@@ -72,7 +72,7 @@ artifact_version_ids: {}
 # could not reach — the 9 new v4 functions the ENC-PLN-082 cutover apply creates
 # (deployable post-provision; not-provisioned skip applies before that) and the
 # 3 legacy prod functions that were never mapped (escalation_decision_authorizer,
-# governance_mart, recompute_governance). Keys mirror envs/v4-gamma.yaml minus
+# governance_mart, recompute_governance). Keys mirror envs/gamma.yaml minus
 # the -gamma suffix on values.
 function_name_map:
   # DVP-TSK-928: prod Events publisher (06-appsync-events.yaml, stack enceladus-appsync-events). Without this

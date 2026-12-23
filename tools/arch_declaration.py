@@ -16,7 +16,7 @@ bash's ability to do that depends on the file never growing beyond what a
 simple regex can parse.
 
 CLI:
-    python3 tools/arch_declaration.py --env v3-prod --field arch
+    python3 tools/arch_declaration.py --env prod --field arch
     python3 tools/arch_declaration.py --plane prod --field runtime
     python3 tools/arch_declaration.py --plane gamma --field runner
 """
@@ -41,7 +41,7 @@ _PLANE_LINE_RE = re.compile(
     r"runtime:\s*(?P<runtime>[\w.]+)\s*,\s*"
     r"runner:\s*(?P<runner>[\w.-]+)\s*\}\s*$"
 )
-# `  v3-prod: prod`
+# `  prod: prod`
 _ENV_LINE_RE = re.compile(r"^  (?P<env>[\w.-]+):\s*(?P<plane>[\w-]+)\s*$")
 
 
@@ -165,7 +165,7 @@ def load_declaration(path: Path = DECLARATION_PATH) -> ArchDeclaration:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--env", help="Env name (e.g. v3-prod), resolved via env_plane.")
+    target.add_argument("--env", help="Env name (e.g. prod), resolved via env_plane.")
     target.add_argument("--plane", help="Plane name (e.g. prod), read directly.")
     parser.add_argument("--field", required=True, choices=FIELDS)
     args = parser.parse_args(argv)

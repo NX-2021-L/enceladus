@@ -1,0 +1,17 @@
+# ENC-TSK-T84 (environment rename to prod / gamma): the ONE place that says what each plane is. A plane is a deployed
+# copy of Enceladus: its GitHub Environment, its branch, its resource-name suffix, its deploy role and its env manifest.
+# tools/test_planes_declaration.py fails when envs/<plane>.yaml or envs/architecture.yaml disagrees with this file.
+# The v4/main branch keeps its name (gamma's branch); only the environment names were renamed.
+planes:
+  prod:
+    environment: prod
+    branch: main
+    suffix: ""
+    deploy_role: GitHubActions-V3Prod-DeployRole
+    manifest: envs/prod.yaml
+  gamma:
+    environment: gamma
+    branch: v4/main
+    suffix: "-gamma"
+    deploy_role: GitHubActions-V4Gamma-DeployRole
+    manifest: envs/gamma.yaml

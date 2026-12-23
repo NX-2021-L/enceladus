@@ -18,7 +18,7 @@ command keeps the cache fresh.
 Usage:
     python3 tools/elr/elr_doc_digest.py DOC-841F5D649EEF
     python3 tools/elr/elr_doc_digest.py DOC-841F5D649EEF --docs-dir /tmp/elr-docs
-    python3 tools/elr/elr_doc_digest.py DOC-841F5D649EEF --profile v4-gamma
+    python3 tools/elr/elr_doc_digest.py DOC-841F5D649EEF --profile gamma
 
 Exit code is 0 when the manifest was fetched and the side file written;
 nonzero otherwise. A digest is always emitted, never a bare traceback --
@@ -77,7 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help=(
             "ELR ENVIRONMENT profile (ENC-TSK-P77) -- which deployed "
             "Enceladus environment to read from (default: prod; "

@@ -19,7 +19,7 @@ from collections import Counter
 from typing import Any, Dict, List, Optional
 
 ELR = os.path.expanduser("~/.enceladus/elr/elr")
-LOG_GROUPS = {"prod": "/aws/lambda/devops-graph-query-api", "v4-gamma": "/aws/lambda/devops-graph-query-api-gamma"}
+LOG_GROUPS = {"prod": "/aws/lambda/devops-graph-query-api", "gamma": "/aws/lambda/devops-graph-query-api-gamma"}
 TEN_FIELDS = ("vector_ms", "graph_ms", "keyword_ms", "facets_ms", "pathway_ms", "graph_candidates",
               "keyword_candidates", "graph_algorithm", "pathway_status", "query_hash")
 TIMED = ("duration_ms", "vector_ms", "graph_ms", "keyword_ms", "facets_ms", "pathway_ms")

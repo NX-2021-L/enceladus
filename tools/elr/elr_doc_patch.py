@@ -576,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help="ELR ENVIRONMENT profile (default: prod; ENCELADUS_PROFILE env var also selects this).",
     )
     return parser

@@ -7,7 +7,7 @@ merge" to "push code only to the Lambdas a merge actually touched."
 ## Problem
 
 Every push to `v4/main` (and every `workflow_dispatch`/`workflow_call` to
-`v3-prod`) rebuilds and redeploys **all** ~30 Lambda functions, regardless of
+`prod`) rebuilds and redeploys **all** ~30 Lambda functions, regardless of
 how small the actual change was. A one-line fix in `tracker_mutation` still
 triggers `update-function-code` + alias update (and CodeDeploy canary, where
 configured) for every other function too. This is wasted deploy time, wasted
@@ -30,7 +30,7 @@ already deploy independently per-stack.
 ### AC-1 / AC-3 — Affected-set computation (`tools/compute_affected_targets.py`)
 
 Given `--environment` (the GitHub Deployments environment name, e.g.
-`v4-gamma`), the script:
+`gamma`), the script:
 
 1. Resolves the **last successful GitHub Deployment SHA** for that
    environment via `gh api /repos/{repo}/deployments?environment=X` +

@@ -98,10 +98,10 @@ def run(i, name="Deploy Lambda Artifacts (Gen2)", status="completed", conclusion
 def _jobs_world():
     gh = FakeGitHub()
     gh.add(f"{API}/repos/{GATE}/actions/runs/900/jobs", {"total_count": 3, "jobs": [
-        job(1, "Promote preflight (v4-gamma)"), job(2, "Deploy → v4-gamma"), job(3, "Record deploy → DPL (ENC-ISS-451)"),
+        job(1, "Promote preflight (gamma)"), job(2, "Deploy → gamma"), job(3, "Record deploy → DPL (ENC-ISS-451)"),
     ]})
     gh.add(f"{API}/repos/{GATE}/actions/runs/900", run(900))
-    gh.add(f"{API}/repos/{GATE}/actions/jobs/2", job(2, "Deploy → v4-gamma"))
+    gh.add(f"{API}/repos/{GATE}/actions/jobs/2", job(2, "Deploy → gamma"))
     return gh
 
 
@@ -122,7 +122,7 @@ def test_run_jobs_by_run_id_returns_every_job_with_the_evidence_fields_and_the_s
 
 def test_run_jobs_by_job_id_returns_that_one_job_and_its_run():
     status, body = call("run_jobs", {"job_id": "2"}, _jobs_world())
-    assert status == 200 and body["count"] == 1 and body["jobs"][0]["name"] == "Deploy → v4-gamma"
+    assert status == 200 and body["count"] == 1 and body["jobs"][0]["name"] == "Deploy → gamma"
     assert body["run"]["run_id"] == 900
 
 
@@ -237,7 +237,7 @@ def test_from_a_merge_sha_alone_an_agent_finds_the_deploy_run_and_one_job_passes
         run(900), run(899, name="Secrets Guardrail", event="push", path=".github/workflows/secrets.yml@refs/heads/v4/main"),
     ]})
     gh.add(f"{API}/repos/{GATE}/actions/runs/900/jobs", {"total_count": 3, "jobs": [
-        job(1, "Promote preflight (v4-gamma)"), job(2, "Deploy → v4-gamma"), job(3, "Record deploy → DPL (ENC-ISS-451)"),
+        job(1, "Promote preflight (gamma)"), job(2, "Deploy → gamma"), job(3, "Record deploy → DPL (ENC-ISS-451)"),
     ]})
     gh.add(f"{API}/repos/{GATE}/actions/runs/900", run(900))
 
@@ -257,7 +257,7 @@ def test_from_a_merge_sha_alone_an_agent_finds_the_deploy_run_and_one_job_passes
 def test_a_job_that_is_not_finished_is_given_as_it_is_and_the_live_validator_refuses_it():
     checkout = _load_checkout_function()
     gh = FakeGitHub()
-    gh.add(f"{API}/repos/{GATE}/actions/runs/900/jobs", {"total_count": 1, "jobs": [job(2, "Deploy → v4-gamma", status="in_progress", conclusion=None)]})
+    gh.add(f"{API}/repos/{GATE}/actions/runs/900/jobs", {"total_count": 1, "jobs": [job(2, "Deploy → gamma", status="in_progress", conclusion=None)]})
     gh.add(f"{API}/repos/{GATE}/actions/runs/900", run(900, status="in_progress", conclusion=None))
     status, body = call("run_jobs", {"run_id": "900"}, gh)
     ok, why = checkout._validate_github_actions_deploy_evidence(body["jobs"][0])

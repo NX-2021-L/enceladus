@@ -58,7 +58,7 @@
 # permanently flagging a legitimate, understood difference as noise (see
 # that guard's module docstring on why a raw diff is worse than no gate);
 # and (2) it stops those optional routes from silently degrading to a
-# RuntimeError the first time a v3-prod promote ships a main-built
+# RuntimeError the first time a prod promote ships a main-built
 # coordination_api artifact and someone exercises them. See ENC-TSK-Q09's
 # design_decisions for the full reasoning.
 mcp_code
