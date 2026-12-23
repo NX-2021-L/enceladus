@@ -240,6 +240,15 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
         "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
         "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
+        # ENC-TSK-T66-0R: the Actions run desk writes. Same caller checks as the pull request verbs, one actions:write token,
+        # one audit line on the task first, never retried; none of the three can approve an Environment gate.
+        "github.run.rerun": _entry("github_run_rerun", "Re-run a finished Actions run", TRANSITION, gov=True),
+        "github.run.start": _entry("github_run_start", "Start a run held as action_required", TRANSITION, gov=True),
+        "github.run.dispatch": _entry("github_run_dispatch", "Dispatch a workflow", TRANSITION, gov=True),
+        # ENC-TSK-T66-0Q: the text of the task's own pull request, and closing and reopening it.
+        "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),
+        "github.pr.close": _entry("github_pr_close", "Close the task's pull request", TRANSITION, gov=True),
+        "github.pr.reopen": _entry("github_pr_reopen", "Reopen the task's pull request", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
@@ -384,6 +393,9 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     search_actions["github.pr.list"] = _entry("github_pr_list", "List open pull requests", READ)
     search_actions["github.ci.failure"] = _entry("github_ci_failure", "CI failure digest", READ)
     search_actions["github.deploy.status"] = _entry("github_deploy_status", "Deploy runs for a ref", READ)
+    # ENC-TSK-T66-0R: the Actions run reads. Jobs carry exactly the fields deploy-success validates, no log text.
+    search_actions["github.run.jobs"] = _entry("github_run_jobs", "Jobs of an Actions run", READ)
+    search_actions["github.run.list"] = _entry("github_run_list", "Actions runs of a ref or commit", READ)
 
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).

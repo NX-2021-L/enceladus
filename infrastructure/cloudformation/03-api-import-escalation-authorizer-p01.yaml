@@ -2015,6 +2015,7 @@ Resources:
 
   # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
   RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
+  RoutePostCheckoutByProjectTaskByTaskIdPrUpdate:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
     Properties:
@@ -2023,12 +2024,117 @@ Resources:
       Target: !Sub integrations/${CheckoutApiIntegration}
 
   RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrUpdate:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
       Target: !Sub integrations/${CheckoutApiIntegration}
+
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrClose:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_close
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrClose:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_close
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrReopen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_reopen
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrReopen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_reopen
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  # ENC-TSK-T66-0R (BRD DOC-DAA271DB76AF): the Actions run desk writes, in checkout_service (desk_runs.py). Routes only: no
+  # new function, grant or table. Each verb checks its caller itself.
+  RoutePostCheckoutByProjectTaskByTaskIdRunRerun:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_rerun
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunRerun:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_rerun
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdRunStart:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_start
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunStart:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_start
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdRunDispatch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_dispatch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunDispatch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_dispatch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteGetGithubRunJobs:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/run/jobs
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubRunList:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/run/list
+      Target: !Sub integrations/${GitHubProxyIntegration}
 
   RoutePostCoordinationAuthCognitoSession:
     Type: AWS::ApiGatewayV2::Route

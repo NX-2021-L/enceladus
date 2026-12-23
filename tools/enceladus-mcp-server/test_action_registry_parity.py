@@ -293,7 +293,7 @@ def test_declared_schemas_cover_exactly_the_tools_without_a_raw_definition(serve
     assert undeclared == set(ACTION_INPUT_SCHEMAS), (
         sorted(undeclared - set(ACTION_INPUT_SCHEMAS)), sorted(set(ACTION_INPUT_SCHEMAS) - undeclared),
     )
-    assert len(undeclared) == 82  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes
+    assert len(undeclared) == 90  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes
 
 
 def test_declared_schemas_are_well_formed():
@@ -359,6 +359,10 @@ def _placeholder(tool, key, prop):
         return "DVP-TSK-001"
     if key == "repo":
         return "NX-2021-L/enceladus"  # ENC-TSK-T65-0B: the desk reads check the shape owner/name before any call
+    if key == "workflow":
+        return "deploy.yml"  # ENC-TSK-T66-0R: a workflow file name, checked before any call
+    if key == "ref" and tool == "github_run_dispatch":
+        return "v4/main"
     if key == "agent_layer":
         return "supervisor"
     if key == "document_subtype":
@@ -458,7 +462,7 @@ def test_emitted_caps_validate_against_the_bundled_schema(server):
     assert caps["schemaVersion"] == "1.1.0" and caps["surface"] == "enceladus"
     emit_caps.validate_caps(caps)
     names = [a["name"] for a in caps["actions"]]
-    assert len(names) == len(set(names)) == 135  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0P: +1 checkout.recover; T66-0S: +1 web.verify
+    assert len(names) == len(set(names)) == 141  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes
     flagged = [a for a in caps["actions"] if "flag" in a]
     assert len(flagged) == 28
 

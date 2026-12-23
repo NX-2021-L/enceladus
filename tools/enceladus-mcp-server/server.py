@@ -1693,6 +1693,8 @@ WRITE_AUDIT_TOOLS = frozenset({
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
     "checkout_recover",  # ENC-TSK-T66-0P
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
+    "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -4144,7 +4146,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
                 "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
-                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status) "
+                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), "
+                "Actions runs (github.run.list, github.run.jobs) "
                 "and health lookups. "
                 "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
                 "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
@@ -4311,7 +4314,11 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
                 "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
                 "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
-                "github.pr.update_branch brings its head up to date."
+                "github.pr.update_branch brings its head up to date, "
+                "github.pr.update sets its title and description (the desk keeps its own CCI block), "
+                "github.pr.close and github.pr.reopen close and reopen it. "
+                "Runs: github.run.rerun re-runs a finished run, github.run.start starts one GitHub holds as action_required, "
+                "github.run.dispatch starts a workflow_dispatch workflow; an Environment gate is always io's."
             ),
             inputSchema={
                 "type": "object",
@@ -11752,6 +11759,64 @@ async def _github_pr_update_branch(args: dict) -> list[TextContent]:
     return await _desk_write("github.pr.update_branch", args)
 
 
+async def _github_run_jobs(args: dict) -> list[TextContent]:
+    """github.run.jobs: every job of a run (or one job) with the fields deploy-success validates; no log text."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.jobs", passed)))
+
+
+async def _github_run_list(args: dict) -> list[TextContent]:
+    """github.run.list: the Actions runs of a branch or a bare commit, optionally one workflow file."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.list", passed)))
+
+
+# ENC-TSK-T66-0R: the Actions run desk writes (github.run.rerun, github.run.start, github.run.dispatch). The logic is in
+# mcp_server/desk_runs.py; the transport is the pull request verbs' own (one POST on the checkout-service API, never retried).
+def _run_write_client():
+    from mcp_server.desk_runs import RunWriteClient
+
+    return RunWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _run_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _run_write_client().write(action, passed)))
+
+
+async def _github_run_rerun(args: dict) -> list[TextContent]:
+    """github.run.rerun: re-run a finished run (its failed jobs by default); never retried automatically."""
+    return await _run_write("github.run.rerun", args)
+
+
+async def _github_run_start(args: dict) -> list[TextContent]:
+    """github.run.start: start a run GitHub holds as action_required. Never an Environment approval."""
+    return await _run_write("github.run.start", args)
+
+
+async def _github_run_dispatch(args: dict) -> list[TextContent]:
+    """github.run.dispatch: start a workflow_dispatch workflow on a ref; returns the run it started when it can be found."""
+    return await _run_write("github.run.dispatch", args)
+
+
+async def _github_pr_update(args: dict) -> list[TextContent]:
+    """github.pr.update: the title and description of the task's own open pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.update", args)
+
+
+async def _github_pr_close(args: dict) -> list[TextContent]:
+    """github.pr.close: close the task's own pull request; its branch is kept (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.close", args)
+
+
+async def _github_pr_reopen(args: dict) -> list[TextContent]:
+    """github.pr.reopen: reopen the task's own closed, unmerged pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.reopen", args)
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -12184,6 +12249,14 @@ _TOOL_HANDLERS = {
     "github_pr_open": _github_pr_open,
     "github_pr_merge": _github_pr_merge,
     "github_pr_update_branch": _github_pr_update_branch,
+    "github_run_jobs": _github_run_jobs,
+    "github_run_list": _github_run_list,
+    "github_run_rerun": _github_run_rerun,
+    "github_run_start": _github_run_start,
+    "github_run_dispatch": _github_run_dispatch,
+    "github_pr_update": _github_pr_update,
+    "github_pr_close": _github_pr_close,
+    "github_pr_reopen": _github_pr_reopen,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

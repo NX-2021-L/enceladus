@@ -113,6 +113,7 @@ from enceladus_shared.github_app_auth import (
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
 import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
 import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
+import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -5127,6 +5128,12 @@ def _desk_log(project_id: str, task_id: str, description: str, provider: Optiona
     return status, data if isinstance(data, dict) else {}
 
 
+def _desk_lookup_cci(cci: str) -> Optional[Dict[str, Any]]:
+    """The checkout service's own token record for a CCI: which task it was issued for. The desk's only proof that an older
+    CCI in a task's history is that task's (ENC-TSK-T66-0Q). Same table the commit gate reads; no new grant."""
+    return _lookup_token(cci)
+
+
 def _desk_deps() -> "_desk_writes.Deps":
     return _desk_writes.Deps(
         get_task=_get_task,
@@ -5138,6 +5145,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         lease_repos=DELIVERY_LEASE_REPOS,
         lease_api_base=DELIVERY_LEASE_API_BASE,
         log=_desk_log,
+        lookup_cci=_desk_lookup_cci,
     )
 
 
@@ -5191,6 +5199,15 @@ def _handle_web_verify(project_id: str, task_id: str, body: dict) -> dict:
 def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
     """POST .../task/{id}/pr_open | pr_merge | pr_update_branch."""
     status, out = _desk_writes.run(verb, _desk_deps(), project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
+def _handle_desk_run(verb: str, project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/run_rerun | run_start | run_dispatch (ENC-TSK-T66-0R). Same wiring as the pull request verbs."""
+    status, out = _desk_runs.run(verb, _desk_deps(), project_id, task_id, body)
     if out.get("success"):
         return _response(status, out)
     details = {k: v for k, v in out.items() if k not in ("success", "message")}
@@ -5294,6 +5311,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
         if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
             if method == "POST":
                 return _handle_desk_write(action, project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
+
+        if action in _desk_runs.VERBS:  # ENC-TSK-T66-0R
+            if method == "POST":
+                return _handle_desk_run(action, project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for {action}")
 
         if action == "status":
