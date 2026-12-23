@@ -236,6 +236,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
         "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
         "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
+        # ENC-TSK-T66-0O: a commit through the MCP (BRD 3.2, io's ask): blobs, tree, commit and a fast-forward-only ref on an agent/* branch.
+        "github.commit.create": _entry("github_commit_create", "Commit files to an agent branch", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }

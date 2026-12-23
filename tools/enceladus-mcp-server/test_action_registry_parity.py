@@ -293,7 +293,7 @@ def test_declared_schemas_cover_exactly_the_tools_without_a_raw_definition(serve
     assert undeclared == set(ACTION_INPUT_SCHEMAS), (
         sorted(undeclared - set(ACTION_INPUT_SCHEMAS)), sorted(set(ACTION_INPUT_SCHEMAS) - undeclared),
     )
-    assert len(undeclared) == 82  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes
+    assert len(undeclared) == 83  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0O: +1 commit
 
 
 def test_declared_schemas_are_well_formed():
@@ -458,7 +458,7 @@ def test_emitted_caps_validate_against_the_bundled_schema(server):
     assert caps["schemaVersion"] == "1.1.0" and caps["surface"] == "enceladus"
     emit_caps.validate_caps(caps)
     names = [a["name"] for a in caps["actions"]]
-    assert len(names) == len(set(names)) == 133  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes
+    assert len(names) == len(set(names)) == 134  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0O: +1 commit
     flagged = [a for a in caps["actions"] if "flag" in a]
     assert len(flagged) == 28
 

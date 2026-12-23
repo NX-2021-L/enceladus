@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T07:34:54Z",
+  "generatedAt": "2026-12-23T11:02:56Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3211,6 +3211,117 @@
       },
       "requiresGovernanceHash": false,
       "via": "search"
+    },
+    {
+      "name": "github.commit.create",
+      "title": "Commit files to an agent branch",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering (checked out by your session, at coding-complete or later). The commit is made in the task's repo."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          },
+          "branch": {
+            "type": "string",
+            "description": "An agent/* branch, agent/<task-id>-<slug>. Created if it does not exist; otherwise moved forward, never forced."
+          },
+          "base_sha": {
+            "type": "string",
+            "description": "40 hex. The branch's current tip; for a new branch, a commit on the repo's working branch. code.tree on the ref returns the commit it read. If the branch moved, nothing changes and the answer is HEAD_MOVED with branch_tip."
+          },
+          "message": {
+            "type": "string",
+            "description": "The commit message (required with files; optional with revert_of). Two ids-only trailers are added."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string",
+                  "description": "UTF-8 text."
+                },
+                "content_base64": {
+                  "type": "string",
+                  "description": "Binary content, base64."
+                },
+                "delete": {
+                  "type": "boolean",
+                  "description": "true to delete the path."
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "100644",
+                    "100755"
+                  ]
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "description": "The change, as files: [{path, content | content_base64 | delete: true, mode?}]. Paths are relative to the repo root; none under .github/workflows, none with '..' or .git; no content matching the repo's secret patterns. mode is 100644 or 100755 (an existing file keeps its mode). Limits: at most 50 files per call, 512 KiB per file and 2 MiB in all (decoded bytes); a revert may touch at most 200 paths; commit several times for more."
+          },
+          "revert_of": {
+            "type": "string",
+            "description": "40 hex. Instead of files: the commit whose inverse to commit (a merge commit against its first parent). Applied only where every path it touched still holds exactly what it left; otherwise REVERT_CONFLICT lists the paths and you send the files. At most 200 paths."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "governance_hash",
+              "record_id",
+              "provider",
+              "sci",
+              "branch",
+              "base_sha",
+              "files"
+            ]
+          },
+          {
+            "required": [
+              "governance_hash",
+              "record_id",
+              "provider",
+              "sci",
+              "branch",
+              "base_sha",
+              "revert_of"
+            ]
+          }
+        ],
+        "required": [
+          "governance_hash"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
     },
     {
       "name": "github.create_issue",

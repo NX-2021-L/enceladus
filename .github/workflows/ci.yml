@@ -458,7 +458,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
-          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_desk_commit_t66_0o.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
 
   frontend-ui-tests:
     name: Frontend UI Tests

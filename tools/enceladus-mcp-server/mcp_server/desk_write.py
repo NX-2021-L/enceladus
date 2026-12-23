@@ -1,11 +1,13 @@
 """The MCP side of the pull request desk writes (ENC-TSK-T66-0C, BRD DOC-DAA271DB76AF sections 5.5 and 5.8).
 
-Three actions under the execute tool:
+Four actions under the execute tool:
 
     github.pr.open           open the pull request of a committed task, with the task's CCI in its body, and
                              advance the task to pr in the same call
     github.pr.merge          merge commit, branch kept
     github.pr.update_branch  bring the head up to date with its base when there is no conflict
+    github.commit.create     (ENC-TSK-T66-0O) commit files, or the inverse of one commit, to an agent/* branch for a
+                             session with no host credential; returns the commit sha that checkout.advance committed needs
 
 Each is a thin client of one checkout-service route (ENC-TSK-T66-0B, PR 2053):
 ``POST /api/v1/checkout/{project}/task/{task}/pr_open | pr_merge | pr_update_branch``. The route does all of
@@ -29,25 +31,43 @@ No network and no AWS here: the transport is passed in, so the tests run with no
 from __future__ import annotations
 
 import difflib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .code_read import CodeReadError, scrub
 
-DESK_WRITE_ACTIONS: Tuple[str, ...] = ("github.pr.open", "github.pr.merge", "github.pr.update_branch")
+DESK_WRITE_ACTIONS: Tuple[str, ...] = ("github.pr.open", "github.pr.merge", "github.pr.update_branch", "github.commit.create")
 
 VERBS: Dict[str, str] = {
     "github.pr.open": "pr_open",
     "github.pr.merge": "pr_merge",
     "github.pr.update_branch": "pr_update_branch",
+    "github.commit.create": "commit_create",
 }
 
 ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     "github.pr.open": ("record_id", "provider", "sci", "governance_hash", "draft"),
     "github.pr.merge": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
     "github.pr.update_branch": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
+    "github.commit.create": ("record_id", "provider", "sci", "governance_hash", "branch", "base_sha", "message", "files", "revert_of"),
 }
+
+# ENC-TSK-T66-0O: the limits the route enforces (checkout_service/desk_commit.py), stated in the action's description and
+# in every size refusal. A test reads the route's constants and fails if these drift.
+COMMIT_MAX_FILES = 50
+COMMIT_MAX_FILE_BYTES = 512 * 1024
+COMMIT_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+COMMIT_MAX_REVERT_PATHS = 200
+COMMIT_LIMITS_TEXT = (
+    f"at most {COMMIT_MAX_FILES} files per call, {COMMIT_MAX_FILE_BYTES // 1024} KiB per file and "
+    f"{COMMIT_MAX_TOTAL_BYTES // (1024 * 1024)} MiB in all (decoded bytes); a revert may touch at most "
+    f"{COMMIT_MAX_REVERT_PATHS} paths; commit several times for more"
+)
+# What the transport carries: a Lambda request is 6 MiB of JSON and API Gateway answers within 30 s. The route's own limits
+# keep a legal request well under this; a request over it is refused here, before it is sent.
+COMMIT_MAX_REQUEST_BYTES = 5 * 1024 * 1024
 
 # A name a caller is likely to try. A hint in the refusal, never an alias: the call is still refused.
 NEAR_MISSES: Dict[str, str] = {
@@ -84,11 +104,25 @@ NEAR_MISSES: Dict[str, str] = {
     "base": "record_id",
 }
 
+# The same idea for github.commit.create, whose accepted names differ ("branch" and "base_sha" are real there).
+COMMIT_NEAR_MISSES: Dict[str, str] = {
+    "task": "record_id", "task_id": "record_id", "id": "record_id", "record": "record_id",
+    "session": "provider", "session_id": "provider", "agent_session_id": "provider", "active_agent_session_id": "provider",
+    "claim": "sci", "claim_id": "sci", "session_claim_id": "sci", "hash": "governance_hash",
+    "sha": "base_sha", "base": "base_sha", "base_commit": "base_sha", "parent": "base_sha", "parent_sha": "base_sha", "from_sha": "base_sha",
+    "ref": "branch", "branch_name": "branch", "head": "branch",
+    "msg": "message", "commit_message": "message", "title": "message",
+    "content": "files", "changes": "files", "file": "files", "paths": "files", "contents": "files",
+    "revert": "revert_of", "revert_sha": "revert_of", "revert_commit": "revert_of", "undo": "revert_of",
+    "force": "base_sha", "force_push": "base_sha",
+}
+
 # The route can take a while: caller checks, a run listing, the merge, a re-read. The MCP function has 30 s.
 TIMEOUT_SECONDS: Dict[str, float] = {
     "github.pr.open": 26.0,
     "github.pr.merge": 26.0,
     "github.pr.update_branch": 22.0,
+    "github.commit.create": 27.0,  # the route's own budget is 20 s
 }
 
 # Keys that never leave this module in a response or a refusal, at any depth (BRD 5.5; T-5).
@@ -260,6 +294,68 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
 }
 _DEFAULT_REFUSAL = _REFUSALS["DESK_WRITE_ERROR"]
 
+# ENC-TSK-T66-0O: refusals of github.commit.create. A code that also exists above (HEAD_MOVED) is worded for the commit here;
+# ``refusal`` picks this table when the action is github.commit.create.
+_SIZES = f"Send fewer or smaller files and commit in several calls: {COMMIT_LIMITS_TEXT}."
+_COMMIT_REFUSALS: Dict[str, Tuple[str, str, str]] = {
+    "HEAD_MOVED": (
+        _R4, "caller",
+        "The branch is not at the base_sha you gave (details.branch_tip says where it is). Nothing was changed and the desk "
+        "never forces a ref. Rebuild your change on branch_tip (read its files with code.get, ref set to the branch) and call "
+        "github.commit.create again.",
+    ),
+    "BRANCH_NOT_ALLOWED": (_R4, "caller", "A commit through the desk goes to an agent/* branch only. Name it agent/<task-id>-<slug>."),
+    "PATH_INVALID": (_R9, "caller", "Use a relative path inside the repo: no leading slash, no '..', no .git, no empty segment. Nothing was written."),
+    "WORKFLOW_PATH_REFUSED": (
+        _R7, "io",
+        "Leave the file under .github/workflows out of the commit and say that a human commits it; the desk's token has no "
+        "workflows permission, by design.",
+    ),
+    "SECRET_PATTERN_REFUSED": (
+        _R2, "caller",
+        "details.path names the file whose content matches one of the repo's secret patterns (the match is never shown). "
+        "Remove the value and refer to it by name or from the environment. Nothing was written.",
+    ),
+    "TOO_MANY_FILES": (_R9, "caller", _SIZES),
+    "FILE_TOO_LARGE": (_R9, "caller", _SIZES),
+    "REQUEST_TOO_LARGE": (_R9, "caller", _SIZES),
+    "MESSAGE_TOO_LONG": (_R9, "caller", "Shorten the commit message. Nothing was written."),
+    "NOT_AT_COMMIT_STAGE": (
+        _R4, "caller",
+        "A commit belongs after coding-complete: advance the task to coding-complete (checkout.advance), which issues the Commit "
+        "Approval ID, then call github.commit.create. To commit again after committed or pr, call it again and advance to "
+        "committed with the new commit sha.",
+    ),
+    "BASE_NOT_FOUND": (_R4, "caller", "base_sha must be a commit of this repo: read it with code.tree (it returns the commit it read) on the branch or the working branch."),
+    "BASE_NOT_ON_WORKING_BRANCH": (
+        _R4, "caller",
+        "A new branch must start from a commit on the repo's working branch: read its tip with code.tree (ref = the working "
+        "branch, named in details.working_branch) and pass that commit as base_sha.",
+    ),
+    "NOTHING_TO_COMMIT": (_R9, "caller", "The change leaves every file as it is in base_sha; no commit was made. Check the content and call again only if something should change."),
+    "PATH_NOT_FOUND": (_R9, "caller", "A delete names a path that does not exist at base_sha (details.paths). Nothing was written."),
+    "PATH_IS_DIRECTORY": (_R9, "caller", "details.path is a directory at base_sha; name files. Nothing was written."),
+    "PATH_CONFLICT": (_R9, "caller", "A parent directory of details.path is a file at base_sha. Nothing was written."),
+    "PATH_NOT_A_FILE": (_R9, "caller", "details.path is a symlink or a submodule at base_sha; the desk does not write those. Nothing was written."),
+    "DIRECTORY_TOO_LARGE": (_R9, "caller", "A directory of the repo is too large for the desk to read in full. Report it; nothing was written."),
+    "REF_CONFLICT": (_R9, "caller", "GitHub refused to create the branch (a ref with a clashing name may exist). Pick another branch name; nothing was changed."),
+    "COMMIT_OUTCOME_UNKNOWN": (
+        _R9, "caller",
+        "The commit exists (details.commit_sha) but the answer for the branch did not arrive. Read the branch tip "
+        "(code.tree, ref = the branch) before calling again: if it equals details.commit_sha, the write happened.",
+    ),
+    "DEADLINE_EXCEEDED": (_R9, "caller", "The call ran out of time before it changed the branch. " + _SIZES),
+    "REVERT_CONFLICT": (
+        _R4, "caller",
+        "details.paths changed since that commit, so its inverse does not apply cleanly. Nothing was written. Read the "
+        "current files (code.get) and send the corrected files yourself with github.commit.create files.",
+    ),
+    "REVERT_NOT_IN_HISTORY": (_R4, "caller", "revert_of is not in the history of base_sha, so there is nothing to invert on this branch."),
+    "REVERT_ROOT_COMMIT": (_R9, "caller", "revert_of is a root commit and has no parent to restore."),
+    "NOTHING_TO_REVERT": (_R9, "caller", "revert_of changes no file."),
+    "REVERT_TOO_LARGE": (_R9, "caller", _SIZES),
+}
+
 _STATUS_FALLBACK: Dict[str, int] = {
     "UNKNOWN_ARGUMENT": 400, "INVALID_INPUT": 400, "GOVERNANCE_STALE": 409,
     "WRITE_OUTCOME_UNKNOWN": 504, "DESK_WRITE_ERROR": 502,
@@ -268,7 +364,8 @@ _STATUS_FALLBACK: Dict[str, int] = {
 
 def refusal(status: int, code: str, message: str, **details: Any) -> CodeReadError:
     """Shape a refusal: the message keeps the server's words and gains the rule and the next step."""
-    rule, owner, step = _REFUSALS.get(code, _DEFAULT_REFUSAL)
+    table = _COMMIT_REFUSALS if details.get("action") == "github.commit.create" and code in _COMMIT_REFUSALS else _REFUSALS
+    rule, owner, step = table.get(code, _DEFAULT_REFUSAL)
     text = f"{message} Rule: {rule} Next step ({owner}): {step}"
     return CodeReadError(status, code, text, retryable=False, rule=rule, next_step_owner=owner, next_step=step, **details)
 
@@ -361,7 +458,7 @@ def unknown_argument_refusal(action: str, unknown: List[str]) -> CodeReadError:
     unknown = [_echoable(n) for n in unknown]
     parts = []
     for name in unknown:
-        guess = NEAR_MISSES.get(name.lower())
+        guess = (COMMIT_NEAR_MISSES if action == "github.commit.create" else NEAR_MISSES).get(name.lower())
         if guess not in accepted:
             close = difflib.get_close_matches(name, accepted, n=1, cutoff=0.7)
             guess = close[0] if close else None
@@ -442,6 +539,8 @@ class DeskWriteClient:
                 if not isinstance(draft, bool):
                     raise refusal(400, "INVALID_INPUT", "draft must be true or false. Nothing was written.")
                 payload["draft"] = draft
+        elif action == "github.commit.create":
+            self._build_commit(args, payload)
         else:
             number = args.get("pr_number")
             if isinstance(number, str) and number.strip().isdigit():
@@ -450,6 +549,44 @@ class DeskWriteClient:
                 raise refusal(400, "INVALID_INPUT", "pr_number is required and must be a positive integer (github.pr.open returned it; github.pr.list lists the open ones). Nothing was written.")
             payload["pr_number"] = number
         return f"/{project_id}/{record_type}/{rid}/{VERBS[action]}", payload
+
+    @staticmethod
+    def _build_commit(args: Mapping[str, Any], payload: Dict[str, Any]) -> None:
+        """github.commit.create: the shape of the call only. The route judges the branch, the paths, the content and the caller."""
+        a = "github.commit.create"
+        for name, hint in (
+            ("branch", "an agent/* branch name, agent/<task-id>-<slug>"),
+            ("base_sha", "40 hex: the branch's current tip, or for a new branch a commit on the working branch (code.tree returns the commit it read)"),
+        ):
+            value = args.get(name)
+            if not isinstance(value, str) or not value.strip():
+                raise refusal(400, "INVALID_INPUT", f"{name} is required: {hint}. Nothing was written.", action=a)
+            payload[name] = value.strip()
+        files, revert_of, message = args.get("files"), args.get("revert_of"), args.get("message")
+        if files is not None and revert_of is not None:
+            raise refusal(400, "INVALID_INPUT", "send files (the change) or revert_of (a commit to invert), not both. Nothing was written.", action=a)
+        if files is None and revert_of is None:
+            raise refusal(400, "INVALID_INPUT", "send files (the change: a list of {path, content | content_base64 | delete: true, mode?}) or revert_of (40 hex). Nothing was written.", action=a)
+        if message is not None:
+            if not isinstance(message, str) or not message.strip():
+                raise refusal(400, "INVALID_INPUT", "message must be a non-empty string. Nothing was written.", action=a)
+            payload["message"] = message
+        elif files is not None:
+            raise refusal(400, "INVALID_INPUT", "message is required with files: the commit message. Nothing was written.", action=a)
+        if files is not None:
+            if not isinstance(files, list):
+                raise refusal(400, "INVALID_INPUT", "files must be a list of {path, content | content_base64 | delete: true, mode?}. Nothing was written.", action=a)
+            payload["files"] = files
+        if revert_of is not None:
+            if not isinstance(revert_of, str) or not revert_of.strip():
+                raise refusal(400, "INVALID_INPUT", "revert_of must be the 40-hex sha of the commit to invert. Nothing was written.", action=a)
+            payload["revert_of"] = revert_of.strip()
+        if len(json.dumps(payload).encode("utf-8")) > COMMIT_MAX_REQUEST_BYTES:
+            raise refusal(
+                413, "REQUEST_TOO_LARGE",
+                f"the request is over {COMMIT_MAX_REQUEST_BYTES // (1024 * 1024)} MiB, more than the transport carries. Nothing was sent.",
+                action=a,
+            )
 
     # -- the answer
 
@@ -502,6 +639,6 @@ def _status_of(code: str, http_status: Any) -> int:
 
 
 __all__ = [
-    "ACCEPTED_ARGS", "DESK_WRITE_ACTIONS", "DeskWriteClient", "FORBIDDEN_KEYS", "NEAR_MISSES", "TIMEOUT_SECONDS",
+    "ACCEPTED_ARGS", "COMMIT_LIMITS_TEXT", "COMMIT_NEAR_MISSES", "DESK_WRITE_ACTIONS", "DeskWriteClient", "FORBIDDEN_KEYS", "NEAR_MISSES", "TIMEOUT_SECONDS",
     "RouteRefusal", "VERBS", "WriteOutcomeUnknown", "clean", "error_payload", "refusal", "strip_forbidden", "unknown_arguments",
 ]

@@ -88,6 +88,12 @@ def _governed(properties: Mapping[str, Any], required: Iterable[str] = ()) -> Di
     return _schema(props, ["governance_hash", *required])
 
 
+def _commit_limits() -> str:
+    from mcp_server.desk_write import COMMIT_LIMITS_TEXT  # one statement of the limits, shared with the refusals
+
+    return "Limits: " + COMMIT_LIMITS_TEXT + "."
+
+
 _PROJECT = _str("Project id (for example 'enceladus' or 'devops').")
 _RECORD_ID = "Tracker record id (for example DVP-TSK-001)."
 _DOC_ID = "Document id (DOC-...)."
@@ -104,12 +110,12 @@ _PAGE = _int("Maximum records per page.")
 PASSTHROUGH_TOOLS = frozenset({
     "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
-    "github_pr_open", "github_pr_merge", "github_pr_update_branch",
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch", "github_commit_create",
 })
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure"})
+ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_commit_create"})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -733,6 +739,48 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "sci": _SCI,
         },
         ["record_id", "pr_number", "provider", "sci"],
+    ),
+    # ENC-TSK-T66-0O: a commit through the MCP for a session with no host credential (BRD DOC-DAA271DB76AF 3.2, io's ask).
+    "github_commit_create": _schema(
+        {
+            "governance_hash": _GOV,
+            "record_id": _str(
+                "The task you are delivering (checked out by your session, at coding-complete or later). The commit is made in the task's repo."
+            ),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+            "branch": _str("An agent/* branch, agent/<task-id>-<slug>. Created if it does not exist; otherwise moved forward, never forced."),
+            "base_sha": _str(
+                "40 hex. The branch's current tip; for a new branch, a commit on the repo's working branch. code.tree on the ref "
+                "returns the commit it read. If the branch moved, nothing changes and the answer is HEAD_MOVED with branch_tip."
+            ),
+            "message": _str("The commit message (required with files; optional with revert_of). Two ids-only trailers are added."),
+            "files": _arr(
+                "The change, as files: [{path, content | content_base64 | delete: true, mode?}]. Paths are relative to the repo root; "
+                "none under .github/workflows, none with '..' or .git; no content matching the repo's secret patterns. "
+                "mode is 100644 or 100755 (an existing file keeps its mode). " + _commit_limits(),
+                items={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string", "description": "UTF-8 text."},
+                        "content_base64": {"type": "string", "description": "Binary content, base64."},
+                        "delete": {"type": "boolean", "description": "true to delete the path."},
+                        "mode": {"type": "string", "enum": ["100644", "100755"]},
+                    },
+                    "required": ["path"],
+                },
+            ),
+            "revert_of": _str(
+                "40 hex. Instead of files: the commit whose inverse to commit (a merge commit against its first parent). Applied only "
+                "where every path it touched still holds exactly what it left; otherwise REVERT_CONFLICT lists the paths and you send the files. "
+                "At most 200 paths."
+            ),
+        },
+        anyOf=[  # the change (files), or the commit to invert (revert_of)
+            {"required": ["governance_hash", "record_id", "provider", "sci", "branch", "base_sha", "files"]},
+            {"required": ["governance_hash", "record_id", "provider", "sci", "branch", "base_sha", "revert_of"]},
+        ],
     ),
     "code_search": _schema(
         {

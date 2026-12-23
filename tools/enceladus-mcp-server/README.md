@@ -42,6 +42,7 @@ a repo that is excluded or not classified is refused.
 
 Writes (`execute` tool). Each takes `record_id`, `provider`, `sci` and `governance_hash`:
 
+- `github.commit.create {branch, base_sha, message, files | revert_of}`: commits to an `agent/*` branch with no git on the host. Needs the task at `coding-complete` or later. `base_sha` is the branch's tip (or, for a new branch, a commit on the repo's working branch; `code.tree` returns the commit it read); a moved branch is `HEAD_MOVED`, and a ref is never forced. `files` is `[{path, content | content_base64 | delete: true, mode?}]`: no path under `.github/workflows`, none with `..` or `.git`, no content matching the repo's secret patterns, at most 50 files, 512 KiB a file and 2 MiB in all. `revert_of` (40 hex) sends the inverse of one commit instead, where every path it touched still holds what it left (else `REVERT_CONFLICT` lists the paths). It returns `commit_sha`, which `checkout.advance committed` takes as `transition_evidence.commit_sha`.
 - `github.pr.open` (optional `draft`): opens the task's pull request.
 - `github.pr.update_branch {pr_number}`: brings the base branch into the pull request as a merge commit.
 - `github.pr.merge {pr_number}`: merges when every newest run is green; a merge commit, and the branch is kept.

@@ -111,6 +111,7 @@ from enceladus_shared.github_app_auth import (
 )
 
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
+import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -5020,9 +5021,21 @@ def _desk_deps() -> "_desk_writes.Deps":
     )
 
 
+def _desk_audit(project_id: str, task_id: str, line: str, provider: str, governance_hash: Any) -> None:
+    """One worklog line on the task (ids and counts only, never content). Raises on failure; the verb reports it."""
+    status, result = _log_task(project_id, task_id, line, provider, governance_hash)
+    if status not in (200, 201):
+        raise RuntimeError(f"worklog append answered {status}")
+
+
 def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
-    """POST .../task/{id}/pr_open | pr_merge | pr_update_branch."""
-    status, out = _desk_writes.run(verb, _desk_deps(), project_id, task_id, body)
+    """POST .../task/{id}/pr_open | pr_merge | pr_update_branch | commit_create."""
+    deps = _desk_deps()
+    if verb in _desk_commit.VERBS:  # ENC-TSK-T66-0O
+        deps.audit = _desk_audit
+        status, out = _desk_commit.run(verb, deps, project_id, task_id, body)
+    else:
+        status, out = _desk_writes.run(verb, deps, project_id, task_id, body)
     if out.get("success"):
         return _response(status, out)
     details = {k: v for k, v in out.items() if k not in ("success", "message")}
@@ -5118,7 +5131,7 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
                 return _handle_log(project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for log")
 
-        if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
+        if action in _desk_writes.VERBS or action in _desk_commit.VERBS:  # ENC-TSK-T66-0B, T66-0O
             if method == "POST":
                 return _handle_desk_write(action, project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for {action}")
@@ -5265,6 +5278,7 @@ def _wa_tool_for(method: str, raw_path: str) -> Tuple[str, str, str]:
             ("advance", "POST"): "checkout.advance", ("log", "POST"): "checkout.append_worklog",
             ("pr_open", "POST"): "checkout.pr_open", ("pr_merge", "POST"): "checkout.pr_merge",
             ("pr_update_branch", "POST"): "checkout.pr_update_branch",
+            ("commit_create", "POST"): "checkout.commit_create",
         }.get((action, method), f"checkout.{action}")
         return tool, parsed["project_id"], parsed["task_id"]
     if parsed.get("route") == "plan_action":

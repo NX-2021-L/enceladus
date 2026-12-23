@@ -75,6 +75,8 @@ def args_for(action, **over):
     base = {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV}
     if action == "github.pr.open":
         base["draft"] = False
+    elif action == "github.commit.create":  # ENC-TSK-T66-0O
+        base.update(branch="agent/enc-tsk-x", base_sha="a" * 40, message="m", files=[{"path": "a.txt", "content": "x"}])
     else:
         base["pr_number"] = 12
     base.update(over)

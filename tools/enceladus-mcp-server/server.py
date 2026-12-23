@@ -1692,6 +1692,7 @@ WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
+    "github_commit_create",  # ENC-TSK-T66-0O
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -11626,6 +11627,11 @@ async def _github_pr_update_branch(args: dict) -> list[TextContent]:
     return await _desk_write("github.pr.update_branch", args)
 
 
+async def _github_commit_create(args: dict) -> list[TextContent]:
+    """github.commit.create (ENC-TSK-T66-0O): commit files, or the inverse of one commit, to an agent/* branch; never forced."""
+    return await _desk_write("github.commit.create", args)
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -12056,6 +12062,7 @@ _TOOL_HANDLERS = {
     "github_pr_open": _github_pr_open,
     "github_pr_merge": _github_pr_merge,
     "github_pr_update_branch": _github_pr_update_branch,
+    "github_commit_create": _github_commit_create,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

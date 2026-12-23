@@ -101,6 +101,38 @@ def merge_meta_tool_arguments(args: Dict[str, Any], reserved: set[str]) -> Dict[
     return merged
 
 
+def echo_arguments(tool: Any, arguments: Any) -> Any:
+    """The arguments as they are echoed back in a step's ``resolved_calls`` / ``underlying_calls``.
+
+    Almost every tool echoes its arguments whole. github_commit_create (ENC-TSK-T66-0O) carries file content and a commit
+    message: echoing them would double the caller's context for nothing and put content in a place it need not be, so the
+    echo keeps the names and the sizes only. The call itself is untouched."""
+    if tool != "github_commit_create" or not isinstance(arguments, dict):
+        return arguments
+    out = dict(arguments)
+    files = out.get("files")
+    if isinstance(files, list):
+        shown: List[Any] = []
+        for f in files:
+            if isinstance(f, dict):
+                item: Dict[str, Any] = {"path": f.get("path")}
+                if f.get("delete") is True:
+                    item["delete"] = True
+                else:
+                    for key in ("content", "content_base64"):
+                        if isinstance(f.get(key), str):
+                            item[key + "_chars"] = len(f[key])
+                if f.get("mode") is not None:
+                    item["mode"] = f.get("mode")
+                shown.append(item)
+            else:
+                shown.append("(not an object)")
+        out["files"] = shown
+    if isinstance(out.get("message"), str):
+        out["message"] = {"chars": len(out["message"])}
+    return out
+
+
 def raw_call_summary(raw_call: Dict[str, Any], *, status_override: str = "") -> Dict[str, Any]:
     summary: Dict[str, Any] = {
         "tool": raw_call.get("tool"),
@@ -108,7 +140,7 @@ def raw_call_summary(raw_call: Dict[str, Any], *, status_override: str = "") -> 
     }
     arguments = raw_call.get("arguments")
     if isinstance(arguments, dict) and arguments:
-        summary["arguments"] = arguments
+        summary["arguments"] = echo_arguments(raw_call.get("tool"), arguments)
     error_code = str(raw_call.get("error_code") or "").strip()
     if error_code:
         summary["error_code"] = error_code
