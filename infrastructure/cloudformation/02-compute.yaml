@@ -8496,7 +8496,11 @@ Resources:
   OpenSearchIndexerNatGatewayEip:
     Type: AWS::EC2::EIP
     Condition: SearchNetworkOn
-    DeletionPolicy: Delete
+    # ENC-TSK-T73-0A: stays Retain on purpose. Changing it makes the NAT's AllocationId a Dynamic
+    # reference of a Modify, which the compute change-set replacement gate reads as a possible
+    # replacement (it only treats .Arn ripples as benign). When the switch goes off the stack drops
+    # the address; io releases it by name (it is on the removal list) outside the template.
+    DeletionPolicy: Retain
     Properties:
       Domain: vpc
       Tags:
