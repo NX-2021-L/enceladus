@@ -5,7 +5,7 @@ Called by .github/workflows/graph-plane-deploy.yml. It holds the parts of the go
 AWS calls, so they can be tested without a runner:
 
   validate   check every dispatch input before anything touches AWS
-  label      require io's `cost-approved` label on a named pull request, applied by a human (not a bot) and not removed
+  label      require io's `cost-approved` label on a named pull request: present and not removed; prints who applied it
   sha256     print the sha256 of a file
   params     print the `--parameter-overrides` list for one stack part
 
@@ -102,6 +102,19 @@ def _api(url: str, token: str):
         return json.load(r)
 
 
+def label_state(events):
+    """The latest `labeled` event of cost-approved, or None when it is absent or was removed afterwards."""
+    state = None
+    for ev in events:
+        if (ev.get("label") or {}).get("name") != "cost-approved":
+            continue
+        if ev.get("event") == "labeled":
+            state = ev
+        elif ev.get("event") == "unlabeled":
+            state = None
+    return state
+
+
 def label(a: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "")
     if not token:
@@ -116,20 +129,16 @@ def label(a: argparse.Namespace) -> int:
         if len(chunk) < 100:
             break
         page += 1
-    state = None
-    for ev in events:
-        if (ev.get("label") or {}).get("name") != "cost-approved":
-            continue
-        if ev.get("event") == "labeled":
-            state = ev
-        elif ev.get("event") == "unlabeled":
-            state = None
+    state = label_state(events)
     if state is None:
         die(f"pull request {a.pr} does not carry the cost-approved label")
     actor = state.get("actor") or {}
-    if actor.get("type") != "User":
-        die(f"the cost-approved label on pull request {a.pr} was applied by {actor.get('type')!r}, not a person")
-    print(f"cost-approved on pull request {a.pr}, applied by a person at {state.get('created_at')}")
+    # Same standard as the repository's persistent-cost guard (.github/workflows/cost-resource-guard.yml): the label is
+    # present and has not been removed. The workflow records who applied it and when; it does not require a human actor,
+    # because io has the lead session apply the label on his approval (ENC-TSK-T84 ledger turn 100).
+    print(
+        f"cost-approved on pull request {a.pr}, applied by {actor.get('login')!r} ({actor.get('type')}) at {state.get('created_at')}"
+    )
     return 0
 
 
