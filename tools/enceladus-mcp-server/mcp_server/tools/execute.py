@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -28,6 +29,7 @@ from mcp.types import TextContent
 
 from mcp_server.meta_support import (
     echo_arguments,
+    redact_text,
     meta_tool_error,
     meta_tool_success,
     raw_call_summary,
@@ -117,8 +119,95 @@ def schema_hash_for(contract: Optional[Dict[str, Any]], entry: Dict[str, Any]) -
     return _sha256(basis)
 
 
+_DETAIL_MAX = 300      # a validation detail never runs longer than this
+_NAMES_MAX = 24        # nor lists more than this many names
+_SCI_RE = re.compile(r"SCI-[0-9A-Za-z]{8,}")
+
+
+def _names(values: Any, limit: int = _NAMES_MAX) -> str:
+    """A bounded, sorted list of names (field names from a schema, or the caller's own key names)."""
+    items = sorted({str(v) for v in (values or [])})
+    shown = ", ".join(items[:limit])
+    return shown + (f", and {len(items) - limit} more" if len(items) > limit else "")
+
+
+def _type_name(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
+def _alternatives(schemas: Any) -> str:
+    """What each alternative of an anyOf / oneOf asks for, by required names: never an instance value."""
+    parts: List[str] = []
+    for alt in schemas or []:
+        if isinstance(alt, dict):
+            req = alt.get("required")
+            parts.append("{" + _names(req) + "}" if isinstance(req, list) and req else "(another shape)")
+    return " or ".join(parts) if parts else "one of the declared shapes"
+
+
+def safe_error_detail(err: Any) -> str:
+    """One validation failure in words that name the field, the rule and what is expected, and never an argument's value.
+
+    jsonschema's own ``message`` repeats the offending instance: for anyOf, oneOf, not, type, enum, const, pattern and the
+    size rules that is the whole argument set (the sci, file content, a commit message). So the message is built here from
+    the schema's rule and the caller's key NAMES only. Bounded in length; a token shaped like an SCI is cut out as a last
+    resort. Nothing accepted or refused changes: this is the wording of a refusal that already happens."""
+    rule = err.validator
+    expected = err.validator_value
+    inst = err.instance
+    if rule == "type":
+        want = expected if isinstance(expected, str) else _names(expected if isinstance(expected, list) else [expected])
+        text = f"must be of type {want} (got {_type_name(inst)})"
+    elif rule == "enum":
+        text = f"must be one of: {_names(expected)}"
+    elif rule == "const":
+        text = f"must be the fixed value {expected!r}" if isinstance(expected, (str, int, float, bool)) or expected is None else "must be the fixed value"
+    elif rule in ("anyOf", "oneOf"):
+        lead = "must match exactly one of" if rule == "oneOf" else "must match at least one of"
+        text = f"{lead}: {_alternatives(expected)}"
+    elif rule == "additionalProperties":
+        schema = err.schema if isinstance(err.schema, dict) else {}
+        known = set((schema.get("properties") or {}).keys())
+        unknown = [k for k in (inst.keys() if isinstance(inst, dict) else []) if k not in known]
+        text = f"unknown argument name(s): {_names(unknown)}; accepted names: {_names(known)}"
+    elif rule == "unevaluatedProperties":
+        text = "has an argument name the action does not declare"
+    elif rule == "not":
+        text = "is not allowed here"
+    elif rule == "pattern":
+        text = "does not match the required pattern"
+    elif rule == "format":
+        text = f"is not a valid {expected}" if isinstance(expected, str) else "is not in the required format"
+    elif rule in ("minLength", "maxLength"):
+        text = f"must be at {'least' if rule == 'minLength' else 'most'} {expected} characters (got {len(inst) if isinstance(inst, str) else 'n/a'})"
+    elif rule in ("minItems", "maxItems"):
+        text = f"must have at {'least' if rule == 'minItems' else 'most'} {expected} items (got {len(inst) if isinstance(inst, list) else 'n/a'})"
+    elif rule in ("minProperties", "maxProperties"):
+        text = f"must have at {'least' if rule == 'minProperties' else 'most'} {expected} properties"
+    elif rule in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"):
+        text = f"violates the {rule} rule ({expected})"
+    elif rule == "uniqueItems":
+        text = "must not repeat an item"
+    elif rule in ("dependentRequired", "dependencies"):
+        text = "has a name that requires others: " + (_names(expected.keys()) if isinstance(expected, dict) else "see the schema")
+    elif rule == "contains":
+        text = "must contain an item that matches the declared shape"
+    else:
+        text = f"violates the '{rule}' rule of the action's schema"
+    return _SCI_RE.sub("[redacted]", text)[:_DETAIL_MAX]
+
+
 def validate_step_arguments(contract: Optional[Dict[str, Any]], step_args: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Validate step arguments against the action inputSchema; one error per offending field."""
+    """Validate step arguments against the action inputSchema; one error per offending field.
+
+    Every ``detail`` names the field, the rule and what is expected, and never repeats an argument's value
+    (safe_error_detail); a caller's sci, file content or commit message cannot come back in a refusal."""
     schema = (contract or {}).get("inputSchema")
     if not isinstance(schema, dict):
         return []
@@ -128,7 +217,8 @@ def validate_step_arguments(contract: Optional[Dict[str, Any]], step_args: Dict[
         validator = jsonschema.Draft202012Validator(schema)
         raw_errors = sorted(validator.iter_errors(step_args), key=lambda e: [str(p) for p in e.absolute_path])
     except Exception as exc:  # a broken declaration must never block the call
-        logger.warning("execute: schema validation skipped: %s", exc)
+        # the exception's class only: its text may carry the instance
+        logger.warning("execute: schema validation skipped: %s", type(exc).__name__)
         return []
     errors: List[Dict[str, Any]] = []
     for err in raw_errors:
@@ -139,10 +229,10 @@ def validate_step_arguments(contract: Optional[Dict[str, Any]], step_args: Dict[
                 if name not in step_args:
                     errors.append({"pointer": _pointer(path + [name]), "detail": f"'{name}' is a required property", "code": "required"})
             continue
-        detail = err.message
+        detail = safe_error_detail(err)
         if err.validator == "not" and isinstance(err.schema, dict) and err.schema.get("description"):
             # A forbidden property (``"not": {}``) explains itself in its description.
-            detail = err.schema["description"]
+            detail = str(err.schema["description"])[:_DETAIL_MAX]
         errors.append({"pointer": _pointer(path), "detail": detail, "code": str(err.validator)})
     return errors
 
@@ -402,7 +492,7 @@ def _prepare_step(
         step_args.pop("dry_run", None)
     # ENC-ISS-855: server-fixed argument values (plan.create -> record_type=plan).
     inject_errors = [
-        {"pointer": _pointer([key]), "detail": f"'{action}' fixes {key} to {value!r}; got {step_args[key]!r}", "code": "const"}
+        {"pointer": _pointer([key]), "detail": f"'{action}' fixes {key} to {value!r}; the value sent differs (not repeated here)", "code": "const"}
         for key, value in (entry.get("inject") or {}).items()
         if key in step_args and step_args[key] != value
     ]
@@ -769,7 +859,7 @@ async def _execute_steps(args: dict, idempotency_key: str = "") -> list[TextCont
                     finally:
                         EXECUTE_STEP_INDEX.reset(token)
                 except Exception as exc:
-                    error_message = str(exc)
+                    error_message = redact_text(exc, p["step_args"])
                     failed_steps.append({"step": idx, "action": p["action"], "error": error_message})
                     summary["status"] = "error"
                     summary["error_code"] = "tool_resolution_failed"
