@@ -162,29 +162,6 @@ def _get_secretsmanager():
 
 
 # ---------------------------------------------------------------------------
-# GitHub App private key cache
-# ---------------------------------------------------------------------------
-
-_private_key_cache: Optional[str] = None
-_private_key_fetched_at: float = 0.0
-_PRIVATE_KEY_TTL: float = 3600.0  # re-fetch from Secrets Manager every hour
-
-
-def _get_github_private_key() -> str:
-    """Fetch GitHub App private key from Secrets Manager (cached)."""
-    global _private_key_cache, _private_key_fetched_at
-    now = time.time()
-    if _private_key_cache and (now - _private_key_fetched_at) < _PRIVATE_KEY_TTL:
-        return _private_key_cache
-
-    sm = _get_secretsmanager()
-    resp = sm.get_secret_value(SecretId=GITHUB_PRIVATE_KEY_SECRET)
-    _private_key_cache = resp["SecretString"]
-    _private_key_fetched_at = now
-    return _private_key_cache
-
-
-# ---------------------------------------------------------------------------
 # Webhook secret cache
 # ---------------------------------------------------------------------------
 
@@ -208,63 +185,39 @@ def _get_webhook_secret() -> str:
 
 
 # ---------------------------------------------------------------------------
-# GitHub App JWT and installation token
+# GitHub App installation token: the one shared mint, always scoped
 # ---------------------------------------------------------------------------
+#
+# ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1, finding 3, D-09): this function no
+# longer carries its own App JWT and installation-token mint. It calls the shared
+# mint, which sends a scope (repository names and a permission map) so the token
+# carries only what the call needs. Packaging: the function has no layer on either
+# plane, so the build vendors the three files of enceladus_shared the mint needs
+# (.build_extras in this directory); the import below is therefore the same as a
+# layer function's.
+
+from enceladus_shared.github_app_auth import GitHubAppConfig, get_installation_token
+
+_GITHUB_APP_CONFIG = GitHubAppConfig(
+    app_id=GITHUB_APP_ID,
+    installation_id=GITHUB_INSTALLATION_ID,
+    private_key_secret=GITHUB_PRIVATE_KEY_SECRET,
+    region=DYNAMODB_REGION,
+    api_base=GITHUB_API_BASE,
+)
 
 
-def _generate_app_jwt() -> str:
-    """Generate a short-lived RS256 JWT for the GitHub App.
-
-    GitHub requires:
-    - iat: issued at (max 60s in the past)
-    - exp: expiration (max 10 minutes from iat)
-    - iss: GitHub App ID
-    """
-    if not _JWT_AVAILABLE:
-        raise ValueError("PyJWT library not available")
-    if not GITHUB_APP_ID:
-        raise ValueError("GITHUB_APP_ID environment variable not set")
-
-    now = int(time.time())
-    payload = {
-        "iat": now - 60,  # allow for clock skew
-        "exp": now + (9 * 60),  # 9 minutes (under 10-min max)
-        "iss": int(GITHUB_APP_ID),
-    }
-    private_key = _get_github_private_key()
-    return jwt.encode(payload, private_key, algorithm="RS256")
-
-
-def _get_installation_token() -> str:
-    """Exchange App JWT for an installation access token.
-
-    POST /app/installations/{installation_id}/access_tokens
-    Returns a token valid for 1 hour.
-    """
-    if not GITHUB_INSTALLATION_ID:
-        raise ValueError("GITHUB_INSTALLATION_ID environment variable not set")
-
-    app_jwt = _generate_app_jwt()
-    url = f"{GITHUB_API_BASE}/app/installations/{GITHUB_INSTALLATION_ID}/access_tokens"
-
-    req = urllib.request.Request(
-        url,
-        method="POST",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {app_jwt}",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
+def _get_installation_token(repositories: List[str], permissions: Dict[str, str]) -> str:
+    """Installation token narrowed to ``repositories`` (bare names) and ``permissions``."""
+    return get_installation_token(
+        _GITHUB_APP_CONFIG,
+        scope={"repositories": list(repositories), "permissions": dict(permissions)},
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read())
-            return data["token"]
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        logger.error("GitHub installation token exchange failed: %s %s", exc.code, body)
-        raise ValueError(f"GitHub token exchange failed ({exc.code}): {body}") from exc
+
+def _allowed_repo_names() -> List[str]:
+    """Bare repository names of ALLOWED_REPOS, the scope of calls that name no repository."""
+    return sorted({r.split("/", 1)[-1] for r in ALLOWED_REPOS}) or ["enceladus"]
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +233,7 @@ def _github_create_issue(
     labels: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Create a GitHub issue via REST API using installation token."""
-    token = _get_installation_token()
+    token = _get_installation_token([repo], {"issues": "write"})
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/issues"
 
     payload: Dict[str, Any] = {"title": title, "body": body}
@@ -317,9 +270,26 @@ def _github_create_issue(
 GITHUB_GRAPHQL_URL = "https://api.github.com/graphql"
 
 
-def _graphql_request(query: str, variables: Optional[Dict] = None) -> Dict[str, Any]:
-    """Execute a GitHub GraphQL query/mutation using installation token."""
-    token = _get_installation_token()
+#: Projects v2 live on the organization. Reading and writing a board needs the
+#: organization projects permission; resolving an issue's node id needs issues read.
+_GQL_READ_PERMISSIONS = {"organization_projects": "read"}
+_GQL_WRITE_PERMISSIONS = {"organization_projects": "write", "issues": "read"}
+
+
+def _graphql_request(
+    query: str,
+    variables: Optional[Dict] = None,
+    *,
+    permissions: Optional[Dict[str, str]] = None,
+    repositories: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Execute a GitHub GraphQL query/mutation using a scoped installation token.
+
+    ``permissions`` defaults to the read set; the issue lookup and the project
+    mutations pass the write set. ``repositories`` defaults to the allowed repos."""
+    token = _get_installation_token(
+        repositories or _allowed_repo_names(), permissions or _GQL_READ_PERMISSIONS
+    )
     payload: Dict[str, Any] = {"query": query}
     if variables:
         payload["variables"] = variables
@@ -1773,6 +1743,8 @@ def _handle_sync_to_project(event: Dict, claims: Dict) -> Dict:
         issue_data = _graphql_request(
             _GQL_GET_ISSUE_NODE_ID,
             {"owner": owner, "repo": repo, "number": issue_number},
+            permissions=_GQL_WRITE_PERMISSIONS,
+            repositories=[repo],
         )
     except ValueError as exc:
         return _error(502, f"Failed to get issue node ID: {exc}")
@@ -1787,6 +1759,8 @@ def _handle_sync_to_project(event: Dict, claims: Dict) -> Dict:
         add_data = _graphql_request(
             _GQL_ADD_TO_PROJECT,
             {"projectId": project_node_id, "contentId": issue_node_id},
+            permissions=_GQL_WRITE_PERMISSIONS,
+            repositories=[repo],
         )
     except ValueError as exc:
         return _error(502, f"Failed to add issue to project: {exc}")
@@ -1813,7 +1787,7 @@ def _handle_sync_to_project(event: Dict, claims: Dict) -> Dict:
                         "itemId": item_id,
                         "fieldId": fields["status"]["id"],
                         "optionId": option_id,
-                    })
+                    }, permissions=_GQL_WRITE_PERMISSIONS, repositories=[repo])
                     field_updates.append({"field": "Status", "value": status_value})
                 except ValueError as exc:
                     logger.warning("Failed to set Status field: %s", exc)
@@ -1827,7 +1801,7 @@ def _handle_sync_to_project(event: Dict, claims: Dict) -> Dict:
                         "itemId": item_id,
                         "fieldId": fields["priority"]["id"],
                         "optionId": option_id,
-                    })
+                    }, permissions=_GQL_WRITE_PERMISSIONS, repositories=[repo])
                     field_updates.append({"field": "Priority", "value": priority_value})
                 except ValueError as exc:
                     logger.warning("Failed to set Priority field: %s", exc)
@@ -1870,7 +1844,7 @@ def _handle_validate_commit(event: Dict, claims: Dict) -> Dict:
     if full_repo not in ALLOWED_REPOS:
         return _error(403, f"Repository not allowed: {full_repo}")
 
-    token = _get_installation_token()
+    token = _get_installation_token([repo], {"contents": "read"})
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/commits/{sha}"
     req = urllib.request.Request(
         url,
@@ -1926,7 +1900,7 @@ def _handle_compare_main(event: Dict, claims: Dict) -> Dict:
     if full_repo not in ALLOWED_REPOS:
         return _error(403, f"Repository not allowed: {full_repo}")
 
-    token = _get_installation_token()
+    token = _get_installation_token([repo], {"contents": "read"})
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/compare/{sha}...main"
     req = urllib.request.Request(
         url,
