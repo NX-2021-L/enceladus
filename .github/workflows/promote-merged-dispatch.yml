@@ -145,3 +145,102 @@ jobs:
           gh api -X DELETE "/repos/$REPO/git/refs/heads/${BRANCH}" \
             && echo "Deleted merged promote branch $BRANCH" \
             || echo "::warning::Could not delete branch $BRANCH (already gone?) -- non-fatal"
+
+  # ENC-TSK-T84-0X (DOC-40D13241DF46 section 5, Channel X): a merged surgical fix. Same arbiter as the promote job
+  # above (tools/compute_affected_targets.py on the merge commit's own diff), the same dispatch, but gamma_sha is EMPTY:
+  # the fix is not a promote of v4/main, its gamma proof was read by the PR Commit Gate's surgical check
+  # (tools/surgical_fix.py) before the merge, and _deploy.yml's promote_preflight skips the gamma checks when gamma_sha
+  # is empty. This job holds no AWS credentials and no environment; the dispatched _deploy.yml prod run stops at
+  # the prod Environment until io approves it in the GitHub UI. A change that affects no Lambda function is skipped
+  # here (a stack or UI change starts its own gated workflow from the push to main).
+  dispatch-surgical:
+    if: >-
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'surgical/') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write   # dispatch _deploy.yml
+      contents: read
+    steps:
+      - name: Checkout surgical merge commit (depth 2)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect Lambda-affecting changes in the surgical diff
+        id: lambda_diff
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+
+          # Fail open, as the promote job does: any doubt -> dispatch (the run still waits for io's approval).
+          dispatch() {
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            echo "Lambda diff gate: $1 -- dispatching prod deploy."
+            exit 0
+          }
+
+          [ -n "$MERGE_SHA" ] || dispatch "no merge_commit_sha on PR #$PR_NUMBER (dispatch step will refuse)"
+          [ "$(git rev-parse HEAD)" = "$MERGE_SHA" ] || dispatch "checked-out HEAD is not $MERGE_SHA"
+          CHANGED_FILE="$RUNNER_TEMP/surgical-changed-files.txt"
+          git diff --name-only HEAD^1 HEAD > "$CHANGED_FILE" || dispatch "git diff HEAD^1 HEAD failed"
+          [ -f tools/compute_affected_targets.py ] || dispatch "tools/compute_affected_targets.py missing on merge commit"
+
+          python3 - "$CHANGED_FILE" <<'PY'
+          import importlib.util, os, sys
+
+          def emit(deploy, msg):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                  fh.write("deploy=%s\n" % ("true" if deploy else "false"))
+              print(msg)
+
+          try:
+              spec = importlib.util.spec_from_file_location(
+                  "compute_affected_targets", "tools/compute_affected_targets.py")
+              mod = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              changed = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+              result = mod.compute_from_changed_files(changed)
+          except Exception as exc:  # fail open
+              emit(True, "Lambda diff gate: could not evaluate (%s: %s) -- dispatching prod deploy." % (type(exc).__name__, exc))
+              sys.exit(0)
+
+          if result["full_scope"]:
+              emit(True, "Lambda diff gate: %s -- dispatching prod deploy (full scope)." % result["reason"])
+          elif result["affected_functions"]:
+              emit(True, "Lambda diff gate: Lambda code changed in %d file(s) -- affected: %s -- dispatching prod deploy." % (len(changed), ", ".join(result["affected_functions"])))
+          else:
+              emit(False, "skipped: no lambda function affected (%d file(s) in HEAD^1..HEAD) -- NOT dispatching a prod Gen2 Lambda deploy; a stack or UI change starts its own gated workflow from the push to main." % len(changed))
+          PY
+
+      - name: Dispatch prod deploy for the surgical merge (gamma_sha empty)
+        if: steps.lambda_diff.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$MERGE_SHA" ]; then
+            echo "::error::PR #$PR_NUMBER reports merged=true but has no merge_commit_sha -- refusing to dispatch."
+            exit 1
+          fi
+
+          echo "Surgical PR #$PR_NUMBER merged. merge_commit_sha=$MERGE_SHA -- dispatching prod deploy (gamma_sha empty)"
+          gh api -X POST \
+            "/repos/$REPO/actions/workflows/_deploy.yml/dispatches" \
+            -f ref=main \
+            -f "inputs[target_environment]=prod" \
+            -f "inputs[commit_sha]=$MERGE_SHA" \
+            -f "inputs[merged_at]=$MERGED_AT"
+
+          echo "prod deploy dispatched (ref=main commit_sha=$MERGE_SHA). Awaiting io's approval on the prod Environment in the GitHub UI."
