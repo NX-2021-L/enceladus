@@ -85,12 +85,15 @@ jobs:
         run: bash tools/gamma_validation_gate.sh --region "${AWS_REGION}"
 
       # DOC-40D13241DF46 section 6 E3: production freeze. The gamma validation gate
-      # above still runs. Then the same rule as PR Commit Gate (tools/production_freeze.py):
-      # frozen iff main's marker (this checkout is main) AND the marker at the gamma
-      # head sha are both frozen; a marker that cannot be read or parsed counts as
-      # frozen. When frozen, NO promote branch or pull request is opened, and the
-      # reason goes to the job summary. A 404 for the head marker means it is absent
-      # (open); any other API failure fails the job (closed).
+      # above still runs. Then the same two-sided rule as PR Commit Gate
+      # (tools/production_freeze.py): it reads the marker on main (this checkout is main)
+      # AND at the gamma head sha. A 404 for the head marker only means the marker is
+      # ABSENT at that commit; the tool decides what absent means (it passes only while
+      # main is not frozen; with a frozen main an absent head marker is refused). A
+      # marker that cannot be read or parsed fails closed; any API error other than 404
+      # fails this job. When frozen, NO promote branch or pull request is opened and the
+      # reason goes to the job summary. A frozen main leaves a promote pull request that
+      # is ALREADY open exactly as it is: the relay only stops opening new ones.
       - name: Production freeze check (DOC-40D13241DF46 E3)
         id: freeze
         env:
