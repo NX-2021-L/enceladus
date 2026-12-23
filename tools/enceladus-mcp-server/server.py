@@ -34,6 +34,7 @@ import re
 import ssl
 import sys
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1690,6 +1691,7 @@ CLIENT_AUDIT_HEADERS = {
 WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -4140,9 +4142,11 @@ def _code_mode_tool_catalog() -> list[Tool]:
             description=(
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
-                "governance, reference, source code (code.repos, code.tree, code.search, code.get) "
+                "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
+                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status) "
                 "and health lookups. "
-                "action=actions.schemas lists every action's schemas and annotations."
+                "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
+                "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
             ),
             inputSchema={
                 "type": "object",
@@ -4153,7 +4157,7 @@ def _code_mode_tool_catalog() -> list[Tool]:
                             "Read action identifier such as projects.list, tracker.get, "
                             "tracker.graphsearch, tracker.sheaf_cohomology, documents.search, "
                             "deploy.history, changelog.version, governance.dictionary, "
-                            "reference.search, code.get, or system.connection_health."
+                            "reference.search, code.get, github.pr.status, or system.connection_health."
                         ),
                     },
                     "arguments": {
@@ -4303,7 +4307,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "never invokes the underlying tool and returns a ResolvedCall. Failures carry "
                 "RFC 9457 problem details (errors[].pointer). All steps are validated before the first "
                 "write. Steps may carry id and depends_on: a declared graph runs on a pool of eight "
-                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch."
+                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
+                "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
+                "github.pr.merge merges it, github.pr.update_branch brings its head up to date."
             ),
             inputSchema={
                 "type": "object",
@@ -8433,6 +8439,10 @@ async def _reference_search(args: dict) -> list[TextContent]:
     # Fetch reference document (ENC-ISS-108: document store first, S3 fallback)
     content, source_info, error = _fetch_reference_content(project_id)
     if error:
+        if isinstance(error, dict):
+            from mcp_server.code_read import CODE_NEXT_STEP
+
+            error = {**error, "next_step": f"The reference document could not be read. {CODE_NEXT_STEP}"}
         return _result_text(error)
 
     lines = content.splitlines()
@@ -8503,7 +8513,7 @@ async def _reference_search(args: dict) -> list[TextContent]:
         if len(snippets) >= max_results:
             break
 
-    return _result_text({
+    response: Dict[str, Any] = {
         "success": True,
         "project_id": project_id,
         "query": query,
@@ -8514,7 +8524,14 @@ async def _reference_search(args: dict) -> list[TextContent]:
             "total_lines": total_lines,
             **source_info,
         },
-    })
+    }
+    if not snippets:
+        # ENC-TSK-T64-0K: this searches a project reference document, not source code. A session that
+        # asked for a function name and got nothing is told where code is read (additive field).
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        response["next_step"] = f"This searches the project reference document, not source code. {CODE_NEXT_STEP}"
+    return _result_text(response)
 
 
 # --- Code Navigation (ENC-TSK-805) ---
@@ -8577,6 +8594,11 @@ async def _get_code_map(args: dict) -> list[TextContent]:
             entry["architecture_sections"] = source_paths["architecture_sections"]
         result["components"].append(entry)
 
+    if not result["components"]:
+        # ENC-TSK-T64-0K: an empty map is not an empty repo. Additive field.
+        from mcp_server.code_read import CODE_NEXT_STEP
+
+        result["next_step"] = f"No components with source paths were found for this project. {CODE_NEXT_STEP}"
     return _result_text(result)
 
 
@@ -11420,49 +11442,188 @@ def _code_read_client():
 
 async def _code_repos(args: dict) -> list[TextContent]:
     """code.repos: every repo the installation covers with its state (readable, excluded or unclassified)."""
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos()))
-
-
-def _code_tree_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "depth"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_get_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "path", "line_start", "line_end"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
-
-
-def _code_search_args(args: dict) -> Dict[str, Any]:
-    picked: Dict[str, Any] = {}
-    for key in ("repo", "project_id", "ref", "pattern", "regex", "path_glob", "context_lines", "max_results"):
-        if args.get(key) is not None:
-            picked[key] = args.get(key)
-    return picked
+    passed = dict(args)  # code.repos takes no arguments: the client refuses any it is given (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().repos(passed)))
 
 
 async def _code_tree(args: dict) -> list[TextContent]:
     """code.tree: names, types and sizes under a path at a ref's commit."""
-    picked = _code_tree_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.tree", passed)))
 
 
 async def _code_get(args: dict) -> list[TextContent]:
     """code.get: a line range of one file at a ref's commit (at most 400 lines or 64 KB)."""
-    picked = _code_get_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.get", passed)))
 
 
 async def _code_search(args: dict) -> list[TextContent]:
     """code.search: matches for a literal or regex pattern at a ref's commit."""
-    picked = _code_search_args(args)
-    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", picked)))
+    # The whole argument dict goes to the client, which refuses every name the action does not accept
+    # (ENC-ISS-940); a handler that picked known names would drop the rest without a word.
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _code_read_client().read("code.search", passed)))
+
+
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T65-0B: the pull request desk reads (BRD DOC-DAA271DB76AF 5.4).
+# github.pr.status, github.pr.list, github.ci.failure and github.deploy.status under the search tool.
+# The logic is in mcp_server/desk_read.py; this is the transport: one GET on the github_integration API
+# with the internal key the server already holds. That function mints the one narrowed token; none comes back.
+# ============================================================================
+
+def _desk_read_request(path: str, query: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """GET /api/v1/github<path>?<query>. Raises SnapshotTimeout when it does not answer in time."""
+    from mcp_server.code_read import SnapshotTimeout
+
+    url = f"{GITHUB_API_BASE.rstrip('/')}{path}?{urllib.parse.urlencode(query)}"
+    headers = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT}
+    if GITHUB_API_INTERNAL_API_KEY:
+        headers["X-Coordination-Internal-Key"] = GITHUB_API_INTERNAL_API_KEY
+    req = urllib.request.Request(url=url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+            text = resp.read().decode("utf-8")
+            return resp.status, (json.loads(text) if text else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        if exc.code in (502, 503, 504) and not parsed:
+            raise SnapshotTimeout() from None  # a gateway or function timeout answers with no body
+        return exc.code, parsed if isinstance(parsed, dict) else {}
+    except (TimeoutError, urllib.error.URLError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise SnapshotTimeout() from None
+        return 502, {"success": False, "error": {"code": "UPSTREAM_GITHUB", "message": "the desk route was unreachable"}}
+
+
+def _desk_read_client():
+    from mcp_server.desk_read import DeskReadClient
+
+    return DeskReadClient(fetch=_desk_read_request)
+
+
+async def _github_pr_status(args: dict) -> list[TextContent]:
+    """github.pr.status: state, base, head, mergeable and one line per Actions run on the head commit."""
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.status", passed)))
+
+
+async def _github_pr_list(args: dict) -> list[TextContent]:
+    """github.pr.list: open pull requests with head, base and linked task."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.pr.list", passed)))
+
+
+async def _github_ci_failure(args: dict) -> list[TextContent]:
+    """github.ci.failure: failing job, failing step, the tail of its log (6 KB at most) and annotations."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.ci.failure", passed)))
+
+
+async def _github_deploy_status(args: dict) -> list[TextContent]:
+    """github.deploy.status: recent deploy runs for a ref with conclusion and run link."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.status", passed)))
+
+
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T66-0C: the pull request desk writes (BRD DOC-DAA271DB76AF 5.5).
+# github.pr.open, github.pr.merge and github.pr.update_branch under the execute tool.
+# The logic is in mcp_server/desk_write.py; this is the transport: one POST on the checkout-service API with the
+# internal key the server already holds. The route checks the caller, the registry, the lease and the checks, and
+# mints the one narrowed write token; none comes back, and no title or body.
+# ============================================================================
+
+def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/v1/checkout<path>, once. Raises WriteOutcomeUnknown when the request was sent and no answer came.
+
+    A merge must never be sent twice by this layer, so there is no retry and no fallback to another route: the only
+    second attempt is with the next internal key, and only after an answer that is plainly an authentication refusal
+    (a 401 or 403 that is not the desk's own: the desk's answers carry a ``verb``)."""
+    from mcp_server.desk_write import WriteOutcomeUnknown
+
+    url = f"{CHECKOUT_SERVICE_API_BASE.rstrip('/')}{path}"
+    headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT, "Content-Type": "application/json"}
+    payload = _with_correlation(headers, payload, "POST") or payload
+    body = json.dumps(payload).encode("utf-8")
+    keys = [str(c or "").strip() for c in (
+        TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
+    )]
+    seen: set = set()
+    for key in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        attempt = dict(headers)
+        if key:
+            attempt["X-Coordination-Internal-Key"] = key
+        req = urllib.request.Request(url=url, method="POST", headers=attempt, data=body)
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+                try:
+                    parsed_ok = json.loads(resp.read().decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    parsed_ok = {}  # a 2xx that cannot be read: the client answers WRITE_OUTCOME_UNKNOWN
+                return resp.status, (parsed_ok if isinstance(parsed_ok, dict) else {})
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+                parsed = json.loads(raw) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                parsed = {}
+            parsed = parsed if isinstance(parsed, dict) else {}
+            desk_answer = "verb" in parsed or "verb" in (parsed.get("error_envelope") or {}).get("details", {})
+            if exc.code in (401, 403) and not desk_answer and key:
+                continue  # an authentication refusal before anything ran: the next key may be the right one
+            return exc.code, parsed
+        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException) as exc:
+            # The request left. Whether it ran is not known, so it is never repeated here.
+            raise WriteOutcomeUnknown() from exc
+        finally:
+            _note_invoke((time.perf_counter() - t0) * 1000)
+    return 403, {"success": False, "error": {"code": "PERMISSION_DENIED", "message": "the desk write route did not accept the server's credential"}}
+
+
+def _desk_write_client():
+    from mcp_server.desk_write import DeskWriteClient
+
+    return DeskWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _desk_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    # Always checked, here as well as at the dispatcher: the route advances the task after it opens the pull request,
+    # and a stale or missing hash must stop the call before anything is written.
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _desk_write_client().write(action, passed)))
+
+
+async def _github_pr_open(args: dict) -> list[TextContent]:
+    """github.pr.open: open the committed task's pull request with its CCI and advance the task to pr."""
+    return await _desk_write("github.pr.open", args)
+
+
+async def _github_pr_merge(args: dict) -> list[TextContent]:
+    """github.pr.merge: merge commit, branch kept; never retried automatically."""
+    return await _desk_write("github.pr.merge", args)
+
+
+async def _github_pr_update_branch(args: dict) -> list[TextContent]:
+    """github.pr.update_branch: bring the head up to date with its base when there is no conflict."""
+    return await _desk_write("github.pr.update_branch", args)
 
 
 def _code_unclassified_count() -> Optional[int]:
@@ -11888,6 +12049,13 @@ _TOOL_HANDLERS = {
     "code_tree": _code_tree,
     "code_get": _code_get,
     "code_search": _code_search,
+    "github_pr_status": _github_pr_status,
+    "github_pr_list": _github_pr_list,
+    "github_ci_failure": _github_ci_failure,
+    "github_deploy_status": _github_deploy_status,
+    "github_pr_open": _github_pr_open,
+    "github_pr_merge": _github_pr_merge,
+    "github_pr_update_branch": _github_pr_update_branch,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

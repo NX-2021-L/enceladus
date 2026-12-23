@@ -58,3 +58,24 @@ lands.
 - ENC-TSK-F58 (this task) \u2014 Phase 0 Foundation
 - ENC-TSK-F60 \u2014 Phase 2 Deploy Workflow (consumes these roles)
 - ENC-FTR-090 AC-3 \u2014 OIDC env-scoped trust policy invariant
+
+## Managed policies recorded from live (ENC-TSK-T99)
+
+The CFN deploy role's log grants live in the managed policy `enceladus-cfn-deploy-logs-ops`,
+applied by hand because the role's inline budget is full (see the comment on `LogsReadOnly` in
+`infrastructure/cloudformation/04-github-roles.yaml`, which says future logs grants extend this
+managed policy). That template is not edited for this record: a change to it starts a full Gen2 run.
+
+- `enceladus-cfn-deploy-logs-ops.live.policy.json` is exactly what is applied. It is a plain IAM
+  document, and `tools/cfn_deploy_role_reach_guard.py` reads it as a grant source.
+  - v3, applied 2026-12-23: v2's `CfnMetricFilterOps` plus `CodeReadLogGroupLifecycle` on
+    `/aws/lambda/enceladus-code-read-gamma` and its streams (gamma only).
+  - v4, applied 2026-12-23 (io approved; the coordination session applied it): the same, with production's
+    two ARNs for `enceladus-code-read` (`/aws/lambda/enceladus-code-read` and `:*`) added to
+    `CodeReadLogGroupLifecycle`. This file is v4.
+- **Rollback:** v3 is v4 without those two production ARNs; v2 is v3 without the
+  `CodeReadLogGroupLifecycle` statement. Set the older version as the policy's default version.
+  With v2 live, the next gamma apply of a new function's log group is denied.
+- When io applies the next grant the same way: put it in a `*.held-for-io.*.policy.json` file
+  first (the guard does not read it), and when it is applied, replace the live file with it and
+  delete the dated exception the guard then reports as stale.

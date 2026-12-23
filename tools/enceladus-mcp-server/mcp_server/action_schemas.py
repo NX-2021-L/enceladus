@@ -99,11 +99,17 @@ _PAGE = _int("Maximum records per page.")
 
 # Tools whose handler forwards the caller's whole argument dict to the backend; the
 # introspection test only checks that every handler-read key is declared for these.
-PASSTHROUGH_TOOLS = frozenset({"documents_patch_section"})
+# ENC-ISS-940: the four code actions forward the whole dict to the client, which refuses every name the action
+# does not accept; a handler that picked known names would drop the rest silently.
+PASSTHROUGH_TOOLS = frozenset({
+    "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
+    "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch",
+})
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search"})
+ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure"})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -671,6 +677,62 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "line_end": _num("Last line, inclusive. At most 400 lines or 64 KB a call."),
         },
         anyOf=[{"required": ["repo", "path"]}, {"required": ["project_id", "path"]}],
+    ),
+    # ENC-TSK-T65-0B: the pull request desk reads (BRD DOC-DAA271DB76AF 5.4). Read-only: no governance hash.
+    "github_pr_status": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "number": _int("Pull request number (github.pr.list lists the open ones)."),
+        },
+        ["repo", "number"],
+    ),
+    "github_pr_list": _schema(
+        {"repo": _str("Repository as owner/name (code.repos lists them).")},
+        ["repo"],
+    ),
+    "github_ci_failure": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "number": _int("Pull request number: the newest failing run on its head commit. Give number or run_id, not both."),
+            "run_id": _int("Actions run id. Give number or run_id, not both."),
+        },
+        anyOf=[{"required": ["repo", "number"]}, {"required": ["repo", "run_id"]}],
+    ),
+    "github_deploy_status": _schema(
+        {
+            "repo": _str("Repository as owner/name (code.repos lists them)."),
+            "ref": _str("Branch or tag name, for example v4/main."),
+        },
+        ["repo", "ref"],
+    ),
+    # ENC-TSK-T66-0C: the pull request desk writes (BRD DOC-DAA271DB76AF 5.5). The caller is the server-minted session
+    # that holds the active checkout on the task: provider is its ENC-SES id and sci its Session Claim ID.
+    "github_pr_open": _governed(
+        {
+            "record_id": _str("The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+            "draft": _bool("Open the pull request as a draft."),
+        },
+        ["record_id", "provider", "sci"],
+    ),
+    "github_pr_merge": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The pull request number github.pr.open returned (github.pr.list lists the open ones)."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
+    ),
+    "github_pr_update_branch": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The pull request number."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
     ),
     "code_search": _schema(
         {

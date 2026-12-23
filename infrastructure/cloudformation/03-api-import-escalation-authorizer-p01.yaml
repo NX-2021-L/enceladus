@@ -1963,6 +1963,56 @@ Resources:
       RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/log
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-T66-0B (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes, in checkout_service. Gen2 deploys code,
+  # not routes, so the three verbs and their preflight rows are declared here. Each verb checks its caller itself.
+  RoutePostCheckoutByProjectTaskByTaskIdPrOpen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_open
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrOpen:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_open
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrMerge:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_merge
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrMerge:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_merge
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrUpdateBranch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrUpdateBranch:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   RoutePostCoordinationAuthCognitoSession:
     Type: AWS::ApiGatewayV2::Route
     Condition: IsProduction
@@ -2053,6 +2103,40 @@ Resources:
     Properties:
       ApiId: !Ref HttpApi
       RouteKey: POST /api/v1/github/code/snapshot
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  # ENC-TSK-T65-0A (BRD DOC-DAA271DB76AF 5.4): the four pull request desk reads. Internal-key callers
+  # only; the handler refuses any other auth mode. Same proxy integration as the other /github routes.
+  RouteGetGithubPrStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/status
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubPrList:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/list
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubCiFailure:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/ci/failure
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubDeployStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/deploy/status
       Target: !Sub integrations/${GitHubProxyIntegration}
 
   RoutePostGithubDeployGammaSuccessByPrnumber:

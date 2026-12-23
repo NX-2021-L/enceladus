@@ -110,6 +110,8 @@ from enceladus_shared.github_app_auth import (
     github_request as _shared_github_request,
 )
 
+import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
+
 from transition_type_matrix import (
     MATRIX_VERSION,
     MATRIX_DOCUMENT_ID,
@@ -1630,7 +1632,7 @@ def _touch_session_activity(session_id: str) -> None:
         )
 
 
-def _validate_sci_gate(session_id: str, sci: Any) -> Optional[dict]:
+def _validate_sci_gate(session_id: str, sci: Any, *, strict: bool = False) -> Optional[dict]:
     """SCI enforcement gate (ENC-ISS-441 Phase 3 / ENC-TSK-J93).
 
     Callers invoke this only when ``session_id`` matches _AGENT_SESSION_ID_RE.
@@ -1663,8 +1665,16 @@ def _validate_sci_gate(session_id: str, sci: Any) -> Optional[dict]:
     # created_at uses the shared "%Y-%m-%dT%H:%M:%SZ" format, so lexicographic
     # comparison is a correct chronological compare (see agent_id_alloc).
     created_at = str(session.get("created_at") or "").strip()
-    if created_at and created_at < SCI_ENFORCEMENT_EPOCH:
-        return None
+    if not strict and created_at and created_at < SCI_ENFORCEMENT_EPOCH:
+        return None  # ENC-TSK-T66-0B: the desk's strict form has no pass for an older session
+
+    # ENC-TSK-T66-0B: the desk's strict form also refuses a retired session.
+    if strict and str(session.get("status") or "") not in _LIVE_SESSION_STATUSES:
+        return _sci_error(
+            "session_not_live",
+            f"Agent session '{session_id}' is {session.get('status') or 'not live'}; "
+            "write verbs need a live session.",
+        )
 
     # Step 3: token validation.
     sci_id = str(sci or "").strip()
@@ -4931,6 +4941,94 @@ def _handle_plan_status(project_id: str, plan_id: str) -> dict:
 # Route dispatcher
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-T66-0B (ENC-PLN-109 W3-B, BRD DOC-DAA271DB76AF 5.5): the pull request desk writes.
+# The verbs and their rules are in desk_writes.py; this is the wiring to this function's data.
+# ---------------------------------------------------------------------------
+
+DELIVERY_LEASE_REPOS = frozenset(
+    r.strip().lower() for r in os.environ.get("DELIVERY_LEASE_REPOS", "").split(",") if r.strip()
+)
+# No fallback to COORDINATION_API_BASE: its code default is the PRODUCTION host, even on gamma. Unset means the desk
+# answers 503 DESK_NOT_CONFIGURED (desk_writes.run) before any GitHub call.
+DELIVERY_LEASE_API_BASE = os.environ.get("DELIVERY_LEASE_API_BASE", "").strip().rstrip("/")
+_DESK_UA = "checkout-service-desk/1.0"
+_DESK_REPO_PATH_RE = re.compile(r"^/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/|$|\?)")
+
+
+def _desk_strict_claim(session_id: str, sci: Any) -> None:
+    """The caller's claim, strictly: a live minted session and a valid Session Claim ID, no pass for an
+    older session. Raises DeskWriteError(403) with the gate's own failure mode."""
+    err = _validate_sci_gate(session_id, sci, strict=True)
+    if not err:
+        return
+    try:
+        env = json.loads(err.get("body") or "{}").get("error_envelope") or {}
+    except ValueError:
+        env = {}
+    details = env.get("details") or {}
+    raise _desk_writes.DeskWriteError(
+        403, str(env.get("code") or "SCI_REQUIRED"), str(env.get("message") or "a valid Session Claim ID is required"),
+        sci_failure_mode=details.get("sci_failure_mode"),
+    )
+
+
+def _desk_lease(repo: str, session_id: str) -> Dict[str, Any]:
+    """The coordination route's answer for this repo and session (BRD 5.5). Any failure raises."""
+    qs = urllib.parse.urlencode({"repo": repo, "session_id": session_id})
+    req = urllib.request.Request(
+        f"{DELIVERY_LEASE_API_BASE}/delivery-leases?{qs}",
+        headers={"X-Coordination-Internal-Key": _PRIMARY_INTERNAL_KEY, "Accept": "application/json", "User-Agent": _DESK_UA},
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("the lease route answered with something that is not an object")
+    return data
+
+
+def _desk_gh(method: str, path: str, perms: Dict[str, str], body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
+    """One GitHub call with a token minted for this one repo and exactly ``perms``."""
+    m = _DESK_REPO_PATH_RE.match(path)
+    if not m:
+        raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
+    return _shared_github_request(
+        _GITHUB_APP_CONFIG, method, path, body=body, timeout=10, extra_headers={"User-Agent": _DESK_UA},
+        repo=f"{m.group(1)}/{m.group(2)}", scope={"repositories": [m.group(2)], "permissions": dict(perms)},
+    )
+
+
+def _desk_advance(project_id: str, task_id: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    resp = _handle_advance(project_id, task_id, body)
+    try:
+        data = json.loads(resp.get("body") or "{}")
+    except ValueError:
+        data = {}
+    return int(resp.get("statusCode", 500)), data if isinstance(data, dict) else {}
+
+
+def _desk_deps() -> "_desk_writes.Deps":
+    return _desk_writes.Deps(
+        get_task=_get_task,
+        strict_claim=_desk_strict_claim,
+        load_registry=lambda: _desk_writes._code_repos.load_registry(_ddb, PROJECTS_TABLE),
+        lease=_desk_lease,
+        gh=_desk_gh,
+        advance=_desk_advance,
+        lease_repos=DELIVERY_LEASE_REPOS,
+        lease_api_base=DELIVERY_LEASE_API_BASE,
+    )
+
+
+def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/pr_open | pr_merge | pr_update_branch."""
+    status, out = _desk_writes.run(verb, _desk_deps(), project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
 def _parse_path(raw_path: str) -> dict:
     """Parse route path into components."""
     path = unquote(raw_path).rstrip("/")
@@ -5019,6 +5117,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             if method == "POST":
                 return _handle_log(project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for log")
+
+        if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
+            if method == "POST":
+                return _handle_desk_write(action, project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
 
         if action == "status":
             if method == "GET":
@@ -5160,6 +5263,8 @@ def _wa_tool_for(method: str, raw_path: str) -> Tuple[str, str, str]:
         tool = {
             ("checkout", "POST"): "checkout.task", ("checkout", "DELETE"): "checkout.release",
             ("advance", "POST"): "checkout.advance", ("log", "POST"): "checkout.append_worklog",
+            ("pr_open", "POST"): "checkout.pr_open", ("pr_merge", "POST"): "checkout.pr_merge",
+            ("pr_update_branch", "POST"): "checkout.pr_update_branch",
         }.get((action, method), f"checkout.{action}")
         return tool, parsed["project_id"], parsed["task_id"]
     if parsed.get("route") == "plan_action":

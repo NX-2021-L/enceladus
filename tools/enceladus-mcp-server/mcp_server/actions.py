@@ -230,6 +230,12 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
             ),
         ),
         "checkout.append_worklog": _entry("append_worklog", "Append task worklog", APPEND, gov=True),
+        # ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes. Each is a thin client of a
+        # checkout-service route that checks the caller, the registry, the delivery lease and the checks; a merge is
+        # never retried by the server, so none of the three is idempotent.
+        "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
+        "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
+        "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
@@ -367,6 +373,13 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     search_actions["code.tree"] = _entry("code_tree", "List a code directory", READ)
     search_actions["code.get"] = _entry("code_get", "Read a code file", READ)
     search_actions["code.search"] = _entry("code_search", "Search code", READ)
+
+    # ENC-FTR-156 / ENC-TSK-T65-0B (BRD DOC-DAA271DB76AF 5.4): the pull request desk reads. Read-only; the
+    # github_integration function mints one token narrowed to pull_requests read and actions read on the one repo.
+    search_actions["github.pr.status"] = _entry("github_pr_status", "Pull request status", READ)
+    search_actions["github.pr.list"] = _entry("github_pr_list", "List open pull requests", READ)
+    search_actions["github.ci.failure"] = _entry("github_ci_failure", "CI failure digest", READ)
+    search_actions["github.deploy.status"] = _entry("github_deploy_status", "Deploy runs for a ref", READ)
 
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).

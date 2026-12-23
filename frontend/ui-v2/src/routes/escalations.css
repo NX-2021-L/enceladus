@@ -198,3 +198,9 @@
 .ev2-esc__flashmore { margin-top: 2px; font-size: var(--text-xs); }
 .ev2-esc__flashmore > summary { cursor: pointer; }
 .ev2-esc__flashmore .ev2-esc__receipt { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+
+/* ENC-TSK-T66-0G: the delivery lease under an approved delivery_lease card (mobile first: one column, buttons full width). */
+.ev2-esc__lease { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.ev2-esc__lease-head { font-size: var(--text-row); overflow-wrap: anywhere; }
+.ev2-esc__lease-confirm { display: flex; flex-direction: column; gap: 8px; }
+.ev2-esc__lease .ev2-esc__mono { overflow-wrap: anywhere; }

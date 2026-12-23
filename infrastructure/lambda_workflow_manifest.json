@@ -8,6 +8,10 @@
     "prod": "python3.12",
     "gamma": "python3.12"
   },
+  "expected_graph_engine": {
+    "prod": "neo4j",
+    "gamma": "neo4j"
+  },
   "functions": [
     {
       "function_name": "auth-refresh",

@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.12",
-  "updated_at": "2026-12-23T06:10:00Z",
-  "last_change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
+  "version": "2026-12-23.21",
+  "updated_at": "2026-12-23T09:10:00Z",
+  "last_change_summary": "ENC-TSK-T66-0K (ENC-PLN-109): production's TrackerMutationRole gains dynamodb:GetItem on the agent-sessions base table, the same single statement gamma got in ENC-TSK-T66-0J (now unconditional, no longer gamma only). Approved by io, in chat to the coordination session, about 12:50 AM PST on 2026-12-23: that one action on that one table, single records only, no list and no write, live with the production release; nothing wider. Previous summary: ENC-TSK-T66-0J (ENC-PLN-109, found live on gamma 2026-12-23 08:44:02Z): the tracker mutation function had no AGENT_SESSIONS_TABLE or CHECKOUT_TOKENS_TABLE, so gamma read production's names and its role could not read agent-sessions-gamma; a claimed session was refused as 'not live'. 02-compute.yaml sets both tables with the environment suffix (production keeps the names the code defaults give) and grants TrackerMutationRole dynamodb:GetItem on the base table agent-sessions${EnvironmentSuffix}, gamma only. The delivery_lease filing and apply now tell a failed session read (503 SESSION_READ_UNAVAILABLE, retryable, nothing written) from a missing or retired session; the SCI gate is unchanged. P",
   "owners": [
     "enceladus-platform"
   ],
@@ -2706,7 +2706,7 @@
         },
         "server_instructions": {
           "type": "string",
-          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W1 form (ENC-TSK-T64-0E): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W2 form (ENC-TSK-T65-0B): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the pull request desk reads (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
           "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
         },
         "server_instructions_rule_block_version": {
@@ -10641,6 +10641,56 @@
         }
       }
     },
+    "delivery_lease": {
+      "description": "ENC-TSK-T66-0A / BRD DOC-DAA271DB76AF 5.5 (D-24, A-14): the delivery lease. io grants one repo to one server-minted session. A session ASKS by filing an ENC-FTR-121 approval card with mutation_type delivery_lease against the task it is delivering (payload {repo, session_id, ttl_days?, merge_when_green?}); filing writes a card and never a lease. Only io's approval creates the lease: the approved card's apply handler (tracker_mutation, via escalation/{id}/apply, which refuses any card that is not approved) writes one item in the existing tracker table, key (project, delivery-lease#<owner/repo lower-cased>). One lease per repo: a new grant replaces the old by a conditional write on lease_seq AND on io's approval time, so an older approved card re-driven after a failure can never replace a newer lease or bring back a revoked one (the revoked item stays in place as a marker); the deadline counts from io's APPROVAL (decision.decidedAt), not from the apply, and a card whose window has already closed grants nothing. It ends on io's revoke, on the session's retirement, or at its deadline (default 7 days, max 14), all read at each call with no scheduler. Apply refuses unless the card names the session that filed it, that session is live, the repo is writable on the project's own registry record, and the approval records io's identity and time. Routes (coordination_api): GET /api/v1/coordination/delivery-leases?repo=owner/name[&session_id=ENC-SES-...] reads the lease or checks one session (allowed, reason, lease); POST /api/v1/coordination/delivery-leases/revoke {repo} is io's human allow-listed principal only. Write verbs refused for want of a lease answer 403 WRITE_VERB_NOT_ALLOWED with the rule and the way to ask (the verbs ship in W3-B). Honest limit: a Session Claim ID is a bearer fact; the lease proves io chose that session, not which process is speaking. Filing refuses at once a card that names another session, a retired session or a repo that is not writable on the project's record. A session record that cannot be READ (a failed DynamoDB read on the tracker function) is not 'not live': filing answers 503 SESSION_READ_UNAVAILABLE ('the session could not be read; no card was filed', retryable) and files nothing, and the apply fails the card with 'SESSION_READ_UNAVAILABLE: the session could not be read; no lease was written (retry the apply)', retryable, writing no lease. The SCI gate's own lookup is unchanged and still fails closed (a failed read is 'unknown_session'). The approval card shows io the exact end time if approved now: the earlier of approval plus ttl_days and the session's claimed_at plus SCI_TTL_SECONDS (a claim limit; when claimed_at cannot be read the ttl end is kept and the card says so), with the plain line 'It also ends if the session is idle for <N> hours or ends.' (N from AGENT_SESSIONS_IDLE_THRESHOLD_SECONDS). The stored item keeps the approver's and revoker's identity; the public read and the apply result name no email (approved_by and revoked_by read io). The item is a write_kind=marker row with a known write_source channel (mutation_api): the feed and graph mappings drop it, the search indexer skips record_type delivery_lease, the governance audit sees a known channel, convergence telemetry finds no taxonomy field, and the unfiltered list and census walks skip it. No generic tracker route can reach it (record types are a closed set; ids hold no # or /). merge_when_green is an optional real boolean (default false; anything else is refused at filing). It records io's word for merges: the card says in plain words either 'May merge pull requests into <the registry entry's default_ref> when all checks pass, without asking you each time' or 'May not merge without asking you', and that production is never included. A repo whose registry entry has no default_ref has no separate working branch (its default branch is production): filing refuses merge_when_green true there with 'this repo has no separate working branch, so its merges stay io's', and the card always shows 'May not merge without asking you. Production is never included.' The stored lease and check() are unchanged. The lease stores it (BOOL), the read and check return it, and every grant sets it fresh, never inherited from the lease it replaces. It only records the word; the merge verb (W3-B) enforces it together with the production refusal. TrackerMutationRole (the tracker mutation function's role) may GetItem on the agent-sessions base table on BOTH planes so filing and apply can read the session: one action, one table, single records only, no list and no write. Gamma got it first (ENC-TSK-T66-0J); production's grant is a production permission approved by io, in chat to the coordination session, about 12:50 AM PST on 2026-12-23, exactly that scope, live with the production release (ENC-TSK-T66-0K).",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name. One lease per repo; the key is lower-cased."
+        },
+        "session_id": {
+          "type": "string",
+          "definition": "The server-minted ENC-SES id that holds the lease. Must equal the session that filed the card."
+        },
+        "granted_by": {
+          "type": "string",
+          "definition": "io's recorded approver identity, taken from the approved card. A grant with none is refused."
+        },
+        "granted_at": {
+          "type": "string",
+          "definition": "UTC timestamp of the grant."
+        },
+        "deadline": {
+          "type": "string",
+          "definition": "granted_at plus ttl_days (default 7, 1 to 30). Read at each call; an unreadable deadline fails closed as expired."
+        },
+        "lease_seq": {
+          "type": "integer",
+          "definition": "Starts at 1; a replacing grant is a conditional write on the prior value."
+        },
+        "principal_kind": {
+          "type": "string",
+          "definition": "Empty for now. The seam for the reopen threshold in BRD 3.2."
+        },
+        "revoked_at": {
+          "type": "string",
+          "definition": "Set by io's revoke; absent while the lease stands."
+        },
+        "check.reason": {
+          "type": "enum",
+          "enum": [
+            "ok",
+            "no_lease",
+            "session_not_holder",
+            "revoked",
+            "expired",
+            "session_retired",
+            "session_unknown"
+          ],
+          "definition": "Why a check refused, or ok."
+        }
+      }
+    },
     "github.installation_repos": {
       "description": "ENC-TSK-T98 / BRD DOC-DAA271DB76AF 5.2 and 5.3: GET /api/v1/github/code/installation-repos on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Lists every repository the GitHub App installation covers, so code.repos can show unclassified ones. Names only: no description, visibility, URL or token. Every page of GitHub's /installation/repositories is read; a failed page, a count that does not match GitHub's total, a name that is not owner/name, or a walk past 5000 repositories fails the whole call with 502 UPSTREAM_GITHUB, never a partial list. The answer is cached in the container for 5 minutes; a failure is never cached. The token is the one listing scope of the shared mint (repositories 'all', permissions exactly metadata read), minted, used and dropped inside one function, never cached, returned or logged.",
       "fields": {
@@ -10655,6 +10705,59 @@
         "errors": {
           "type": "list<string>",
           "definition": "403 PERMISSION_DENIED (not internal-key), 502 UPSTREAM_GITHUB (carries GitHub's status when GitHub answered; a 403 is not an authorization defect, ENC-LSN-074)."
+        }
+      }
+    },
+    "github.desk_reads": {
+      "description": "ENC-TSK-T65-0A / BRD DOC-DAA271DB76AF 5.4 (D-12, D-28, T-6, T-7): the four pull request desk reads on github_integration, GET /api/v1/github/pr/status, /pr/list, /ci/failure and /deploy/status (proxy routes in 03-api.yaml). Internal-key callers only. Every call names ONE repo from the registry and mints one token for it: pull_requests read and actions read, nothing else. Unclassified repo: 404 REPO_NOT_REGISTERED; read-excluded repo without the write flag: 403 REPO_EXCLUDED; read-excluded repo with the write flag keeps the desk and gets names, states and links only (no titles, no log text, no annotation text). Only the newest run of each workflow and event on the head commit counts as failing or passing; earlier runs stay in the list marked superseded. Deviations from BRD 5.4, both forced by the token scope: behind_by (a commit count) needs the compare API (contents read), so the status returns mergeable_state and behind (true only for state 'behind', false only for 'clean', null otherwise); annotations come from the Checks API (checks read, not in the App's grid), so they are the ##[error] and ##[warning] lines of the failing job's log.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name, required on every route. Resolved from the registry; the gate repo is always served in full."
+        },
+        "number": {
+          "type": "integer",
+          "definition": "Pull request number for pr/status and ci/failure."
+        },
+        "run_id": {
+          "type": "integer",
+          "definition": "Actions run id for ci/failure. Give exactly one of number and run_id."
+        },
+        "ref": {
+          "type": "string",
+          "definition": "Branch or tag for deploy/status; runs whose workflow name contains 'deploy', newest first, at most 10."
+        },
+        "runs": {
+          "type": "array",
+          "definition": "pr/status: one line per Actions run on the head commit (run_id, workflow, event, status, conclusion, attempt, url, superseded), paged until GitHub's total_count is reached; runs_total and runs_complete say whether the list is whole. superseded is true when a newer run of the same workflow and event exists; latest_by_workflow rolls up only the newest runs."
+        },
+        "behind": {
+          "type": "boolean",
+          "definition": "True only when mergeable_state is 'behind', false only when it is 'clean', null otherwise with behind_note. Never false by inference. behind_by is not returned."
+        },
+        "log.text": {
+          "type": "string",
+          "definition": "ci/failure: at most 80 lines of the failing job's log ending at the failure, scrubbed of token-shaped strings before the lines are chosen, each line cut to 400 characters. Log text plus annotations is at most 6144 bytes. A log is never returned whole; the stream is read to a bounded tail."
+        },
+        "annotations": {
+          "type": "array",
+          "definition": "ci/failure: ##[error] and ##[warning] lines of the failing job's log (annotations_source names this), scrubbed, counted inside the 6 KB cap."
+        },
+        "in_progress": {
+          "type": "integer",
+          "definition": "ci/failure when nothing is failing: how many workflows' newest run is still running. A workflow whose newest run is running is not failing."
+        },
+        "content_withheld": {
+          "type": "boolean",
+          "definition": "True when the repo is read-excluded: names, states and links only."
+        },
+        "head_sha": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the commit a run ran on, 40 lowercase hex or null (a value that is not a commit id is never echoed). On every run line of pr/status, ci/failure and deploy/status, and at the top level of the ci/failure answer (for a pull request with no failing run, the head commit of the pull request). The next call for the failing file is code.get with this sha as the ref. It stays on a read-excluded repo that keeps the desk."
+        },
+        "head_branch": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the branch a run ran on, on every run line, left out entirely on a read-excluded repo that keeps the desk (a branch name is text that can carry words, D-28)."
         }
       }
     },
@@ -10832,7 +10935,7 @@
         },
         "refusals": {
           "type": "behavior",
-          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
+          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: UNKNOWN_ARGUMENT 400 (a name the action does not accept), INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
         },
         "no_token_no_location": {
           "type": "behavior",
@@ -10841,11 +10944,114 @@
         "connection_health.code_capabilities": {
           "type": "object",
           "definition": "search(system.connection_health) gains code_capabilities: {actions: the code.* actions present in the registry, unclassified_repo_count: integer or null when unknown, rule_block_version: GITHUB_RULE_BLOCK_VERSION}. The count is cached per container for 5 minutes and health waits at most 2.5 s for it, so a slow answer is reported as null and lands in the cache for the next call (T-20)."
+        },
+        "unknown_arguments": {
+          "type": "behavior",
+          "definition": "Each code action accepts only the argument names in its schema (code.repos accepts none). A name outside that list is refused 400 UNKNOWN_ARGUMENT before any snapshot call or read, never dropped: {success: false, error: {code: UNKNOWN_ARGUMENT, status: 400, retryable: false, message, details: {action, unknown, accepted, rule, next_step_owner, next_step}}}. The message names every unknown argument, hints at the likely intended one ('start_line' -> 'line_start', 'end_line' -> 'line_end', 'query' -> 'pattern', a close spelling), lists the accepted names and says 'Nothing was read'. A hint is not an alias: the call is still refused. The handlers forward the whole argument dict (PASSTHROUGH_TOOLS) and mcp_server/code_read.py ACCEPTED_ARGS is the one list; a unit test pins it to the declared schema properties (ENC-ISS-940). A null-valued unknown name is ignored as before (it asked for nothing); a null on an accepted name is read as absent; the dispatcher adds no key to a code action's arguments."
+        },
+        "next_step_on_empty_code_search": {
+          "type": "behavior",
+          "definition": "Responses that already exist gain an additive next_step (no existing field changes): reference.search with match_count 0 or with an unreadable document, get_code_map with no components, and the 'code map unavailable' warning of get_compact_context. The text is CODE_NEXT_STEP in mcp_server/code_read.py: 'To read or search source code, call the search tool with action code.search (arguments: repo or project_id, and pattern); code.repos lists the repos.' It names only live actions (unit test)."
+        }
+      }
+    },
+    "mcp_server.desk_read_actions": {
+      "description": "ENC-FTR-156 / ENC-TSK-T65-0B (BRD DOC-DAA271DB76AF 5.4): code-mode MCP surface for reading pull requests and CI. Four read-only actions under the search tool; unflagged. Each is one GET on github_integration (GITHUB_API_BASE + /pr/status, /pr/list, /ci/failure, /deploy/status) with the internal key the server holds; the function (mcp_server/desk_read.py is the client) resolves the repo from the registry, mints one token narrowed to pull_requests read and actions read on that one repo, and answers. No token and no snapshot location comes back, and every response is scrubbed of token-shaped text a second time (T-5). A repo io marked read-excluded that keeps the desk is answered with names, states and links only (content_withheld true, D-28).",
+      "fields": {
+        "github.pr.status": {
+          "type": "search_action",
+          "definition": "search(github.pr.status, {repo, number}) -> state, draft, base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit (with head_sha and head_branch), superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld)."
+        },
+        "github.pr.list": {
+          "type": "search_action",
+          "definition": "search(github.pr.list, {repo}) -> pull_requests [number, head, base, linked_task, title], count, complete, content_withheld."
+        },
+        "github.ci.failure": {
+          "type": "search_action",
+          "definition": "search(github.ci.failure, {repo, number | run_id}) -> failing, run, failing_job, failing_step, log {text (last 80 lines at most, 6 KB at most), truncated}, annotations, annotations_source. Give exactly one of number (a pull request) or run_id. A workflow that failed and later passed does not count as failing. No log text and no annotation text on a content-withheld repo. The answer carries head_sha at the top level and on the run line (head_branch too, except on a content-withheld repo), so a session gets the failure and the file at that commit in two calls: github.ci.failure, then code.get with ref = head_sha."
+        },
+        "github.deploy.status": {
+          "type": "search_action",
+          "definition": "search(github.deploy.status, {repo, ref}) -> recent deploy runs for the ref (workflow, status, conclusion, head_sha, created_at, url), newest first, at most 10."
+        },
+        "arguments": {
+          "type": "behavior",
+          "definition": "repo is owner/name and required for every action. Accepted names: github.pr.status repo, number; github.pr.list repo; github.ci.failure repo, number, run_id; github.deploy.status repo, ref. Any other name is refused 400 UNKNOWN_ARGUMENT before any call, naming it, hinting at the likely intended one (pr_number, pull_request -> number; run -> run_id; branch, tag -> ref) and listing the accepted names; a null-valued unknown name is ignored. ACCEPTED_ARGS in mcp_server/code_read.py is the one list and a unit test pins it to the declared schema properties."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "{success: false, error: {code, status, message, retryable, details}}; the message carries 'Rule: ... Next step (io|caller|platform): ...'. From the route: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step), NOT_FOUND 404 (the pull request or run; github.pr.list lists the open ones), LOG_NOT_AVAILABLE 404 (the job log expired; the failing job and step names are still the answer), UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074; read githubstatus.com first), PERMISSION_DENIED 403, DESK_READ_ERROR 500, INVALID_INPUT 400. From the server: UNKNOWN_ARGUMENT 400, INVALID_INPUT 400, READ_TIMEOUT 504 (retryable)."
+        },
+        "time_budget": {
+          "type": "behavior",
+          "definition": "The MCP function has 30 s. github.ci.failure waits up to 26 s (it reads a job log); the other three wait up to 20 s. A route that does not answer in time returns 504 READ_TIMEOUT, retryable."
+        }
+      }
+    },
+    "checkout_service.desk_writes": {
+      "description": "ENC-TSK-T66-0B / BRD DOC-DAA271DB76AF 5.5 (D-03, D-11, D-13, D-18, D-26, D-28; T-8, T-9, T-21): the pull request desk writes in checkout_service. No new function or table. One production IAM grant (ENC-ISS-706, io's yes recorded on the task): policy AgentSessionsTouchCfn on enceladus-checkout-service-role, dynamodb:UpdateItem on table agent-sessions only, so the session heartbeat touch stops failing; applied only by the production compute stack, gamma has its own statement. Responses carry numbers, states, branch names, shas and links; never a title, a body, a log or a credential.",
+      "fields": {
+        "route": {
+          "type": "string",
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? (open)."
+        },
+        "caller_checks": {
+          "type": "array",
+          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo or the project's own single writable entry, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
+        },
+        "pr_open": {
+          "type": "object",
+          "definition": "The task must be committed with commit_sha and commit_complete_id on record (409 NOT_COMMITTED; the message says when the branch tip has moved past the task's commit). Head branch: the one non-base branch ending at the sha (409 HEAD_AMBIGUOUS otherwise). Base from deploy_target: gamma gives the registry default_ref else the repo default branch, prod gives the default branch, undeclared is 422 BASE_UNRESOLVED. The body carries the CCI on its own line so the commit gate passes with no edit; the label target:<deploy_target> is added; the task is advanced to pr in process. An existing PR of another task is 409 PR_EXISTS; if the PR opened and the advance failed the answer is 502 PR_OPENED_ADVANCE_FAILED and a retry resumes at the advance and creates nothing."
+        },
+        "pr_merge": {
+          "type": "object",
+          "definition": "Merge commit, branch kept, sha pinned to the head that was checked (409 HEAD_MOVED if it moved; nothing merges). Refused (409 CHECKS_NOT_GREEN) while the newest run of any workflow and event on the head is unfinished or ended failure, timed_out, cancelled, action_required, startup_failure or stale, when no run exists, or when the run list is incomplete. GitHub decides mergeability (409 NOT_MERGEABLE with its reason). The pull request must carry this task's CCI (403 PR_NOT_THIS_TASKS). On a repo whose merge mark is io's word the live lease must say merge_when_green true (403 MERGE_NEEDS_IO_WORD). On a repo whose merge mark is io's word and whose registry entry has no separate working branch (no default_ref, or one equal to the default branch) the default branch is production, so a merge into it is refused 403 PRODUCTION_IS_IOS whatever the lease says; only a when_green mark set by io on the registry allows it, and open and update_branch stay allowed there. When the task's github_repo belongs to another project's registry record the answer carries repo_project_id (the owning project). The task is not advanced."
+        },
+        "pr_update_branch": {
+          "type": "object",
+          "definition": "Brings the head up to date with its base with expected_head_sha pinned to the head read. Same caller checks as merge."
+        },
+        "token_scope": {
+          "type": "object",
+          "definition": "One token per call, for the one repo, with exactly pull_requests write and contents write (every write and the head lookups) or pull_requests read and actions read (run lists and pull request reads). Never workflows. A write of a .github/workflows file with this token is refused by GitHub with a plain 403 'Resource not accessible by integration' (probed on a scratch branch). A merge or update that GitHub refuses is checked against the pull request's files and, when one is under .github/workflows, answered 409 WORKFLOW_CHANGE_NEEDS_HUMAN; a human merges those. What GitHub does to a merge carrying a workflow change is not yet observed."
+        },
+        "config": {
+          "type": "object",
+          "definition": "Environment on the checkout function, both required, set by the compute stack: DELIVERY_LEASE_REPOS (comma list of owner/name that need a lease) and DELIVERY_LEASE_API_BASE (the plane's coordination API base for the lease read). Neither has a default: if either is missing or empty every verb answers 503 DESK_NOT_CONFIGURED before any claim check or GitHub call. There is no fallback to COORDINATION_API_BASE, whose code default is the production host, even on gamma."
+        }
+      }
+    },
+    "mcp_server.desk_write_actions": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Three actions under the execute tool (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text).",
+      "fields": {
+        "github.pr.open": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.open, {record_id, provider, sci, governance_hash, draft?}) -> repo, pr {number, url, state, draft, head {ref, sha}, base, merged}, created, resumed, label_applied, task {id, status}. Opens the committed task's pull request with its CCI in the body and advances the task to pr; a pull request already open with that CCI is resumed, not duplicated. Replaces the hand-pasted CCI. The answer carries no title and no body."
+        },
+        "github.pr.merge": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.merge, {record_id, pr_number, provider, sci, governance_hash}) -> repo, pr_number, merged, merge_sha, head_sha, merged_at, branch_kept. Merge commit, branch kept, only when the checks are green and the head has not moved; needs io's delivery lease and, on enceladus, his word (merge_when_green). Never retried automatically."
+        },
+        "github.pr.update_branch": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.update_branch, {record_id, pr_number, provider, sci, governance_hash}) -> repo, pr_number, updated, head_sha_before. Asks GitHub to bring the pull request's head up to date with its base; read github.pr.status for the new head. Never retried automatically."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "error = {code, status, message, retryable false, details}. message is the server's words plus 'Rule: ... Next step (owner): ...'. Codes include WRITE_VERB_NOT_ALLOWED (403, the repo is in DELIVERY_LEASE_REPOS and the session has no lease: file an escalation with mutation_type delivery_lease, payload {repo, session_id}, and merge_when_green in the same card if it will also merge. A lease names one repo and one session and ends with the session: when it ends or has been idle 2 hours, and at most 24 hours after its claim; merge_when_green is refused at filing on a repo with no separate working branch), MERGE_NEEDS_IO_WORD (merge_when_green lease), PRODUCTION_IS_IOS (no open, update or merge into a repo's production branch; on a repo whose registry entry has no separate working branch a merge into the default branch is a production merge, so io merges it), DESK_NOT_CONFIGURED (503, the desk settings DELIVERY_LEASE_REPOS and DELIVERY_LEASE_API_BASE are missing on this plane; owner platform; details.missing lists them; nothing was done), REPO_AMBIGUOUS (the project lists several writable repos; set github_repo on the task), WORKFLOW_CHANGE_NEEDS_HUMAN, CHECKS_NOT_GREEN, HEAD_MOVED, NOT_MERGEABLE, PR_EXISTS, NOT_COMMITTED, CHECKOUT_REQUIRED, REPO_NOT_REGISTERED, REPO_NOT_WRITABLE, UPSTREAM_GITHUB, UPSTREAM_TRACKER, UNKNOWN_ARGUMENT and WRITE_OUTCOME_UNKNOWN."
+        },
+        "unknown_outcome": {
+          "type": "behavior",
+          "definition": "One attempt only. A timeout, a connection error, any 5xx that is not the desk's own answer (the HTTP API gateway words a timeout or a crash as JSON such as {\"message\":\"Service Unavailable\"}; the desk's own answers carry an error code or the verb), and a 2xx whose body is empty, unreadable or lacks success true all answer WRITE_OUTCOME_UNKNOWN (504): the write may have happened. Read github.pr.status before doing anything else; never merge or update the branch a second time on a guess."
+        },
+        "arguments": {
+          "type": "behavior",
+          "definition": "record_id (a task id), provider (the ENC-SES id of the server-minted session) and sci (its Session Claim ID) are required; pr_number (integer) for merge and update_branch; draft (boolean) for open. A name the action does not accept is refused with the accepted names (a name that is not a plain short word is not echoed back)."
         }
       }
     }
   },
-  "change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
+  "change_summary": "ENC-TSK-T66-0C (ENC-PLN-109 W3-C, BRD DOC-DAA271DB76AF 5.5 and 5.8, surfaces S1, S2, S4, S6): the pull request desk writes on the MCP server. New entity mcp_server.desk_write_actions: execute actions github.pr.open, github.pr.merge and github.pr.update_branch, each one POST on the checkout_service route /api/v1/checkout/{project}/task/{id}/pr_open|pr_merge|pr_update_branch (ENC-TSK-T66-0B) with provider, sci and governance_hash passed through; the server's refusals come back with its code and message plus the rule, whose step is next and what to do (a 403 WRITE_VERB_NOT_ALLOWED names the delivery lease and how to ask for it). No title, body or token is in any response or error. merge and update_branch are never retried: a timeout answers WRITE_OUTCOME_UNKNOWN and says to read github.pr.status first. Unknown arguments are refused before any call (UNKNOWN_ARGUMENT, nothing written). mcp_server.deferred_tool_loading.server_instructions takes its W3 form (names the three writes, the delivery lease and a delivery host's own mint; rule-block v1 unchanged). Caps copies (133 actions), ui-v2 parity map and registry count updated. AGENTS.md: github.pr.open replaces the hand-pasted CCI; changes to .github/workflows and anything into production are io's.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12214,6 +12420,21 @@
       "version": "2026-12-23.12",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated."
+    },
+    {
+      "version": "2026-12-23.13",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB)."
+    },
+    {
+      "version": "2026-12-23.17",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo."
+    },
+    {
+      "version": "2026-12-23.19",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0C (ENC-PLN-109 W3-C, BRD DOC-DAA271DB76AF 5.5 and 5.8, surfaces S1, S2, S4, S6): the pull request desk writes on the MCP server. New entity mcp_server.desk_write_actions: execute actions github.pr.open, github.pr.merge and github.pr.update_branch, each one POST on the checkout_service route /api/v1/checkout/{project}/task/{id}/pr_open|pr_merge|pr_update_branch (ENC-TSK-T66-0B) with provider, sci and governance_hash passed through; the server's refusals come back with its code and message plus the rule, whose step is next and what to do (a 403 WRITE_VERB_NOT_ALLOWED names the delivery lease and how to ask for it). No title, body or token is in any response or error. merge and update_branch are never retried: a timeout answers WRITE_OUTCOME_UNKNOWN and says to read github.pr.status first. Unknown arguments are refused before any call (UNKNOWN_ARGUMENT, nothing written). mcp_server.deferred_tool_loading.server_instructions takes its W3 form (names the three writes, the delivery lease and a delivery host's own mint; rule-block v1 unchanged). Caps copies (133 actions), ui-v2 parity map and registry count updated. AGENTS.md: github.pr.open replaces the hand-pasted CCI; changes to .github/workflows and anything into production are io's."
     }
   ]
 }
