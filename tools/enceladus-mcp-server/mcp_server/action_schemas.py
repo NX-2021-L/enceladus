@@ -106,6 +106,7 @@ PASSTHROUGH_TOOLS = frozenset({
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",
     "github_run_jobs", "github_run_list", "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_pr_update", "github_pr_close", "github_pr_reopen",
 })
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
@@ -718,6 +719,11 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "provider": _PROVIDER,
             "sci": _SCI,
             "draft": _bool("Open the pull request as a draft."),
+            "title": _str("Optional pull request title (one line, at most 200 characters). Default: the task id and title."),
+            "description": _str(
+                "Optional text for the pull request, below the block the desk writes (task id, the task's current CCI, deploy target). "
+                "At most 20000 characters; no credential-shaped text and no CCI of your own: the desk writes the CCI."
+            ),
         },
         ["record_id", "provider", "sci"],
     ),
@@ -806,6 +812,39 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "sci": _SCI,
         },
         ["record_id", "workflow", "ref", "provider", "sci"],
+    ),
+    "github_pr_update": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The task's own open pull request."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+            "title": _str("New title (one line, at most 200 characters). Omit to keep it."),
+            "description": _str(
+                "New text for the pull request, below the block the desk writes (task id, the task's current CCI, deploy target). "
+                "At most 20000 characters; no credential-shaped text and no CCI of your own. Omit to keep the text; with neither "
+                "field the desk only refreshes its block."
+            ),
+        },
+        ["record_id", "pr_number", "provider", "sci"],
+    ),
+    "github_pr_close": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The task's own open pull request. It is closed; its branch is kept."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
+    ),
+    "github_pr_reopen": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The task's own closed pull request. A merged one, or one whose head branch is gone, is refused."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
     ),
     "code_search": _schema(
         {

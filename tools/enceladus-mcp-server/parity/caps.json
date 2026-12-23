@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:20:41Z",
+  "generatedAt": "2026-12-23T11:25:04Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3296,6 +3296,51 @@
       "via": "search"
     },
     {
+      "name": "github.pr.close",
+      "title": "Close the task's pull request",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "pr_number": {
+            "type": "integer",
+            "description": "The task's own open pull request. It is closed; its branch is kept."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "pr_number",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
       "name": "github.pr.list",
       "title": "List open pull requests",
       "inputSchema": {
@@ -3397,11 +3442,64 @@
           "draft": {
             "type": "boolean",
             "description": "Open the pull request as a draft."
+          },
+          "title": {
+            "type": "string",
+            "description": "Optional pull request title (one line, at most 200 characters). Default: the task id and title."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional text for the pull request, below the block the desk writes (task id, the task's current CCI, deploy target). At most 20000 characters; no credential-shaped text and no CCI of your own: the desk writes the CCI."
           }
         },
         "required": [
           "governance_hash",
           "record_id",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
+      "name": "github.pr.reopen",
+      "title": "Reopen the task's pull request",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "pr_number": {
+            "type": "integer",
+            "description": "The task's own closed pull request. A merged one, or one whose head branch is gone, is refused."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "pr_number",
           "provider",
           "sci"
         ]
@@ -3448,6 +3546,59 @@
       },
       "requiresGovernanceHash": false,
       "via": "search"
+    },
+    {
+      "name": "github.pr.update",
+      "title": "Set a pull request's title and description",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "pr_number": {
+            "type": "integer",
+            "description": "The task's own open pull request."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          },
+          "title": {
+            "type": "string",
+            "description": "New title (one line, at most 200 characters). Omit to keep it."
+          },
+          "description": {
+            "type": "string",
+            "description": "New text for the pull request, below the block the desk writes (task id, the task's current CCI, deploy target). At most 20000 characters; no credential-shaped text and no CCI of your own. Omit to keep the text; with neither field the desk only refreshes its block."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "pr_number",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
     },
     {
       "name": "github.pr.update_branch",

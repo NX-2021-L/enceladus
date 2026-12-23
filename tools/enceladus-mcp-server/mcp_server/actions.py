@@ -241,6 +241,10 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.run.rerun": _entry("github_run_rerun", "Re-run a finished Actions run", TRANSITION, gov=True),
         "github.run.start": _entry("github_run_start", "Start a run held as action_required", TRANSITION, gov=True),
         "github.run.dispatch": _entry("github_run_dispatch", "Dispatch a workflow", TRANSITION, gov=True),
+        # ENC-TSK-T66-0Q: the text of the task's own pull request, and closing and reopening it.
+        "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),
+        "github.pr.close": _entry("github_pr_close", "Close the task's pull request", TRANSITION, gov=True),
+        "github.pr.reopen": _entry("github_pr_reopen", "Reopen the task's pull request", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }

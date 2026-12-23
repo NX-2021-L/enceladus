@@ -1693,6 +1693,7 @@ WRITE_AUDIT_TOOLS = frozenset({
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
     "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -4312,7 +4313,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
                 "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
                 "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
-                "github.pr.update_branch brings its head up to date. "
+                "github.pr.update_branch brings its head up to date, "
+                "github.pr.update sets its title and description (the desk keeps its own CCI block), "
+                "github.pr.close and github.pr.reopen close and reopen it. "
                 "Runs: github.run.rerun re-runs a finished run, github.run.start starts one GitHub holds as action_required, "
                 "github.run.dispatch starts a workflow_dispatch workflow; an Environment gate is always io's."
             ),
@@ -11674,6 +11677,21 @@ async def _github_run_dispatch(args: dict) -> list[TextContent]:
     return await _run_write("github.run.dispatch", args)
 
 
+async def _github_pr_update(args: dict) -> list[TextContent]:
+    """github.pr.update: the title and description of the task's own open pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.update", args)
+
+
+async def _github_pr_close(args: dict) -> list[TextContent]:
+    """github.pr.close: close the task's own pull request; its branch is kept (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.close", args)
+
+
+async def _github_pr_reopen(args: dict) -> list[TextContent]:
+    """github.pr.reopen: reopen the task's own closed, unmerged pull request (ENC-TSK-T66-0Q)."""
+    return await _desk_write("github.pr.reopen", args)
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -12109,6 +12127,9 @@ _TOOL_HANDLERS = {
     "github_run_rerun": _github_run_rerun,
     "github_run_start": _github_run_start,
     "github_run_dispatch": _github_run_dispatch,
+    "github_pr_update": _github_pr_update,
+    "github_pr_close": _github_pr_close,
+    "github_pr_reopen": _github_pr_reopen,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,
