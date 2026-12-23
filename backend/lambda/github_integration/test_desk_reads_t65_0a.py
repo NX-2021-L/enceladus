@@ -388,6 +388,21 @@ class NewestRunPerWorkflowTests(unittest.TestCase):
         gh.add(f"{API}/repos/{GATE}/actions/runs/1/jobs", {"jobs": []})
         self.assertTrue(_call("ci_failure", {"repo": GATE, "number": "7"}, gh)[1]["failing"])
 
+    def test_a_failed_run_that_ran_no_job_says_so(self):
+        body = self._failure([_run(1, "CI", conclusion="failure", created="2026-12-23T01:00:00Z", number=1)])
+        self.assertTrue(body["failing"])
+        self.assertIsNone(body["failing_job"])
+        self.assertEqual(body["message"], "the run failed without running a job")
+
+    def test_a_run_with_jobs_but_none_failing_keeps_its_old_words(self):
+        runs = [_run(1, "CI", conclusion="failure", created="2026-12-23T01:00:00Z", number=1)]
+        gh = FakeGitHub()
+        gh.add(f"{API}/repos/{GATE}/pulls/7", _pr())
+        gh.add(f"{API}/repos/{GATE}/actions/runs?head_sha={SHA}&per_page=100&page=1", {"total_count": 1, "workflow_runs": runs})
+        gh.add(f"{API}/repos/{GATE}/actions/runs/1/jobs", {"jobs": [{"id": 5, "name": "build", "conclusion": "success", "html_url": "u", "steps": []}]})
+        body = _call("ci_failure", {"repo": GATE, "number": "7"}, gh)[1]
+        self.assertEqual(body["message"], "the run has no failing job")
+
     def test_status_keeps_every_run_and_marks_the_superseded_ones(self):
         runs = [_run(1, "PR Commit Gate", conclusion="failure", created="2026-12-23T01:00:00Z", number=1),
                 _run(2, "PR Commit Gate", conclusion="success", created="2026-12-23T01:05:00Z", number=2),

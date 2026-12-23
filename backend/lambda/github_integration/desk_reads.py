@@ -572,8 +572,11 @@ def ci_failure(desk: Desk, number: Optional[int], run_id: Optional[int], *, dead
     failing_job = next((j for j in jobs if j.get("conclusion") in _FAILED), None)
     run_line = _run_line(run, desk.content)
     if not failing_job:
-        return {**base, "failing": run.get("conclusion") in _FAILED, "run": run_line, "failing_job": None, "failing_step": None,
-                "message": "the run has no failing job"}
+        failed = run.get("conclusion") in _FAILED
+        # A run that failed with no job at all (a workflow file that did not start, a cancelled queue) is not a run
+        # with a passing job list: say what happened.
+        message = "the run failed without running a job" if failed and not jobs else "the run has no failing job"
+        return {**base, "failing": failed, "run": run_line, "failing_job": None, "failing_step": None, "message": message}
     steps = failing_job.get("steps") or []
     failing_step = next((s for s in steps if s.get("conclusion") in _FAILED), None)
     out: Dict[str, Any] = {
