@@ -1,7 +1,7 @@
 {
   "version": "2026-12-23.16",
   "updated_at": "2026-12-23T07:45:00Z",
-  "last_change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated.",
+  "last_change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10700,6 +10700,14 @@
         "content_withheld": {
           "type": "boolean",
           "definition": "True when the repo is read-excluded: names, states and links only."
+        },
+        "head_sha": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the commit a run ran on, 40 lowercase hex or null (a value that is not a commit id is never echoed). On every run line of pr/status, ci/failure and deploy/status, and at the top level of the ci/failure answer (for a pull request with no failing run, the head commit of the pull request). The next call for the failing file is code.get with this sha as the ref. It stays on a read-excluded repo that keeps the desk."
+        },
+        "head_branch": {
+          "type": "string",
+          "definition": "ENC-TSK-T65-0B: the branch a run ran on, on every run line, left out entirely on a read-excluded repo that keeps the desk (a branch name is text that can carry words, D-28)."
         }
       }
     },
@@ -10902,7 +10910,7 @@
       "fields": {
         "github.pr.status": {
           "type": "search_action",
-          "definition": "search(github.pr.status, {repo, number}) -> state, draft, base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit, superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld)."
+          "definition": "search(github.pr.status, {repo, number}) -> state, draft, base, head {ref, sha}, mergeable, mergeable_state, behind, runs [one line per Actions run on the head commit (with head_sha and head_branch), superseded marks a run a newer run of the same workflow replaced], latest_by_workflow {workflows, failing, in_progress, succeeded}, runs_total, runs_complete, linked_task, title (absent when content is withheld)."
         },
         "github.pr.list": {
           "type": "search_action",
@@ -10910,7 +10918,7 @@
         },
         "github.ci.failure": {
           "type": "search_action",
-          "definition": "search(github.ci.failure, {repo, number | run_id}) -> failing, run, failing_job, failing_step, log {text (last 80 lines at most, 6 KB at most), truncated}, annotations, annotations_source. Give exactly one of number (a pull request) or run_id. A workflow that failed and later passed does not count as failing. No log text and no annotation text on a content-withheld repo."
+          "definition": "search(github.ci.failure, {repo, number | run_id}) -> failing, run, failing_job, failing_step, log {text (last 80 lines at most, 6 KB at most), truncated}, annotations, annotations_source. Give exactly one of number (a pull request) or run_id. A workflow that failed and later passed does not count as failing. No log text and no annotation text on a content-withheld repo. The answer carries head_sha at the top level and on the run line (head_branch too, except on a content-withheld repo), so a session gets the failure and the file at that commit in two calls: github.ci.failure, then code.get with ref = head_sha."
         },
         "github.deploy.status": {
           "type": "search_action",
@@ -10931,7 +10939,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated.",
+  "change_summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12309,7 +12317,7 @@
     {
       "version": "2026-12-23.16",
       "date": "2026-12-23",
-      "summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated."
+      "summary": "ENC-TSK-T65-0B (ENC-PLN-109 W2-B, BRD DOC-DAA271DB76AF 5.4, surface S2): the pull request desk reads on the MCP server. New entity mcp_server.desk_read_actions: search actions github.pr.status, github.pr.list, github.ci.failure and github.deploy.status, each one GET on the github_integration desk route of ENC-TSK-T65-0A with the internal key the server holds (the function mints one token narrowed to pull_requests read and actions read on the one repo; none comes back). Unknown arguments are refused before any call (UNKNOWN_ARGUMENT), every refusal names the rule and whose step is next, responses are scrubbed of token-shaped text a second time. mcp_server.deferred_tool_loading.server_instructions names the four actions (1,188 characters, rule-block v1 unchanged); the search tool description names them. Caps snapshots (130 actions), ui-v2 parity map and registry count updated. github_integration desk_reads.py (ENC-TSK-T65-0B): run lines and the ci/failure answer carry head_sha, run lines carry head_branch except on a read-excluded repo."
     }
   ]
 }

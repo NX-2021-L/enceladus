@@ -344,3 +344,34 @@ def test_the_search_description_names_the_four_actions(server):
 def test_the_connection_health_actions_do_not_list_desk_reads_as_code(server):
     # code_capabilities lists the code.* actions only; the desk reads are not code reads.
     assert not any(a.startswith("github.") for a in server._code_capabilities()["actions"])
+
+
+# --------------------------------------------------------------- the plan's two-call flow: ci.failure, then code.get at that commit
+
+
+def test_a_failure_and_the_file_at_that_commit_in_exactly_two_calls(fk):
+    sha = "c" * 40
+    fk.answer = (200, {
+        "success": True, "repo": REPO, "number": 12, "failing": True, "head_sha": sha,
+        "run": {"run_id": 9, "workflow": "CI", "conclusion": "failure", "head_sha": sha, "head_branch": "agent/x"},
+        "failing_job": {"name": "Unit tests"}, "failing_step": {"name": "pytest"}, "log": {"text": "E boom"},
+    })
+    failure = fk.client().read("github.ci.failure", {"repo": REPO, "number": 12})
+    assert failure["head_sha"] == sha  # call 1
+
+    seen = {}
+
+    def snapshot(body, timeout):
+        seen["body"] = dict(body)
+        return 200, {"success": True, "repo": REPO, "ref": body["ref"], "commit": sha}
+
+    invokes = []
+    code = cr.CodeReadClient(
+        snapshot=snapshot,
+        invoke=lambda payload, remaining: (invokes.append(payload), {"status": 200, "success": True, "text": "def f(): ...", "line_start": 1, "line_end": 1})[1],
+        registry=lambda: {"entries": []},
+    )
+    got = code.read("code.get", {"repo": REPO, "ref": failure["head_sha"], "path": "tools/x.py"})  # call 2
+    assert got["success"] is True and got["commit"] == sha
+    assert seen["body"]["ref"] == sha and invokes[0]["commit"] == sha
+    assert len(fk.calls) == 1  # the desk was called once; the file came from the second call alone
