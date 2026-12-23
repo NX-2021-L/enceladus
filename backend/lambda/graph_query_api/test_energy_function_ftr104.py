@@ -355,6 +355,9 @@ class TestHybridEnergyWiring(unittest.TestCase):
             mock.MagicMock(), "enceladus",
             {"query": "energy function", "anchor_record_id": "ENC-FTR-104", "wave_id": "wave-1"},
         )
+        # ENC-TSK-S19: the pathway record ships on the background emitter, so wait
+        # for it to drain before asserting (ENC-ISS-958).
+        lf._flush_async_emits(5.0)
         self.mock_emit.assert_called_once()
         emitted_record = self.mock_emit.call_args[0][0]
         # Pre-existing FTR-082 fields must still be present (additive-only change).
