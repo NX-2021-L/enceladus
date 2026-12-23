@@ -196,7 +196,7 @@ def run(root):
            "related_feature_ids": ["ENC-FTR-1"], "components": ["comp-a"], "history": [], "source_id": "ENC-TSK-1",
            "target_id": "ENC-TSK-2", "relationship_type": REL, "status_rel": "active"}
     tx = _Tx()
-    for name, args in (("_upsert_project_node", ("enceladus",)), ("_purge_orphan_placeholders", ({("Task", "ENC-TSK-9"), ("Issue", "ENC-ISS-9")},)),
+    for name, args in (("_upsert_project_node", ("enceladus",)), ("_purge_orphan_placeholders", ([("Task", "ENC-TSK-9"), ("Issue", "ENC-ISS-9")],)),
                        ("_delete_relationship_edge", ("rel#ENC-TSK-1#%s#ENC-TSK-2" % REL,)), ("_read_node_version_seq", ("Task", "ENC-TSK-1")),
                        ("_read_existing_embedding_hash", ("Task", "ENC-TSK-1")),
                        ("_write_embedding", ("Task", "ENC-TSK-1", {"embedding": [0.1], "embedding_text_hash": "h"})),

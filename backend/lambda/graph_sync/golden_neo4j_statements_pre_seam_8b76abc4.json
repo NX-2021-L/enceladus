@@ -945,13 +945,13 @@
     "params": [
      "rid"
     ],
-    "text": "MATCH (n:Issue {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
+    "text": "MATCH (n:Task {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
    },
    {
     "params": [
      "rid"
     ],
-    "text": "MATCH (n:Task {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
+    "text": "MATCH (n:Issue {record_id: $rid}) WHERE coalesce(n.is_placeholder, false) = true AND NOT (n)--() DETACH DELETE n"
    }
   ]
  },

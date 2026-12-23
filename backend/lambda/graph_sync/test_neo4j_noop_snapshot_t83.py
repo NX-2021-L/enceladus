@@ -16,6 +16,7 @@ GOLDEN = os.path.join(HERE, "golden_neo4j_statements_pre_seam_8b76abc4.json")
 
 def _snapshot(env_extra=None):
     env = {k: v for k, v in os.environ.items() if k != "GRAPH_ENGINE"}
+    env["PYTHONHASHSEED"] = "0"  # set iteration order must not change the statement order
     env.update(env_extra or {})
     r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "neo4j_statement_snapshot.py"), ROOT],
                        capture_output=True, text=True, env=env, check=True)
