@@ -1,0 +1,14 @@
+# ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1, finding 3): github_integration has no layer on either plane
+# and no CloudFormation resource, so `import enceladus_shared` crashes it at cold start. The build
+# vendors the three files of the shared package the mint needs, from their one source in the shared layer:
+# the package marker, the lazy AWS client factory the mint reads its key through, and the mint itself.
+#
+# Line forms (honored by .github/workflows/_build.yml):
+#   <repo-relative path>               copied to the function root, same file name
+#   <repo-relative path> => <dest>     copied to <dest>, relative to the function root (directories made)
+#
+# The vendored enceladus_shared/ is partial. If a layer is ever attached to this function, drop these
+# lines in the same change: a partial package at the function root hides the layer's complete one.
+backend/lambda/shared_layer/python/enceladus_shared/__init__.py => enceladus_shared/__init__.py
+backend/lambda/shared_layer/python/enceladus_shared/aws_clients.py => enceladus_shared/aws_clients.py
+backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py => enceladus_shared/github_app_auth.py

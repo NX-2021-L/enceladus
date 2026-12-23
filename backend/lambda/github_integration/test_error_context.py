@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 # Add the lambda directory to path
 sys.path.insert(0, os.path.dirname(__file__))
+# ENC-TSK-T63-0C: the function imports the shared mint; the build vendors it, the source tree reads it here.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared_layer", "python"))
 import lambda_function
 
 
