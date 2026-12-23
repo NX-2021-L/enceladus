@@ -1124,7 +1124,9 @@ Resources:
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
-      FunctionName: !Sub "devops-titan-embedding-backfill${EnvironmentSuffix}"
+      # Literal -gamma name: this resource is gamma only (Condition IsGamma), and the parity tooling counts a
+      # -gamma-named declaration as the gamma twin of the bare manifest entry (cfn_managed false stays).
+      FunctionName: devops-titan-embedding-backfill-gamma
       Code:
         ZipFile: "# managed outside CloudFormation"
       Runtime: python3.12
@@ -1133,7 +1135,7 @@ Resources:
       Timeout: 900
       Architectures:
         - arm64
-      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/devops-titan-embedding-backfill-lambda-role${EnvironmentSuffix}"
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/devops-titan-embedding-backfill-lambda-role-gamma"
       Layers:
         - !If
           - FalkorDBStageOn
