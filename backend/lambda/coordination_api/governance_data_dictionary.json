@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.09",
-  "updated_at": "2026-12-23T05:30:00Z",
-  "last_change_summary": "ENC-TSK-T64-0B (ENC-PLN-109 W1-B, BRD DOC-DAA271DB76AF 5.2, D-17): github_integration computes its accepted repos from the repo registry (webhook events need a readable repo, issue creation the write flag, commit reads a readable or writable repo; the one repo it served before, NX-2021-L/enceladus, is always accepted) and the deploy gate handlers run for that repo only. deploy_decide stops reading ALLOWED_REPOS and serves the gate repo from a constant until W4 names a registry mark for the gate. The two ALLOWED_REPOS values are removed from the template and the manifest. No schema change. Previous: ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service. | ENC-TSK-T64-0C (ENC-PLN-109 W1-C, BRD DOC-DAA271DB76AF 5.3): new entity github.code_snapshot_fill for POST /api/v1/github/code/snapshot on github_integration, the snapshot fill. It resolves the repo from the registry (excluded: 403 REPO_EXCLUDED, unclassified: 404 REPO_NOT_REGISTERED, both before any GitHub call), resolves the ref to a commit with one call, and stores one tarball per commit at <prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket using a token narrowed to contents read on that repo. Internal-key callers only. 30-day expiry by lifecycle rule on code-snapshots/ and gamma/code-snapshots/. Adds only a route and an entity; no existing field changes. | ENC-TSK-T64-0I (ENC-PLN-109 W1-A3): project_service create adopts a same-name tracker reference row left by an earlier copy (initialization.tracker_reference_row = adopted) instead of failing step 7; the adopted row is never overwritten and a step 8 failure after an adoption rolls back the projects entry only. A conflicting row fails as before.",
+  "version": "2026-12-23.10",
+  "updated_at": "2026-12-23T05:35:00Z",
+  "last_change_summary": "ENC-TSK-T64-0D (ENC-PLN-109 W1-D, BRD DOC-DAA271DB76AF 5.3, A-3): the code read function enceladus-code-read answers code.get, code.search and code.tree from a stored per-commit snapshot. It is invoked directly through Lambda invoke by the MCP server after the snapshot fill (no HTTP route, no key); it builds the S3 key itself from repo and a 40-hex commit under its own plane prefix, unpacks with absolute path, parent reference, device and size refusals, skips and counts links, and runs search in a bounded subprocess with an empty environment. Its role is s3:GetObject on the code-snapshots prefix and its own logs; only devops-coordination-api-lambda-role may invoke it.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10746,6 +10746,47 @@
           ],
           "definition": "created: step 7 wrote the reference row. adopted: a same-name reference row already existed and was kept as it was.",
           "usage_guidance": "Rollback rule: a step 8 (S3 reference doc) failure deletes the tracker reference row only when this create made it (created). After an adoption the row was not this create's to make, so rollback removes the projects entry only. Step 8 still writes the reference doc from the template, as for any create."
+        }
+      }
+    },
+    "code_read.function": {
+      "description": "ENC-TSK-T64-0D / BRD DOC-DAA271DB76AF 5.3 and A-3: the code read function (Lambda enceladus-code-read, enceladus-code-read-gamma on gamma). Invoked directly with lambda:Invoke by the MCP server (devops-coordination-api-lambda-role) after the snapshot fill (github.code_snapshot_fill) has resolved the repo, the ref and the commit. No HTTP route, no key, no GitHub value. Contract at the top of backend/lambda/code_read/lambda_function.py.",
+      "fields": {
+        "request": {
+          "type": "object",
+          "definition": "{action: get|search|tree, repo: owner/name, ref: string, commit: 40 lowercase hex, args: object}. repo, ref and commit are what the fill returned. A key, an unknown field or an HTTP-shaped event is refused (400 INVALID_INPUT, 403 PERMISSION_DENIED)."
+        },
+        "args.get": {
+          "type": "object",
+          "definition": "path, line_start?, line_end?. At most 400 lines or 64 KB a call (413 RANGE_TOO_LARGE); a binary file answers 415 BINARY_FILE with type and size only."
+        },
+        "args.search": {
+          "type": "object",
+          "definition": "pattern, regex? (default false, literal), path_glob?, context_lines? (0 to 5), max_results? (default 50, cap 200). The search runs in a bounded subprocess with an empty environment; 504 SEARCH_TIMEOUT returns the matches found so far with truncated true. count is exact up to count_bound (1000)."
+        },
+        "args.tree": {
+          "type": "object",
+          "definition": "path?, depth? (cap 4). Entries are file, dir or link; a link has no target."
+        },
+        "response": {
+          "type": "object",
+          "definition": "One object with integer status and boolean success. 200 carries repo, ref, commit, links_skipped (only when not zero) and the result. A refusal carries error {code, message}."
+        },
+        "snapshot.key": {
+          "type": "string",
+          "definition": "Built inside the function: <prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket; the prefix is '' on production and 'gamma/' on gamma (PLANE_PREFIX_MISMATCH fails closed). A missing object answers 404 SNAPSHOT_NOT_FOUND."
+        },
+        "unpack": {
+          "type": "string",
+          "definition": "Refused whole (422 SNAPSHOT_REJECTED with a reason): absolute path, parent reference, device or fifo, duplicate or collision, one file over 50 MB, unpacked total over 300 MB, more than 60000 members; the tarball is capped at 150 MB (413 SNAPSHOT_TOO_LARGE). A symbolic or hard link is skipped as an entry: never written, never followed, counted in links_skipped, listed by code.tree as type link, and code.get on it answers 422 LINK_NOT_READABLE."
+        },
+        "errors": {
+          "type": "array",
+          "definition": "400 INVALID_INPUT, 403 PERMISSION_DENIED, 404 PATH_NOT_FOUND, 404 SNAPSHOT_NOT_FOUND, 413 RANGE_TOO_LARGE, 413 SNAPSHOT_TOO_LARGE, 415 BINARY_FILE, 422 PATTERN_INVALID, 422 SNAPSHOT_REJECTED, 422 LINK_NOT_READABLE, 504 SEARCH_TIMEOUT, 500 PLANE_UNKNOWN, 500 PLANE_PREFIX_MISMATCH, 500 CODE_READ_ERROR. REPO_NOT_REGISTERED, REPO_EXCLUDED, REF_NOT_FOUND and UPSTREAM_GITHUB come from the fill and are surfaced by the caller."
+        },
+        "role": {
+          "type": "string",
+          "definition": "s3:GetObject on the plane's code-snapshots prefix and its own log stream writes; no Secrets Manager, no DynamoDB, no other function. Only devops-coordination-api-lambda-role may invoke it (resource policy CodeReadInvokeByMcp in 02-compute.yaml)."
         }
       }
     }
