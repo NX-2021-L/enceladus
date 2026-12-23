@@ -147,11 +147,11 @@ jobs:
             --expected-image-id "${EXPECTED_IMAGE_ID}" --release-tag "${RELEASE_TAG}" --image-source "${IMAGE_SOURCE}" --image-digest "${IMAGE_DIGEST}" --asset-name "${ASSET_NAME}" \
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
-      - name: Require io's cost-approved label (network and host)
+      - name: Require io's cost label for the plane (cost-approved for gamma, cost-approved-prod for production; network and host)
         if: github.event.inputs.part == 'network' || github.event.inputs.part == 'host'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}"
+        run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}" --plane "${PLANE}"
 
       - name: Persistent-cost scan of the templates
         run: |
