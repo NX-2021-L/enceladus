@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.07",
-  "updated_at": "2026-12-23T03:23:51Z",
-  "last_change_summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed.",
+  "version": "2026-12-23.08",
+  "updated_at": "2026-12-23T03:24:51Z",
+  "last_change_summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -512,7 +512,7 @@
         "write_tool": {
           "type": "string",
           "definition": "Governed write tool that last wrote the item (tracker.create | tracker.set | tracker.log | checkout.task | checkout.release | tracker.set_acceptance_evidence | ...), stamped by tracker_mutation beside correlation_id (ENC-TSK-S26-0A).",
-          "usage_guidance": "Server-stamped. graph_sync and feed_publisher read it from the stream image as the `tool` dimension of the governed_lag_ms EMF metric (fallback 'unknown')."
+          "usage_guidance": "Server-stamped. graph_sync and feed_publisher read it from the stream image as the `tool` field of the governed_lag_ms audit line (no EMF metric since ENC-TSK-T75-0A/0B) (fallback 'unknown')."
         },
         "t_ack": {
           "type": "number",
@@ -5997,7 +5997,7 @@
         "write_tool": {
           "type": "string",
           "definition": "Governed write tool that last wrote the document (documents.put | documents.patch | documents.patch_section), stamped by document_api beside correlation_id (ENC-TSK-S26-0A).",
-          "usage_guidance": "Server-stamped. graph_sync and feed_publisher read it from the stream image as the `tool` dimension of the governed_lag_ms EMF metric (fallback 'unknown')."
+          "usage_guidance": "Server-stamped. graph_sync and feed_publisher read it from the stream image as the `tool` field of the governed_lag_ms audit line (no EMF metric since ENC-TSK-T75-0A/0B) (fallback 'unknown')."
         },
         "t_ack": {
           "type": "number",
@@ -9934,7 +9934,7 @@
       }
     },
     "mcp_server.write_audit_line": {
-      "description": "ENC-TSK-S26-0A: one `[WRITE-AUDIT] {json}` stdout line per write-path tool call in the MCP server Lambda (tools/enceladus-mcp-server/server.py _write_audit_line). Emitted for tracker_create, tracker_set, documents_put, documents_patch, checkout_task/release_task/advance_task_status/append_worklog when called directly, and for EVERY execute step (execute_step_index set). Followed by an EMF envelope: namespace Enceladus/WritePath, single dimension `tool`, metrics server_total_ms (Milliseconds) and cold_start (Count, 1 or 0). governed_lag_ms is emitted by the stream consumers, not here. Outside Lambda the lines go to stderr so the stdio MCP transport is not corrupted. The same `[WRITE-AUDIT]` line (same correlation_id join key, same attempt_outcome/success keys) is also emitted by the tool Lambdas tracker_mutation (surface tracker_mutation), document_api (surface document_api) and checkout_service (surface checkout_service) for each mutating request, and by the stream consumers graph_sync and feed_publisher (field `consumer`) for each governed record, with one extra EMF metric governed_lag_ms (Milliseconds, dimension tool) in namespace Enceladus/WritePath.",
+      "description": "ENC-TSK-S26-0A: one `[WRITE-AUDIT] {json}` stdout line per write-path tool call in the MCP server Lambda (tools/enceladus-mcp-server/server.py _write_audit_line). Emitted for tracker_create, tracker_set, documents_put, documents_patch, checkout_task/release_task/advance_task_status/append_worklog when called directly, and for EVERY execute step (execute_step_index set). No EMF envelope since ENC-TSK-T75-0C: server_total_ms and cold_start are fields of the line only. governed_lag_ms is emitted by the stream consumers, not here. Outside Lambda the lines go to stderr so the stdio MCP transport is not corrupted. The same `[WRITE-AUDIT]` line (same correlation_id join key, same attempt_outcome/success keys) is also emitted by the tool Lambdas tracker_mutation (surface tracker_mutation), document_api (surface document_api) and checkout_service (surface checkout_service) for each mutating request, and by the stream consumers graph_sync and feed_publisher (field `consumer`) for each governed record, governed_lag_ms is a field of the line only (the Enceladus/WritePath EMF series was removed by ENC-TSK-T75-0A/0B/0C).",
       "fields": {
         "correlation_id": {
           "type": "string",
@@ -9951,7 +9951,7 @@
         },
         "tool": {
           "type": "string",
-          "definition": "Raw tool handler name (e.g. tracker_set); also the EMF dimension."
+          "definition": "Raw tool handler name (e.g. tracker_set)."
         },
         "project_id": {
           "type": "string|null",
@@ -9975,11 +9975,11 @@
         },
         "server_total_ms": {
           "type": "integer",
-          "definition": "Wall time of the tool call inside the MCP server (EMF metric, Milliseconds)."
+          "definition": "Wall time of the tool call inside the MCP server, in Milliseconds."
         },
         "cold_start": {
           "type": "boolean",
-          "definition": "True for every line in the first invocation of a container (EMF metric cold_start, Count). ENC-TSK-S46-0A: also on every consumer line (graph_sync, feed_publisher, appsync_feed_publisher), true only for the first handler invocation in the container."
+          "definition": "True for every line in the first invocation of a container. ENC-TSK-S46-0A: also on every consumer line (graph_sync, feed_publisher, appsync_feed_publisher), true only for the first handler invocation in the container."
         },
         "init_ms": {
           "type": "integer",
@@ -10115,7 +10115,7 @@
         },
         "governed_lag_ms": {
           "type": "integer|null",
-          "definition": "Consumer lines: t_projection_done - t_ack (EMF metric, Milliseconds, dimension tool; not emitted for projection_phase 'marked' or 'marker_skipped', or on error). Compatibility alias: the query pack reports graph_projection_lag_ms and feed_projection_lag_ms (derived, never emitted by the Lambdas)."
+          "definition": "Consumer lines: t_projection_done - t_ack (Milliseconds; null for projection_phase 'marked' or 'marker_skipped' and on error). Compatibility alias: the query pack reports graph_projection_lag_ms and feed_projection_lag_ms (derived, never emitted by the Lambdas)."
         },
         "lag_basis": {
           "type": "string|null",
@@ -12006,6 +12006,11 @@
       "version": "2026-12-23.07",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-23.08",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed."
     }
   ]
 }

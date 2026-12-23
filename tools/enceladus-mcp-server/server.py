@@ -1671,10 +1671,9 @@ def _tool_error_code(content: list[TextContent]) -> str:
 
 
 # -------------------------------------------------------------------
-# ENC-TSK-S26-0A: write-path audit lines ([WRITE-AUDIT]), correlation_id, EMF
+# ENC-TSK-S26-0A: write-path audit lines ([WRITE-AUDIT]), correlation_id (EMF removed by ENC-TSK-T75-0C)
 # -------------------------------------------------------------------
 WRITE_AUDIT_PREFIX = "[WRITE-AUDIT]"
-WRITE_AUDIT_EMF_NAMESPACE = "Enceladus/WritePath"
 CORRELATION_HEADER = "X-Correlation-Id"
 # inbound client header -> audit-line field (BRD DOC-E32D0ED08473 s7.2)
 CLIENT_AUDIT_HEADERS = {
@@ -1780,7 +1779,7 @@ def _write_audit_note(fields: Dict[str, Any]) -> None:
 
 
 def _write_audit_line(fields: Dict[str, Any]) -> None:
-    """Emit one `[WRITE-AUDIT] {json}` line plus an EMF envelope (Enceladus/WritePath, dimension tool).
+    """Emit one `[WRITE-AUDIT] {json}` line (no EMF envelope since ENC-TSK-T75-0C).
 
     stdout in Lambda (CloudWatch); stderr elsewhere so the stdio MCP transport is never corrupted.
     """
@@ -1788,23 +1787,9 @@ def _write_audit_line(fields: Dict[str, Any]) -> None:
     stream = sys.stdout if in_lambda else sys.stderr
     try:
         print(f"{WRITE_AUDIT_PREFIX} {json.dumps(fields, sort_keys=True, default=str)}", file=stream, flush=True)
-        emf = {
-            "_aws": {
-                "Timestamp": int(time.time() * 1000),
-                "CloudWatchMetrics": [{
-                    "Namespace": WRITE_AUDIT_EMF_NAMESPACE,
-                    "Dimensions": [["tool"]],
-                    "Metrics": [
-                        {"Name": "server_total_ms", "Unit": "Milliseconds"},
-                        {"Name": "cold_start", "Unit": "Count"},
-                    ],
-                }],
-            },
-            "tool": str(fields.get("tool") or "unknown"),
-            "server_total_ms": fields.get("server_total_ms") or 0,
-            "cold_start": 1 if fields.get("cold_start") else 0,
-        }
-        print(json.dumps(emf, sort_keys=True), file=stream, flush=True)
+        # ENC-TSK-T75-0C (E-B4): the Enceladus/WritePath EMF series (server_total_ms, cold_start; dimension tool)
+        # is no longer emitted -- no alarm or dashboard read it and gamma wrote into production's series.
+        # server_total_ms and cold_start stay fields of the line above.
     except Exception:  # audit must never break a write
         logger.debug("write-audit emit failed", exc_info=True)
 
