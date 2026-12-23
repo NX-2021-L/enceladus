@@ -50,7 +50,7 @@ Parameters:
   ImageTarballKey:
     Type: String
     AllowedPattern: '^image/[A-Za-z0-9._/-]+\.tar\.gz$'
-    Description: Key, in this plane's bucket, of the engine image as `docker save | gzip` (the bucket is enceladus-graph-<plane>-backup-<account>). Upload it before deploying the host; the instance role may read only this object.
+    Description: Key, in this plane's bucket, of the engine image as `docker save | gzip` (the bucket is enceladus-graph-<plane>-backup-<account>, created by the network stack). The deploy copies the release asset there, sha256 checked, before this stack is created; the instance role may read only this object.
   ImageTarballSha256:
     Type: String
     AllowedPattern: '^[0-9a-f]{64}$'
@@ -81,68 +81,6 @@ Conditions:
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
 
 Resources:
-  # One bucket per plane: backups under backup/, the engine image under image/, the generated engine password under auth/.
-  # It is retained on delete. Unversioned, and backup keys are overwritten in place (latest.rdb and daily/<Mon..Sun>.rdb),
-  # so the footprint is bounded; only stray multipart uploads need an expiry.
-  PlaneBucket:
-    Type: AWS::S3::Bucket
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      BucketName: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
-      OwnershipControls:
-        Rules:
-          - ObjectOwnership: BucketOwnerEnforced
-      LifecycleConfiguration:
-        Rules:
-          - Id: abort-stale-multipart
-            Status: Enabled
-            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
-      # Request metrics for the backup prefix only. The 26-hour alarm reads PutRequests from here, because a host with no
-      # route to CloudWatch cannot publish a metric of its own.
-      MetricsConfigurations:
-        - Id: backup
-          Prefix: backup/
-      Tags:
-        - { Key: plane, Value: !Ref Plane }
-        - { Key: cost-stack, Value: !Sub "enceladus-graph-host-${Plane}" }
-
-  PlaneBucketPolicy:
-    Type: AWS::S3::BucketPolicy
-    Properties:
-      Bucket: !Ref PlaneBucket
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: TlsOnly
-            Effect: Deny
-            Principal: "*"
-            Action: "s3:*"
-            Resource:
-              - !GetAtt PlaneBucket.Arn
-              - !Sub "${PlaneBucket.Arn}/*"
-            Condition:
-              Bool: { "aws:SecureTransport": "false" }
-          # The engine password is readable only by this plane's host role and by the plane's function role.
-          - Sid: AuthObjectOnlyHostAndFunction
-            Effect: Deny
-            Principal: "*"
-            Action: "s3:GetObject"
-            Resource: !Sub "${PlaneBucket.Arn}/auth/*"
-            Condition:
-              StringNotLike:
-                "aws:PrincipalArn":
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-host-*"
-                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-fn-*"
-
   HostRole:
     Type: AWS::IAM::Role
     Properties:
@@ -161,17 +99,17 @@ Resources:
               - Sid: ImageRead
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub "${PlaneBucket.Arn}/${ImageTarballKey}"
+                Resource: !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-backup-${AWS::AccountId}/${ImageTarballKey}"
               - Sid: BackupAndAuthWrite
                 Effect: Allow
                 Action: s3:PutObject
                 Resource:
-                  - !Sub "${PlaneBucket.Arn}/backup/*"
-                  - !Sub "${PlaneBucket.Arn}/auth/engine"
+                  - !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-backup-${AWS::AccountId}/backup/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-backup-${AWS::AccountId}/auth/engine"
               - Sid: AuthRead
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub "${PlaneBucket.Arn}/auth/engine"
+                Resource: !Sub "arn:${AWS::Partition}:s3:::enceladus-graph-${Plane}-backup-${AWS::AccountId}/auth/engine"
       Tags:
         - { Key: plane, Value: !Ref Plane }
 
@@ -238,7 +176,7 @@ Resources:
           }
 
           bootstrap() {
-            BUCKET='${PlaneBucket}'
+            BUCKET='enceladus-graph-${Plane}-backup-${AWS::AccountId}'
             TARBALL_KEY='${ImageTarballKey}'
             TARBALL_SHA256='${ImageTarballSha256}'
             IMAGE='${ExpectedImageId}'
@@ -271,10 +209,10 @@ Resources:
 
             # Load the engine image from the S3 tarball. No registry of any kind.
             tarfile=/var/tmp/engine-image.tar.gz
-            # The plane bucket is created by this stack, so on a first deploy the tarball is uploaded while the stack
-            # is creating. Wait up to 20 minutes for it (the wait condition allows 30).
+            # The plane bucket belongs to the network stack and the deploy copies the tarball in before this stack exists,
+            # so the object is normally there already. The retry covers an eventually consistent read only.
             got=0
-            for i in $(seq 1 60); do
+            for i in $(seq 1 15); do
               if aws s3 cp "s3://$BUCKET/$TARBALL_KEY" "$tarfile" --only-show-errors 2> /dev/null; then got=1; break; fi
               sleep 20
             done
@@ -337,7 +275,7 @@ Resources:
             # Daily backup, run by a host systemd timer. The backup is the only thing the freshness alarm watches.
             cat > /etc/graph-host.env <<'EOENV'
           CONTAINER=falkordb
-          BACKUP_BUCKET=${PlaneBucket}
+          BACKUP_BUCKET=enceladus-graph-${Plane}-backup-${AWS::AccountId}
           EOENV
             cat > /usr/local/bin/graph-backup.sh <<'EOBACKUP'
           #!/bin/bash
@@ -423,7 +361,7 @@ Resources:
       Namespace: AWS/S3
       MetricName: PutRequests
       Dimensions:
-        - { Name: BucketName, Value: !Ref PlaneBucket }
+        - { Name: BucketName, Value: { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-PlaneBucketName" } }
         - { Name: FilterId, Value: backup }
       Statistic: Sum
       Period: 3600
@@ -446,7 +384,8 @@ Outputs:
     Description: Retained on stack delete and replace. Snapshot it before any manual cleanup.
     Value: !Ref DataVolume
   PlaneBucketName:
-    Value: !Ref PlaneBucket
+    Description: Plane bucket, owned by the network stack.
+    Value: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
   EngineAuthObjectKey:
     Description: Key of the generated engine password object in the plane bucket. Never print its value.
     Value: auth/engine
