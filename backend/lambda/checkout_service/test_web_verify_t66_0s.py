@@ -126,6 +126,17 @@ class RegisteredHostTests(unittest.TestCase):
         self.assertEqual(wv.registered_hosts([SITE, LAMBDA]), ["app.example.net"])
         self.assertEqual(wv.registered_hosts([LAMBDA]), [])
 
+    def test_github_hosts_are_source_links_not_sites(self):
+        for addr in ("https://github.com/NX-2021-L/enceladus/tree/main/x", "https://api.github.com/repos/x", "https://raw.githubusercontent.com/x/y/z",
+                     "https://GitHub.com./x", "https://objects.githubusercontent.com/x", "https://github.githubassets.com/x"):
+            links = []
+            comp = {"component_address": addr, "component_address_class": "https_url"}
+            self.assertEqual(wv.registered_hosts([comp], links), [], addr)
+            self.assertEqual(len(links), 1, addr)
+        # a look-alike is an ordinary host
+        self.assertEqual(wv.registered_hosts([{"component_address": "https://notgithub.com/", "component_address_class": "https_url"}]), ["notgithub.com"])
+        self.assertEqual(wv.registered_hosts([{"component_address": "https://github.com.evil.net/", "component_address_class": "https_url"}]), ["github.com.evil.net"])
+
     def test_a_malformed_or_unsafe_address_gives_no_host(self):
         for addr in ("http://app.example.net/", "https://u:p@app.example.net/", "https://app.example.net:8443/", "not a url", "", "https://[bad"):
             comp = {"component_address": addr, "component_address_class": "https_url"}
@@ -209,6 +220,23 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual((status, out["code"]), (409, "NO_REGISTERED_HOST"))
         self.assertIn("https_url", out["message"])
         self.assertEqual(f.resolved, [])
+
+    def test_a_task_whose_only_https_url_is_a_github_source_link_is_told_so(self):
+        src = {"component_id": "comp-src", "component_address": "https://github.com/NX-2021-L/enceladus/tree/main/x", "component_address_class": "https_url"}
+        for url in ("https://app.example.net/", "https://github.com/NX-2021-L/enceladus"):
+            f = Fakes(components=[src], task_=task(components=["comp-src"]))
+            status, out = run(f, url=url)
+            self.assertEqual((status, out["code"]), (409, "NO_REGISTERED_HOST"), url)
+            self.assertIn("source links on GitHub, not a deployed site", out["message"])
+            self.assertIn("github_pr_deploy", out["message"])
+            self.assertIn("github.run.jobs", out["message"])
+            self.assertEqual(out["source_link_hosts"], ["github.com"])
+            self.assertEqual((f.resolved, f.fetched), ([], []))
+
+    def test_the_refusal_points_a_github_actions_task_at_its_own_arc(self):
+        status, out = run(Fakes(components=[LAMBDA]))
+        self.assertIn("github_pr_deploy", out["message"])
+        self.assertNotIn("Register the site", out["message"])
 
     def test_a_host_not_on_the_task_is_refused_and_the_registered_hosts_are_named(self):
         for url in ("https://evil.example.org/", "https://sub.app.example.net/", "https://example.net/", "https://app.example.net.evil.org/"):

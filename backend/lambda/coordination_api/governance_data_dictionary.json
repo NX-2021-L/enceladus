@@ -11101,7 +11101,7 @@
         },
         "registered_host": {
           "type": "behavior",
-          "definition": "The host must equal, exactly (no subdomain, no suffix match), the host of the component_address of a component of the task's OWN components whose component_address_class is https_url (component_address an https URL on 443 with no userinfo). A task with no components, or whose components have no such address, is refused 409 NO_REGISTERED_HOST with a message that says the registry has no usable host and how to get one; a host that is not registered is refused 403 HOST_NOT_REGISTERED and the registered hosts are named."
+          "definition": "The host must equal, exactly (no subdomain, no suffix match), the host of the component_address of a component of the task's OWN components whose component_address_class is https_url (component_address an https URL on 443 with no userinfo). A task with no components, or whose components have no such address, is refused 409 NO_REGISTERED_HOST with a message that says the registry has no usable host and how to get one; a host that is not registered is refused 403 HOST_NOT_REGISTERED and the registered hosts are named. GitHub hosts (github.com, *.github.com, githubusercontent.com, githubassets.com) are never a registered host: a component address on them is a source link, not a deployed site, and a 200 from it would pass as proof of a deploy. A task whose only https_url address is such a link is refused 409 NO_REGISTERED_HOST with source_link_hosts, and the message says to use the github_pr_deploy arc (the job object from github.run.jobs is its deploy evidence) when the task deploys through GitHub Actions."
         },
         "address_rules": {
           "type": "behavior",

@@ -50,11 +50,21 @@ READ_CAP_BYTES = 8192
 USER_AGENT = "enceladus-web-verify/1"
 HTTPS_URL_CLASS = "https_url"
 
+# A source folder on GitHub is not a deployed site: a 200 from it would pass as proof of a deploy. These hosts are never
+# a registered host, whatever a component's address says.
+SOURCE_HOST_SUFFIXES = ("github.com", "githubusercontent.com", "githubassets.com")
+
 NO_HOST_RULE = (
     "web.verify only reaches a host registered on one of the task's own components: a component whose "
-    "component_address_class is https_url and whose component_address is that https URL. Register the site as a "
-    "component of this task first (or add the component to the task), then call again."
+    "component_address_class is https_url and whose component_address is the deployed site's https URL. "
+    "If this task deploys through GitHub Actions, use the github_pr_deploy arc: the job object from github.run.jobs "
+    "is its deploy evidence, and web.verify is not needed."
 )
+
+
+def is_source_host(host: str) -> bool:
+    host = (host or "").lower().rstrip(".")
+    return any(host == suffix or host.endswith("." + suffix) for suffix in SOURCE_HOST_SUFFIXES)
 
 
 class WebVerifyError(Exception):
@@ -151,8 +161,9 @@ def parse_url(raw: Any) -> Target:
     return Target(host=host, path_and_query=path_and_query, url=f"https://{host}{path_and_query}")
 
 
-def registered_hosts(components: Sequence[Mapping[str, Any]]) -> List[str]:
-    """Hosts of the https_url components. A component with a different class or a malformed address gives none."""
+def registered_hosts(components: Sequence[Mapping[str, Any]], source_links: Optional[List[str]] = None) -> List[str]:
+    """Hosts of the https_url components. A component with a different class or a malformed address gives none, and
+    so does a GitHub host: that address is a source link, not a site (it is listed in ``source_links`` when given)."""
     hosts: List[str] = []
     for comp in components:
         if str(comp.get("component_address_class") or "").strip().lower() != HTTPS_URL_CLASS:
@@ -165,6 +176,10 @@ def registered_hosts(components: Sequence[Mapping[str, Any]]) -> List[str]:
         if parts.scheme.lower() != "https" or parts.username is not None or parts.password is not None or port not in (None, 443):
             continue
         host = (parts.hostname or "").lower().rstrip(".")
+        if host and is_source_host(host):
+            if source_links is not None and host not in source_links:
+                source_links.append(host)
+            continue
         if host and host not in hosts:
             hosts.append(host)
     return hosts
@@ -285,8 +300,16 @@ def verify(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -
             503, "REGISTRY_UNAVAILABLE", "the component registry could not be read; nothing was done",
             error_type=type(exc).__name__,
         )
-    hosts = registered_hosts(components)
+    source_links: List[str] = []
+    hosts = registered_hosts(components, source_links)
     if not hosts:
+        if source_links:
+            raise _fail(
+                409, "NO_REGISTERED_HOST",
+                f"the only https_url address(es) on task {task_id}'s components ({', '.join(source_links)}) are source "
+                "links on GitHub, not a deployed site, so there is nothing to verify. " + NO_HOST_RULE,
+                components=component_ids, source_link_hosts=source_links,
+            )
         raise _fail(
             409, "NO_REGISTERED_HOST",
             f"none of task {task_id}'s components ({', '.join(component_ids)}) has a component_address of class https_url. "
