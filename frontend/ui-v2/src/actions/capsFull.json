@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:33:10Z",
+  "generatedAt": "2026-12-23T11:38:58Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -514,6 +514,46 @@
           "record_id",
           "description",
           "provider",
+          "governance_hash"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
+      "name": "checkout.recover",
+      "title": "Recover a dead session's task checkout",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "description": "The task record ID whose checkout is stuck."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Your own agent session id (ENC-SES-...)."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Your Session Claim ID returned by agent.claim."
+          },
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash for write authorization."
+          }
+        },
+        "required": [
+          "record_id",
+          "provider",
+          "sci",
           "governance_hash"
         ]
       },
@@ -3376,6 +3416,40 @@
       "requiresGovernanceHash": false,
       "via": "execute",
       "dryRun": true
+    },
+    {
+      "name": "github.deploy.lambda",
+      "title": "Lambda deploy evidence of a deploy job",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name (code.repos lists them)."
+          },
+          "job_id": {
+            "type": "integer",
+            "description": "The Gen2 deploy job (github.run.list finds the run of the merge commit, github.run.jobs its jobs)."
+          },
+          "function_name": {
+            "type": "string",
+            "description": "The Lambda function the job deployed, in full (for example enceladus-checkout-service-gamma). Returns lambda_deploy_evidence {function_name, version, updated_at, status}, exactly what deploy-success takes."
+          }
+        },
+        "required": [
+          "repo",
+          "job_id",
+          "function_name"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
     },
     {
       "name": "github.deploy.status",
@@ -6923,6 +6997,51 @@
       },
       "requiresGovernanceHash": false,
       "via": "search"
+    },
+    {
+      "name": "web.verify",
+      "title": "Verify a deployed site answers (web_deploy_evidence)",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "description": "The task you hold the checkout on."
+          },
+          "url": {
+            "type": "string",
+            "description": "The https URL to check; its host must be registered on one of the task's components."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Your own agent session id (ENC-SES-...)."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Your Session Claim ID returned by agent.claim."
+          },
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash for write authorization."
+          }
+        },
+        "required": [
+          "record_id",
+          "url",
+          "provider",
+          "sci",
+          "governance_hash"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
     }
   ]
 }

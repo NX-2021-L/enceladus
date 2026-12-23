@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.25",
-  "updated_at": "2026-12-23T12:20:00Z",
-  "last_change_summary": "ENC-TSK-T66-0O (ENC-PLN-109 lane C; BRD DOC-DAA271DB76AF 3.2, which refused a commit through the service until io asked, and io's requirement that everything an agent does from task creation to close is supported through the MCP): github.commit.create, a commit for a session with no host credential. New module checkout_service/desk_commit.py (route POST /api/v1/checkout/{project}/task/{id}/commit_create, templates 03-api and its p01 copy; no new function, grant or cost) and execute action github.commit.create. Caller checks are the pull request verbs' (session, SCI, checkout, registered writable repo, delivery lease on enceladus) plus the task at coding-complete, committed or pr with a Commit Approval ID on a GitHub arc. Git Data API only: branch agent/* only; base_sha is the branch tip, or for a new branch a commit on the working branch; the ref is created or moved with force false, a moved ref is HEAD_MOVED and nothing changes. Refused before any call, naming the path and never the match: a path under .github/workflows, absolute, '..', .git segments, content matching tools/secrets_guard.sh's PATTERN, and anything over 50 files, 512 KiB a file or 2 MiB in all. revert_of replaces files: the inverse of one commit (a merge against its first parent) on base_sha, only where every touched path still holds what that commit left, else REVERT_CONFLICT lists the paths. One worklog line on the task with ids and counts only. The execute step echo keeps names and sizes, never content or the message. Caps copies (142 actions), ui-v2 parity map and registry count, server instructions and AGENTS.md updated. Rebuilt on lane B's final head (PR 2076). A commit goes only to this task's own branch (agent/<task id lower case>-<slug>; BRANCH_NOT_THIS_TASKS; a parent's id does not cover its children's); the commit message is scanned for secret patterns like the files; the audit line goes through Deps.log.",
+  "version": "2026-12-23.26",
+  "updated_at": "2026-12-23T11:39:17Z",
+  "last_change_summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions).",
   "owners": [
     "enceladus-platform"
   ],
@@ -142,7 +142,7 @@
             "superseded"
           ],
           "definition": "Task lifecycle status. ENC-FTR-035 replaced 'deployed' with the deploy-init / deploy-success / coding-updates arcs. 'deployed' is a legacy value retained for backward compatibility during the TSK-704 migration window; new tasks must use the updated arc. ENC-FTR-037 renamed 'pushed' to 'pr' — backward compat read supported; new tasks must use 'pr'. ENC-TSK-I07 (Dedup P3): 'superseded' is an alternate TERMINAL state set ONLY by the supersession operation (soft, reversible duplicate collapse via POST/DELETE of a superseded-by typed edge between same-type same-project records) — never via the normal advance arc or a direct tracker_set. STATUS_RANK 8 (terminal, satisfies subtask gates). See tracker.relationship superseded-by and DOC-DF651F07D5C2 §7. ENC-TSK-I08 (Dedup P4): the io-facing governed entry point is POST /{project}/dedup-review op=approve, io-Cognito-gated (the internal-key/agent path is rejected, never self-authorizes); it supersedes io-approved T-MID (whole-cluster plan) or T-LOW (whole-or-per-record) duplicates into the canonical. Cross-type/cross-project are never surfaced; ENC-TSK-I09 (Dedup P5): T-HIGH (certificate-certified) pairs are now auto-superseded MECHANICALLY by the arc-walker via op=auto-merge — flag-gated (enable_dedup_auto_merge; dark/shadow until certified), kill-switch-halted (dedup_auto_merge_kill_switch), opt-out-latch-skipped (auto_walk_opt_out demotes to ATTESTATION), and gated per-pair on a passing certificate with precision LCB >= 0.999 against the CHOSEN canonical (no transitive chain-drag); each merge streams to the record.dedup.auto_merged audit feed and an io walk-back permanently latches auto_walk_opt_out. See tracker.dedup_auto_merge and DOC-DF651F07D5C2 sec 5/8/P5.",
-          "usage_guidance": "Task transitions MUST use advance_task_status MCP tool (checkout service) — direct tracker_set for task status is rejected with 403 (ENC-FTR-037). Full arc: open -> in-progress -> coding-complete -> committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed. Re-entry: coding-updates -> coding-complete -> committed -> pr -> merged-main. The exact allowed statuses and evidence requirements per gate depend on task.transition_type (ENC-ISS-092) — see checkout_service.transition_type_matrix. Human override: user_initiated=true in transition_evidence (Cognito JWT required; internal API key returns 403). ENC-ISS-266: agent callers must pass active_agent_session_id through the MCP surface — the MCP advance_task_status handler forwards it into the checkout-service /advance POST body where it is required for ownership-match enforcement. Same requirement applies to plan.advance (plan lifecycle). checkout.append_worklog forwards it defensively."
+          "usage_guidance": "Task transitions MUST use advance_task_status MCP tool (checkout service) — direct tracker_set for task status is rejected with 403 (ENC-FTR-037). Full arc: open -> in-progress -> coding-complete -> committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed. Re-entry: coding-updates -> coding-complete -> committed -> pr -> merged-main. The MCP path to it and to the revert moves is checkout.advance (ENC-TSK-T66-0P): deploy-success -> coding-updates by the checkout holder, and the backward moves with transition_evidence.revert_reason; see checkout_service.nonforward_moves. The exact allowed statuses and evidence requirements per gate depend on task.transition_type (ENC-ISS-092) — see checkout_service.transition_type_matrix. Human override: user_initiated=true in transition_evidence (Cognito JWT required; internal API key returns 403). ENC-ISS-266: agent callers must pass active_agent_session_id through the MCP surface — the MCP advance_task_status handler forwards it into the checkout-service /advance POST body where it is required for ownership-match enforcement. Same requirement applies to plan.advance (plan lifecycle). checkout.append_worklog forwards it defensively."
         },
         "priority": {
           "type": "enum",
@@ -3258,7 +3258,7 @@
             "committed": "commit_sha (40-char hex; GitHub API validated); CAI required on record; issues CCI token",
             "pr": "CCI required on task record",
             "merged-main": "pr_id (int) + merged_at (ISO 8601; GitHub API validated)",
-            "closed": "code_on_main_evidence {commit_sha (40-char hex)} — GitHub compare API verifies commit is ancestor of the task's base branch (ENC-ISS-161: compare {sha}...{base_branch} status: ahead or identical); base_branch defaults to 'main' but honors an optional task-level github_base_branch field (ENC-TSK-O34/ENC-ISS-630, same override pattern as task.github_repo) so a v4/main-only commit can close a code_only task pre-cutover; releases checkout"
+            "closed": "code_on_main_evidence {commit_sha (40-char hex)} — GitHub compare API verifies commit is ancestor of the task's base branch (ENC-ISS-161: compare {sha}...{base_branch} status: ahead or identical); base_branch defaults to 'main' but honors an optional task-level github_base_branch field (ENC-TSK-O34/ENC-ISS-630, same override pattern as task.github_repo) so a v4/main-only commit can close a code_only task pre-cutover; releases checkout ENC-TSK-T66-0P (G7): github_base_branch is not a field tracker.set accepts, so the default follows the task's deploy_target: for deploy_target gamma the base is the working branch of the task's repository in the code-repos registry (default_ref, for enceladus v4/main); for prod, undeclared or any other value it stays 'main', and a registry that cannot be read leaves 'main'. A production-deploying task is therefore never judged against a branch other than main."
           },
           "skipped_statuses": [
             "deploy-init",
@@ -10774,6 +10774,10 @@
         "run_jobs_log_tail": {
           "type": "route",
           "definition": "GET /api/v1/github/run/jobs?job_id=&log_tail=true (ENC-TSK-T66-0R): beside jobs, log (the github.ci.failure digest: 80 lines, 6 KB) and annotations for one FINISHED job; log_error JOB_NOT_FINISHED / LOG_NOT_AVAILABLE; log_withheld on a read-excluded repo; log_tail with run_id is 400."
+        },
+        "deploy_lambda": {
+          "type": "behavior",
+          "definition": "GET /api/v1/github/deploy/lambda?repo=&job_id=&function_name= (ENC-TSK-T66-0P, lane D G1; desk_reads.py lambda_deploy_read, rules in desk_lambda.py). The Lambda deploy evidence an MCP-only agent passes as transition_evidence.lambda_deploy_evidence at deploy-success of a lambda_deploy task. Source: the Gen2 deploy job's own log, read once and streamed with only the lines that name the function kept (24 MB read cap); no AWS call and no grant (GetFunctionConfiguration is not used: it returns every environment variable of the function). The direct-alias line '+ <function> -> live:<version> (direct)' gives the version; the freshness line 'OK <function>: LastModified=<ts>' gives updated_at, else the live line's own timestamp (UTC, second precision). Refusals: the job must be completed with conclusion success (409 JOB_NOT_GREEN); its run's path must be .github/workflows/_deploy.yml (the run's own path, never a caller's name; else 403 NO_LAMBDA_SOURCE, which also answers another repo's own deploy workflow); event push, workflow_dispatch or workflow_call (403 RUN_EVENT_NOT_ALLOWED); not a fork (403 RUN_FROM_A_FORK); head branch the registry entry's working branch or the repo's default branch (403 BRANCH_NOT_ALLOWED); the function name matches in full, never by prefix; more than one version line for the function is 409 AMBIGUOUS_VERSION; a function not in the job is 404 FUNCTION_NOT_IN_DEPLOY; a function deployed through CodeDeploy (production's canary path) prints no version, so 409 NO_VERSION_IN_LOG and nothing is guessed; a log read that hit its cap is 502 LOG_READ_INCOMPLETE; a read-excluded repo is 403 CONTENT_WITHHELD. Answer: {success, repo, lambda_deploy_evidence {function_name, version, updated_at, status 'Success'}, head_sha, run_id, job_id, environment, source}; never log text. The object is accepted unchanged by the deploy-success validator."
         }
       }
     },
@@ -11009,6 +11013,10 @@
         "github.run.list": {
           "type": "search_action",
           "definition": "See mcp_server.desk_run_actions: search(github.run.list, {repo, ref | head_sha, workflow?}); 20 s."
+        },
+        "github.deploy.lambda": {
+          "type": "search_action",
+          "definition": "search(github.deploy.lambda, {repo, job_id, function_name}) -> the answer of github.desk_reads.deploy_lambda. repo owner/name, job_id the Gen2 deploy job (github.run.list finds the run of a merge commit, github.run.jobs its jobs), function_name the function in full. Read-only; the route's refusals come back with their own codes."
         }
       }
     },
@@ -11257,9 +11265,81 @@
           "definition": "The MCP execute step's resolved_calls and underlying_calls echo the arguments with each file reduced to its path and size and the message to its length (mcp_server.meta_support.echo_arguments); the call itself is unchanged. The [WRITE-AUDIT] line carries an input hash, never the arguments."
         }
       }
+    },
+    "checkout_service.nonforward_moves": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0P (BRD DOC-DAA271DB76AF, lane D G4): an agent with only the MCP can go back. checkout.advance accepts the re-entry deploy-success -> coding-updates and the backward moves of the tracker's revert table, each by the checkout holder, with the earlier pass's evidence unable to satisfy the later gates. Pure logic in checkout_service/mcp_lifecycle_gaps.py; the handler wiring is in _handle_advance.",
+      "fields": {
+        "accepted_moves": {
+          "type": "behavior",
+          "definition": "Re-entry: deploy-success -> coding-updates, then coding-updates -> coding-complete (the existing forward arc). Reverts (tracker _REVERT_TRANSITIONS, the move to open stays checkout.release): coding-complete -> in-progress, committed -> coding-complete, pr -> committed, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success. A move is accepted only when the task's transition_type arc lists BOTH statuses (code_only and no_code have no deploy stages, so no re-entry there) and only for exactly these pairs; a skip back (for example merged-main -> committed) is not a revert and meets the ordinary forward gate of its target. Exception (committing again on an open pull request): pr -> committed WITH transition_evidence.commit_sha is not a bare revert. The committed gate runs in full (the commit is validated against GitHub, a new CCI is issued and stored on the task, commit_sha is set), the caller checks of a move back apply (an active checkout held by the caller), and the tracker decides whether its own revert rule wants a revert_reason. With only a commit_sha (what the commit action sends) the service gives the tracker its own revert_reason, 'new commit <first 12 of the sha> on the open pull request'; a reason the agent gives wins. The new CCI is written to the task, and the earlier one superseded (see tokens), only AFTER the tracker has accepted the move; if the tracker refuses, the task keeps its earlier CCI, the new token record is removed and nothing else changes. Without commit_sha it stays a plain revert."
+        },
+        "caller_checks": {
+          "type": "behavior",
+          "definition": "The same as every other advance, before any state is written: the SCI gate (a live ENC-SES provider with a valid Session Claim ID), an active checkout (409 without one), and provider equal to the checkout holder (409 with checkout_holder; there is no third-party revert). A revert (not the re-entry) needs transition_evidence.revert_reason as a non-empty string (400 with required_fields and an example_fix); the reason is forwarded to the tracker, which validates it and keeps the 403 for anything but the checkout service (ENC-FTR-037)."
+        },
+        "stale_evidence": {
+          "type": "behavior",
+          "definition": "A move that resets the pass (any move to in-progress, coding-complete or coding-updates) writes a worklog carrying the marker [NON-FORWARD-RESET] BEFORE the status moves, and the move is refused (503, nothing changed) if the marker cannot be written; a marker without a move only makes the later gates stricter. After it, merged-main refuses (409) a pr_id equal to the earlier pass's merge evidence, or a merged_at at or before the reset; deploy-success refuses (409) deploy_evidence whose completed_at, lambda_deploy_evidence whose updated_at, or web_deploy_evidence whose checked_at is at or before the reset. A task that never went back is not touched."
+        },
+        "tokens": {
+          "type": "behavior",
+          "definition": "A move that resets the pass clears the task's own commit_approval_id and commit_complete_id fields and deletes the CAI token record. The CCI token record is NOT deleted: it is written back with status 'superseded', superseded_at and superseded_by (the moving ENC-SES), every other attribute kept (the function's existing GetItem and PutItem; no new grant), so the task's own earlier pull request can still be shown to be its own, while the commit gate (GET /validate/commit-complete/{cci}) answers 409 valid:false for a superseded CCI. The move to coding-complete issues a fresh CAI (github_pr_deploy arcs), returned as commit_approval_id. Moves that keep the commit (pr -> committed without a sha, merged-main -> pr, deploy-init -> merged-main, coding-updates -> deploy-success) leave both tokens in place. The response carries non_forward {kind, from, to, evidence_of_the_earlier_pass_reset, cleared, issued}; every non-forward move appends an audit worklog naming the caller, the move and the reason."
+        },
+        "auto_walk_opt_out": {
+          "type": "behavior",
+          "definition": "A move that resets the pass also sets auto_walk_opt_out on the task (ENC-FTR-111 / ENC-ISS-142 H83: a walk the arc walker did not make must not be undone by it). A failure to set it is a warning, not a refusal."
+        }
+      }
+    },
+    "mcp_server.checkout_recover_action": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0P (BRD DOC-DAA271DB76AF, lane D G5): execute action checkout.recover, the MCP form of ENC-TSK-O37's governed stale-holder recovery. No rule changed: the rules are checkout_service.stale_holder_release.",
+      "fields": {
+        "checkout.recover": {
+          "type": "execute_action",
+          "definition": "execute(checkout.recover, {record_id, provider, sci, governance_hash}) -> the checkout service's answer for POST /api/v1/checkout/{project}/task/{id}/recover (recovered, reason, prior holder). record_id must be a task. provider is the caller's own ENC-SES id and sci its Session Claim ID, both required here as at the service; governance_hash is validated before any call. Nothing else the caller passes reaches the service. A live holder is refused 409, a non-session holder is refused, a bad SCI is refused 403; the service's words come back unchanged."
+        }
+      }
+    },
+    "checkout_service.web_verify": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0S (BRD DOC-DAA271DB76AF, lane D G2): POST /api/v1/checkout/{project}/task/{taskId}/web_verify (web_verify.py, _handle_web_verify). The web_deploy_evidence an agent with only the MCP can get: the deploy-success gate of a web_deploy task checks only the shape of {url, http_status 200, checked_at}, so this verb makes the request itself and returns exactly those three values. Writes nothing; adds no IAM statement, table or environment variable (it reads the component registry the function already reads and makes an outbound GET).",
+      "fields": {
+        "caller_checks": {
+          "type": "behavior",
+          "definition": "The desk verbs' checks, before any read of the registry or the network: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION), a valid Session Claim ID under the strict SCI gate (403, the gate's own failure mode), and provider holds the active checkout on the task (403 CHECKOUT_REQUIRED with checkout_holder)."
+        },
+        "url_rules": {
+          "type": "behavior",
+          "definition": "body.url must be https (400 URL_NOT_HTTPS), port 443 only (URL_PORT_NOT_ALLOWED), no user name or password (URL_HAS_USERINFO), a host name and not an IP address (URL_HOST_IS_AN_ADDRESS), plain ASCII with no space or control character and at most 2000 characters (URL_INVALID). The fragment is dropped; the normalised https URL is what comes back."
+        },
+        "registered_host": {
+          "type": "behavior",
+          "definition": "The host must equal, exactly (no subdomain, no suffix match), the host of the component_address of a component of the task's OWN components whose component_address_class is https_url (component_address an https URL on 443 with no userinfo). A task with no components, or whose components have no such address, is refused 409 NO_REGISTERED_HOST with a message that says the registry has no usable host and how to get one; a host that is not registered is refused 403 HOST_NOT_REGISTERED and the registered hosts are named. GitHub hosts (github.com, *.github.com, githubusercontent.com, githubassets.com) are never a registered host: a component address on them is a source link, not a deployed site, and a 200 from it would pass as proof of a deploy. A task whose only https_url address is such a link is refused 409 NO_REGISTERED_HOST with source_link_hosts, and the message says to use the github_pr_deploy arc (the job object from github.run.jobs is its deploy evidence) when the task deploys through GitHub Actions."
+        },
+        "address_rules": {
+          "type": "behavior",
+          "definition": "The name is resolved once. Every answer must be a publicly routable address: private, loopback, link-local (including 169.254.169.254), carrier-grade NAT, multicast, reserved, unspecified, 6to4 and Teredo forms, and IPv4-mapped forms of any of these are refused whole (403 ADDRESS_NOT_ALLOWED with blocked_addresses), including when only one of several answers is bad. The connection is then made to a checked address itself with the certificate verified for the host name, so a second lookup cannot change the destination."
+        },
+        "request": {
+          "type": "behavior",
+          "definition": "One GET over TLS 1.2 or newer, connect and read timeouts of 4 s and an overall deadline of 8 s. Request headers: Host, a fixed User-Agent, Accept and Connection: close, and nothing from the caller. Only the status line and headers are read, at most 8192 bytes, then the connection is closed. A redirect is not followed: a 3xx comes back as http_status 3xx, which the gate does not accept as 200. No answer from any checked address is 502 FETCH_FAILED (resolution failure 502 HOST_UNRESOLVED)."
+        },
+        "answer": {
+          "type": "behavior",
+          "definition": "200 {success, verb: web_verify, url, http_status, checked_at}. checked_at is UTC, YYYY-MM-DDTHH:MM:SSZ. Nothing else about the response comes back (no header, body or certificate detail). The agent passes url, http_status and checked_at as transition_evidence.web_deploy_evidence at deploy-success."
+        }
+      }
+    },
+    "mcp_server.web_verify_action": {
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0S (BRD DOC-DAA271DB76AF, lane D G2): execute action web.verify, the MCP form of checkout_service.web_verify. A thin client; every rule is the service's.",
+      "fields": {
+        "web.verify": {
+          "type": "execute_action",
+          "definition": "execute(web.verify, {record_id, url, provider, sci, governance_hash}) -> {url, http_status, checked_at} as checkout_service.web_verify. record_id must be a task. provider (your own ENC-SES id), sci and url are required here as at the service; governance_hash is validated before any call. Nothing else the caller passes (headers, method, redirect settings) reaches the service. The service's refusals come back in its own words."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0O (ENC-PLN-109 lane C; BRD DOC-DAA271DB76AF 3.2, which refused a commit through the service until io asked, and io's requirement that everything an agent does from task creation to close is supported through the MCP): github.commit.create, a commit for a session with no host credential. New module checkout_service/desk_commit.py (route POST /api/v1/checkout/{project}/task/{id}/commit_create, templates 03-api and its p01 copy; no new function, grant or cost) and execute action github.commit.create. Caller checks are the pull request verbs' (session, SCI, checkout, registered writable repo, delivery lease on enceladus) plus the task at coding-complete, committed or pr with a Commit Approval ID on a GitHub arc. Git Data API only: branch agent/* only; base_sha is the branch tip, or for a new branch a commit on the working branch; the ref is created or moved with force false, a moved ref is HEAD_MOVED and nothing changes. Refused before any call, naming the path and never the match: a path under .github/workflows, absolute, '..', .git segments, content matching tools/secrets_guard.sh's PATTERN, and anything over 50 files, 512 KiB a file or 2 MiB in all. revert_of replaces files: the inverse of one commit (a merge against its first parent) on base_sha, only where every touched path still holds what that commit left, else REVERT_CONFLICT lists the paths. One worklog line on the task with ids and counts only. The execute step echo keeps names and sizes, never content or the message. Caps copies (142 actions), ui-v2 parity map and registry count, server instructions and AGENTS.md updated. Rebuilt on lane B's final head (PR 2076). A commit goes only to this task's own branch (agent/<task id lower case>-<slug>; BRANCH_NOT_THIS_TASKS; a parent's id does not cover its children's); the commit message is scanned for secret patterns like the files; the audit line goes through Deps.log.",
+  "change_summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12663,6 +12743,11 @@
       "version": "2026-12-23.25",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0O (ENC-PLN-109 lane C; BRD DOC-DAA271DB76AF 3.2, which refused a commit through the service until io asked, and io's requirement that everything an agent does from task creation to close is supported through the MCP): github.commit.create, a commit for a session with no host credential. New module checkout_service/desk_commit.py (route POST /api/v1/checkout/{project}/task/{id}/commit_create, templates 03-api and its p01 copy; no new function, grant or cost) and execute action github.commit.create. Caller checks are the pull request verbs' (session, SCI, checkout, registered writable repo, delivery lease on enceladus) plus the task at coding-complete, committed or pr with a Commit Approval ID on a GitHub arc. Git Data API only: branch agent/* only; base_sha is the branch tip, or for a new branch a commit on the working branch; the ref is created or moved with force false, a moved ref is HEAD_MOVED and nothing changes. Refused before any call, naming the path and never the match: a path under .github/workflows, absolute, '..', .git segments, content matching tools/secrets_guard.sh's PATTERN, and anything over 50 files, 512 KiB a file or 2 MiB in all. revert_of replaces files: the inverse of one commit (a merge against its first parent) on base_sha, only where every touched path still holds what that commit left, else REVERT_CONFLICT lists the paths. One worklog line on the task with ids and counts only. The execute step echo keeps names and sizes, never content or the message. Caps copies (142 actions), ui-v2 parity map and registry count, server instructions and AGENTS.md updated. Rebuilt on lane B's final head (PR 2076). A commit goes only to this task's own branch (agent/<task id lower case>-<slug>; BRANCH_NOT_THIS_TASKS; a parent's id does not cover its children's); the commit message is scanned for secret patterns like the files; the audit line goes through Deps.log."
+    },
+    {
+      "version": "2026-12-23.26",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T66-0P and ENC-TSK-T66-0S (ENC-PLN-109 W3 lane D, BRD DOC-DAA271DB76AF, gaps G1, G2, G4, G5, G7), rebuilt once on lane B (55fb611d) and lane C (e1395e69): checkout.advance re-entry and reverts (entity checkout_service.nonforward_moves, including a re-commit on an open pull request that supplies its own revert_reason and moves the CCI only after the tracker accepts), execute action checkout.recover, the code_only closed gate's base branch following deploy_target, web.verify (route POST .../task/{taskId}/web_verify, entities checkout_service.web_verify and mcp_server.web_verify_action; GitHub hosts are never a registered site), and github.deploy.lambda (route GET /api/v1/github/deploy/lambda, read from the Gen2 deploy job log with no AWS call and no grant). Caps regenerated once (145 actions)."
     }
   ]
 }
