@@ -41,6 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 MANIFEST_PATH = REPO_ROOT / "infrastructure" / "lambda_workflow_manifest.json"
 COMPUTE_TEMPLATE = REPO_ROOT / "infrastructure" / "cloudformation" / "02-compute.yaml"
+GAMMA_ENV_FILE = REPO_ROOT / "envs" / "v4-gamma.yaml"
 
 sys.path.insert(0, str(TOOLS_DIR))
 
@@ -152,6 +153,67 @@ def live_plane(rendered: Dict[str, Dict[str, Any]], fetch: Callable[[str], Optio
     return live, missing
 
 
+def check_template_shape(template: Dict[str, Any]) -> List[str]:
+    """Static rules for how the engine is selected (ENC-TSK-T84-0U; DOC-3E8A49AA7305 section 2). Returns failures.
+
+      * the plane-keyed condition IsFalkorDB exists and is the bare duplicated plane expression (no Parameter, no Condition ref);
+      * no Parameter is named IsFalkorDB, and no Parameter value may be a bare engine selector: the only engine Parameter is
+        GraphEngineStage, which counts only where FalkorDBStageOn (the plane expression ANDed with it) is true;
+      * every GRAPH_ENGINE / FALKORDB_ environment value and every io-kit-graph layer attachment sits under an !If on a
+        condition derived from the plane (FalkorDBStageOn or IsFalkorDB), never a bare value.
+    """
+    failures: List[str] = []
+    conds = template.get("Conditions") or {}
+    params = template.get("Parameters") or {}
+    plane_expr = {"Fn::Not": [{"Fn::Equals": [{"Ref": "EnvironmentSuffix"}, ""]}]}
+    if "IsFalkorDB" in params:
+        failures.append("IsFalkorDB must be a Condition, never a Parameter")
+    if conds.get("IsFalkorDB") != plane_expr:
+        failures.append("Condition IsFalkorDB must be exactly Not(Equals(Ref EnvironmentSuffix, ''))")
+    stage = conds.get("FalkorDBStageOn")
+    if not (isinstance(stage, dict) and plane_expr in (stage.get("Fn::And") or [])):
+        failures.append("Condition FalkorDBStageOn must AND the plane expression with the stage")
+    allowed = {"FalkorDBStageOn", "IsFalkorDB"}
+
+    def walk(node: Any, guarded: bool, where: str) -> None:
+        if isinstance(node, dict):
+            if "Fn::If" in node and isinstance(node["Fn::If"], list) and node["Fn::If"]:
+                cond = node["Fn::If"][0]
+                g = guarded or cond in allowed
+                for sub in node["Fn::If"][1:]:
+                    walk(sub, g, where)
+                return
+            for k, v in node.items():
+                if k in (ENGINE_VAR,) or str(k).startswith(CONNECTION_PREFIX):
+                    own = isinstance(v, dict) and isinstance(v.get("Fn::If"), list) and v["Fn::If"][:1] and v["Fn::If"][0] in allowed
+                    if not (guarded or own):
+                        failures.append(f"{where}: {k} is set outside a plane-keyed condition")
+                walk(v, guarded, where)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, guarded, where)
+        elif isinstance(node, str) and GRAPH_LAYER_MARKER in node and not guarded:
+            failures.append(f"{where}: the {GRAPH_LAYER_MARKER} layer is attached outside a plane-keyed condition")
+
+    for lid, res in (template.get("Resources") or {}).items():
+        if isinstance(res, dict):
+            res_guarded = res.get("Condition") in allowed
+            walk(res.get("Properties"), res_guarded, lid)
+    return failures
+
+
+def check_stage_declaration(env_file: Path, expected: Dict[str, str]) -> List[str]:
+    """envs/v4-gamma.yaml graph_engine_stage must equal expected_graph_engine.gamma in the manifest."""
+    import re
+
+    m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9-]+)[\"']?\s*(?:#.*)?$", env_file.read_text(), re.M)
+    if not m:
+        return [f"{env_file.name} declares no graph_engine_stage"]
+    if m.group(1) != expected["gamma"]:
+        return [f"{env_file.name} graph_engine_stage={m.group(1)!r} but expected_graph_engine.gamma={expected['gamma']!r}"]
+    return []
+
+
 def negative_control(expected: Dict[str, str], rendered_prod: Dict[str, Dict[str, Any]]) -> List[str]:
     """Poison a copy of the production plane three ways and require the gate to FAIL each time. Returns problems."""
     if expected.get("prod") != IMPLICIT_ENGINE:
@@ -185,6 +247,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         expected = load_expected(Path(args.manifest))
         failures: List[str] = []
+        import cfn_env_resolver as _R
+
+        failures += check_template_shape(_R.load_template(Path(args.template)))
+        failures += check_stage_declaration(GAMMA_ENV_FILE, expected)
         rendered_prod = None
         for plane in planes:
             rendered = render_plane(Path(args.template), plane)
