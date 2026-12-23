@@ -32,7 +32,10 @@ CODE_ACTIONS: Tuple[str, ...] = ("code.repos", "code.tree", "code.get", "code.se
 # Time. enceladus-mcp-code has a 30 s timeout (BRD: first fill can take most of it).
 TOTAL_BUDGET_SECONDS = 27.0
 SNAPSHOT_TIMEOUT_SECONDS = 17.0
-MIN_READ_SECONDS = 4.0
+# After the fill, the read function unpacks the snapshot and, for a search, runs up to 8 s of search
+# (its own bound) before it answers; the rest is margin for the answer to travel.
+MIN_READ_SECONDS = 6.0
+MIN_SEARCH_READ_SECONDS = 12.0
 
 MAX_GET_LINES = 400
 MAX_TREE_DEPTH = 4
@@ -155,6 +158,31 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "Call once more. If it repeats, report it: preparing that repo is taking longer than the time bound "
         "and the next step is the platform's.",
     ),
+    "SNAPSHOT_NOT_FOUND": (
+        "Code read surface (BRD 5.3): a read needs the snapshot of its commit, which the fill stores first.",
+        "caller",
+        "Call the same action again in a few seconds; the first call filled the snapshot a moment ago.",
+    ),
+    "SNAPSHOT_REJECTED": (
+        _RULE_9,
+        "platform",
+        "Report it. The stored archive was refused as unsafe; do not read the code another way.",
+    ),
+    "LINK_NOT_READABLE": (
+        "Code read surface (BRD 5.3): links in an archive are listed, never followed.",
+        "caller",
+        "Ask for the file the link points to by its own path, or describe the link from code.tree.",
+    ),
+    "PLANE_UNKNOWN": (
+        _RULE_9,
+        "platform",
+        "Report it. The read function does not recognise its own plane; do not read the code another way.",
+    ),
+    "PLANE_PREFIX_MISMATCH": (
+        _RULE_9,
+        "platform",
+        "Report it. The read function's snapshot prefix does not match its plane; do not read the code another way.",
+    ),
     "SNAPSHOT_TOO_LARGE": (
         _RULE_9,
         "platform",
@@ -174,8 +202,8 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "PERMISSION_DENIED": (
         _RULE_2,
         "platform",
-        "Report it. The server's internal credential for the snapshot route was refused; that is the platform's "
-        "step, not the session's.",
+        "Report it. A credential or resource policy between this server and the snapshot route or the read "
+        "function was refused; that is the platform's step, not the session's.",
     ),
     "READ_UNAVAILABLE": (
         _RULE_9,
@@ -194,7 +222,7 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     ),
 }
 
-_RETRYABLE = {"SNAPSHOT_PREPARING", "FILL_TIMEOUT", "READ_TIMEOUT", "SEARCH_TIMEOUT"}
+_RETRYABLE = {"SNAPSHOT_PREPARING", "SNAPSHOT_NOT_FOUND", "FILL_TIMEOUT", "READ_TIMEOUT", "SEARCH_TIMEOUT"}
 
 
 def refusal(status: int, code: str, message: str, **details: Any) -> CodeReadError:
@@ -387,27 +415,35 @@ class CodeReadClient:
 
     def read(self, action: str, args: Mapping[str, Any]) -> Dict[str, Any]:
         started = self.clock()
+        min_read = MIN_SEARCH_READ_SECONDS if action == "code.search" else MIN_READ_SECONDS
         try:
             target, read_args, notes = build_read_args(action, args)
-            repo, ref, commit = self._snapshot(target, started)
-            remaining = TOTAL_BUDGET_SECONDS - (self.clock() - started)
-            if remaining < MIN_READ_SECONDS:
-                raise refusal(
-                    504,
-                    "READ_TIMEOUT",
-                    "the snapshot is ready but too little time was left to read it.",
-                    repo=repo,
-                    commit=commit,
-                )
-            raw = self._invoke(action, repo, ref, commit, read_args, remaining)
+            repo, ref, commit = self._snapshot(target, started, min_read)
+            raw = None
+            for attempt in (1, 2):
+                remaining = TOTAL_BUDGET_SECONDS - (self.clock() - started)
+                if remaining < min_read:
+                    raise refusal(
+                        504,
+                        "READ_TIMEOUT",
+                        "the snapshot is ready but too little time was left to read it.",
+                        repo=repo,
+                        commit=commit,
+                    )
+                raw = self._invoke(action, repo, ref, commit, read_args, remaining)
+                if attempt == 1 and _is_snapshot_not_found(raw):
+                    # The fill said the snapshot exists and the read function could not find it: fill once more.
+                    repo, ref, commit = self._snapshot(target, started, min_read)
+                    continue
+                break
             result = self._shape(action, raw, repo, ref, commit)
             result.update(notes)
             return scrub(result)
         except CodeReadError as exc:
             return scrub(error_payload(exc))
 
-    def _snapshot(self, target: Dict[str, str], started: float) -> Tuple[str, str, str]:
-        budget = min(SNAPSHOT_TIMEOUT_SECONDS, max(1.0, TOTAL_BUDGET_SECONDS - (self.clock() - started) - MIN_READ_SECONDS))
+    def _snapshot(self, target: Dict[str, str], started: float, min_read: float = MIN_READ_SECONDS) -> Tuple[str, str, str]:
+        budget = min(SNAPSHOT_TIMEOUT_SECONDS, max(1.0, TOTAL_BUDGET_SECONDS - (self.clock() - started) - min_read))
         try:
             status, payload = self.snapshot(target, budget)
         except SnapshotTimeout:
@@ -437,21 +473,25 @@ class CodeReadClient:
             raise refusal(502, "READ_UNAVAILABLE", f"the code read function is not reachable ({exc.reason}).", repo=repo, commit=commit) from None
 
     def _shape(self, action: str, raw: Any, repo: str, ref: str, commit: str) -> Dict[str, Any]:
+        """The read function answers one flat object: {status, success, repo, ref, commit, ...fields} or
+        {status, success: false, error: {code, message, ...}}. SEARCH_TIMEOUT carries its partial matches
+        at the top level."""
         if not isinstance(raw, dict):
             raise refusal(502, "INTERNAL_ERROR", "the read function answered with something that is not an object.")
         error = raw.get("error")
         if error or raw.get("success") is False:
-            code, message, extra = _read_error(error, int(raw.get("statusCode") or 500))
-            if code == "SEARCH_TIMEOUT" and isinstance(raw.get("result"), dict):
-                body = dict(raw["result"])
+            code, message, extra = _read_error(error, int(raw.get("status") or raw.get("statusCode") or 500))
+            if code == "SEARCH_TIMEOUT":
+                body = {k: v for k, v in raw.items() if k not in ("status", "statusCode", "success", "error")}
                 body["truncated"] = True
                 body["notice"] = refusal(504, code, message).message
                 body.update({"repo": repo, "ref": ref, "commit": commit, "success": True})
                 return body
-            details = {k: v for k, v in extra.items() if k in ("type", "size", "total_lines")}
+            if code == "SNAPSHOT_NOT_FOUND":
+                raise refusal(404, code, "the snapshot was filled but is not readable yet.", repo=repo, commit=commit)
+            details = {k: v for k, v in extra.items() if k in ("type", "size", "total_lines", "reason")}
             raise refusal(_status_for(None, code), code, message, repo=repo, commit=commit, **details)
-        body = raw.get("result") if isinstance(raw.get("result"), dict) else {k: v for k, v in raw.items() if k != "success"}
-        out = dict(body)
+        out = {k: v for k, v in raw.items() if k not in ("status", "statusCode", "success", "error")}
         out.update({"success": True, "repo": repo, "ref": ref, "commit": commit})
         return out
 
@@ -510,6 +550,11 @@ class CodeReadClient:
         return scrub(out)
 
 
+def _is_snapshot_not_found(raw: Any) -> bool:
+    err = raw.get("error") if isinstance(raw, dict) else None
+    return isinstance(err, dict) and str(err.get("code") or "").upper() == "SNAPSHOT_NOT_FOUND"
+
+
 def _status_for(http_status: Optional[int], code: str) -> int:
     table = {
         "REPO_NOT_REGISTERED": 404,
@@ -522,6 +567,11 @@ def _status_for(http_status: Optional[int], code: str) -> int:
         "SEARCH_TIMEOUT": 504,
         "SNAPSHOT_TOO_LARGE": 413,
         "FILL_TIMEOUT": 504,
+        "SNAPSHOT_NOT_FOUND": 404,
+        "SNAPSHOT_REJECTED": 422,
+        "LINK_NOT_READABLE": 422,
+        "PLANE_UNKNOWN": 500,
+        "PLANE_PREFIX_MISMATCH": 500,
         "UPSTREAM_GITHUB": 502,
         "SNAPSHOT_STORE_ERROR": 500,
         "PERMISSION_DENIED": 403,

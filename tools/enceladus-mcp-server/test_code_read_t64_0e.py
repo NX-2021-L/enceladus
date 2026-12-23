@@ -47,7 +47,7 @@ class Fakes:
                 "snapshot": {"bucket": "b", "key": "gamma/code-snapshots/NX-2021-L/enceladus/x.tar.gz", "bytes": 1, "filled": False},
             },
         )
-        self.read_answer = {"success": True, "result": {"entries": [{"name": "README.md", "type": "file", "size": 10}]}}
+        self.read_answer = {"status": 200, "success": True, "entries": [{"path": "README.md", "name": "README.md", "type": "file", "size": 10}]}
         self.registry_answer = {
             "entries": [
                 {"repo": "NX-2021-L/enceladus", "read_class": "readable", "default_ref": "v4/main", "project_id": "enceladus"},
@@ -94,7 +94,7 @@ def test_tree_get_and_search_carry_repo_ref_commit_and_no_snapshot_location(fk):
         ("code.get", {"repo": "NX-2021-L/enceladus", "path": "README.md", "line_start": 1, "line_end": 5}, {"text": "hi", "total_lines": 1}),
         ("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "def main"}, {"matches": [], "count": 0, "truncated": False}),
     ):
-        fk.read_answer = {"success": True, "result": answer}
+        fk.read_answer = {"status": 200, "success": True, **answer}
         out = client.read(action, args)
         assert out["success"] is True
         assert (out["repo"], out["ref"], out["commit"]) == ("NX-2021-L/enceladus", "v4/main", COMMIT)
@@ -150,7 +150,7 @@ def test_too_little_time_left_after_the_snapshot_is_a_retryable_timeout(fk):
 
 def test_token_shaped_text_in_a_file_is_redacted(fk):
     secret = "ghs_" + "A1b2C3d4" * 5
-    fk.read_answer = {"success": True, "result": {"text": f"token = '{secret}'\nAKIA{'B' * 16}\n", "total_lines": 2}}
+    fk.read_answer = {"status": 200, "success": True, "text": f"token = '{secret}'\nAKIA{'B' * 16}\n", "total_lines": 2}
     out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "x.py"})
     blob = json.dumps(out)
     assert secret not in blob and "AKIA" + "B" * 16 not in blob
@@ -159,7 +159,7 @@ def test_token_shaped_text_in_a_file_is_redacted(fk):
 
 
 def test_a_read_function_that_returns_a_location_or_token_key_is_stripped(fk):
-    fk.read_answer = {"success": True, "result": {"entries": [], "token": "x", "location": "s3://b/k", "bucket": "b"}}
+    fk.read_answer = {"status": 200, "success": True, "entries": [], "token": "x", "location": "s3://b/k", "bucket": "b"}
     out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
     assert not (set(_walk(out)) & (LOCATION_KEYS | {"token"}))
 
@@ -205,30 +205,113 @@ def test_upstream_status_is_carried_and_is_not_called_an_authorization_defect(fk
 
 def test_read_function_errors(fk):
     client = fk.client()
-    fk.read_answer = {"success": False, "error": {"code": "PATH_NOT_FOUND", "message": "no such path."}}
+    fk.read_answer = {"status": 404, "success": False, "error": {"code": "PATH_NOT_FOUND", "message": "no such path."}}
     assert client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "nope"})["error"]["status"] == 404
-    fk.read_answer = {"success": False, "error": {"code": "BINARY_FILE", "message": "binary.", "type": "image/png", "size": 12}}
+    fk.read_answer = {"status": 415, "success": False, "error": {"code": "BINARY_FILE", "message": "binary.", "type": "image/png", "size": 12}}
     err = client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a.png"})["error"]
     assert err["status"] == 415 and err["details"]["type"] == "image/png" and err["details"]["size"] == 12
-    fk.read_answer = {"success": False, "error": {"code": "PATTERN_INVALID", "message": "bad."}}
+    fk.read_answer = {"status": 422, "success": False, "error": {"code": "PATTERN_INVALID", "message": "bad."}}
     assert client.read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "(", "regex": True})["error"]["status"] == 422
 
 
 def test_search_timeout_returns_partial_matches_with_truncated_true(fk):
     fk.read_answer = {
+        "status": 504,
         "success": False,
         "error": {"code": "SEARCH_TIMEOUT", "message": "time bound."},
-        "result": {"matches": [{"path": "a.py", "line": 1, "text": "x"}], "count": 1},
+        "matches": [{"path": "a.py", "line": 1, "text": "x", "before": [], "after": []}],
+        "count": 1,
+        "count_exact": False,
+        "truncated": True,
+        "files_scanned": 40,
     }
     out = fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
     assert out["success"] is True and out["truncated"] is True and out["matches"][0]["path"] == "a.py"
+    assert out["count_exact"] is False and out["files_scanned"] == 40
     assert "Next step" in out["notice"]
+    assert "status" not in out
 
 
 def test_unreachable_read_function_is_reported_not_replaced(fk):
     fk.read_answer = cr.ReadUnavailable("AccessDeniedException")
     err = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})["error"]
     assert err["code"] == "READ_UNAVAILABLE" and "another way" in err["message"]
+
+
+def test_a_success_is_flat_and_keeps_the_functions_own_fields(fk):
+    fk.read_answer = {
+        "status": 200, "success": True, "repo": "x/y", "ref": "r", "commit": COMMIT, "links_skipped": 2,
+        "path": "a.py", "text": "t", "line_start": 1, "line_end": 1, "total_lines": 1, "blob_id": "b", "size": 1,
+        "truncated": False,
+    }
+    out = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a.py"})
+    assert out["links_skipped"] == 2 and out["blob_id"] == "b" and "status" not in out
+    # repo, ref and commit are the fill's, whatever the function echoes
+    assert (out["repo"], out["ref"], out["commit"]) == ("NX-2021-L/enceladus", "v4/main", COMMIT)
+
+
+def test_snapshot_not_found_after_a_fill_is_retried_once_then_succeeds(fk):
+    answers = [
+        {"status": 404, "success": False, "error": {"code": "SNAPSHOT_NOT_FOUND", "message": "none."}},
+        {"status": 200, "success": True, "entries": []},
+    ]
+    fk.invoke = lambda payload, remaining: (fk.invokes.append((payload, remaining)), answers.pop(0))[1]
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    assert out["success"] is True
+    assert len(fk.snapshot_calls) == 2 and len(fk.invokes) == 2
+
+
+def test_snapshot_not_found_twice_is_a_clear_retryable_error(fk):
+    fk.read_answer = {"status": 404, "success": False, "error": {"code": "SNAPSHOT_NOT_FOUND", "message": "none."}}
+    out = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})
+    err = out["error"]
+    assert err["code"] == "SNAPSHOT_NOT_FOUND" and err["retryable"] is True
+    assert len(fk.snapshot_calls) == 2 and len(fk.invokes) == 2  # one retry of the fill, no loop
+
+
+@pytest.mark.parametrize(
+    "status,code,owner",
+    [
+        (422, "SNAPSHOT_REJECTED", "platform"),
+        (422, "LINK_NOT_READABLE", "caller"),
+        (500, "PLANE_UNKNOWN", "platform"),
+        (500, "PLANE_PREFIX_MISMATCH", "platform"),
+        (403, "PERMISSION_DENIED", "platform"),
+        (413, "SNAPSHOT_TOO_LARGE", "platform"),
+        (413, "RANGE_TOO_LARGE", "caller"),
+        (400, "INVALID_INPUT", "caller"),
+    ],
+)
+def test_read_function_refusals_name_the_rule_and_the_next_step(fk, status, code, owner):
+    fk.read_answer = {"status": status, "success": False, "error": {"code": code, "message": "m.", "reason": "unsafe path"}}
+    err = fk.client().read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a"})["error"]
+    assert err["code"] == code and err["status"] == status
+    assert "Rule:" in err["message"] and f"Next step ({owner})" in err["message"]
+
+
+def test_snapshot_rejected_carries_its_reason(fk):
+    fk.read_answer = {"status": 422, "success": False, "error": {"code": "SNAPSHOT_REJECTED", "message": "m.", "reason": "unsafe path"}}
+    err = fk.client().read("code.tree", {"repo": "NX-2021-L/enceladus"})["error"]
+    assert err["details"]["reason"] == "unsafe path"
+
+
+def test_a_search_needs_more_time_after_the_fill_than_a_get(fk):
+    # 17 s spent on the fill leaves 10 s: enough to read a file, not enough for an 8 s search plus unpack.
+    def snap(body, timeout):
+        fk.now += 17.0
+        return fk.snapshot_answer
+
+    client = fk.client()
+    client.snapshot = snap
+    assert client.read("code.get", {"repo": "NX-2021-L/enceladus", "path": "a"})["success"] is True
+    fk.now = 0.0
+    out = client.read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    assert out["error"]["code"] == "READ_TIMEOUT"
+
+
+def test_the_fill_budget_leaves_room_for_a_search(fk):
+    fk.client().read("code.search", {"repo": "NX-2021-L/enceladus", "pattern": "x"})
+    assert fk.snapshot_calls[0][1] <= cr.TOTAL_BUDGET_SECONDS - cr.MIN_SEARCH_READ_SECONDS
 
 
 # --------------------------------------------------------------- arguments are checked before anything is spent
@@ -422,7 +505,7 @@ def test_handlers_run_end_to_end_with_fakes(server, monkeypatch):
     import asyncio
 
     monkeypatch.setattr(server, "_code_snapshot_request", lambda body, t: (200, {"success": True, "repo": "NX-2021-L/enceladus", "ref": "v4/main", "commit": COMMIT, "snapshot": {"key": "k"}}))
-    monkeypatch.setattr(server, "_code_read_invoke", lambda payload, remaining: {"success": True, "result": {"text": "x", "total_lines": 1}})
+    monkeypatch.setattr(server, "_code_read_invoke", lambda payload, remaining: {"status": 200, "success": True, "text": "x", "total_lines": 1})
     out = json.loads(asyncio.run(server._code_get({"repo": "NX-2021-L/enceladus", "path": "README.md"}))[0].text)
     assert out["success"] is True and out["commit"] == COMMIT and "snapshot" not in out
 
