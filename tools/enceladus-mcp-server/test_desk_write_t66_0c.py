@@ -556,7 +556,7 @@ def test_a_gateway_504_with_no_body_comes_back_as_an_empty_answer_for_the_client
 @pytest.mark.parametrize(
     "handler,args",
     [
-        ("_github_pr_open", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "title": "x"}),
+        ("_github_pr_open", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "x"}),
         ("_github_pr_merge", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "pr_number": 1, "merge_method": "squash"}),
         ("_github_pr_update_branch", {"record_id": TASK, "provider": SES, "sci": SCI, "governance_hash": GOV, "pr_number": 1, "task_id": TASK}),
     ],

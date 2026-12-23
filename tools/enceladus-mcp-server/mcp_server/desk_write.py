@@ -38,20 +38,30 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .code_read import CodeReadError, scrub
 
-DESK_WRITE_ACTIONS: Tuple[str, ...] = ("github.pr.open", "github.pr.merge", "github.pr.update_branch", "github.commit.create")
+DESK_WRITE_ACTIONS: Tuple[str, ...] = (
+    "github.pr.open", "github.pr.merge", "github.pr.update_branch",
+    "github.pr.update", "github.pr.close", "github.pr.reopen",  # ENC-TSK-T66-0Q
+    "github.commit.create",  # ENC-TSK-T66-0O
+)
 
 VERBS: Dict[str, str] = {
     "github.pr.open": "pr_open",
     "github.pr.merge": "pr_merge",
     "github.pr.update_branch": "pr_update_branch",
     "github.commit.create": "commit_create",
+    "github.pr.update": "pr_update",
+    "github.pr.close": "pr_close",
+    "github.pr.reopen": "pr_reopen",
 }
 
 ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
-    "github.pr.open": ("record_id", "provider", "sci", "governance_hash", "draft"),
+    "github.pr.open": ("record_id", "provider", "sci", "governance_hash", "draft", "title", "description"),
     "github.pr.merge": ("record_id", "provider", "sci", "governance_hash", "pr_number", "io_word", "head_sha"),
     "github.pr.update_branch": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
     "github.commit.create": ("record_id", "provider", "sci", "governance_hash", "branch", "base_sha", "message", "files", "revert_of"),
+    "github.pr.update": ("record_id", "provider", "sci", "governance_hash", "pr_number", "title", "description"),
+    "github.pr.close": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
+    "github.pr.reopen": ("record_id", "provider", "sci", "governance_hash", "pr_number"),
 }
 
 # ENC-TSK-T66-0O: the limits the route enforces (checkout_service/desk_commit.py), stated in the action's description and
@@ -95,7 +105,13 @@ NEAR_MISSES: Dict[str, str] = {
     "repo": "record_id",
     "repository": "record_id",
     "title": "record_id",
-    "body": "record_id",
+    "body": "description",
+    "text": "description",
+    "summary": "description",
+    "notes": "description",
+    "pr_body": "description",
+    "pr_title": "title",
+    "state": "record_id",
     "merge_method": "pr_number",
     "method": "pr_number",
     "squash": "pr_number",
@@ -132,6 +148,9 @@ TIMEOUT_SECONDS: Dict[str, float] = {
     "github.pr.merge": 26.0,
     "github.pr.update_branch": 22.0,
     "github.commit.create": 27.0,  # the route's own budget is 20 s
+    "github.pr.update": 22.0,
+    "github.pr.close": 22.0,
+    "github.pr.reopen": 22.0,
 }
 
 # Keys that never leave this module in a response or a refusal, at any depth (BRD 5.5; T-5).
@@ -283,6 +302,37 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "platform",
         "A merge on io's word writes an audit line on your task first; it could not be written, so nothing was merged. "
         "Report it and try again later; do not merge another way.",
+    ),
+    "NOT_OPEN": (
+        _R4,
+        "caller",
+        "The pull request is not open. Read github.pr.status; reopen it with github.pr.reopen if it is yours to reopen, "
+        "or open a new one with github.pr.open.",
+    ),
+    "NOT_CLOSED": (_R4, "caller", "The pull request is already open; nothing to reopen. Read github.pr.status."),
+    "NOT_REOPENABLE": (
+        _R4,
+        "caller",
+        "A merged pull request cannot be reopened, and GitHub will not reopen one whose head branch is gone. Push the "
+        "branch again or open a new pull request with github.pr.open.",
+    ),
+    "TEXT_TOO_LONG": (
+        _R4,
+        "caller",
+        "Shorten the field named in details.field (a title is at most 200 characters, a description at most 20000) and "
+        "call again. Nothing was written.",
+    ),
+    "TEXT_LOOKS_LIKE_A_SECRET": (
+        _R2,
+        "caller",
+        "The field named in details.field holds text shaped like a credential, so nothing was written. Remove it (never "
+        "paste a token, key or password into a pull request) and call again.",
+    ),
+    "TEXT_HAS_OTHER_CCI": (
+        _R4,
+        "caller",
+        "The desk writes the task's CCI itself, at the top of the body. Remove the commit-complete id from the field named "
+        "in details.field and call again. Nothing was written.",
     ),
     "NOT_MERGEABLE": (
         _R5,
@@ -585,6 +635,13 @@ class DeskWriteClient:
                     f"{name} is required: {hint}. Register and claim a session (coordination agent.register, "
                     "agent.claim) and check the task out with it first. Nothing was written.",
                 )
+        if action in ("github.pr.open", "github.pr.update"):
+            for name in ("title", "description"):
+                value = args.get(name)
+                if value is not None:
+                    if not isinstance(value, str):
+                        raise refusal(400, "INVALID_INPUT", f"{name} must be a string. Nothing was written.")
+                    payload[name] = value  # the route checks length, secrets and CCIs; nothing here is echoed back
         if action == "github.pr.open":
             draft = args.get("draft")
             if draft is not None:

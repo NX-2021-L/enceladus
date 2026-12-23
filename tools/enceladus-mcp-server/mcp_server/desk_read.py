@@ -35,7 +35,10 @@ from .code_read import (
     unknown_arguments,
 )
 
-DESK_ACTIONS: Tuple[str, ...] = ("github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status")
+DESK_ACTIONS: Tuple[str, ...] = (
+    "github.pr.status", "github.pr.list", "github.ci.failure", "github.deploy.status",
+    "github.run.jobs", "github.run.list",  # ENC-TSK-T66-0R
+)
 
 # action -> route path under the github API base
 ROUTES: Dict[str, str] = {
@@ -43,6 +46,8 @@ ROUTES: Dict[str, str] = {
     "github.pr.list": "/pr/list",
     "github.ci.failure": "/ci/failure",
     "github.deploy.status": "/deploy/status",
+    "github.run.jobs": "/run/jobs",
+    "github.run.list": "/run/list",
 }
 
 # The MCP function has 30 s. The failure digest reads a log, the others are one or a few GitHub calls.
@@ -51,10 +56,14 @@ TIMEOUT_SECONDS: Dict[str, float] = {
     "github.pr.list": 20.0,
     "github.ci.failure": 26.0,
     "github.deploy.status": 20.0,
+    "github.run.jobs": 26.0,
+    "github.run.list": 20.0,
 }
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_WORKFLOW_RE = re.compile(r"^(?:[A-Za-z0-9_.-]{1,100}\.ya?ml|[0-9]{1,12})$")
 
 # fetch(path, query, timeout) -> (http status, body). Raises SnapshotTimeout when it does not answer in time.
 Fetch = Callable[[str, Dict[str, str], float], Tuple[int, Dict[str, Any]]]
@@ -75,6 +84,16 @@ def _positive_int(args: Mapping[str, Any], name: str) -> Optional[int]:
     return number
 
 
+def _flag(args: Mapping[str, Any], name: str) -> bool:
+    """An optional true/false argument: absent or false is false; anything but a boolean is refused."""
+    value = args.get(name)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise refusal(400, "INVALID_INPUT", f"{name} must be true or false.")
+    return value
+
+
 def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
     """Check the arguments and return the query string of the route. Nothing is spent on a bad request."""
     repo = args.get("repo")
@@ -88,6 +107,8 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
         if number is None:
             raise refusal(400, "INVALID_INPUT", "number (the pull request number) is required; github.pr.list lists the open ones.")
         query["number"] = str(number)
+        if _flag(args, "include_body"):
+            query["include_body"] = "true"
     elif action == "github.ci.failure":
         number, run_id = _positive_int(args, "number"), _positive_int(args, "run_id")
         if (number is None) == (run_id is None):
@@ -101,6 +122,34 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
         if not _REF_RE.match(ref) or ".." in ref or ref.startswith(("/", "-")):
             raise refusal(400, "INVALID_INPUT", "ref is not a plain branch or tag name.")
         query["ref"] = ref
+    elif action == "github.run.jobs":
+        run_id, job_id = _positive_int(args, "run_id"), _positive_int(args, "job_id")
+        if (run_id is None) == (job_id is None):
+            raise refusal(400, "INVALID_INPUT", "give exactly one of run_id (a workflow run: github.run.list lists them) or job_id (one job).")
+        query["run_id" if run_id is not None else "job_id"] = str(run_id if run_id is not None else job_id)
+        if _flag(args, "log_tail"):
+            if job_id is None:
+                raise refusal(400, "INVALID_INPUT", "log_tail reads one job's log: give job_id (github.run.jobs with run_id lists the jobs), not run_id.")
+            query["log_tail"] = "true"
+    elif action == "github.run.list":
+        ref, head_sha = args.get("ref"), args.get("head_sha")
+        has_ref = ref is not None and ref != ""
+        has_sha = head_sha is not None and head_sha != ""
+        if has_ref == has_sha:
+            raise refusal(400, "INVALID_INPUT", "give exactly one of ref (a branch or tag name) or head_sha (a 40-hex commit, for example a merge commit).")
+        if has_ref:
+            if not isinstance(ref, str) or not _REF_RE.match(ref.strip()) or ".." in ref or ref.strip().startswith(("/", "-")):
+                raise refusal(400, "INVALID_INPUT", "ref is not a plain branch or tag name.")
+            query["ref"] = ref.strip()
+        else:
+            if not isinstance(head_sha, str) or not _SHA_RE.match(head_sha.strip().lower()):
+                raise refusal(400, "INVALID_INPUT", "head_sha must be a 40-hex commit.")
+            query["head_sha"] = head_sha.strip().lower()
+        workflow = args.get("workflow")
+        if workflow is not None and workflow != "":
+            if not isinstance(workflow, str) or not _WORKFLOW_RE.match(workflow.strip()):
+                raise refusal(400, "INVALID_INPUT", "workflow must be a workflow file name such as deploy.yml, or its numeric id.")
+            query["workflow"] = workflow.strip()
     return query
 
 
