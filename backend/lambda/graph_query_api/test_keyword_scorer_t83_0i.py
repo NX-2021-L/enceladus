@@ -68,15 +68,17 @@ class Scoring(unittest.TestCase):
         self.assertEqual(rid, "X")
         self.assertAlmostEqual(sc, want)
 
-    def test_phrase_requires_adjacency(self):
+    def test_punctuated_pieces_are_or_terms_not_phrases(self):
         idx = ks.KeywordIndex({
             "P": _row(title="we use shadcn/ui here"),
             "Q": _row(title="ui and shadcn apart"),
         })
-        self.assertEqual([r for r, _ in idx.search("shadcn/ui", "p")], ["P"])
+        self.assertEqual(ks.KeywordIndex.analyse_query("shadcn/ui"), ["shadcn", "ui"])
+        self.assertEqual({r for r, _ in idx.search("shadcn/ui", "p")}, {"P", "Q"})
 
-    def test_query_deduplicated_and_empty(self):
-        self.assertEqual(ks.KeywordIndex.analyse_query("Graph graph  GRAPH"), [("graph",)])
+    def test_query_analysis_matches_reference_rules(self):
+        self.assertEqual(ks.KeywordIndex.analyse_query("Graph graph  GRAPH a x b2-r2 enc-pln-093"),
+                         ["graph", "b2", "r2", "enc", "pln", "093"])
         self.assertEqual(self.idx.search("   ", "p"), [])
 
 
@@ -110,3 +112,94 @@ class EngineBranch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- parity with the reference scorer (DOC-E67814D93229, bm25f_ref.py, verbatim logic) -------
+import collections as _c
+import random as _r
+import re as _re
+
+_RX = _re.compile(r"[A-Za-z0-9_]+(?:['.][A-Za-z0-9_]+)*")
+_REF = {"field_boost": {"title": 3.0, "intent": 2.0, "description": 1.0}, "k1": 1.2, "b": 0.75}
+
+
+def _i2l(i):
+    bits = i & 7
+    shift = (i >> 3) - 1
+    return ((bits | 8) << shift) if shift >= 0 else bits
+
+
+def _l2i(i):
+    nb = i.bit_length()
+    if nb < 4:
+        return i
+    shift = nb - 4
+    return ((i >> shift) & 7) | ((shift + 1) << 3)
+
+
+def _ref_byte4(n):
+    return n if n < 24 else 24 + _i2l(_l2i(n - 24))
+
+
+class _RefIndex:
+    def __init__(self, docs):
+        self.inv = {f: _c.defaultdict(list) for f in _REF["field_boost"]}
+        self.ln = {f: {} for f in self.inv}
+        dc = dict.fromkeys(self.inv, 0)
+        tt = dict.fromkeys(self.inv, 0)
+        self.proj = {}
+        for d in docs:
+            self.proj[d["record_id"]] = d["project_id"]
+            for f in self.inv:
+                ts = _RX.findall((d.get(f) or "").lower())
+                if not ts:
+                    continue
+                dc[f] += 1
+                tt[f] += len(ts)
+                self.ln[f][d["record_id"]] = _ref_byte4(len(ts))
+                for t, c in _c.Counter(ts).items():
+                    self.inv[f][t].append((d["record_id"], c))
+        self.dc = dc
+        self.avg = {f: tt[f] / max(1, dc[f]) for f in self.inv}
+
+    def search(self, query, project_id, limit=25):
+        k1, b = _REF["k1"], _REF["b"]
+        toks = list(dict.fromkeys(t for t in query.lower().split() if len(t) >= 2))
+        terms = list(dict.fromkeys(x for t in toks for x in _RX.findall(t)))
+        s = _c.defaultdict(float)
+        for f, boost in _REF["field_boost"].items():
+            for t in terms:
+                pl = self.inv[f].get(t)
+                if not pl:
+                    continue
+                idf = math.log(1 + (self.dc[f] - len(pl) + 0.5) / (len(pl) + 0.5))
+                for d, c in pl:
+                    s[d] += boost * idf * c / (c + k1 * (1 - b + b * self.ln[f][d] / self.avg[f]))
+        out = [(d, v) for d, v in s.items() if self.proj[d] == project_id]
+        out.sort(key=lambda x: (-x[1], x[0]))
+        return out[:limit]
+
+
+class ReferenceParity(unittest.TestCase):
+    def test_same_ranking_and_scores_as_reference_on_a_fixture(self):
+        rnd = _r.Random(7)
+        vocab = [f"w{i}" for i in range(120)] + ["shadcn/ui", "b2-r2", "enc-pln-093", "don't", "v1.2"]
+
+        def text(n):
+            return " ".join(rnd.choice(vocab) for _ in range(n))
+
+        rows = {}
+        for i in range(400):
+            rows[f"R{i:04d}"] = {"record_id": f"R{i:04d}", "label": "Task",
+                                 "project_id": "p" if i % 7 else "q",
+                                 "title": text(rnd.randint(1, 12)),
+                                 "intent": text(rnd.randint(5, 40)) if i % 3 == 0 else None,
+                                 "description": text(rnd.randint(20, 120)) if i % 2 == 0 else ""}
+        ref = _RefIndex(rows.values())
+        mine = ks.KeywordIndex({rid: {**r, "labels": [r["label"]]} for rid, r in rows.items()})
+        for _ in range(60):
+            q = text(rnd.randint(2, 14))
+            a, b = ref.search(q, "p"), mine.search(q, "p")
+            self.assertEqual([r for r, _ in a], [r for r, _ in b], q)
+            for (_, x), (_, y) in zip(a, b):
+                self.assertAlmostEqual(x, y, places=9)

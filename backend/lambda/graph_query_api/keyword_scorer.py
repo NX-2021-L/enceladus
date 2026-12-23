@@ -4,8 +4,10 @@ fulltext index (FalkorDB). Aura keeps ``db.index.fulltext.queryNodes``.
 Specification: run report DOC-137DC2ABDA6F (ENC-TSK-T79-0D, keyword top-20 overlap 0.890 against
 Aura on the 40 anchors): Lucene BM25 (k1 1.2, b 0.75), field boosts title 3 / intent 2 /
 description 1, idf and average length per field over the docs that have the field, byte4-quantised
-length norm, UAX29-like tokens without stopword removal, query = whitespace-split text analysed and
-deduplicated, results filtered to the request project then ranked, ties by record_id.
+length norm, UAX29-like tokens without stopword removal, query = lowercase whitespace split, pieces
+shorter than 2 dropped, deduplicated, each piece analysed and the terms OR-ed (measured against Aura:
+phrase handling lowered overlap to 0.7625; plain OR terms reach the reference 0.875 to 0.89, so there is
+no phrase path), results filtered to the request project then ranked, ties by record_id.
 
 The term index lives in function memory, built at cold start from rows the function already reads
 (no new billed resource). Pure stdlib.
@@ -76,7 +78,6 @@ class KeywordIndex:
         self.rows: Dict[str, Mapping[str, Any]] = dict(rows)
         self.doc_ids: List[str] = sorted(self.rows)
         self._meta: List[Tuple[str, str, Tuple[str, ...]]] = []
-        self._tokens: Dict[str, List[Optional[List[str]]]] = {f: [] for f, _ in FIELD_BOOSTS}
         self._post: Dict[str, Dict[str, Dict[int, int]]] = {f: defaultdict(dict) for f, _ in FIELD_BOOSTS}
         self._qlen: Dict[str, List[int]] = {f: [] for f, _ in FIELD_BOOSTS}
         self._doc_count: Dict[str, int] = {f: 0 for f, _ in FIELD_BOOSTS}
@@ -93,10 +94,8 @@ class KeywordIndex:
             for field, _boost in FIELD_BOOSTS:
                 toks = tokenize(row.get(field))
                 if not toks:
-                    self._tokens[field].append(None)
                     self._qlen[field].append(0)
                     continue
-                self._tokens[field].append(toks)
                 self._qlen[field].append(quantised_length(len(toks)))
                 self._doc_count[field] += 1
                 totals[field] += len(toks)
@@ -122,47 +121,27 @@ class KeywordIndex:
         return K1 * (1.0 - B + B * self._qlen[field][doc] / self._avgdl[field])
 
     @staticmethod
-    def analyse_query(query_text: str) -> List[Tuple[str, ...]]:
-        """Whitespace-split, analysed, deduplicated. A piece that analyses to several terms
-        (shadcn/ui) is a phrase: Aura passes it as an escaped phrase query."""
-        out: List[Tuple[str, ...]] = []
-        seen = set()
-        for piece in (query_text or "").split():
-            terms = tuple(tokenize(piece))
-            if not terms or terms in seen:
-                continue
-            seen.add(terms)
-            out.append(terms)
-        return out
+    def analyse_query(query_text: str) -> List[str]:
+        """Reference query analysis (bm25f_config.json): lowercase, whitespace split, drop pieces
+        shorter than 2, dedupe, analyse each piece, dedupe the terms. Terms are OR-ed."""
+        pieces = dict.fromkeys(t for t in (query_text or "").lower().split() if len(t) >= 2)
+        return list(dict.fromkeys(x for piece in pieces for x in tokenize(piece)))
 
     def search(self, query_text: str, project_id: str, *, label: Optional[str] = None,
                limit: int = DEFAULT_LIMIT) -> List[Tuple[str, float]]:
-        items = self.analyse_query(query_text)
-        if not items:
+        terms = self.analyse_query(query_text)
+        if not terms:
             return []
         scores: Dict[int, float] = defaultdict(float)
-        for terms in items:
-            for field, boost in FIELD_BOOSTS:
-                post = self._post[field]
-                if len(terms) == 1:
-                    plist = post.get(terms[0])
-                    if not plist:
-                        continue
-                    idf = self._idf(field, len(plist))
-                    for doc, tf in plist.items():
-                        scores[doc] += boost * idf * tf / (tf + self._norm(field, doc))
-                else:
-                    lists = [post.get(t) for t in terms]
-                    if any(not p for p in lists):
-                        continue
-                    idf = sum(self._idf(field, len(p)) for p in lists)
-                    cand = set(lists[0])
-                    for p in lists[1:]:
-                        cand &= set(p)
-                    for doc in cand:
-                        tf = self._phrase_count(field, doc, terms)
-                        if tf:
-                            scores[doc] += boost * idf * tf / (tf + self._norm(field, doc))
+        for field, boost in FIELD_BOOSTS:
+            post = self._post[field]
+            for t in terms:
+                plist = post.get(t)
+                if not plist:
+                    continue
+                idf = self._idf(field, len(plist))
+                for doc, tf in plist.items():
+                    scores[doc] += boost * idf * tf / (tf + self._norm(field, doc))
         ranked: List[Tuple[str, float]] = []
         for doc, sc in scores.items():
             rid, pid, labels = self._meta[doc]
@@ -173,11 +152,3 @@ class KeywordIndex:
             ranked.append((rid, sc))
         ranked.sort(key=lambda p: (-p[1], p[0]))
         return ranked[:limit]
-
-    def _phrase_count(self, field: str, doc: int, terms: Sequence[str]) -> int:
-        toks = self._tokens[field][doc] or []
-        n, count = len(terms), 0
-        for i in range(len(toks) - n + 1):
-            if toks[i:i + n] == list(terms):
-                count += 1
-        return count

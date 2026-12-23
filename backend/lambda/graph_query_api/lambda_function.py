@@ -2310,6 +2310,11 @@ def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
         for r in rows:
             rid = r.get("rid")
             if rid:
+                # One row per record id. Aura holds a few ids on two nodes (finding for the load step,
+                # ENC-TSK-T85): the node with the newer updated_at wins; on a tie the first row read wins.
+                prev = base.get(rid)
+                if prev is not None and str(prev.get("updated_at") or "") >= str(r.get("updated_at") or ""):
+                    continue
                 base[rid] = {k: r.get(k) for k in ("project_id", "labels", "title", "intent", "description",
                                                   "updated_at")}
                 changed += 1
