@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T07:12:22Z",
+  "generatedAt": "2026-12-23T07:34:54Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3320,6 +3320,95 @@
       "via": "search"
     },
     {
+      "name": "github.pr.merge",
+      "title": "Merge a pull request",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "pr_number": {
+            "type": "integer",
+            "description": "The pull request number github.pr.open returned (github.pr.list lists the open ones)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "pr_number",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
+      "name": "github.pr.open",
+      "title": "Open the task's pull request",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          },
+          "draft": {
+            "type": "boolean",
+            "description": "Open the pull request as a draft."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
       "name": "github.pr.status",
       "title": "Pull request status",
       "inputSchema": {
@@ -3347,6 +3436,51 @@
       },
       "requiresGovernanceHash": false,
       "via": "search"
+    },
+    {
+      "name": "github.pr.update_branch",
+      "title": "Update a pull request's branch",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "pr_number": {
+            "type": "integer",
+            "description": "The pull request number."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "pr_number",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
     },
     {
       "name": "github.projects_list",

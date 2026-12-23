@@ -230,6 +230,12 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
             ),
         ),
         "checkout.append_worklog": _entry("append_worklog", "Append task worklog", APPEND, gov=True),
+        # ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes. Each is a thin client of a
+        # checkout-service route that checks the caller, the registry, the delivery lease and the checks; a merge is
+        # never retried by the server, so none of the three is idempotent.
+        "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
+        "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
+        "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }

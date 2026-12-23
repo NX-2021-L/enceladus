@@ -34,6 +34,7 @@ import re
 import ssl
 import sys
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1690,6 +1691,7 @@ CLIENT_AUDIT_HEADERS = {
 WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -4305,7 +4307,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "never invokes the underlying tool and returns a ResolvedCall. Failures carry "
                 "RFC 9457 problem details (errors[].pointer). All steps are validated before the first "
                 "write. Steps may carry id and depends_on: a declared graph runs on a pool of eight "
-                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch."
+                "with per-step timings, and fails closed (governance_hash_stale) if governance rotates mid-batch. "
+                "Pull request desk: github.pr.open opens a committed task's pull request with its CCI, "
+                "github.pr.merge merges it, github.pr.update_branch brings its head up to date."
             ),
             inputSchema={
                 "type": "object",
@@ -11532,6 +11536,96 @@ async def _github_deploy_status(args: dict) -> list[TextContent]:
     return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.status", passed)))
 
 
+# ============================================================================
+# ENC-FTR-156 / ENC-TSK-T66-0C: the pull request desk writes (BRD DOC-DAA271DB76AF 5.5).
+# github.pr.open, github.pr.merge and github.pr.update_branch under the execute tool.
+# The logic is in mcp_server/desk_write.py; this is the transport: one POST on the checkout-service API with the
+# internal key the server already holds. The route checks the caller, the registry, the lease and the checks, and
+# mints the one narrowed write token; none comes back, and no title or body.
+# ============================================================================
+
+def _desk_write_request(path: str, payload: Dict[str, Any], timeout: float) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/v1/checkout<path>, once. Raises WriteOutcomeUnknown when the request was sent and no answer came.
+
+    A merge must never be sent twice by this layer, so there is no retry and no fallback to another route: the only
+    second attempt is with the next internal key, and only after an answer that is plainly an authentication refusal
+    (a 401 or 403 that is not the desk's own: the desk's answers carry a ``verb``)."""
+    from mcp_server.desk_write import WriteOutcomeUnknown
+
+    url = f"{CHECKOUT_SERVICE_API_BASE.rstrip('/')}{path}"
+    headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT, "Content-Type": "application/json"}
+    payload = _with_correlation(headers, payload, "POST") or payload
+    body = json.dumps(payload).encode("utf-8")
+    keys = [str(c or "").strip() for c in (
+        TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS, "",
+    )]
+    seen: set = set()
+    for key in keys:
+        if key in seen:
+            continue
+        seen.add(key)
+        attempt = dict(headers)
+        if key:
+            attempt["X-Coordination-Internal-Key"] = key
+        req = urllib.request.Request(url=url, method="POST", headers=attempt, data=body)
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
+                try:
+                    parsed_ok = json.loads(resp.read().decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    parsed_ok = {}  # a 2xx that cannot be read: the client answers WRITE_OUTCOME_UNKNOWN
+                return resp.status, (parsed_ok if isinstance(parsed_ok, dict) else {})
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8") if hasattr(exc, "read") else ""
+                parsed = json.loads(raw) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                parsed = {}
+            parsed = parsed if isinstance(parsed, dict) else {}
+            desk_answer = "verb" in parsed or "verb" in (parsed.get("error_envelope") or {}).get("details", {})
+            if exc.code in (401, 403) and not desk_answer and key:
+                continue  # an authentication refusal before anything ran: the next key may be the right one
+            return exc.code, parsed
+        except (TimeoutError, urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException) as exc:
+            # The request left. Whether it ran is not known, so it is never repeated here.
+            raise WriteOutcomeUnknown() from exc
+        finally:
+            _note_invoke((time.perf_counter() - t0) * 1000)
+    return 403, {"success": False, "error": {"code": "PERMISSION_DENIED", "message": "the desk write route did not accept the server's credential"}}
+
+
+def _desk_write_client():
+    from mcp_server.desk_write import DeskWriteClient
+
+    return DeskWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _desk_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    # Always checked, here as well as at the dispatcher: the route advances the task after it opens the pull request,
+    # and a stale or missing hash must stop the call before anything is written.
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _desk_write_client().write(action, passed)))
+
+
+async def _github_pr_open(args: dict) -> list[TextContent]:
+    """github.pr.open: open the committed task's pull request with its CCI and advance the task to pr."""
+    return await _desk_write("github.pr.open", args)
+
+
+async def _github_pr_merge(args: dict) -> list[TextContent]:
+    """github.pr.merge: merge commit, branch kept; never retried automatically."""
+    return await _desk_write("github.pr.merge", args)
+
+
+async def _github_pr_update_branch(args: dict) -> list[TextContent]:
+    """github.pr.update_branch: bring the head up to date with its base when there is no conflict."""
+    return await _desk_write("github.pr.update_branch", args)
+
+
 def _code_unclassified_count() -> Optional[int]:
     """Unclassified repos from code.repos' own count, or None when the installation list is not available."""
     summary = _code_read_client().repos()
@@ -11959,6 +12053,9 @@ _TOOL_HANDLERS = {
     "github_pr_list": _github_pr_list,
     "github_ci_failure": _github_ci_failure,
     "github_deploy_status": _github_deploy_status,
+    "github_pr_open": _github_pr_open,
+    "github_pr_merge": _github_pr_merge,
+    "github_pr_update_branch": _github_pr_update_branch,
     "component_get": _component_get,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,

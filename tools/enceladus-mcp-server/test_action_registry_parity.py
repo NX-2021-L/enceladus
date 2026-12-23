@@ -293,7 +293,7 @@ def test_declared_schemas_cover_exactly_the_tools_without_a_raw_definition(serve
     assert undeclared == set(ACTION_INPUT_SCHEMAS), (
         sorted(undeclared - set(ACTION_INPUT_SCHEMAS)), sorted(set(ACTION_INPUT_SCHEMAS) - undeclared),
     )
-    assert len(undeclared) == 79  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; ENC-TSK-T65-0B: +4 github desk reads
+    assert len(undeclared) == 82  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes
 
 
 def test_declared_schemas_are_well_formed():
@@ -342,6 +342,7 @@ NETWORK_HELPERS = (
     "_checkout_api_request", "_graph_query_api_request", "_projects_api_request",
     "_deploy_api_request", "_governance_api_request", "_manifest_fetch_record",
     "_desk_read_request",  # ENC-TSK-T65-0B: the transport of the four github.* desk reads
+    "_desk_write_request",  # ENC-TSK-T66-0C: the transport of the three github.pr.* desk writes
 )
 
 
@@ -457,7 +458,7 @@ def test_emitted_caps_validate_against_the_bundled_schema(server):
     assert caps["schemaVersion"] == "1.1.0" and caps["surface"] == "enceladus"
     emit_caps.validate_caps(caps)
     names = [a["name"] for a in caps["actions"]]
-    assert len(names) == len(set(names)) == 130  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; ENC-TSK-T65-0B: +4 github desk reads
+    assert len(names) == len(set(names)) == 133  # ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes
     flagged = [a for a in caps["actions"] if "flag" in a]
     assert len(flagged) == 28
 

@@ -45,6 +45,8 @@ BM25_REPRESENTATIVE_QUERIES: Tuple[str, ...] = (
     "search the enceladus repo for where a name is defined",
     "why did the CI checks of pull request 123 fail",
     "which pull requests are open and what is their status",
+    "open the pull request for my committed task",
+    "merge a pull request when its checks are green",
 )
 
 # ENC-TSK-T63-0A (BRD DOC-DAA271DB76AF section 5.8, surface S1): the text a client reads at
@@ -56,22 +58,22 @@ GITHUB_RULE_BLOCK_VERSION = "v1"
 SERVER_INSTRUCTIONS_MAX_CHARS = 1200
 
 ENCELADUS_MCP_SERVER_INSTRUCTIONS = f"""
-Enceladus is io's governed delivery system. Four tools.
-search: read-only. Records, documents, governance, deploys; source code: code.repos,
-code.tree, code.search, code.get (registered repos, any ref); pull requests:
-github.pr.status, github.pr.list, github.ci.failure, github.deploy.status.
-actions.schemas lists actions.
-get_compact_context: context for a record, project or topic.
-execute: governed writes (tracker.*, checkout.*, documents.put, documents.patch).
+Enceladus: io's governed delivery system. Four tools.
+search: read-only. Records, docs, governance, deploys; code: code.repos, code.tree,
+code.search, code.get (registered repos, any ref); pull requests: github.pr.status,
+github.pr.list, github.ci.failure, github.deploy.status. actions.schemas lists actions.
+get_compact_context: record or topic context.
+execute: governed writes (tracker.*, checkout.*, documents.*); pull
+request desk: github.pr.open (writes the CCI), github.pr.merge,
+github.pr.update_branch. On enceladus they need io's delivery lease.
 coordination: dispatch plans, capabilities, agent identity.
-Start with search system.connection_health (the governance hash writes need).
-GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): act on GitHub only as the
-enceladus-integration App, via Enceladus or a delivery host's own mint. No GitHub app, gh
-login or token; never ask for, print or store one. Before saying a repo cannot be read, call
-code.repos. Cite path and commit for claims about code. Changes reach a repo only as a commit
-on a checked-out task, in a pull request with its CCI. A merge needs io's word and is not a
-deploy. Gates, branch protection and repo settings are io's. Report a refusal; never route
-around it. If no rule clearly allows it, ask io.
+Start: search system.connection_health (governance hash).
+GitHub rules (agents.md §github, rule-block {GITHUB_RULE_BLOCK_VERSION}): GitHub only as the
+enceladus-integration App, via Enceladus or a delivery host's own mint: no GitHub app, gh login or
+token; never ask for or store one. Before saying a repo cannot be read, call code.repos. Cite path and commit for code
+claims. A change is a commit on a checked-out task, in a pull request with its CCI. A merge
+needs io's word and is not a deploy. Gates, branch protection, repo settings: io's. Report a
+refusal; never route around it. If unsure, ask io.
 """.strip()
 
 

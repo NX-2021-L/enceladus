@@ -104,6 +104,7 @@ _PAGE = _int("Maximum records per page.")
 PASSTHROUGH_TOOLS = frozenset({
     "documents_patch_section", "code_repos", "code_tree", "code_get", "code_search",
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
+    "github_pr_open", "github_pr_merge", "github_pr_update_branch",
 })
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
@@ -703,6 +704,35 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "ref": _str("Branch or tag name, for example v4/main."),
         },
         ["repo", "ref"],
+    ),
+    # ENC-TSK-T66-0C: the pull request desk writes (BRD DOC-DAA271DB76AF 5.5). The caller is the server-minted session
+    # that holds the active checkout on the task: provider is its ENC-SES id and sci its Session Claim ID.
+    "github_pr_open": _governed(
+        {
+            "record_id": _str("The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+            "draft": _bool("Open the pull request as a draft."),
+        },
+        ["record_id", "provider", "sci"],
+    ),
+    "github_pr_merge": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The pull request number github.pr.open returned (github.pr.list lists the open ones)."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
+    ),
+    "github_pr_update_branch": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "pr_number": _int("The pull request number."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "pr_number", "provider", "sci"],
     ),
     "code_search": _schema(
         {
