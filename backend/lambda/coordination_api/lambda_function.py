@@ -17572,21 +17572,22 @@ def _code_repos_actor(claims: Dict[str, Any]) -> str:
 def _write_project_code_repos(project_id: str, entries: List[Dict[str, Any]], claims: Dict[str, Any],
                               *, create_only: bool) -> None:
     ddb = _get_ddb()
-    kwargs: Dict[str, Any] = {
-        "TableName": PROJECTS_TABLE,
-        "Key": {"project_id": _serialize(project_id)},
-        "UpdateExpression": "SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
-        "ExpressionAttributeValues": {
+    # The projects table, named statically (not **kwargs) so the write_kind stamp guard resolves it
+    # as a different table: this record feeds no tracker or documents event source mapping.
+    ddb.update_item(
+        TableName=PROJECTS_TABLE,
+        Key={"project_id": _serialize(project_id)},
+        UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+        ExpressionAttributeValues={
             ":v": _serialize(entries),
             ":t": _serialize(_now_z()),
             ":a": _serialize(_code_repos_actor(claims)),
         },
-        "ConditionExpression": (
+        ConditionExpression=(
             "attribute_exists(project_id) AND attribute_not_exists(code_repos)"
             if create_only else "attribute_exists(project_id)"
         ),
-    }
-    ddb.update_item(**kwargs)
+    )
 
 
 def _handle_project_code_repos_put(project_id: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
