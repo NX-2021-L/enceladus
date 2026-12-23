@@ -103,8 +103,6 @@ function_name_map:
   mcp_streaming_gateway: enceladus-mcp-streaming-gateway-gamma
   memory_consolidation: enceladus-memory-consolidation-gamma
   neo4j_backup: enceladus-neo4j-backup-gamma
-  opensearch_backfill: devops-opensearch-backfill-gamma
-  opensearch_indexer: devops-opensearch-indexer-gamma
   percolation_monitor: enceladus-percolation-monitor-gamma
   prod_health_monitor: enceladus-prod-health-monitor-gamma
   project_service: devops-project-service-gamma
