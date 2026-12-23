@@ -44,8 +44,8 @@ VERBS: Dict[str, str] = {
 
 _COMMON = ("record_id", "provider", "sci", "governance_hash")
 ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
-    "github.run.rerun": _COMMON + ("run_id", "failed_only"),
-    "github.run.start": _COMMON + ("run_id",),
+    "github.run.rerun": _COMMON + ("run_id", "failed_only", "io_word"),
+    "github.run.start": _COMMON + ("run_id", "io_word"),
     "github.run.dispatch": _COMMON + ("workflow", "ref", "inputs"),
 }
 
@@ -58,7 +58,7 @@ NEAR_MISSES: Dict[str, str] = {
     "workflow_file": "workflow", "workflow_id": "workflow", "workflow_name": "workflow", "file": "workflow",
     "branch": "ref", "tag": "ref", "head": "ref", "input": "inputs", "parameters": "inputs", "params": "inputs",
     "repo": "record_id", "repository": "record_id", "pr_number": "run_id", "number": "run_id",
-    "environment": "record_id", "approve": "record_id", "deployment": "record_id",
+    "io": "io_word", "ioword": "io_word", "io_said": "io_word", "word": "io_word",
 }
 
 # The route does the caller checks, a run read and (for dispatch) a short look for the started run. The MCP function has 30 s.
@@ -76,6 +76,24 @@ _PRODUCTION_RUN = (
     "A run on the production branch, or on a pull request into it, is io's: the desk never re-runs, starts or dispatches one. "
     "The promotion relay and io decide production; report the run and stop."
 )
+_WORKFLOW_IS_IOS = (
+    "Workflows that change IAM, governance or production infrastructure, and any workflow that runs without an Environment gate "
+    "to approve it, are io's: the desk does not dispatch them (shared-layer-build.yml only with the input dry_run true). "
+    "Report it and stop; io runs them himself."
+)
+_FORK_RUN = (
+    "A run whose code comes from another repository (a fork) runs someone else's code. Starting or re-running it is io's "
+    "decision, never the desk's. Report the run and stop."
+)
+_STALE_RUN = (
+    "That push run is older than the branch's tip, and re-running it would put older code back. The message names the tip: "
+    "read github.run.list for the run on that commit, or push again."
+)
+_PRODUCTION_PR_RUN = (
+    "A run on the production branch is io's, and so is a run of a pull request into it unless io, or the session coordinating "
+    "you, told you to merge that pull request: then call again with io_word true (pull_request runs only; never a push or "
+    "dispatch run, a waiting run or a dispatch). Otherwise report the run and stop."
+)
 _READ_FIRST = "Read github.run.list (and github.run.jobs for the jobs) before trying again."
 
 # code -> (rule, next-step owner, next step). Added to the pull request verbs' table; a code that is already there keeps its row.
@@ -85,6 +103,9 @@ _RUN_REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "NOT_STARTABLE": (_dw._R9, "caller", "github.run.start only starts a run GitHub holds as action_required. " + _READ_FIRST),
     "NOT_ALLOWED_NOW": (_dw._R9, "caller", "GitHub will not do that now (its reason is in the message). " + _READ_FIRST),
     "WORKFLOW_NOT_FOUND": (_dw._R9, "caller", "Check the workflow file name (github.run.list shows workflow_file for each run) and that the workflow has a workflow_dispatch trigger."),
+    "WORKFLOW_IS_IOS": (_dw._R6, "io", _WORKFLOW_IS_IOS),
+    "FORK_RUN_IS_IOS": (_dw._R6, "io", _FORK_RUN),
+    "STALE_RUN": (_dw._R9, "caller", _STALE_RUN),
     "ACTIONS_WRITE_NOT_GRANTED": (_dw._R7, "io", "The Enceladus GitHub App has no Actions write permission on this repo: that is a setting of the App and it is io's. Report it and stop; do not start the run another way."),
     "DESK_INTERNAL": (_dw._R9, "caller", "The write stopped after its checks passed and may or may not have taken effect. Read github.run.list before doing anything else; do not repeat it blind."),
 }
@@ -93,6 +114,7 @@ for _code, _row in _RUN_REFUSALS.items():
 
 # The pull request verbs' wording for a production refusal is about pull requests; for a run say what a run needs.
 _PRODUCTION_RUN_ROW: Tuple[str, str, str] = (_dw._R6, "io", _PRODUCTION_RUN)
+_PRODUCTION_RUN_ROW_WITH_WORD: Tuple[str, str, str] = (_dw._R6, "io", _PRODUCTION_PR_RUN)
 
 refusal = _dw.refusal
 error_payload = _dw.error_payload
@@ -142,7 +164,10 @@ def _run_id(args: Mapping[str, Any]) -> int:
 class RunWriteClient(_dw.DeskWriteClient):
     """The same client as the pull request verbs, with this module's action tables."""
 
+    _word_allowed: bool = False
+
     def write(self, action: str, args: Mapping[str, Any]) -> Dict[str, Any]:
+        self._word_allowed = action in ("github.run.rerun", "github.run.start")
         try:
             if action not in VERBS:
                 raise refusal(400, "INVALID_INPUT", f"{action} is not an Actions run write action.")
@@ -165,7 +190,7 @@ class RunWriteClient(_dw.DeskWriteClient):
     def _run_payload(self, exc: CodeReadError) -> Dict[str, Any]:
         # A production refusal is worded for pull requests in the shared table; a run needs its own words.
         if exc.code == "PRODUCTION_IS_IOS":
-            rule, owner, step = _PRODUCTION_RUN_ROW
+            rule, owner, step = _PRODUCTION_RUN_ROW_WITH_WORD if self._word_allowed else _PRODUCTION_RUN_ROW
             head = exc.message.split(" Rule: ", 1)[0]
             nested = getattr(exc, "nested", None)
             base = CodeReadError(exc.status, exc.code, f"{head} Rule: {rule} Next step ({owner}): {step}", retryable=False,
@@ -199,6 +224,12 @@ class RunWriteClient(_dw.DeskWriteClient):
 
         if action in ("github.run.rerun", "github.run.start"):
             payload["run_id"] = _run_id(args)
+            word = args.get("io_word")
+            if word is not None:
+                if not isinstance(word, bool):
+                    raise refusal(400, "INVALID_INPUT", "io_word must be true or false. Send true only when io, or the session coordinating you, told you to start or re-run this pull request's run. Nothing was written.")
+                if word:
+                    payload["io_word"] = True
             if action == "github.run.rerun" and args.get("failed_only") is not None:
                 if not isinstance(args["failed_only"], bool):
                     raise refusal(400, "INVALID_INPUT", "failed_only must be true or false (default true). Nothing was written.")

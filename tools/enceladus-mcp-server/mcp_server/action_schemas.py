@@ -764,6 +764,11 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "record_id": _str("The task you are delivering."),
             "run_id": _int("The finished run to re-run (github.run.list lists them)."),
             "failed_only": _bool("true (default) re-runs only the failed jobs; false runs the whole run again."),
+            "io_word": _bool(
+                "true only when io, or the session coordinating you, told you to re-run this pull request's run (pull_request runs only). "
+                "It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. "
+                "The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
+            ),
             "provider": _PROVIDER,
             "sci": _SCI,
         },
@@ -773,6 +778,11 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
         {
             "record_id": _str("The task you are delivering."),
             "run_id": _int("A run GitHub holds as action_required. A run waiting at an Environment gate is io's and is refused."),
+            "io_word": _bool(
+                "true only when io, or the session coordinating you, told you to start this pull request's run (pull_request runs only). "
+                "It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. "
+                "The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
+            ),
             "provider": _PROVIDER,
             "sci": _SCI,
         },
@@ -782,7 +792,7 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
         {
             "record_id": _str("The task you are delivering."),
             "workflow": _str("Workflow file name such as deploy.yml, or its numeric id (github.run.list shows workflow_file). It needs a workflow_dispatch trigger."),
-            "ref": _str("Branch or tag to run it on, not a commit sha. The production branch is io's and is refused."),
+            "ref": _str("Branch or tag to run it on, not a commit sha. The production branch is io's and is refused. IAM, governance and infrastructure workflows are io's too (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."),
             "inputs": _obj("Workflow inputs: a flat object of names to string, number or true/false values (at most 25)."),
             "provider": _PROVIDER,
             "sci": _SCI,

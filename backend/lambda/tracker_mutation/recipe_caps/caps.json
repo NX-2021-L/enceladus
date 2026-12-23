@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:01:33Z",
+  "generatedAt": "2026-12-23T11:18:45Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3584,7 +3584,7 @@
           },
           "ref": {
             "type": "string",
-            "description": "Branch or tag to run it on, not a commit sha. The production branch is io's and is refused."
+            "description": "Branch or tag to run it on, not a commit sha. The production branch is io's and is refused. IAM, governance and infrastructure workflows are io's too (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."
           },
           "inputs": {
             "type": "object",
@@ -3730,6 +3730,10 @@
             "type": "boolean",
             "description": "true (default) re-runs only the failed jobs; false runs the whole run again."
           },
+          "io_word": {
+            "type": "boolean",
+            "description": "true only when io, or the session coordinating you, told you to re-run this pull request's run (pull_request runs only). It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
+          },
           "provider": {
             "type": "string",
             "description": "Provider identity forwarded to the backend for checkout-ownership checks."
@@ -3774,6 +3778,10 @@
           "run_id": {
             "type": "integer",
             "description": "A run GitHub holds as action_required. A run waiting at an Environment gate is io's and is refused."
+          },
+          "io_word": {
+            "type": "boolean",
+            "description": "true only when io, or the session coordinating you, told you to start this pull request's run (pull_request runs only). It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
           },
           "provider": {
             "type": "string",

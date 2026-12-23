@@ -46,9 +46,10 @@ def task(**over):
     return t
 
 
-def run_obj(i=555, status="completed", conclusion="failure", branch="agent/x", event="push", prs=None):
+def run_obj(i=555, status="completed", conclusion="failure", branch="agent/x", event="push", prs=None, repo=REPO, sha=HEAD):
     return {"id": i, "name": "CI", "event": event, "status": status, "conclusion": conclusion, "run_attempt": 1,
-            "head_sha": HEAD, "head_branch": branch, "html_url": f"https://github.example/run/{i}", "pull_requests": prs or []}
+            "head_sha": sha, "head_branch": branch, "html_url": f"https://github.example/run/{i}", "pull_requests": prs or [],
+            "head_repository": {"full_name": repo}}
 
 
 class Env:
@@ -61,6 +62,8 @@ class Env:
         self.lease_body = {"allowed": True, "reason": "ok"}
         self.lease_exc = None
         self.default_branch = "main"
+        self.tip = HEAD
+        self.workflow_files = {}   # numeric id -> file name
         self.run = run_obj()
         self.run_status = 200
         self.post_status = 201
@@ -101,6 +104,13 @@ class Env:
         self.events.append(("gh", method, path))
         if method == "GET" and re.match(r"^/repos/[^/]+/[^/]+$", path):
             return 200, {"default_branch": self.default_branch}
+        m = re.match(r"^/repos/[^/]+/[^/]+/branches/(.+)$", path)
+        if method == "GET" and m:
+            return 200, {"name": m.group(1), "commit": {"sha": self.tip}}
+        m = re.match(r"^/repos/[^/]+/[^/]+/actions/workflows/(\d+)$", path)
+        if method == "GET" and m:
+            name = self.workflow_files.get(m.group(1))
+            return (200, {"id": int(m.group(1)), "path": f".github/workflows/{name}"}) if name else (404, {"message": "Not Found"})
         if method == "GET" and re.match(r"^/repos/[^/]+/[^/]+/actions/runs/\d+$", path):
             return self.run_status, (self.run if self.run_status == 200 else {"message": "Not Found"})
         if method == "GET" and "/actions/workflows/" in path and "/runs" in path:
@@ -313,10 +323,10 @@ def test_a_run_of_a_pull_request_into_the_production_branch_is_never_re_run_or_s
 def test_a_working_branch_run_on_enceladus_is_fine_and_a_repo_with_no_separate_branch_keeps_its_default_branch_for_io():
     st, out = call("run_rerun", Env(run=run_obj(branch="v4/main")))
     assert st == 200
-    plain = Env(task=task(github_repo="NX-2021-L/plain"), run=run_obj(branch="main"))
+    plain = Env(task=task(github_repo="NX-2021-L/plain"), run=run_obj(branch="main", repo="NX-2021-L/plain"))
     st, out = dr.run("run_rerun", plain.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 403 and out["code"] == "PRODUCTION_IS_IOS"  # io_word mark, default branch is production
-    finance = Env(task=task(github_repo="NX-2021-L/finance"), run=run_obj(branch="main"))
+    finance = Env(task=task(github_repo="NX-2021-L/finance"), run=run_obj(branch="main", repo="NX-2021-L/finance"), tip=HEAD)
     st, out = dr.run("run_rerun", finance.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 200  # a when_green repo's default branch is a working branch
 
@@ -416,6 +426,8 @@ FORBIDDEN_FRAGMENTS = (
 )
 ALLOWED_PATHS = (
     r"^/repos/[^/]+/[^/]+$",
+    r"^/repos/[^/]+/[^/]+/branches/[^?]+$",
+    r"^/repos/[^/]+/[^/]+/actions/workflows/\d+$",
     r"^/repos/[^/]+/[^/]+/actions/runs/\d+$",
     r"^/repos/[^/]+/[^/]+/actions/runs/\d+/(rerun-failed-jobs|rerun|approve)$",
     r"^/repos/[^/]+/[^/]+/actions/workflows/[^/]+/runs\?event=workflow_dispatch&branch=[^&]+&per_page=5$",
@@ -501,3 +513,158 @@ def test_the_function_routes_the_three_verbs_and_answers_in_the_pull_request_ver
     refused = fn._handle_desk_run("run_rerun", PROJECT, TASK, body(provider="nobody"))
     assert refused["statusCode"] == 403 and "CALLER_NOT_A_SESSION" in refused["body"]
     assert fn._wa_tool_for("POST", f"/api/v1/checkout/enceladus/task/{TASK}/run_rerun")[0] == "checkout.run_rerun"  # the write-audit line names it
+
+
+# ---------------------------------------------------------------------------------------------------- the four guards (coordination review, 2026-12-23)
+
+@pytest.mark.parametrize("workflow", [
+    "iam-coordination-api-gamma-govversion-grant.yml", "IAM-anything.yml", "iam-x.yaml", "governance-prod-backstop-grant.yml",
+    "cloudformation-github-roles-stack-deploy.yml", "opensearch-failover-drill.yml", "Opensearch-Failover-Drill.yml",
+])
+def test_dispatch_refuses_the_io_only_workflows_before_the_audit_line(workflow):
+    env = Env()
+    st, out = call("run_dispatch", env, run_id=None, workflow=workflow, ref="v4/main")
+    assert st == 403 and out["code"] == "WORKFLOW_IS_IOS" and "io" in out["message"]
+    assert not env.writes() and not env.log_lines
+
+
+def test_a_numeric_workflow_id_is_resolved_to_its_file_before_the_list_is_applied():
+    env = Env(workflow_files={"4242": "iam-coordination-api-gamma-govversion-grant.yml", "4343": "deploy.yml"})
+    st, out = call("run_dispatch", env, run_id=None, workflow="4242", ref="v4/main")
+    assert st == 403 and out["code"] == "WORKFLOW_IS_IOS" and not env.writes() and not env.log_lines
+    st, out = call("run_dispatch", env, run_id=None, workflow="4343", ref="v4/main")
+    assert st == 200 and out["dispatched"] is True and any(c[1].endswith("/workflows/4343/dispatches") for c in env.writes())
+
+
+def test_a_numeric_id_that_cannot_be_resolved_is_refused_and_nothing_is_written():
+    env = Env()
+    st, out = call("run_dispatch", env, run_id=None, workflow="999", ref="v4/main")
+    assert st == 404 and out["code"] == "WORKFLOW_NOT_FOUND" and not env.writes() and not env.log_lines
+
+
+def test_shared_layer_build_is_dispatched_only_with_dry_run_true():
+    for inputs in (None, {}, {"dry_run": "false"}, {"dry_run": False}, {"other": "x"}):
+        env = Env()
+        kw = {"inputs": inputs} if inputs is not None else {}
+        st, out = call("run_dispatch", env, run_id=None, workflow="shared-layer-build.yml", ref="v4/main", **kw)
+        assert st == 403 and out["code"] == "WORKFLOW_IS_IOS" and not env.writes(), inputs
+    for inputs in ({"dry_run": True}, {"dry_run": "true"}, {"dry_run": "True"}):
+        env = Env()
+        st, out = call("run_dispatch", env, run_id=None, workflow="shared-layer-build.yml", ref="v4/main", inputs=inputs)
+        assert st == 200 and out["dispatched"] is True, inputs
+        assert env.writes()[0][3]["inputs"] == {"dry_run": inputs["dry_run"] if isinstance(inputs["dry_run"], str) else "true"}
+
+
+def test_an_ordinary_workflow_still_dispatches():
+    env = Env()
+    st, out = call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref="v4/main")
+    assert st == 200 and out["dispatched"] is True
+
+
+@pytest.mark.parametrize("verb,conclusion", [("run_start", "action_required"), ("run_rerun", "failure")])
+def test_a_run_from_a_fork_is_never_started_or_re_run(verb, conclusion):
+    for repo in ("someone-else/enceladus", "", None):
+        run = run_obj(conclusion=conclusion, event="pull_request", repo=repo or "x/y")
+        if repo is None:
+            run.pop("head_repository")
+        env = Env(run=run)
+        st, out = call(verb, env)
+        assert st == 403 and out["code"] == "FORK_RUN_IS_IOS" and "fork" in out["message"], (verb, repo)
+        assert not env.writes() and not env.log_lines
+    env = Env(run=run_obj(conclusion=conclusion, repo=REPO.upper()))
+    assert call(verb, env)[0] == 200  # the same repo, however its name is cased
+
+
+PROD_PRS = [{"number": 3, "base": {"ref": "main"}, "head": {"ref": "auto/promote"}}]
+
+
+@pytest.mark.parametrize("verb,conclusion", [("run_start", "action_required"), ("run_rerun", "failure")])
+def test_io_word_lifts_the_production_rule_for_a_pull_request_into_production_and_says_so_in_the_audit(verb, conclusion):
+    env = Env(run=run_obj(branch="auto/promote", conclusion=conclusion, event="pull_request", prs=PROD_PRS))
+    st, out = call(verb, env, io_word=True)
+    assert st == 200 and out["on_io_word"] is True
+    assert len(env.writes()) == 1 and len(env.log_lines) == 1 and "on io's word as the session stated it" in env.log_lines[0]
+    # without it, still refused
+    env = Env(run=run_obj(branch="auto/promote", conclusion=conclusion, event="pull_request", prs=PROD_PRS))
+    st, out = call(verb, env)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS" and not env.writes()
+    env = Env(run=run_obj(branch="auto/promote", conclusion=conclusion, event="pull_request", prs=PROD_PRS))
+    assert call(verb, env, io_word=False)[1]["code"] == "PRODUCTION_IS_IOS"
+
+
+@pytest.mark.parametrize("verb,conclusion", [("run_start", "action_required"), ("run_rerun", "failure")])
+def test_io_word_also_lifts_the_delivery_lease_for_a_pull_request_run_and_only_for_that(verb, conclusion):
+    pr_run = run_obj(branch="agent/x", conclusion=conclusion, event="pull_request")
+    held = Env(run=pr_run, lease_body={"allowed": False, "reason": "no_lease"})
+    st, out = call(verb, held)
+    assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED"
+    held = Env(run=pr_run, lease_body={"allowed": False, "reason": "no_lease"})
+    st, out = call(verb, held, io_word=True)
+    assert st == 200 and out["on_io_word"] is True
+    # a push run: io_word buys nothing, the lease applies after all and no write is made
+    push = Env(run=run_obj(branch="agent/x", conclusion=conclusion, event="push"), lease_body={"allowed": False, "reason": "no_lease"})
+    st, out = call(verb, push, io_word=True)
+    assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED" and not push.writes() and not push.log_lines
+
+
+@pytest.mark.parametrize("verb,conclusion,event", [("run_start", "action_required", "push"), ("run_rerun", "failure", "push"),
+                                                   ("run_start", "action_required", "workflow_dispatch"), ("run_rerun", "failure", "workflow_dispatch")])
+def test_io_word_never_lifts_the_production_rule_for_a_push_or_dispatch_run(verb, conclusion, event):
+    env = Env(run=run_obj(branch="main", conclusion=conclusion, event=event))
+    st, out = call(verb, env, io_word=True)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS" and not env.writes() and not env.log_lines
+
+
+@pytest.mark.parametrize("verb", ["run_start", "run_rerun"])
+def test_io_word_never_lifts_a_waiting_run_or_a_pull_request_run_whose_own_branch_is_production(verb):
+    env = Env(run=run_obj(branch="auto/promote", status="waiting", conclusion=None, event="pull_request", prs=PROD_PRS))
+    st, out = call(verb, env, io_word=True)
+    assert st == 403 and out["code"] == "ENVIRONMENT_GATE_IS_IOS" and not env.writes()
+    env = Env(run=run_obj(branch="main", conclusion="action_required" if verb == "run_start" else "failure", event="pull_request"))
+    st, out = call(verb, env, io_word=True)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS" and not env.writes()
+
+
+@pytest.mark.parametrize("verb", ["run_start", "run_rerun"])
+def test_io_word_does_not_lift_the_fork_guard(verb):
+    env = Env(run=run_obj(branch="auto/promote", conclusion="action_required" if verb == "run_start" else "failure",
+                          event="pull_request", prs=PROD_PRS, repo="someone-else/enceladus"))
+    st, out = call(verb, env, io_word=True)
+    assert st == 403 and out["code"] == "FORK_RUN_IS_IOS" and not env.writes()
+
+
+@pytest.mark.parametrize("verb", ["run_start", "run_rerun"])
+@pytest.mark.parametrize("bad", ["true", 1, "yes", [True]])
+def test_a_non_boolean_io_word_is_refused(verb, bad):
+    env = Env()
+    st, out = call(verb, env, io_word=bad)
+    assert st == 400 and out["code"] == "INVALID_INPUT" and not env.calls
+
+
+def test_dispatch_takes_no_io_word_at_all():
+    for word in (True, False, "true"):
+        env = Env()
+        st, out = call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref="v4/main", io_word=word)
+        assert st == 400 and out["code"] == "INVALID_INPUT" and "never takes io's word" in out["message"] and not env.calls
+
+
+def test_re_running_an_old_push_run_of_the_working_branch_is_refused_and_names_the_tip():
+    tip = "d" * 40
+    env = Env(run=run_obj(branch="v4/main", event="push", sha=HEAD), tip=tip)
+    st, out = call("run_rerun", env)
+    assert st == 409 and out["code"] == "STALE_RUN" and tip in out["message"] and out["branch_tip"] == tip and not env.writes() and not env.log_lines
+    # the run on the tip is fine
+    env = Env(run=run_obj(branch="v4/main", event="push", sha=tip), tip=tip)
+    assert call("run_rerun", env)[0] == 200
+
+
+def test_the_stale_guard_is_for_push_runs_of_the_working_branch_only():
+    tip = "d" * 40
+    for run in (run_obj(branch="agent/x", event="push"), run_obj(branch="v4/main", event="pull_request"),
+                run_obj(branch="v4/main", event="workflow_dispatch")):
+        env = Env(run=run, tip=tip)
+        assert call("run_rerun", env)[0] == 200, run["event"] + run["head_branch"]
+    # a repo with no separate working branch uses its default branch as the working branch
+    finance = Env(task=task(github_repo="NX-2021-L/finance"), run=run_obj(branch="main", event="push", repo="NX-2021-L/finance"), tip=tip)
+    st, out = dr.run("run_rerun", finance.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
+    assert st == 409 and out["code"] == "STALE_RUN"

@@ -166,6 +166,7 @@ def test_rerun_carries_run_id_and_failed_only_and_dispatch_carries_workflow_ref_
 @pytest.mark.parametrize("action,over", [
     ("github.run.rerun", {"run_id": 0}), ("github.run.rerun", {"run_id": "x"}), ("github.run.rerun", {"run_id": True}), ("github.run.rerun", {"run_id": None}),
     ("github.run.rerun", {"failed_only": "yes"}), ("github.run.start", {"run_id": -3}),
+    ("github.run.rerun", {"io_word": "true"}), ("github.run.start", {"io_word": 1}), ("github.run.start", {"io_word": ["x"]}),
     ("github.run.dispatch", {"workflow": "a b"}), ("github.run.dispatch", {"workflow": None}), ("github.run.dispatch", {"workflow": "deploy"}),
     ("github.run.dispatch", {"ref": "c" * 40}), ("github.run.dispatch", {"ref": "../x"}), ("github.run.dispatch", {"ref": None}),
     ("github.run.dispatch", {"inputs": "x"}), ("github.run.dispatch", {"inputs": {"a": {"b": 1}}}), ("github.run.dispatch", {"inputs": {"a": None}}),
@@ -311,3 +312,52 @@ def test_a_write_without_a_governance_hash_is_stopped_before_the_client(server, 
     for handler in (server._github_run_rerun, server._github_run_start, server._github_run_dispatch):
         out = asyncio.run(handler({"record_id": TASK, "provider": SES, "sci": SCI}))
         assert out and "governance" in out[0].text.lower()
+
+
+# ------------------------------------------------------------------------------------------ the four guards (coordination review)
+
+@pytest.mark.parametrize("code,status,owner", [("WORKFLOW_IS_IOS", 403, "io"), ("FORK_RUN_IS_IOS", 403, "io"), ("STALE_RUN", 409, "caller")])
+def test_the_new_refusals_come_back_with_their_code_the_rule_and_whose_step_is_next(code, status, owner):
+    post = Post(answer=(status, {"success": False, "verb": "run_dispatch", "code": code, "message": f"{code} happened"}))
+    err = post.client().write("github.run.dispatch", args_for("github.run.dispatch"))["error"]
+    assert err["code"] == code and err["status"] == status and "Rule:" in err["message"] and f"Next step ({owner}):" in err["message"]
+
+
+def test_workflow_is_ios_says_io_runs_those_workflows_himself():
+    post = Post(answer=(403, {"success": False, "verb": "run_dispatch", "code": "WORKFLOW_IS_IOS", "message": "x"}))
+    text = post.client().write("github.run.dispatch", args_for("github.run.dispatch"))["error"]["message"]
+    assert "IAM" in text and "io runs them himself" in text and "dry_run true" in text
+
+
+def test_io_word_is_sent_as_true_only_and_only_on_start_and_rerun():
+    for action in ("github.run.rerun", "github.run.start"):
+        post = Post()
+        post.client().write(action, args_for(action, io_word=True))
+        assert post.calls[0][1]["io_word"] is True
+        post = Post()
+        post.client().write(action, args_for(action, io_word=False))
+        assert "io_word" not in post.calls[0][1]  # false is the same as not saying it
+        post = Post()
+        post.client().write(action, args_for(action))
+        assert "io_word" not in post.calls[0][1]
+    post = Post()
+    out = post.client().write("github.run.dispatch", args_for("github.run.dispatch", io_word=True))
+    assert out["error"]["code"] == "UNKNOWN_ARGUMENT" and not post.calls  # a dispatch never takes io's word
+
+
+def test_a_production_refusal_on_start_and_rerun_tells_how_io_word_applies_and_on_dispatch_it_does_not():
+    answer = (403, {"success": False, "verb": "run_start", "code": "PRODUCTION_IS_IOS", "message": "main is production"})
+    for action in ("github.run.rerun", "github.run.start"):
+        text = Post(answer=answer).client().write(action, args_for(action))["error"]["message"]
+        assert "io_word true" in text and "pull_request runs only" in text
+    text = Post(answer=answer).client().write("github.run.dispatch", args_for("github.run.dispatch", ref="main"))["error"]["message"]
+    assert "io_word" not in text
+
+
+def test_the_schema_offers_io_word_on_start_and_rerun_only():
+    from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
+
+    for tool in ("github_run_rerun", "github_run_start"):
+        props = ACTION_INPUT_SCHEMAS[tool]["properties"]
+        assert props["io_word"]["type"] == "boolean" and "io_word" not in ACTION_INPUT_SCHEMAS[tool]["required"]
+    assert "io_word" not in ACTION_INPUT_SCHEMAS["github_run_dispatch"]["properties"]

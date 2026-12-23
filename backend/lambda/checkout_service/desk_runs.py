@@ -26,6 +26,16 @@ Rules, all of them the pull request verbs' own:
    at an Environment (production) gate simply waits: approving it is io's, by his own click.
 6. A production branch is io's: a run on the repo's production branch (or a pull request into it) is never
    re-run or started, and no workflow is dispatched on that ref, by the desk (BRD rule 6; DESK production rule).
+7. A workflow that changes IAM, governance or infrastructure outside an Environment gate is io's (``WORKFLOW_IS_IOS``):
+   see ``IOS_WORKFLOW_PREFIXES`` and ``IOS_WORKFLOWS``; a numeric id is resolved to its file name first, so an id
+   cannot get round it. ``shared-layer-build.yml`` is dispatched only with ``dry_run`` true.
+8. A run whose head repository is not the task's own repo is never started or re-run (``FORK_RUN_IS_IOS``): that
+   would run someone else's code.
+9. ``io_word`` true on run_start and run_rerun, for ``pull_request`` runs only, is lane A's merge word: it lifts the
+   production rule (a pull request INTO the production branch) and the delivery lease, and the audit line says the
+   caller stated io's word. Never for a push or dispatch run, never for a waiting run, never for dispatch.
+10. Re-running a push run of the working branch whose head is no longer the branch's tip is refused (``STALE_RUN``):
+   it would put older code back on gamma.
 
 Nothing returned carries a log, a token, a workflow input value or a pull request title or body.
 """
@@ -50,6 +60,30 @@ ENVIRONMENT_GATE_RULE = (
     "A run waiting at an Environment gate, production or any other, is io's: the desk never approves, rejects or "
     "reviews a deployment. io decides it on GitHub himself, and the run waits until he does."
 )
+WORKFLOW_RULE = (
+    "Workflows that change IAM, governance or production infrastructure, and any workflow that runs without an "
+    "Environment gate to approve it, are io's: the desk does not dispatch them. io runs them himself."
+)
+FORK_RUN_RULE = (
+    "A run whose code comes from another repository (a fork) runs someone else's code. Starting or re-running it "
+    "is io's decision, never the desk's."
+)
+IO_WORD_RULE_RUN = (
+    "io_word is for a pull_request run only: it records that io, or the session coordinating you, told you to start "
+    "or re-run it. A push or dispatch run, a waiting run and a dispatch never take it."
+)
+
+#: Workflow files the desk never dispatches (BRD rule 6, coordination ruling 2026-12-23): IAM and governance grants,
+#: the GitHub roles stack, and the failover drill. A prefix matches a file name's start.
+IOS_WORKFLOW_PREFIXES = ("iam-",)
+IOS_WORKFLOWS = frozenset({
+    "governance-prod-backstop-grant.yml",
+    "cloudformation-github-roles-stack-deploy.yml",
+    "opensearch-failover-drill.yml",
+})
+#: Dispatched only with the input dry_run true.
+DRY_RUN_ONLY_WORKFLOWS = frozenset({"shared-layer-build.yml"})
+
 PRODUCTION_RUN_RULE = (
     "A run on the repo's production branch, or on a pull request into it, is io's: the desk never re-runs, starts "
     "or dispatches one. The promotion relay and io decide production."
@@ -92,6 +126,16 @@ def _failed_only(body: Mapping[str, Any]) -> bool:
     if not isinstance(value, bool):
         raise _fail(400, "INVALID_INPUT", "failed_only must be true or false (default true)")
     return value
+
+
+def _io_word(body: Mapping[str, Any]) -> bool:
+    """io_word on run_start / run_rerun: true or absent. Anything else but a boolean is refused."""
+    if "io_word" not in body or body.get("io_word") is None:
+        return False
+    word = body.get("io_word")
+    if not isinstance(word, bool):
+        raise _fail(400, "INVALID_INPUT", "io_word must be true or false")
+    return word
 
 
 def _workflow(body: Mapping[str, Any]) -> str:
@@ -172,19 +216,66 @@ def _production_branch_name(deps: Deps, caller: Caller) -> Optional[str]:
     return None
 
 
-def _refuse_production_run(deps: Deps, caller: Caller, run: Mapping[str, Any], what: str) -> None:
+def _refuse_production_run(
+    deps: Deps, caller: Caller, run: Mapping[str, Any], what: str, *, on_io_word: bool = False,
+) -> None:
     """Refuse a run of the production branch, or of a pull request whose base is it (the head branch of a pull
-    request run is the pull request's, so the pull requests list on the run is read as well)."""
+    request run is the pull request's, so the pull requests list on the run is read as well).
+
+    ``on_io_word`` (a pull_request run only, decided by the caller): a pull request INTO the production branch is
+    allowed, so that a merge io told the agent to make can go green. A run whose own head branch is the production
+    branch never is."""
     production = _production_branch_name(deps, caller)
     if production is None:
         return
     bases = {str(((pr or {}).get("base") or {}).get("ref") or "") for pr in (run.get("pull_requests") or []) if isinstance(pr, dict)}
-    if str(run.get("head_branch") or "") == production or production in bases:
+    if str(run.get("head_branch") or "") == production or (production in bases and not on_io_word):
         raise _fail(
             403, "PRODUCTION_IS_IOS",
             f"run {run.get('id')} is a run of the production branch ({production}) or of a pull request into it; the desk does not {what} it. "
             + PRODUCTION_RUN_RULE,
             production_branch=production,
+        )
+
+
+def _refuse_fork_run(caller: Caller, run: Mapping[str, Any], what: str) -> None:
+    """The run's code must come from the task's own repo. Unknown counts as not its own."""
+    head_repo = str(((run.get("head_repository") or {}) if isinstance(run.get("head_repository"), dict) else {}).get("full_name") or "")
+    if head_repo.lower() != str(caller.repo).lower():
+        raise _fail(
+            403, "FORK_RUN_IS_IOS",
+            f"run {run.get('id')} comes from {head_repo or 'a repository the desk could not identify'}, not from {caller.repo}; the desk does not {what} it. "
+            + FORK_RUN_RULE,
+            run_repository=head_repo or None,
+        )
+
+
+def _working_branch(deps: Deps, caller: Caller) -> str:
+    working = str(caller.entry.get("default_ref") or "")
+    return working or _dw._repo_default_branch(deps, caller, RUN_WRITE_PERMISSIONS)
+
+
+def _refuse_stale_push_run(deps: Deps, caller: Caller, run: Mapping[str, Any]) -> None:
+    """Re-running an old push run of the working branch runs older code on that branch's deploy: refuse unless the
+    run is on the branch's current tip."""
+    if str(run.get("event") or "") != "push":
+        return
+    branch = _working_branch(deps, caller)
+    if str(run.get("head_branch") or "") != branch:
+        return
+    data = _dw._expect_ok(
+        *_gh(deps, caller, "GET", f"/repos/{caller.repo}/branches/{urllib.parse.quote(branch, safe='/')}"),
+        f"the branch {branch}",
+    )
+    tip = str((((data or {}).get("commit") or {}) if isinstance((data or {}).get("commit"), dict) else {}).get("sha") or "")
+    if not _SHA_RE.match(tip):
+        raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not name the tip of {branch}")
+    if str(run.get("head_sha") or "") != tip:
+        raise _fail(
+            409, "STALE_RUN",
+            f"run {run.get('id')} is a push run of {branch} at {str(run.get('head_sha') or '')[:12]}, but the branch is now at {tip}; "
+            f"re-running it would put older code back. The tip is {tip}: its own run is the one to re-run, or push again.",
+            branch=branch, branch_tip=tip,
         )
 
 
@@ -226,18 +317,24 @@ def _map_actions_error(status: int, data: Any, what: str) -> DeskWriteError:
 # ---------------------------------------------------------------------------
 
 def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    caller = check_caller(deps, project_id, task_id, body)
+    on_word = _io_word(body)
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_word)
     run_id = _run_id(body)
     failed_only = _failed_only(body)
     run = _load_run(deps, caller, run_id)
     view = _run_view(run)
+    if on_word and str(run.get("event") or "") != "pull_request":
+        # io_word means nothing for a push or dispatch run: the lease applies after all, and the production rule stays.
+        caller = check_caller(deps, project_id, task_id, body)
+        on_word = False
     if run.get("status") == "waiting":
         raise _fail(
             403, "ENVIRONMENT_GATE_IS_IOS",
             f"run {run_id} is waiting (at an Environment gate or for a reviewer); the desk cannot re-run it. " + ENVIRONMENT_GATE_RULE,
             run=view,
         )
-    _refuse_production_run(deps, caller, run, "re-run")
+    _refuse_fork_run(caller, run, "re-run")
+    _refuse_production_run(deps, caller, run, "re-run", on_io_word=on_word)
     if run.get("status") != "completed":
         raise _fail(409, "NOT_RERUNNABLE", f"run {run_id} is {run.get('status')}; only a finished run can be re-run", run=view)
     if failed_only and str(run.get("conclusion")) not in RERUN_FAILED_CONCLUSIONS:
@@ -246,22 +343,29 @@ def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
             f"run {run_id} ended {run.get('conclusion')}, so it has no failed jobs to re-run; call with failed_only false to run it all again",
             run=view,
         )
+    _refuse_stale_push_run(deps, caller, run)
     _write_audit(
         deps, project_id, task_id, body, caller, "RUN-RERUN",
-        f"re-run of run {run_id} ({'failed jobs only' if failed_only else 'all jobs'})",
+        f"re-run of run {run_id} ({'failed jobs only' if failed_only else 'all jobs'})"
+        + (", on io's word as the session stated it (io_word true)" if on_word else ""),
     )
     path = f"/repos/{caller.repo}/actions/runs/{run_id}/" + ("rerun-failed-jobs" if failed_only else "rerun")
     status, data = _gh(deps, caller, "POST", path, {})
     if not 200 <= status < 300:
         raise _map_actions_error(status, data, "the re-run")
-    return 200, _ok("run_rerun", caller, run_id=run_id, failed_only=failed_only, rerun_requested=True, run=view)
+    extra = {"on_io_word": True} if on_word else {}
+    return 200, _ok("run_rerun", caller, run_id=run_id, failed_only=failed_only, rerun_requested=True, run=view, **extra)
 
 
 def start_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    caller = check_caller(deps, project_id, task_id, body)
+    on_word = _io_word(body)
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_word)
     run_id = _run_id(body)
     run = _load_run(deps, caller, run_id)
     view = _run_view(run)
+    if on_word and str(run.get("event") or "") != "pull_request":
+        caller = check_caller(deps, project_id, task_id, body)
+        on_word = False
     if run.get("status") == "waiting":
         raise _fail(
             403, "ENVIRONMENT_GATE_IS_IOS",
@@ -274,12 +378,17 @@ def start_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
             f"run {run_id} is {run.get('status')} with conclusion {run.get('conclusion')}; this verb only starts a run GitHub holds as action_required",
             run=view,
         )
-    _refuse_production_run(deps, caller, run, "start")
-    _write_audit(deps, project_id, task_id, body, caller, "RUN-START", f"start of run {run_id} held as action_required")
+    _refuse_fork_run(caller, run, "start")
+    _refuse_production_run(deps, caller, run, "start", on_io_word=on_word)
+    _write_audit(
+        deps, project_id, task_id, body, caller, "RUN-START",
+        f"start of run {run_id} held as action_required" + (", on io's word as the session stated it (io_word true)" if on_word else ""),
+    )
     status, data = _gh(deps, caller, "POST", f"/repos/{caller.repo}/actions/runs/{run_id}/approve", {})
     if not 200 <= status < 300:
         raise _map_actions_error(status, data, "starting the run")
-    return 200, _ok("run_start", caller, run_id=run_id, started=True, run=view)
+    extra = {"on_io_word": True} if on_word else {}
+    return 200, _ok("run_start", caller, run_id=run_id, started=True, run=view, **extra)
 
 
 def _newest_run_id(deps: Deps, caller: Caller, workflow: str, ref: str) -> int:
@@ -293,11 +402,45 @@ def _newest_run_id(deps: Deps, caller: Caller, workflow: str, ref: str) -> int:
     return max([int(r.get("id") or 0) for r in (data.get("workflow_runs") or []) if isinstance(r, dict)] or [0])
 
 
+def _workflow_file(deps: Deps, caller: Caller, workflow: str) -> str:
+    """The workflow's file name. A numeric id is resolved through GitHub; one that cannot be resolved is refused,
+    so an id never gets round the io-only list."""
+    if not workflow.isdigit():
+        return workflow
+    status, data = _gh(deps, caller, "GET", f"/repos/{caller.repo}/actions/workflows/{workflow}")
+    if status == 404:
+        raise _fail(404, "WORKFLOW_NOT_FOUND", f"workflow {workflow} was not found in {caller.repo}", upstream_status=status)
+    data = _dw._expect_ok(status, data, f"workflow {workflow}")
+    name = str((data or {}).get("path") or "").rsplit("/", 1)[-1] if isinstance(data, dict) else ""
+    if not name:
+        raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not name the file of workflow {workflow}")
+    return name
+
+
+def _refuse_ios_workflow(workflow_file: str, inputs: Mapping[str, str]) -> None:
+    lowered = workflow_file.lower()
+    if lowered in IOS_WORKFLOWS or lowered.startswith(IOS_WORKFLOW_PREFIXES):
+        raise _fail(
+            403, "WORKFLOW_IS_IOS",
+            f"{workflow_file} is not a workflow the desk dispatches. " + WORKFLOW_RULE,
+            workflow=workflow_file,
+        )
+    if lowered in DRY_RUN_ONLY_WORKFLOWS and str(inputs.get("dry_run", "")).lower() != "true":
+        raise _fail(
+            403, "WORKFLOW_IS_IOS",
+            f"{workflow_file} publishes a build when it is not a dry run; the desk dispatches it only with the input dry_run true. " + WORKFLOW_RULE,
+            workflow=workflow_file,
+        )
+
+
 def dispatch_workflow(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    if body.get("io_word") is not None:
+        raise _fail(400, "INVALID_INPUT", "io_word does not apply to a dispatch; a dispatch never takes io's word. " + IO_WORD_RULE_RUN)
     caller = check_caller(deps, project_id, task_id, body)
     workflow = _workflow(body)
     ref = _ref(body)
     inputs = _inputs(body)
+    _refuse_ios_workflow(_workflow_file(deps, caller, workflow), inputs)
     production = _production_branch_name(deps, caller)
     if production is not None and ref == production:
         raise _fail(
