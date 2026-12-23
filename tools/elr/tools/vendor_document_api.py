@@ -3,7 +3,7 @@
 backend/lambda/document_api (ENC-TSK-P78, T-B5, FR-B4-12).
 
 tools/elr lives ONLY on origin/main; backend/lambda/document_api lives
-ONLY on origin/v4/main (deploys v4-gamma on merge). ELR's conformance
+ONLY on origin/v4/main (deploys gamma on merge). ELR's conformance
 engine (elr_lib/sections.py) needs the EXACT same outline/section-patch
 logic the server runs, so this dev-only utility pulls verbatim copies of
 outline.py and sections.py out of a given git ref (default

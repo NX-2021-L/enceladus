@@ -64,7 +64,7 @@ wins:
 ## Environment profiles (ENC-TSK-P77, elr_lib/profiles.py)
 
 Every ELR CLI's `--profile` flag selects which **deployed Enceladus
-environment** ELR talks to (`prod` or `v4-gamma`), resolved via the
+environment** ELR talks to (`prod` or `gamma`), resolved via the
 flag, else `ENCELADUS_PROFILE`, else `prod`. An unknown profile name
 fails fast, listing the valid names. This is a distinct axis from
 `elr_lib.config`'s existing transport profile (`internal` /
@@ -76,7 +76,7 @@ always wins.
 
 ## New scripts: elr-doc-digest and elr-doc-patch (ENC-TSK-P78)
 
-**`elr_doc_digest.py DOC-ID [--docs-dir DIR] [--profile prod|v4-gamma]`**
+**`elr_doc_digest.py DOC-ID [--docs-dir DIR] [--profile prod|gamma]`**
 Fetches `documents.manifest` (`{document_id, version, content_hash,
 size_bytes, outline}`) and writes it plus a `fetched_at` timestamp to
 `~/.enceladus/docs/{document_id}.digest.json`. This side file is the
@@ -157,7 +157,7 @@ HOME=$(mktemp -d) python3 ~/.enceladus/elr/bin/elr_smoke.py --all-profiles
 cheap live governed READ per profile) -- the `--help` invocation above
 is the closest available offline verification that the fresh-HOME
 install path itself is sound; the actual `--all-profiles` live run
-against prod and v4-gamma is the coordinator-owned evidence capture.
+against prod and gamma is the coordinator-owned evidence capture.
 
 ## `elr list` (ENC-TSK-Q16, U2)
 

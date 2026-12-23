@@ -12,13 +12,13 @@ It omits only live values that mean "unset", plus fields CloudFormation does not
 
 1. `14-mcp-edge-gamma.yaml` and the manifest are on `v4/main` (or on a branch pushed to origin, see `source_ref`).
 2. The live distribution is unchanged since the template was written (ETag `EN1VRQENFRJN5` on 2026-11-24): `aws cloudfront get-distribution-config --id E2KVDHFSQ5G5VE --query ETag`. If the ETag moved, re-diff the live config against the template before dispatching.
-3. Nothing else is queued against `v4-gamma`; the workflow serialises per stack name.
+3. Nothing else is queued against `gamma`; the workflow serialises per stack name.
 
 ## Dispatch (preview first, then the import)
 
-Workflow: `.github/workflows/cfn-resource-import.yml` ("CFN Resource Import / Recovery"). The `import` job's environment is `v4-gamma` because the stack name contains `-gamma` (no reviewer gate).
+Workflow: `.github/workflows/cfn-resource-import.yml` ("CFN Resource Import / Recovery"). The `import` job's environment is `gamma` because the stack name contains `-gamma` (no reviewer gate).
 
-**Dispatch ref.** It must be `v4/main` (or `main`): the job refuses any other ref, and the CloudFormation role's OIDC trust allows only `refs/heads/main`, `refs/heads/v4/*` and the environments `v4-gamma` and `v3-prod`. `v4/main` carries the gamma plane, so use it.
+**Dispatch ref.** It must be `v4/main` (or `main`): the job refuses any other ref, and the CloudFormation role's OIDC trust allows only `refs/heads/main`, `refs/heads/v4/*` and the environments `gamma` and `prod`. `v4/main` carries the gamma plane, so use it.
 
 | Input | Value |
 | --- | --- |
@@ -52,7 +52,7 @@ The job assumes the secret `AWS_CLOUDFORMATION_ROLE_TO_ASSUME`, the role `encela
 
 | Need | Result |
 | --- | --- |
-| OIDC trust from `v4/main` and from the `v4-gamma` environment | allowed |
+| OIDC trust from `v4/main` and from the `gamma` environment | allowed |
 | `cloudformation:CreateChangeSet`, `DescribeChangeSet`, `ExecuteChangeSet`, `DeleteChangeSet`, `DescribeStacks`, `ListStackResources`, `DeleteStack` on `stack/enceladus-*/*` in us-west-2 | allowed (inline `CloudFormationStackOps`); the new stack name matches `enceladus-*` |
 | `cloudfront:GetDistribution`, `GetDistributionConfig`, `UpdateDistribution`, `TagResource`, `ListTagsForResource`, `DeleteDistribution` on `*` | allowed (attached `enceladus-ui-cdn-deploy`, `UiCdnDeployPolicy` in `04-github-roles.yaml`) |
 | `s3:PutObject` to the staging bucket path | allowed |
@@ -106,7 +106,7 @@ Exactly one change: `Modify AWS::CloudFront::Distribution McpEdgeDistribution`, 
 
 ### Which workflow applies it, and the gap
 
-`.github/workflows/cfn-resource-import.yml` (dispatch ref `v4/main` or `main`; environment `v4-gamma` for a stack name containing `-gamma`, no reviewer) is the only workflow that can run an UPDATE against an arbitrary stack name and template path. Every other stack-deploy workflow (`cloudformation-ui-cdn-stack-deploy.yml`, `-compute-`, `-api-`, `-monitoring-` and the rest) has its own template hard-wired and none names `14-mcp-edge-gamma.yaml` or `enceladus-mcp-edge-gamma`; there is no stack allow-list in the import workflow.
+`.github/workflows/cfn-resource-import.yml` (dispatch ref `v4/main` or `main`; environment `gamma` for a stack name containing `-gamma`, no reviewer) is the only workflow that can run an UPDATE against an arbitrary stack name and template path. Every other stack-deploy workflow (`cloudformation-ui-cdn-stack-deploy.yml`, `-compute-`, `-api-`, `-monitoring-` and the rest) has its own template hard-wired and none names `14-mcp-edge-gamma.yaml` or `enceladus-mcp-edge-gamma`; there is no stack allow-list in the import workflow.
 
 | Mode and inputs | Change-set type | Assertion | Applies a Modify? |
 | --- | --- | --- | --- |

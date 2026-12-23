@@ -89,7 +89,7 @@ def test_the_evidence_comes_back_and_passes_the_real_validator():
     ev = body["lambda_deploy_evidence"]
     assert ev == {"function_name": FN, "version": "716", "updated_at": "2026-12-23T10:46:06+00:00", "status": "Success"}
     assert checkout_service._validate_lambda_deploy_evidence(ev)[0] is True
-    assert (body["head_sha"], body["run_id"], body["job_id"], body["environment"]) == ("c" * 40, 900, 5, "v4-gamma")
+    assert (body["head_sha"], body["run_id"], body["job_id"], body["environment"]) == ("c" * 40, 900, 5, "gamma")
 
 
 def test_the_token_goes_to_github_only_and_the_log_host_is_checked():
@@ -179,4 +179,4 @@ def test_desk_lambda_is_in_the_function_package_which_imports_it_lazily():
         done = subprocess.run([sys.executable, "-I", "-c", code, tmp], cwd=tmp, capture_output=True, text=True,
                               env={"PATH": os.environ.get("PATH", "")})
         assert done.returncode == 0, done.stderr
-        assert done.stdout.strip() == "v4-gamma"
+        assert done.stdout.strip() == "gamma"

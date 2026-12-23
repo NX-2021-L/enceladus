@@ -19,6 +19,8 @@ Subcommands (files are read from disk; a path that does not exist = missing):
             body must name DOC-40D13241DF46; the rule is that it merges only on
             io's word for that pull request)
 Exit 0 = pass, 1 = fail, 2 = usage error.
+Output contract: stdout carries exactly ONE JSON object in every mode; ::notice:: and ::error:: annotations go to stderr
+(the Actions runner reads workflow commands from both streams), so a caller can json.load stdout.
 """
 from __future__ import annotations
 
@@ -159,25 +161,26 @@ def main(argv=None) -> int:
         res = decide_promote(args.head_ref, _read(args.base_file), _read(args.head_file))
         print(json.dumps(res, sort_keys=True))
         if res["frozen"]:
-            print(f"::notice::production freeze ({DOC_ID}): {res['reason']}")
+            print(f"::notice::production freeze ({DOC_ID}): {res['reason']}", file=sys.stderr)
             return 1 if args.fail_if_frozen else 0
         return 0
     if args.cmd == "flip-git":
         try:
             res = decide_flip_git(args.base_rev, args.head_rev, _read(args.body_file) or "")
         except RuntimeError as exc:
-            print(f"::error::production freeze marker ({DOC_ID}): {exc}")
+            print(json.dumps({"ok": False, "reason": str(exc)}, sort_keys=True))
+            print(f"::error::production freeze marker ({DOC_ID}): {exc}", file=sys.stderr)
             return 1
         print(json.dumps(res, sort_keys=True))
         if not res["ok"]:
-            print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}")
+            print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}", file=sys.stderr)
             return 1
         return 0
     changed = [l.strip() for l in (_read(args.changed_files) or "").splitlines() if l.strip()]
     res = decide_flip(_read(args.base_file), _read(args.head_file), _read(args.body_file) or "", changed)
     print(json.dumps(res, sort_keys=True))
     if not res["ok"]:
-        print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}")
+        print(f"::error::production freeze marker ({DOC_ID}): {res['reason']}", file=sys.stderr)
         return 1
     return 0
 

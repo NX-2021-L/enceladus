@@ -20,7 +20,7 @@ THIS HAS ALREADY HAPPENED TWICE.
   - 2026-08-23: convergence_telemetry, escalation_decision_authorizer and
     governance_mart, all three dead for 90 minutes.
 
-After the first occurrence the remedy was a COMMENT in envs/v4-gamma.yaml
+After the first occurrence the remedy was a COMMENT in envs/gamma.yaml
 asking a human to "keep this map in lockstep with lambda_workflow_manifest."
 The knowledge existed and was enforced nowhere, so it recurred. This script is
 that comment, executed.
@@ -30,7 +30,7 @@ DECISION. A function may legitimately not exist in an environment -- but then
 it belongs in `function_name_map_exclusions` with a reason, where it is a
 declaration someone made rather than a line nobody wrote.
 
-SCOPE: v4-gamma only, deliberately. v3-prod currently has 23 unmapped
+SCOPE: gamma only, deliberately. prod currently has 23 unmapped
 functions; whether that reflects a smaller prod fleet or the same silent-skip
 defect is UNKNOWN and needs its own investigation. Enforcing prod blind would
 either fail 23 times on day one or be waived into uselessness -- and a guard
@@ -39,8 +39,8 @@ Widen this only after that question is answered on evidence.
 
 USAGE
 -----------------------------------------------------------------------------
-    python3 tools/assert_function_name_map_lockstep.py            # v4-gamma
-    python3 tools/assert_function_name_map_lockstep.py --env v4-gamma
+    python3 tools/assert_function_name_map_lockstep.py            # gamma
+    python3 tools/assert_function_name_map_lockstep.py --env gamma
     python3 tools/assert_function_name_map_lockstep.py --self-test
 """
 
@@ -55,7 +55,7 @@ from typing import Dict, List, Set, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = REPO_ROOT / "infrastructure" / "lambda_workflow_manifest.json"
 
-ENFORCED_ENVS = ("v4-gamma",)
+ENFORCED_ENVS = ("gamma",)
 
 
 def manifest_dirs(manifest_path: Path = MANIFEST) -> Set[str]:

@@ -232,5 +232,148 @@ class MarkerPathIsNotDeployable(unittest.TestCase):
                 self.assertFalse(fnmatch.fnmatch(pf.MARKER_PATH, glob), f"{wf.name}: {pattern}")
 
 
+ROOT = Path(__file__).resolve().parent.parent
+FROZEN = json.dumps({"state": "frozen", "governed_by": pf.DOC_ID})
+OPEN = json.dumps({"state": "open", "governed_by": pf.DOC_ID})
+
+
+def _step(workflow, name_prefix):
+    import yaml
+    doc = yaml.safe_load((ROOT / ".github" / "workflows" / workflow).read_text())
+    for job in doc["jobs"].values():
+        for st in job.get("steps", []):
+            if str(st.get("name", "")).startswith(name_prefix):
+                return st, job
+    raise AssertionError(f"{workflow}: no step {name_prefix!r}")
+
+
+class OutputContract(unittest.TestCase):
+    """The tool writes exactly one JSON object to stdout in every mode; annotations go to stderr."""
+
+    def run_cli(self, *args):
+        proc = subprocess.run([sys.executable, str(ROOT / "tools" / "production_freeze.py"), *args], capture_output=True, text=True)
+        return proc
+
+    def files(self, base, head):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        b, h = Path(d.name) / "base.json", Path(d.name) / "head.json"
+        if base is not None:
+            b.write_text(base)
+        if head is not None:
+            h.write_text(head)
+        return str(b), str(h)
+
+    def test_frozen_promote_prints_one_json_line_and_the_notice_on_stderr(self):
+        b, h = self.files(FROZEN, FROZEN)
+        for extra in ([], ["--fail-if-frozen"]):
+            proc = self.run_cli("promote", "--head-ref", pf.PROMOTE_PREFIX + "abcd1234", "--base-file", b, "--head-file", h, *extra)
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1, proc.stdout)
+            self.assertTrue(json.loads(proc.stdout)["frozen"])
+            self.assertIn("::notice::", proc.stderr)
+            self.assertNotIn("::notice::", proc.stdout)
+            self.assertEqual(proc.returncode, 1 if extra else 0)
+
+    def test_flip_modes_keep_errors_off_stdout(self):
+        b, h = self.files(OPEN, FROZEN)
+        body = Path(b).parent / "body.txt"
+        body.write_text("no document named")
+        changed = Path(b).parent / "changed.txt"
+        changed.write_text(pf.MARKER_PATH + "\n")
+        proc = self.run_cli("flip", "--base-file", b, "--head-file", h, "--body-file", str(body), "--changed-files", str(changed))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertIn("::error::", proc.stderr)
+
+
+class RelayFreezeStep(unittest.TestCase):
+    """Run the relay's real E3 step script with stub gh: both markers frozen must end green, frozen=true, PR step skipped."""
+
+    def run_step(self, base_marker, head_marker):
+        step, _ = _step("promote-gamma-to-prod-request.yml", "Production freeze check")
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        work = Path(d.name) / "work"
+        (work / "tools").mkdir(parents=True)
+        (work / ".github").mkdir()
+        (work / "tools" / "production_freeze.py").write_text((ROOT / "tools" / "production_freeze.py").read_text())
+        if base_marker is not None:
+            (work / ".github" / "production-freeze.json").write_text(base_marker)
+        bin_dir = Path(d.name) / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        if head_marker is None:
+            gh.write_text("#!/bin/sh\necho 'gh: Not Found (HTTP 404)' >&2\nexit 1\n")
+        else:
+            gh.write_text("#!/bin/sh\ncat <<'EOF'\n" + head_marker + "\nEOF\n")
+        gh.chmod(0o755)
+        out, summary, tmp = Path(d.name) / "out.txt", Path(d.name) / "summary.md", Path(d.name) / "tmp"
+        tmp.mkdir()
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", GITHUB_OUTPUT=str(out), GITHUB_STEP_SUMMARY=str(summary),
+                   RUNNER_TEMP=str(tmp), SHA="0123456789abcdef0123456789abcdef01234567", REPO="o/r", GH_TOKEN="x")
+        out.write_text("")
+        summary.write_text("")
+        proc = subprocess.run(["bash", "-c", step["run"]], cwd=work, env=env, capture_output=True, text=True)
+        return proc, out.read_text(), summary.read_text()
+
+    def pr_step_skipped(self, output_text):
+        pr_step, _ = _step("promote-gamma-to-prod-request.yml", "Open promote PR")
+        self.assertEqual(pr_step["if"], "steps.freeze.outputs.frozen != 'true'")
+        return "frozen=true" in output_text  # the if above is false exactly when the output is 'true'
+
+    def test_both_markers_frozen_is_green_frozen_and_skips_the_pr_step(self):
+        proc, out, summary = self.run_step(FROZEN, FROZEN)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("frozen=true", out)
+        self.assertIn("Promotion frozen", summary)
+        self.assertTrue(self.pr_step_skipped(out))
+
+    def test_frozen_main_and_missing_head_marker_is_also_frozen_and_green(self):
+        proc, out, _ = self.run_step(FROZEN, None)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("frozen=true", out)
+
+    def test_both_open_opens_the_pr_step(self):
+        proc, out, summary = self.run_step(OPEN, OPEN)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("frozen=false", out)
+        self.assertNotIn("Promotion frozen", summary)
+        self.assertFalse(self.pr_step_skipped(out))
+
+    def test_cutover_promote_frozen_main_open_head_passes(self):
+        proc, out, _ = self.run_step(FROZEN, OPEN)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("frozen=false", out)
+
+    def test_unreadable_marker_fails_closed_as_frozen(self):
+        proc, out, _ = self.run_step("not json", OPEN)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("frozen=true", out)
+
+
+class GateFreezeStepDoesNotParseStdout(unittest.TestCase):
+    """E2 (pr-commit-gate.yml) was never affected: it does not capture the tool's stdout, it relies on --fail-if-frozen."""
+
+    def test_e2_step_shape(self):
+        step, _ = _step("pr-commit-gate.yml", "Production freeze check (DOC-40D13241DF46 E2)")
+        run = step["run"]
+        self.assertIn("--fail-if-frozen", run)
+        self.assertNotIn("$(python3", run)
+        self.assertNotIn("json.load", run)
+        self.assertNotIn("| python3", run)
+
+    def test_e2_exit_code_is_the_tools_exit_code_when_frozen(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        b, h = Path(d.name) / "b.json", Path(d.name) / "h.json"
+        b.write_text(FROZEN)
+        h.write_text(FROZEN)
+        proc = subprocess.run([sys.executable, str(ROOT / "tools" / "production_freeze.py"), "promote", "--head-ref",
+                               pf.PROMOTE_PREFIX + "abcd1234", "--base-file", str(b), "--head-file", str(h), "--fail-if-frozen"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

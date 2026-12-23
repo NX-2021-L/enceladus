@@ -5,11 +5,11 @@ name: CloudFormation CodeDeploy Stack Deploy
 # Provisions the enceladus-codedeploy CFN stack from 07-codedeploy.yaml.
 # Creates: CodeDeploy application (enceladus-lambda), IAM role, CloudWatch
 # alarms, Lambda live aliases, and per-function DeploymentGroups for canary
-# traffic shifting in v3-prod.
+# traffic shifting in prod.
 #
 # ENC-TSK-J63 / ENC-FTR-120: plan/apply split with a GitHub Environment gate
 # (the ENC-TSK-J62 pattern). This stack is PROD-ONLY (no gamma counterpart),
-# so the apply job is always environment: v3-prod — a merge to main PAUSES
+# so the apply job is always environment: prod — a merge to main PAUSES
 # as a reviewable, rejectable request instead of deploying prod directly.
 # Change-set creation uses `aws cloudformation deploy --no-execute-changeset`
 # deliberately: it preserves deploy's parameter-override semantics (unlisted
@@ -207,8 +207,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # ENC-FTR-120: this stack is prod-only, so the apply lane always pauses on
-    # the v3-prod required-reviewer rule (io) as a rejectable request.
-    environment: v3-prod
+    # the prod required-reviewer rule (io) as a rejectable request.
+    environment: prod
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

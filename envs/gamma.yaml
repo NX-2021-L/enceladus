@@ -2,7 +2,7 @@
 # v4 gamma environment manifest \u2014 the first end-to-end consumer of the Gen2 pipeline.
 # Schema validated by tools/cfn-guard/manifest-shape.guard.
 
-env_name: v4-gamma
+env_name: gamma
 # ENC-TSK-Q19 FR-1: architecture/runtime are no longer declared per-env.
 # See envs/architecture.yaml (the ONE declaration) -- this env resolves to
 # the "gamma" plane there.
@@ -28,8 +28,8 @@ canary_preference: AllAtOnce
 runner_label: ubuntu-24.04-arm
 
 # GitHub Environment name. The environment's required-reviewer rule is the
-# human approval gate; the OIDC trust policy scopes sub=environment:v4-gamma.
-environment: v4-gamma
+# human approval gate; the OIDC trust policy scopes sub=environment:gamma.
+environment: gamma
 
 # ENC-TSK-F63 AC-1: AppConfig IDs. Populated after 06-feature-flags stack deploys.
 appconfig_application_id: ""
@@ -128,6 +128,6 @@ function_name_map:
 # asking a human to keep the two files in lockstep; this list makes the intent
 # machine-checkable instead, so an OMISSION can no longer masquerade as a DECISION.
 function_name_map_exclusions:
-  deploy_capability_auditor: not provisioned in v4-gamma
-  opensearch_backfill: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
-  opensearch_indexer: removed from v4-gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
+  deploy_capability_auditor: not provisioned in gamma
+  opensearch_backfill: removed from gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned
+  opensearch_indexer: removed from gamma by ENC-TSK-T73 E-B1 Part A (EnableSearchIndexing=false); function no longer provisioned

@@ -2,7 +2,7 @@
 """ENC-TSK-J65 / ENC-FTR-120: prod-gate coverage guard.
 
 Enforces the FTR-120 invariant as a repo property: no agent-reachable git
-operation mutates v3-prod without pausing on the v3-prod GitHub Environment
+operation mutates prod without pausing on the prod GitHub Environment
 required-reviewer gate. Consumes tools/prod_gate_baseline.json (ENC-TSK-J64)
 and statically verifies the actual workflow YAML matches its classification.
 
@@ -10,13 +10,13 @@ Fail-closed rules (any violation => exit 1, naming the file/job):
   1. Every .github/workflows/*.yml file MUST appear in the baseline. An
      unclassified workflow fails CI until someone classifies it.
   2. class=prod-mutating: every job in gated_jobs must carry
-     environment: v3-prod verbatim in the workflow YAML.
+     environment: prod verbatim in the workflow YAML.
   3. class=prod-mutating with EMPTY gated_jobs: allowed only as a recorded
      grace entry (notes mention ENC-TSK-J63). Grace entries must still exist
      and still be ungated -- if one gained an environment, the baseline is
      stale and must be updated (grace lists may not rot silently).
   4. class=conditional: every job in gated_jobs must have an environment
-     expression whose text contains 'v3-prod' (the prod path must gate).
+     expression whose text contains 'prod' (the prod path must gate).
   5. class=already-gated: every job in gated_jobs must have SOME environment
      key (literal or expression).
   6. Baseline entries whose workflow file does not exist on THIS branch are
@@ -27,6 +27,7 @@ Fail-closed rules (any violation => exit 1, naming the file/job):
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -109,16 +110,16 @@ def check(workflows_dir: Path = WORKFLOWS_DIR, baseline_path: Path = BASELINE_PA
                 continue
             env = job_environment(job)
             if cls == "prod-mutating":
-                if env != "v3-prod":
+                if env != "prod":
                     violations.append(
                         f"{fname} job {job_id!r}: class=prod-mutating requires "
-                        f"environment: v3-prod, found {env!r}."
+                        f"environment: prod, found {env!r}."
                     )
             elif cls == "conditional":
-                if not (isinstance(env, str) and "v3-prod" in env):
+                if not (isinstance(env, str) and re.search(r"(?<![A-Za-z0-9_-])prod(?![A-Za-z0-9_-])", env)):
                     violations.append(
                         f"{fname} job {job_id!r}: class=conditional requires an environment "
-                        f"expression containing 'v3-prod', found {env!r}."
+                        f"expression containing 'prod', found {env!r}."
                     )
             elif cls == "already-gated":
                 if not env:
@@ -132,7 +133,7 @@ def check(workflows_dir: Path = WORKFLOWS_DIR, baseline_path: Path = BASELINE_PA
             if GRACE_MARKER not in notes:
                 violations.append(
                     f"{fname}: class=prod-mutating with no gated_jobs and no {GRACE_MARKER} "
-                    f"grace marker -- gate its mutating job with environment: v3-prod."
+                    f"grace marker -- gate its mutating job with environment: prod."
                 )
             else:
                 # Rule 3: grace entries may not rot -- if the workflow gained a gate,

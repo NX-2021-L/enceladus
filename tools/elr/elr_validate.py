@@ -885,7 +885,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help=(
             "ELR ENVIRONMENT profile (ENC-TSK-P77) -- which deployed "
             "Enceladus environment's governance dictionary to validate "

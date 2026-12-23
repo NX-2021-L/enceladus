@@ -81,8 +81,8 @@ def test_function_is_wired_into_gen2_and_the_workflow_manifest():
     manifest = json.loads((ROOT / "infrastructure/lambda_workflow_manifest.json").read_text())
     entry = [f for f in manifest["functions"] if f["function_name"] == "enceladus-code-read"]
     assert entry and entry[0]["lambda_dir"] == "backend/lambda/code_read" and entry[0].get("cfn_managed") is True
-    assert "code_read: enceladus-code-read\n" in (ROOT / "envs/v3-prod.yaml").read_text()
-    assert "code_read: enceladus-code-read-gamma\n" in (ROOT / "envs/v4-gamma.yaml").read_text()
+    assert "code_read: enceladus-code-read\n" in (ROOT / "envs/prod.yaml").read_text()
+    assert "code_read: enceladus-code-read-gamma\n" in (ROOT / "envs/gamma.yaml").read_text()
 
 
 def test_code_never_names_a_github_value_or_host():

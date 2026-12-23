@@ -1,0 +1,165 @@
+{
+  "_doc": "ENC-TSK-T84: every place an old environment name or old-style spelling may remain. tools/check_environment_names.py fails on anything else, and on an entry that matches nothing. A reason is mandatory.",
+  "entries": [
+    {
+      "path": ".github/workflows/_deploy.yml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): comments citing the policy and Sid names V4GammaLambdaLifecycle, V4GammaNeo4jBackupCanary and the role in 04-github-roles.yaml"
+    },
+    {
+      "path": ".github/workflows/iam-v4gamma-deploy-role-lambda-lifecycle-patch.yml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): this one-off IAM patch workflow targets the live role GitHubActions-V4Gamma-DeployRole and its policy Sids"
+    },
+    {
+      "path": ".github/workflows/ui-gamma-deploy.yml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): role-to-assume ARN of GitHubActions-V4Gamma-DeployRole"
+    },
+    {
+      "path": "backend/lambda/coordination_api/lambda_function.py",
+      "contains": "v3-prod",
+      "reason": "deprecated input alias: runs paused on the prod environment before the rename still report the old environment name; accepted, never written"
+    },
+    {
+      "path": "docs/cutover-context/*",
+      "contains": "v3-prod",
+      "reason": "historical snapshot of a governed document or dictionary as it was before the rename; not edited"
+    },
+    {
+      "path": "docs/cutover-context/*",
+      "contains": "v4-gamma",
+      "reason": "historical snapshot of a governed document or dictionary as it was before the rename; not edited"
+    },
+    {
+      "path": "envs/gamma.yaml",
+      "contains": "enceladus-v4-gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): CloudFormation stack name enceladus-v4-gamma"
+    },
+    {
+      "path": "envs/gamma.yaml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): deploy_role_arn GitHubActions-V4Gamma-DeployRole"
+    },
+    {
+      "path": "envs/gamma.yaml",
+      "contains": "gen2-artifacts/v4-gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): S3 artifact prefix gen2-artifacts/v4-gamma/ (existing objects live under it)"
+    },
+    {
+      "path": "infrastructure/planes.yaml",
+      "contains": "V3Prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): deploy role name GitHubActions-V3Prod-DeployRole"
+    },
+    {
+      "path": "infrastructure/planes.yaml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): deploy role name GitHubActions-V4Gamma-DeployRole"
+    },
+    {
+      "path": "envs/prod.yaml",
+      "contains": "V3Prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): deploy_role_arn GitHubActions-V3Prod-DeployRole"
+    },
+    {
+      "path": "envs/prod.yaml",
+      "contains": "gen2-artifacts/v3-prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): S3 artifact prefix gen2-artifacts/v3-prod/ (existing objects live under it)"
+    },
+    {
+      "path": "envs/prod.yaml",
+      "contains": "github-actions-v3-prod-deploy-role-trust-policy.json",
+      "reason": "repo file name of the V3Prod role's trust policy mirror (named for the physical role)"
+    },
+    {
+      "path": "infrastructure/cloudformation/04-github-roles.yaml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): role GitHubActions-V4Gamma-DeployRole, logical id Gen2V4GammaDeployRole, its policy names, Sids and export name"
+    },
+    {
+      "path": "infrastructure/cloudformation/04-github-roles.yaml",
+      "contains": "environment:v3-prod",
+      "reason": "live IAM trust accepts the old environment name next to the new one until the old environment is retired (mirror of the live role, read back 2026-12-23)"
+    },
+    {
+      "path": "infrastructure/cloudformation/04-github-roles.yaml",
+      "contains": "environment:v4-gamma",
+      "reason": "live IAM trust accepts the old environment name next to the new one until the old environment is retired (mirror of the live role, read back 2026-12-23)"
+    },
+    {
+      "path": "infrastructure/cloudformation/04-github-roles.yaml",
+      "contains": "enceladus-v4-gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): CloudFormation stack name enceladus-v4-gamma named in a comment"
+    },
+    {
+      "path": "infrastructure/cloudformation/08-lambda-artifacts-staging.yaml",
+      "contains": "V3Prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): bucket policy principal GitHubActions-V3Prod-DeployRole"
+    },
+    {
+      "path": "infrastructure/cloudformation/08-lambda-artifacts-staging.yaml",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): bucket policy principal GitHubActions-V4Gamma-DeployRole"
+    },
+    {
+      "path": "infrastructure/iam/README.md",
+      "contains": "V3Prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): role GitHubActions-V3Prod-DeployRole and its trust policy file"
+    },
+    {
+      "path": "infrastructure/iam/README.md",
+      "contains": "v3-prod-deploy-role",
+      "reason": "repo file name of the V3Prod role's trust policy mirror"
+    },
+    {
+      "path": "infrastructure/iam/github-actions-ui-deploy-role-trust-policy.json",
+      "contains": "environment:v3-prod",
+      "reason": "live IAM trust accepts the old environment name next to the new one until retired (lead's read-back 2026-12-23)"
+    },
+    {
+      "path": "infrastructure/iam/github-actions-ui-deploy-role-trust-policy.json",
+      "contains": "environment:v4-gamma",
+      "reason": "live IAM trust accepts the old environment name next to the new one until retired (lead's read-back 2026-12-23)"
+    },
+    {
+      "path": "infrastructure/iam/github-actions-v3-prod-deploy-role-trust-policy.json",
+      "contains": "V3Prod",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): Sid and role name of the V3Prod role trust policy"
+    },
+    {
+      "path": "infrastructure/iam/github-actions-v3-prod-deploy-role-trust-policy.json",
+      "contains": "environment:v3-prod",
+      "reason": "live IAM trust accepts the old environment name next to the new one until retired (read back 2026-12-23)"
+    },
+    {
+      "path": "tools/compute_affected_targets.py",
+      "contains": "LEGACY_ENVIRONMENT_NAMES",
+      "reason": "deprecated fallback: GitHub Deployment records written before the rename carry the old environment names, needed for the first narrowed deploy after it"
+    },
+    {
+      "path": "tools/elr/elr_lib/profiles.py",
+      "contains": "v4-gamma",
+      "reason": "deprecated alias: the old ELR gamma profile name stays accepted for one release so installed ELR copies keep working"
+    },
+    {
+      "path": "tools/elr/tests/test_profiles.py",
+      "contains": "v4-gamma",
+      "reason": "tests of the deprecated ELR profile alias"
+    },
+    {
+      "path": "tools/iam-audit/*",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): snapshot of the live role inventory (2026-08-22), not edited"
+    },
+    {
+      "path": "tools/post_deploy_smoke.py",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): comment naming the role GitHubActions-V4Gamma-DeployRole"
+    },
+    {
+      "path": "tools/prod_gate_baseline.json",
+      "contains": "V4Gamma",
+      "reason": "AWS physical IAM name (not renamed in this change, the lead decides): notes naming the role GitHubActions-V4Gamma-DeployRole and its policy Sids"
+    }
+  ]
+}

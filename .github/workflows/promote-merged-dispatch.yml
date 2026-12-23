@@ -1,18 +1,18 @@
-name: Promote merged -> v3-prod dispatch
+name: Promote merged -> prod dispatch
 
 # ENC-TSK-Q21 FR-8 (DOC-5368FE6515ED): "promote is a merge". When a promote
 # PR (opened by promote-gamma-to-prod-request.yml, base=main head=auto/
 # promote-v4main-to-main-*) is merged, THAT merge is what triggers the
-# v3-prod deploy dispatch -- not a raw workflow_dispatch off an unmerged
+# prod deploy dispatch -- not a raw workflow_dispatch off an unmerged
 # v4/main sha. This workflow is the relay: it performs no AWS mutation
-# itself (the dispatched _deploy.yml v3-prod lane is the environment-gated
+# itself (the dispatched _deploy.yml prod lane is the environment-gated
 # mutating job, same as every other promote-* relay -- see
 # tools/prod_gate_baseline.json). It carries both the main merge commit
 # (commit_sha, what actually landed) and the gamma head sha the promote PR
 # was cut from (gamma_sha) so _deploy.yml's promote_preflight job (FR-8) can
 # assert the merge didn't smuggle in anything beyond what gamma validated.
 #
-# ENC-ISS-842 / ENC-TSK-R25: the v3-prod dispatch runs the prod Gen2 Lambda
+# ENC-ISS-842 / ENC-TSK-R25: the prod dispatch runs the prod Gen2 Lambda
 # deploy (_deploy.yml, "Deploy Lambda Artifacts (Gen2)"), and every dispatch
 # costs an io-approved prod redeploy. A promote whose diff
 # (git diff --name-only HEAD^1 HEAD on the merge commit) touches no Lambda
@@ -24,7 +24,7 @@ name: Promote merged -> v3-prod dispatch
 #
 # Any OTHER PR merged to main (not a promote PR) is a no-op here -- main
 # accepts ordinary PRs (docs, governance, this very workflow's own changes)
-# that never touch v4/main or v3-prod.
+# that never touch v4/main or prod.
 
 on:
   pull_request:
@@ -65,7 +65,7 @@ jobs:
           # recoverable; a silently skipped Lambda promote is not).
           dispatch() {
             echo "deploy=true" >> "$GITHUB_OUTPUT"
-            echo "Lambda diff gate: $1 -- dispatching v3-prod deploy."
+            echo "Lambda diff gate: $1 -- dispatching prod deploy."
             exit 0
           }
 
@@ -91,18 +91,18 @@ jobs:
               changed = [l.strip() for l in open(sys.argv[1]) if l.strip()]
               result = mod.compute_from_changed_files(changed)
           except Exception as exc:  # fail open
-              emit(True, "Lambda diff gate: could not evaluate (%s: %s) -- dispatching v3-prod deploy." % (type(exc).__name__, exc))
+              emit(True, "Lambda diff gate: could not evaluate (%s: %s) -- dispatching prod deploy." % (type(exc).__name__, exc))
               sys.exit(0)
 
           if result["full_scope"]:
-              emit(True, "Lambda diff gate: %s -- dispatching v3-prod deploy (full scope)." % result["reason"])
+              emit(True, "Lambda diff gate: %s -- dispatching prod deploy (full scope)." % result["reason"])
           elif result["affected_functions"]:
-              emit(True, "Lambda diff gate: Lambda code changed in %d file(s) -- affected: %s -- dispatching v3-prod deploy." % (len(changed), ", ".join(result["affected_functions"])))
+              emit(True, "Lambda diff gate: Lambda code changed in %d file(s) -- affected: %s -- dispatching prod deploy." % (len(changed), ", ".join(result["affected_functions"])))
           else:
               emit(False, "skipped: no lambda paths changed (%d file(s) in HEAD^1..HEAD, none under backend/lambda/**, shared layer, MCP server sources or other deployable paths) -- NOT dispatching prod Gen2 Lambda deploy." % len(changed))
           PY
 
-      - name: Dispatch v3-prod deploy (ENC-TSK-Q21 FR-8/FR-10)
+      - name: Dispatch prod deploy (ENC-TSK-Q21 FR-8/FR-10)
         if: steps.lambda_diff.outputs.deploy == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -119,7 +119,7 @@ jobs:
             exit 1
           fi
 
-          echo "Promote PR #$PR_NUMBER merged. merge_commit_sha=$MERGE_SHA gamma_sha=$GAMMA_SHA -- dispatching v3-prod deploy"
+          echo "Promote PR #$PR_NUMBER merged. merge_commit_sha=$MERGE_SHA gamma_sha=$GAMMA_SHA -- dispatching prod deploy"
 
           # _deploy.yml's promote_preflight job (ENC-TSK-Q21 FR-8) re-verifies
           # both ancestry facts independently -- this dispatch does not skip
@@ -127,12 +127,12 @@ jobs:
           gh api -X POST \
             "/repos/$REPO/actions/workflows/_deploy.yml/dispatches" \
             -f ref=main \
-            -f "inputs[target_environment]=v3-prod" \
+            -f "inputs[target_environment]=prod" \
             -f "inputs[commit_sha]=$MERGE_SHA" \
             -f "inputs[gamma_sha]=$GAMMA_SHA" \
             -f "inputs[merged_at]=$MERGED_AT"
 
-          echo "v3-prod deploy dispatched (ref=main commit_sha=$MERGE_SHA gamma_sha=$GAMMA_SHA). Awaiting reviewer approval on the GitHub Environment."
+          echo "prod deploy dispatched (ref=main commit_sha=$MERGE_SHA gamma_sha=$GAMMA_SHA). Awaiting reviewer approval on the GitHub Environment."
 
       - name: Delete merged promote branch
         if: always()

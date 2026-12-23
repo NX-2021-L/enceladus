@@ -91,7 +91,7 @@ jobs:
 
       # ENC-TSK-Q09 (ENC-ISS-782 P0): this job's primary checkout above is
       # the PROMOTED tree (inputs.commit_sha is whatever v4/main SHA a
-      # v3-prod promote points at) -- it does not carry this repo's own
+      # prod promote points at) -- it does not carry this repo's own
       # tooling. Fetch the shared MCP-runtime function list and the zip-
       # contents guard from the workflow's own branch (main) into a
       # separate path, the same pattern the build-mcp-code job below
@@ -425,7 +425,7 @@ jobs:
   # deleting it in favor of resolving mcp_code from the v4/main gamma-built
   # artifact. main's matrix `build` job above only builds functions with a
   # backend/lambda/<fn>/lambda_function.py, which mcp_code deliberately does
-  # not have -- deleting this job would leave a main-SHA v3-prod promote with
+  # not have -- deleting this job would leave a main-SHA prod promote with
   # no mcp_code artifact to resolve at all (resolve/probe in _deploy.yml would
   # hard-fail, not silently fall back to a v4/main SHA it never built). Ported
   # v4/main's glob-based module copy (instead of a hand-maintained file list)
@@ -445,7 +445,7 @@ jobs:
 
       # ENC-TSK-Q07 follow-up 2 (ENC-ISS-778 P0, run 35178646448): the
       # primary checkout above is the PROMOTED tree -- inputs.commit_sha is
-      # whatever v4/main SHA a v3-prod promote points at, not this workflow's
+      # whatever v4/main SHA a prod promote points at, not this workflow's
       # own main. tools/assert_lambda_artifact_contents.py lives on main only
       # (this file, .github/workflows/_build.yml, only ever runs for
       # main-based dispatches -- v4/main has its own separate _build.yml), so
