@@ -16,3 +16,9 @@ tools/enceladus-mcp-server/telemetry_rank.py
 # DVP-TSK-B22 (isolation W4h, DOC-EF4BC758CCC9): the dual-path S3 helper, copied to the function root by
 # .github/workflows/_build.yml so `import content_store` resolves. Canonical copy lives in the shared layer.
 backend/lambda/shared_layer/python/enceladus_shared/content_store.py
+
+# ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1): the one shared installation-token mint, with the scope
+# argument. The layer this function runs (enceladus-shared:15, 2026-10-11) predates it, so the build
+# vendors the single source file to the function root as `github_app_auth`; the function imports it
+# ahead of the layer and falls back to enceladus_shared.github_app_auth once a layer that has it is pinned.
+backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py

@@ -535,6 +535,10 @@ class ScopedCacheKeyTests(unittest.TestCase):
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 _AUTH_MODULE = "enceladus_shared.github_app_auth"
+#: ENC-TSK-T63-0C: a function whose layer predates the scoped mint (coordination_api, on
+#: enceladus-shared:15) gets the same source file vendored to its root by .build_extras and
+#: imports it as `github_app_auth`. That import is the shared mint too, so it is scanned too.
+_AUTH_MODULES = (_AUTH_MODULE, "github_app_auth")
 _AUTH_FILE = os.path.join("backend", "lambda", "shared_layer", "python", "enceladus_shared", "github_app_auth.py")
 _SCAN_ROOTS = ("backend/lambda", "tools")
 _SKIP_DIRS = {"node_modules", ".git", "worktrees", "__pycache__", ".pnpm-store", "site-packages"}
@@ -547,8 +551,9 @@ _SCOPED_FUNCTIONS = {"get_installation_token": 2, "github_request": None}
 #: Call sites that existed before ENC-PLN-109 and mint the App's whole grid.
 #: This is a ratchet, not a licence: the count is exact. A new unscoped call in
 #: any file fails the build; a lane that scopes or removes one of these lowers
-#: its number here in the same pull request. Folding the other two copies of the
-#: mint (coordination_api, github_integration) into the shared one is W0-C.
+#: its number here in the same pull request. ENC-TSK-T63-0C folded the other two
+#: copies of the mint (coordination_api, github_integration) into the shared one;
+#: both call it with a scope, so neither is in this table.
 #: ENC-TSK-T62 (ENC-ISS-934) removed auth_refresh's call with the browser token
 #: route, so its entry (1) is gone.
 LEGACY_UNSCOPED_CALL_SITES = {
@@ -565,7 +570,7 @@ def _unscoped_call_sites(source: str):
     module_aliases = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
-            if node.module == _AUTH_MODULE:
+            if node.module in _AUTH_MODULES:
                 for a in node.names:
                     if a.name in _SCOPED_FUNCTIONS:
                         func_aliases[a.asname or a.name] = a.name
@@ -575,8 +580,8 @@ def _unscoped_call_sites(source: str):
                         module_aliases.add(a.asname or a.name)
         elif isinstance(node, ast.Import):
             for a in node.names:
-                if a.name == _AUTH_MODULE:
-                    module_aliases.add(a.asname or _AUTH_MODULE)
+                if a.name in _AUTH_MODULES:
+                    module_aliases.add(a.asname or a.name)
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -647,6 +652,27 @@ class ScopeCallSiteGuardTests(unittest.TestCase):
         )
         self.assertEqual(len(_unscoped_call_sites(src)), 8)
 
+    def test_scanner_covers_the_vendored_root_module_name(self):
+        src = (
+            "from github_app_auth import get_installation_token as g\n"
+            "import github_app_auth as gha\n"
+            "g(cfg)\n"                       # 1 unscoped
+            "gha.get_installation_token(cfg)\n"  # 2 unscoped
+            "g(cfg, scope=scope)\n"          # scoped
+        )
+        self.assertEqual(len(_unscoped_call_sites(src)), 2)
+
+    def test_scanner_follows_the_try_except_fallback_import(self):
+        src = (
+            "try:\n"
+            "    from github_app_auth import get_installation_token as g\n"
+            "except ImportError:\n"
+            "    from enceladus_shared.github_app_auth import get_installation_token as g\n"
+            "g(cfg)\n"
+            "g(cfg, scope=scope)\n"
+        )
+        self.assertEqual(len(_unscoped_call_sites(src)), 1)
+
     def test_scanner_passes_a_scoped_call(self):
         src = (
             "from enceladus_shared.github_app_auth import get_installation_token, github_request\n"
@@ -681,6 +707,93 @@ class ScopeCallSiteGuardTests(unittest.TestCase):
             "LEGACY_UNSCOPED_CALL_SITES no longer matches the tree. A lane that scoped or "
             "removed a pre-plan call lowers its count here in the same pull request.",
         )
+
+
+# ---------------------------------------------------------------------------
+# One mint: nothing but the shared module posts to the access-token endpoint
+# (ENC-TSK-T63-0C, BRD DOC-DAA271DB76AF 5.1 / D-09; second half of T-16).
+# ---------------------------------------------------------------------------
+
+_MINT_ENDPOINT_MARKERS = ("access_tokens", "app/installations")
+_CODE_SUFFIXES = (".py", ".sh", ".bash", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".yml", ".yaml")
+#: Where code that could post to GitHub lives. Docs, fixtures and the dictionary may name the
+#: endpoint in prose; code may not.
+_MINT_SCAN_ROOTS = ("backend", "tools", "infrastructure", ".github", "frontend", "scripts")
+
+
+def _iter_code_files():
+    for root in _MINT_SCAN_ROOTS:
+        base = os.path.join(_REPO_ROOT, root)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and d != "dist"]
+            for name in filenames:
+                if name.endswith(_CODE_SUFFIXES):
+                    yield os.path.join(dirpath, name)
+
+
+def _is_test_file(path: str) -> bool:
+    name = os.path.basename(path)
+    return name.startswith("test_") or name.endswith(("_test.py", ".test.ts", ".test.tsx", ".spec.ts"))
+
+
+class SingleMintTests(unittest.TestCase):
+    """CI holds that no function other than the shared mint posts to the installation
+    access-token endpoint, and that no second copy of the mint module exists."""
+
+    def test_only_the_shared_module_names_the_access_token_endpoint(self):
+        offenders = []
+        for full in _iter_code_files():
+            rel = os.path.relpath(full, _REPO_ROOT).replace(os.sep, "/")
+            if rel == _AUTH_FILE.replace(os.sep, "/") or _is_test_file(full):
+                continue
+            try:
+                with open(full, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            hits = [m for m in _MINT_ENDPOINT_MARKERS if m in text]
+            if hits:
+                offenders.append(f"{rel}: {', '.join(hits)}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Only enceladus_shared/github_app_auth.py may name the installation access-token "
+            "endpoint. Call get_installation_token(config, scope=...) instead of minting your own "
+            "(BRD DOC-DAA271DB76AF 5.1, D-09).",
+        )
+
+    def test_there_is_one_copy_of_the_mint_module_in_the_tree(self):
+        copies = []
+        for root in ("backend", "tools"):
+            for dirpath, dirnames, filenames in os.walk(os.path.join(_REPO_ROOT, root)):
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+                if "github_app_auth.py" in filenames:
+                    copies.append(
+                        os.path.relpath(os.path.join(dirpath, "github_app_auth.py"), _REPO_ROOT).replace(os.sep, "/")
+                    )
+        self.assertEqual(copies, [_AUTH_FILE.replace(os.sep, "/")])
+
+    def test_build_extras_vendor_the_mint_only_from_its_one_source(self):
+        """A function that cannot import the layer may carry the mint in its build, but only by
+        copying the shared file: a .build_extras line that ends in github_app_auth.py must name it."""
+        source = _AUTH_FILE.replace(os.sep, "/")
+        bad = []
+        for dirpath, dirnames, filenames in os.walk(os.path.join(_REPO_ROOT, "backend", "lambda")):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            if ".build_extras" not in filenames:
+                continue
+            with open(os.path.join(dirpath, ".build_extras"), encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    src = line.split(" => ", 1)[0].strip()
+                    dest = line.split(" => ", 1)[1].strip() if " => " in line else os.path.basename(src)
+                    if os.path.basename(dest) == "github_app_auth.py" and src != source:
+                        bad.append(f"{os.path.relpath(dirpath, _REPO_ROOT)}: {line}")
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":
