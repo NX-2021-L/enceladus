@@ -2273,22 +2273,11 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update_branch
       Target: !Sub integrations/${CheckoutApiIntegration}
 
-  # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
-  RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
-  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
   RoutePostCheckoutByProjectTaskByTaskIdPrUpdate:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
     Properties:
       ApiId: !Ref HttpApi
-      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/web_verify
-      Target: !Sub integrations/${CheckoutApiIntegration}
-
-  RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
-      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
-      Target: !Sub integrations/${CheckoutApiIntegration}
-
-  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
       RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_update
       Target: !Sub integrations/${CheckoutApiIntegration}
 
@@ -2297,10 +2286,6 @@ Resources:
     DeletionPolicy: Retain
     Properties:
       ApiId: !Ref HttpApi
-      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
-      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
-      Target: !Sub integrations/${CheckoutApiIntegration}
-
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_update
       Target: !Sub integrations/${CheckoutApiIntegration}
 
@@ -2386,6 +2371,22 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_dispatch
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  RoutePostCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdCommitCreate:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   RouteGetGithubRunJobs:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
@@ -2401,6 +2402,23 @@ Resources:
       ApiId: !Ref HttpApi
       RouteKey: GET /api/v1/github/run/list
       Target: !Sub integrations/${GitHubProxyIntegration}
+
+  # ENC-TSK-T66-0S (lane D, G2): web.verify, the web_deploy_evidence an MCP-only agent can get.
+  RoutePostCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdWebVerify:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/web_verify
+      Target: !Sub integrations/${CheckoutApiIntegration}
 
   # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log.
   RouteGetGithubDeployLambda:
