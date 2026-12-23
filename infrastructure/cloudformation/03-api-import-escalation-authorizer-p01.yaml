@@ -2055,6 +2055,40 @@ Resources:
       RouteKey: POST /api/v1/github/code/snapshot
       Target: !Sub integrations/${GitHubProxyIntegration}
 
+  # ENC-TSK-T65-0A (BRD DOC-DAA271DB76AF 5.4): the four pull request desk reads. Internal-key callers
+  # only; the handler refuses any other auth mode. Same proxy integration as the other /github routes.
+  RouteGetGithubPrStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/status
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubPrList:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/pr/list
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubCiFailure:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/ci/failure
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
+  RouteGetGithubDeployStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/github/deploy/status
+      Target: !Sub integrations/${GitHubProxyIntegration}
+
   RoutePostGithubDeployGammaSuccessByPrnumber:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain

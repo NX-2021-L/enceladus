@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.13",
-  "updated_at": "2026-12-23T06:55:00Z",
-  "last_change_summary": "ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB).",
+  "version": "2026-12-23.14",
+  "updated_at": "2026-12-23T07:40:00Z",
+  "last_change_summary": "ENC-TSK-T65-0A (ENC-PLN-109 W2-A, BRD DOC-DAA271DB76AF 5.4): new entity github.desk_reads for the four pull request desk reads on github_integration (GET /api/v1/github/pr/status, /pr/list, /ci/failure, /deploy/status). Read-only, one repo per call from the registry, one token with pull_requests read and actions read. Two deviations from 5.4, both forced by the token scope: behind instead of behind_by, and annotations taken from the job log instead of the Checks API. No schema change elsewhere. Previous: ENC-TSK-T64-0K (ENC-ISS-940, ENC-PLN-109 W1): the code read actions refuse an argument they do not know. code.get, code.tree, code.search and code.repos return 400 UNKNOWN_ARGUMENT before any snapshot or read is spent, naming every unknown argument, a hint at the likely intended name (start_line and end_line point at line_start and line_end; they are not aliases) and the accepted names; before this, a name the handler did not pick was dropped silently, so code.get with start_line and end_line answered from line 1. mcp_server.code_read_actions gains the unknown_arguments field and UNKNOWN_ARGUMENT in refusals. Surface S6 of BRD DOC-DAA271DB76AF: the pointer line in the three bootstrap heredocs of tools/enceladus-mcp-server/install_profile.sh, and a host with a current file is not regenerated: ensure_pointer_line inserts the two lines after the Remote URL line (else after the first heading, else at the end), keeps every other byte, saves a dated .bak copy beside the file first, and a second run changes nothing. Additive next step (ENC-TSK-T64-0K): reference.search with no match, or whose document cannot be read, carries a next_step field saying it searches the project reference document, not source code, and that source is read with search action code.search (repo or project_id, pattern) and code.repos lists the repos; get_code_map with no components carries the same next_step; get_compact_context's 'code map unavailable' warning carries the same text. The search tool description names names and via, the two existing filters of actions.schemas (the full list is about 119 KB; via=search about 35 KB; one action about 1 KB).",
   "owners": [
     "enceladus-platform"
   ],
@@ -10655,6 +10655,51 @@
         "errors": {
           "type": "list<string>",
           "definition": "403 PERMISSION_DENIED (not internal-key), 502 UPSTREAM_GITHUB (carries GitHub's status when GitHub answered; a 403 is not an authorization defect, ENC-LSN-074)."
+        }
+      }
+    },
+    "github.desk_reads": {
+      "description": "ENC-TSK-T65-0A / BRD DOC-DAA271DB76AF 5.4 (D-12, D-28, T-6, T-7): the four pull request desk reads on github_integration, GET /api/v1/github/pr/status, /pr/list, /ci/failure and /deploy/status (proxy routes in 03-api.yaml). Internal-key callers only. Every call names ONE repo from the registry and mints one token for it: pull_requests read and actions read, nothing else. Unclassified repo: 404 REPO_NOT_REGISTERED; read-excluded repo without the write flag: 403 REPO_EXCLUDED; read-excluded repo with the write flag keeps the desk and gets names, states and links only (no titles, no log text, no annotation text). Only the newest run of each workflow and event on the head commit counts as failing or passing; earlier runs stay in the list marked superseded. Deviations from BRD 5.4, both forced by the token scope: behind_by (a commit count) needs the compare API (contents read), so the status returns mergeable_state and behind (true only for state 'behind', false only for 'clean', null otherwise); annotations come from the Checks API (checks read, not in the App's grid), so they are the ##[error] and ##[warning] lines of the failing job's log.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name, required on every route. Resolved from the registry; the gate repo is always served in full."
+        },
+        "number": {
+          "type": "integer",
+          "definition": "Pull request number for pr/status and ci/failure."
+        },
+        "run_id": {
+          "type": "integer",
+          "definition": "Actions run id for ci/failure. Give exactly one of number and run_id."
+        },
+        "ref": {
+          "type": "string",
+          "definition": "Branch or tag for deploy/status; runs whose workflow name contains 'deploy', newest first, at most 10."
+        },
+        "runs": {
+          "type": "array",
+          "definition": "pr/status: one line per Actions run on the head commit (run_id, workflow, event, status, conclusion, attempt, url, superseded), paged until GitHub's total_count is reached; runs_total and runs_complete say whether the list is whole. superseded is true when a newer run of the same workflow and event exists; latest_by_workflow rolls up only the newest runs."
+        },
+        "behind": {
+          "type": "boolean",
+          "definition": "True only when mergeable_state is 'behind', false only when it is 'clean', null otherwise with behind_note. Never false by inference. behind_by is not returned."
+        },
+        "log.text": {
+          "type": "string",
+          "definition": "ci/failure: at most 80 lines of the failing job's log ending at the failure, scrubbed of token-shaped strings before the lines are chosen, each line cut to 400 characters. Log text plus annotations is at most 6144 bytes. A log is never returned whole; the stream is read to a bounded tail."
+        },
+        "annotations": {
+          "type": "array",
+          "definition": "ci/failure: ##[error] and ##[warning] lines of the failing job's log (annotations_source names this), scrubbed, counted inside the 6 KB cap."
+        },
+        "in_progress": {
+          "type": "integer",
+          "definition": "ci/failure when nothing is failing: how many workflows' newest run is still running. A workflow whose newest run is running is not failing."
+        },
+        "content_withheld": {
+          "type": "boolean",
+          "definition": "True when the repo is read-excluded: names, states and links only."
         }
       }
     },
