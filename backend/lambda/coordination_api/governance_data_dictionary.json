@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-23.17",
+  "version": "2026-12-23.16",
   "updated_at": "2026-12-23T07:15:00Z",
   "last_change_summary": "ENC-TSK-T66-0A (ENC-PLN-109 W3-A, BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. New entity delivery_lease. A new mutation_type delivery_lease in the ENC-FTR-121 queue: a session asks, only io's approved card's apply writes the lease, one per repo, replaced by a conditional write, ended by io's revoke, the session's retirement or its deadline (default 7 days), read at each call. coordination_api gains GET /api/v1/coordination/delivery-leases (read or check) and POST /api/v1/coordination/delivery-leases/revoke (io only). The lease record carries an empty principal_kind. No session-callable action writes a lease.",
   "owners": [
