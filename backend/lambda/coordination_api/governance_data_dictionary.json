@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.03",
-  "updated_at": "2026-12-23T02:40:00Z",
-  "last_change_summary": "ENC-TSK-T63-0C (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.1, D-09): one GitHub App installation-token mint. coordination_api drops its own App JWT and token exchange (ENC-TSK-M27 copy) and calls the shared mint, enceladus_shared.github_app_auth.get_installation_token, with a scope of the one repository it reads and actions read; the paused-approvals reads (GET queue/paused-approvals) return the same shape. github_integration drops its own copy too and calls the shared mint with a scope per call (issues write on the repo for issue creation, contents read on the repo for commits/validate and commits/compare-main, organization_projects read or write plus issues read on the named repo for the Projects v2 calls); its routes, request and response shapes are unchanged. No response schema, route or entity changes. Packaging: github_integration has no layer, so its build vendors enceladus_shared/__init__.py, aws_clients.py and github_app_auth.py from the shared layer source (.build_extras, new 'src => dest' line form in _build.yml); coordination_api runs shared layer 15, which predates the scoped mint, so its build vendors github_app_auth.py to the function root. CI now fails the build when any code file other than the shared mint names the access-token endpoint or a second copy of github_app_auth.py exists.",
+  "version": "2026-12-23.06",
+  "updated_at": "2026-12-23T04:00:00Z",
+  "last_change_summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service.",
   "owners": [
     "enceladus-platform"
   ],
@@ -10640,9 +10640,70 @@
           "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
         }
       }
+    },
+    "projects.code_repos": {
+      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table.",
+      "fields": {
+        "code_repos": {
+          "type": "list<object>",
+          "default": [],
+          "definition": "The project's repo registry entries. Absent or empty means the project reads no repo through the registry, whatever its parent, its children or its single repo field hold.",
+          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, default_ref, tied_to_other_people, scan_run_id, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
+        },
+        "code_repos.repo": {
+          "type": "string",
+          "definition": "The repo as owner/name. A https://github.com/ URL form is accepted on input and stored as owner/name. Comparison is case-insensitive. One home: the same repo on two projects is refused (409 DUPLICATE_REPO)."
+        },
+        "code_repos.read_class": {
+          "type": "enum",
+          "enum": [
+            "readable",
+            "excluded"
+          ],
+          "definition": "readable: the code read surface may serve the repo. excluded: it may not; the refusal names io's rule and the evidence that would change it (A-15). Independent of write (D-28)."
+        },
+        "code_repos.write": {
+          "type": "boolean",
+          "definition": "The desk's write flag. A read-excluded repo may carry it, so its tasks still use the desk; on such a repo the desk returns names, states and links and no log text or file content (D-28)."
+        },
+        "code_repos.merge_mark": {
+          "type": "enum",
+          "enum": [
+            "io_word",
+            "when_green"
+          ],
+          "default": "io_word",
+          "definition": "io's standing word for a merge on the repo (D-23, D-26). Absent is treated as io_word. The mark changes only by io. enceladus is io_word; the gamma lane becomes when_green at W5, a change io makes then."
+        },
+        "code_repos.default_ref": {
+          "type": "string",
+          "definition": "Optional default read ref (a branch or tag name). Where none is given the repo's default branch applies."
+        },
+        "code_repos.tied_to_other_people": {
+          "type": "boolean",
+          "default": false,
+          "definition": "io sets this flag on a repo that holds data tied to other people (A-15). With read_class readable it requires scan_run_id (D-25)."
+        },
+        "code_repos.scan_run_id": {
+          "type": "string",
+          "definition": "The run id of a clean scan of the repo: the repo's own secrets scan plus a check for names, addresses, phone numbers and e-mail addresses in tracked files. The report holds counts and paths, never values. Refused combination: read_class readable, tied_to_other_people true, no scan_run_id (400 SCAN_RUN_REQUIRED on PUT, 422 on seed)."
+        },
+        "code_repos.note": {
+          "type": "string",
+          "definition": "Optional short text, 1 to 200 characters: counts and states, never values."
+        },
+        "code_repos_updated_at": {
+          "type": "string",
+          "definition": "UTC time of the last write of code_repos."
+        },
+        "code_repos_updated_by": {
+          "type": "string",
+          "definition": "The principal that wrote it: the human's email on a PUT, the auth mode or service name on the seed."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ.",
+  "change_summary": "ENC-TSK-T83-0A (ENC-PLN-111 W2.1): the graph repository seam gains a read surface (read, health, verify_connectivity, close) and one adapter factory, graph_repo.open_repository(creds, engine=None, driver_options=None); engine from arg or env GRAPH_ENGINE (default neo4j; falkordb is a slot for the io-kit layer DVP-TSK-M98 and raises GraphEngineUnavailable until it is attached). The eight driver opens (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup, probe_standing_projection, tools/backfill_graph.py) now open through it with their existing driver options; no behaviour change on Aura. graph_repo.py ships to the other functions through .build_extras.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -11986,6 +12047,21 @@
       "version": "2026-12-23.02",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T63-0A (ENC-PLN-109, BRD DOC-DAA271DB76AF section 5.8 surface S1): the MCP server now delivers its instructions to every client. server.py passes ENCELADUS_MCP_SERVER_INSTRUCTIONS to the Server constructor, so the initialize result of the streamable endpoint carries them; the coordination_api initialize branch returns them at the top level of the result, no longer inside serverInfo. The text is rewritten to its W0 form (what the connector is, the four tools, the short form of the GitHub rule block; under 1,200 characters; no action that is not live). mcp_server.deferred_tool_loading gains server_instructions_rule_block_version (value v1); a unit test fails when the version in the text and this entry differ."
+    },
+    {
+      "version": "2026-12-23.04",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0A (ENC-PLN-111 W2.1): the graph repository seam gains a read surface (read, health, verify_connectivity, close) and one adapter factory, graph_repo.open_repository(creds, engine=None, driver_options=None); engine from arg or env GRAPH_ENGINE (default neo4j; falkordb is a slot for the io-kit layer DVP-TSK-M98 and raises GraphEngineUnavailable until it is attached). The eight driver opens (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup, probe_standing_projection, tools/backfill_graph.py) now open through it with their existing driver options; no behaviour change on Aura. graph_repo.py ships to the other functions through .build_extras."
+    },
+    {
+      "version": "2026-12-23.05",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0B (ENC-PLN-111 W2.1): graph_sync's per-invocation repository is built through graph_repo.bind_repository(handle, ...) instead of naming Neo4jRepository; every graph_sync write already runs through the repository contract (captured tx.run statements on the batched path, repository session on the fallback path). No query or behaviour change on Aura."
+    },
+    {
+      "version": "2026-12-23.06",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service."
     }
   ]
 }

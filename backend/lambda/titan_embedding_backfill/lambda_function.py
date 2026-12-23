@@ -194,12 +194,9 @@ def _get_neo4j_credentials() -> Dict[str, str]:
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
-        from neo4j import GraphDatabase
+        import graph_repo
         creds = _get_neo4j_credentials()
-        _neo4j_driver = GraphDatabase.driver(
-            creds["NEO4J_URI"],
-            auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
-        )
+        _neo4j_driver = graph_repo.open_repository(creds).driver
     return _neo4j_driver
 
 

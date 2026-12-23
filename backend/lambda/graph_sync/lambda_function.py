@@ -426,7 +426,7 @@ def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
         try:
-            from neo4j import GraphDatabase
+            _graph_repo.require_driver()
         except ImportError:
             logger.error("[ERROR] neo4j driver not installed")
             return None
@@ -434,7 +434,8 @@ def _get_neo4j_driver():
         uri = creds["NEO4J_URI"]
         user = creds.get("NEO4J_USERNAME", "neo4j")
         password = creds["NEO4J_PASSWORD"]
-        _neo4j_driver = GraphDatabase.driver(uri, auth=(user, password))
+        _neo4j_driver = _graph_repo.open_repository(
+            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password}).driver
     return _neo4j_driver
 
 
@@ -2581,7 +2582,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # ENC-TSK-S47-0C: one repository per invocation over the module-level driver (built once per
     # container); entity upserts of the batch commit in one UNWIND transaction.
-    repo = _graph_repo.Neo4jRepository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
+    repo = _graph_repo.bind_repository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
                                        batching=_GRAPH_BATCH_TX, state_property_hash=EMBEDDING_HASH_PROPERTY)
     if repo.batching:
         repo.prefetch_node_state(_wa_prefetch_keys(records))

@@ -263,6 +263,8 @@ jobs:
         # No `continue-on-error`: a non-zero exit is fail-closed and blocks the deploy.
         run: |
           set -euo pipefail
+          # ENC-PLN-110 E-B1: only a workflow_dispatch can set this input; a push leaves it empty (fail-closed).
+          export ACKNOWLEDGE_DESTRUCTIVE="${{ github.event.inputs.acknowledge_replacements == 'true' && 'true' || 'false' }}"
           bash tools/pre-deploy-health-gate.sh \
             --stack "${{ steps.params.outputs.stack_name }}" \
             --template "${TEMPLATE_FILE}" \
@@ -509,11 +511,16 @@ jobs:
             --s3-prefix 02-compute/ \
             --parameter-overrides \
               DataStackName="${{ steps.params.outputs.data_stack_name }}" \
+              FeedIncremental="auto" \
+              FeedContentDiff="auto" \
+              FeedGzip="auto" \
+              FeedPublishMode="auto" \
+              FeedInvalidate="auto" \
               CoordinationInternalApiKey="${{ secrets.COORDINATION_INTERNAL_API_KEY }}" \
               AppConfigApplicationId="${APPCFG_APP}" \
               AppConfigEnvironmentId="${APPCFG_ENV}" \
               EnceladusCognitoClientSecret="${{ secrets.ENCELADUS_COGNITO_CLIENT_SECRET }}" \
-              SharedLayerArn="arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:15" \
+              SharedLayerArn="arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16" \
               HubExchangeIssuers='[{"name":"vagamod-keycloak","iss":"https://auth.vagamod.io/realms/mod-one-line-library","jwks_uri":"https://auth.vagamod.io/realms/mod-one-line-library/protocol/openid-connect/certs","audiences":["mod-web-app"]},{"name":"think-iograph","iss":"https://cognito-idp.us-west-2.amazonaws.com/us-west-2_y6bHKpNZN","jwks_uri":"https://cognito-idp.us-west-2.amazonaws.com/us-west-2_y6bHKpNZN/.well-known/jwks.json","audiences":["6eh4u69l1mqk1m4hfjspeibla8","2mvnpft2mhqa2rjer8179bca8c"]}]' \
               HubShellOrigins='https://think.thepup.io,https://vagamod.com,https://io.vagamod.com' \
               HubExchangeProducers='{"vagamod-keycloak":"vagamod","think-iograph":"think"}' \
