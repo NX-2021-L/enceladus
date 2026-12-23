@@ -9,6 +9,8 @@ name: Graph Plane Deploy
 # Plan and apply are split. Apply runs inside the GitHub Environment of the plane: v4-gamma for gamma, v3-prod for
 # production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
 #
+# Production (plane prod) runs tools/pre-deploy-health-gate.sh before the plan job and stops on a failure.
+#
 # Cost: the parts that create billed resources (network: bucket request-metrics filter; host: instance, volume, alarm)
 # need the pull request number that carries io's `cost-approved` label, applied by a person and not removed.
 
@@ -177,9 +179,42 @@ jobs:
           if [ "${PLANE}" = "gamma" ]; then env_name="v4-gamma"; else env_name="v3-prod"; fi
           echo "environment=${env_name}" >> "${GITHUB_OUTPUT}"
 
+  health_gate:
+    name: Pre-deploy health gate (production only)
+    needs: prepare
+    if: github.event.inputs.plane == 'prod'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
+      TEMPLATE: ${{ needs.prepare.outputs.template }}
+      PART: ${{ github.event.inputs.part }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # tools/pre-deploy-health-gate.sh guards the shared production stacks (Lambda snapshot, IsGamma, drift). It runs as it
+      # stands, before any production plan, and a failure stops the run. ENC-PLN-112.
+      - name: Run tools/pre-deploy-health-gate.sh
+        run: |
+          set -euo pipefail
+          template="${TEMPLATE}"
+          [ -n "${template}" ] || template="infrastructure/graph-plane/graph-network.yaml"
+          bash tools/pre-deploy-health-gate.sh --stack "${STACK_NAME}" --template "${template}" --region "${AWS_REGION}"
+
   plan:
     name: Plan (change set, no execute)
-    needs: prepare
+    needs: [prepare, health_gate]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || needs.health_gate.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
