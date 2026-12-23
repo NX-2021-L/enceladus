@@ -29,56 +29,82 @@ class PromoteRule(unittest.TestCase):
 
     def test_promote_that_first_carries_frozen_passes(self):
         self.assertFalse(self.frozen(marker("open"), marker("frozen")))
-        self.assertFalse(self.frozen(None, marker("frozen")))
+        self.assertFalse(self.frozen(None, marker("frozen")))  # base missing = open
 
     def test_cutover_promote_with_open_head_passes_on_frozen_base(self):
         self.assertFalse(self.frozen(marker("frozen"), marker("open")))
 
-    def test_open_open_passes(self):
+    def test_open_open_and_missing_missing_pass(self):
         self.assertFalse(self.frozen(marker("open"), marker("open")))
-
-    def test_missing_files_mean_open(self):
         self.assertFalse(self.frozen(None, None))
-        self.assertFalse(self.frozen(marker("frozen"), None))  # head lost the marker: opens
         self.assertFalse(self.frozen(None, marker("open")))
+        self.assertFalse(self.frozen(marker("open"), None))
 
-    def test_malformed_on_frozen_base_fails_closed(self):
-        self.assertTrue(self.frozen(marker("frozen"), "{not json"))
-        self.assertTrue(self.frozen(marker("frozen"), json.dumps({"state": "thawed", "governed_by": pf.DOC_ID})))
-        self.assertTrue(self.frozen(marker("frozen"), json.dumps({"state": "open"})))  # no governing doc
-        self.assertTrue(self.frozen(marker("frozen"), "[]"))
+    def test_missing_on_head_while_base_frozen_fails(self):
+        self.assertTrue(self.frozen(marker("frozen"), None))
 
-    def test_malformed_base_counts_as_frozen(self):
-        self.assertTrue(self.frozen("garbage", marker("frozen")))
-        self.assertFalse(self.frozen("garbage", marker("open")))  # a good open head repairs it
+    def test_malformed_or_unreadable_on_either_side_fails(self):
+        bad = ("{not json", "[]", "", json.dumps({"state": "thawed", "governed_by": pf.DOC_ID}),
+               json.dumps({"state": "open"}))
+        for b in bad:
+            self.assertTrue(self.frozen(marker("frozen"), b), b)   # malformed head, frozen base
+            self.assertTrue(self.frozen(marker("open"), b), b)     # malformed head, open base
+            self.assertTrue(self.frozen(None, b), b)               # malformed head, missing base
+            self.assertTrue(self.frozen(b, marker("open")), b)     # malformed base, good open head
+            self.assertTrue(self.frozen(b, marker("frozen")), b)
+            self.assertTrue(self.frozen(b, None), b)
 
     def test_other_head_branches_are_not_touched(self):
-        for ref in ("agent/ENC-TSK-1-x", "auto/sync-main-to-v4main-1", "v4/main", "hotfix/promote"):
-            self.assertFalse(self.frozen(marker("frozen"), marker("frozen"), ref), ref)
+        """Channel X and every other head into main pass this check, whatever the markers say."""
+        bad = "{oops"
+        for ref in ("agent/ENC-TSK-1-x", "hotfix/ENC-TSK-9-surgical", "auto/sync-main-to-v4main-1", "v4/main",
+                    "hotfix/promote", "auto/promote-v4main-to-main"):  # last one lacks the trailing '-'
+            for base, head in ((marker("frozen"), marker("frozen")), (marker("frozen"), None),
+                               (bad, bad), (None, bad)):
+                self.assertFalse(self.frozen(base, head, ref), (ref, base, head))
 
 
 class FlipRule(unittest.TestCase):
-    def ok(self, base, head, body=""):
-        return pf.decide_flip(base, head, body)["ok"]
+    M = pf.MARKER_PATH
 
-    def test_unchanged_needs_no_doc(self):
-        self.assertTrue(self.ok(marker("open"), marker("open")))
-        self.assertTrue(self.ok(None, None))
-        self.assertTrue(self.ok(None, marker("open")))
-        self.assertTrue(self.ok(marker("frozen"), marker("frozen")))
+    def ok(self, base, head, body="", files=None):
+        return pf.decide_flip(base, head, body, [self.M] if files is None else files)["ok"]
 
-    def test_flip_needs_doc_in_body(self):
+    def test_unchanged_needs_nothing(self):
+        for files in ([], ["a.py"], [self.M, "a.py"]):
+            self.assertTrue(self.ok(marker("open"), marker("open"), "", files))
+            self.assertTrue(self.ok(marker("frozen"), marker("frozen"), "", files))
+
+    def test_creating_the_file_with_state_open_is_allowed_with_other_files(self):
+        self.assertTrue(self.ok(None, marker("open"), "", [self.M, "tools/x.py", ".github/workflows/y.yml"]))
+        self.assertTrue(self.ok(None, None, "", ["tools/x.py"]))
+
+    def test_state_change_needs_doc_in_body(self):
         self.assertFalse(self.ok(marker("open"), marker("frozen")))
         self.assertFalse(self.ok(marker("frozen"), marker("open"), "no id here"))
-        self.assertFalse(self.ok(marker("frozen"), None))  # deleting a frozen marker is a flip
-        self.assertTrue(self.ok(marker("open"), marker("frozen"), f"opens the freeze per {pf.DOC_ID}"))
-        self.assertTrue(self.ok(marker("frozen"), marker("open"), f"{pf.DOC_ID}"))
+        self.assertTrue(self.ok(marker("open"), marker("frozen"), f"per {pf.DOC_ID}"))
+        self.assertTrue(self.ok(marker("frozen"), marker("open"), pf.DOC_ID))
+        self.assertTrue(self.ok(None, marker("frozen"), pf.DOC_ID))  # missing means open, so this is a change, alone
+
+    def test_state_change_must_be_alone_in_its_pull_request(self):
+        for base, head in ((marker("open"), marker("frozen")), (marker("frozen"), marker("open")),
+                           (marker("frozen"), None), (None, marker("frozen"))):
+            self.assertFalse(self.ok(base, head, pf.DOC_ID, [self.M, "README.md"]), (base, head))
+            self.assertFalse(self.ok(base, head, pf.DOC_ID, ["README.md"]), (base, head))  # marker not in list
+            self.assertTrue(self.ok(base, head, pf.DOC_ID, [self.M]), (base, head))
+
+    def test_missing_file_list_fails_a_state_change(self):
+        self.assertFalse(pf.decide_flip(marker("open"), marker("frozen"), pf.DOC_ID, None)["ok"])
 
     def test_other_doc_id_is_not_enough(self):
         self.assertFalse(self.ok(marker("open"), marker("frozen"), "DOC-3E8A49AA7305"))
 
     def test_malformed_head_always_fails(self):
         self.assertFalse(self.ok(marker("open"), "oops", pf.DOC_ID))
+
+    def test_repairing_a_malformed_base_is_a_change_and_must_be_alone(self):
+        self.assertFalse(self.ok("garbage", marker("open"), pf.DOC_ID, [self.M, "a"]))
+        self.assertTrue(self.ok("garbage", marker("open"), pf.DOC_ID, [self.M]))
 
 
 class Cli(unittest.TestCase):
@@ -90,20 +116,25 @@ class Cli(unittest.TestCase):
 
     def test_files_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as d:
-            base, head, body = Path(d, "b"), Path(d, "h"), Path(d, "body")
+            base, head, body, files = Path(d, "b"), Path(d, "h"), Path(d, "body"), Path(d, "files")
             base.write_text(marker("frozen"))
             head.write_text(marker("frozen"))
             body.write_text("x")
+            files.write_text(pf.MARKER_PATH + "\n")
             args = ["promote", "--head-ref", PROMOTE, "--base-file", str(base), "--head-file", str(head)]
             self.assertEqual(self.run_cli(args)[0], 0)  # relay mode: reports, does not fail
             self.assertEqual(self.run_cli(args + ["--fail-if-frozen"])[0], 1)
-            head.unlink()  # missing head = open
+            head.unlink()  # missing head on a frozen base = fail
+            self.assertEqual(self.run_cli(args + ["--fail-if-frozen"])[0], 1)
+            head.write_text(marker("open"))
             self.assertEqual(self.run_cli(args + ["--fail-if-frozen"])[0], 0)
-            self.assertEqual(self.run_cli(["flip", "--base-file", str(base), "--head-file", str(head),
-                                           "--body-file", str(body)])[0], 1)
+            flip = ["flip", "--base-file", str(base), "--head-file", str(head), "--body-file", str(body),
+                    "--changed-files", str(files)]
+            self.assertEqual(self.run_cli(flip)[0], 1)  # body lacks the doc id
             body.write_text(pf.DOC_ID)
-            self.assertEqual(self.run_cli(["flip", "--base-file", str(base), "--head-file", str(head),
-                                           "--body-file", str(body)])[0], 0)
+            self.assertEqual(self.run_cli(flip)[0], 0)
+            files.write_text(pf.MARKER_PATH + "\nREADME.md\n")
+            self.assertEqual(self.run_cli(flip)[0], 1)  # not alone
 
     def test_committed_marker_is_valid(self):
         text = (Path(__file__).resolve().parent.parent / pf.MARKER_PATH).read_text()
