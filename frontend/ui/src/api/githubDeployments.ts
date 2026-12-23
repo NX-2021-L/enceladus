@@ -1,8 +1,16 @@
-// Direct api.github.com reader for DM Gen2 (ENC-TSK-F62 AC-1, AC-3).
-// Token is a GitHub App installation access token vended at runtime by
-// GET /api/v1/auth/github-token — no build-time secrets required.
+// Legacy DM Gen2 reader (ENC-TSK-F62), retired by ENC-TSK-T62 / ENC-ISS-934.
+//
+// These functions used to read api.github.com with a GitHub App installation
+// token fetched from GET /api/v1/auth/github-token. That route returned the
+// unnarrowed App token to any request carrying a cookie named
+// enceladus_id_token, so the route and its client (api/githubToken.ts) were
+// removed. No browser code may hold a GitHub credential.
+//
+// The exports keep their signatures so useGitHubDeployments and its two
+// consumers still compile. Each call rejects without touching the network:
+// the Deployment Manager page shows its error state and the approval banner
+// stays hidden.
 
-import { getGitHubToken } from './githubToken'
 import type {
   GitHubDeployment,
   GitHubDeploymentStatus,
@@ -10,40 +18,23 @@ import type {
 } from '../types/githubDeployments'
 
 const REPO = 'NX-2021-L/enceladus'
-const GH_API = 'https://api.github.com'
 
-async function headers(): Promise<HeadersInit> {
-  const token = await getGitHubToken()
-  return {
-    Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-    Authorization: `Bearer ${token}`,
-  }
-}
-
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${GH_API}${path}`, { headers: await headers(), cache: 'no-store' })
-  if (!res.ok) throw new Error(`GitHub API ${res.status} — ${path}`)
-  return res.json() as Promise<T>
+function retired<T>(path: string): Promise<T> {
+  return Promise.reject(
+    new Error(`GitHub reader retired: the browser token route was removed (ENC-ISS-934) — ${path}`),
+  )
 }
 
 export async function fetchDeployments(limit = 20): Promise<GitHubDeployment[]> {
-  return get<GitHubDeployment[]>(
-    `/repos/${REPO}/deployments?per_page=${limit}&sort=created&direction=desc`,
-  )
+  return retired<GitHubDeployment[]>(`/repos/${REPO}/deployments?per_page=${limit}`)
 }
 
 export async function fetchDeploymentStatuses(
   deploymentId: number,
 ): Promise<GitHubDeploymentStatus[]> {
-  return get<GitHubDeploymentStatus[]>(
-    `/repos/${REPO}/deployments/${deploymentId}/statuses?per_page=1`,
-  )
+  return retired<GitHubDeploymentStatus[]>(`/repos/${REPO}/deployments/${deploymentId}/statuses`)
 }
 
 export async function fetchRecentRuns(limit = 30): Promise<GitHubWorkflowRun[]> {
-  const data = await get<{ workflow_runs: GitHubWorkflowRun[] }>(
-    `/repos/${REPO}/actions/runs?per_page=${limit}&branch=main`,
-  )
-  return data.workflow_runs
+  return retired<GitHubWorkflowRun[]>(`/repos/${REPO}/actions/runs?per_page=${limit}`)
 }

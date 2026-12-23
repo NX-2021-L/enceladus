@@ -1,12 +1,11 @@
 """auth_refresh/lambda_function.py
 
-Lambda endpoint for refreshing Cognito tokens and vending GitHub App tokens.
+Lambda endpoint for refreshing Cognito tokens and the PWA session routes.
 
 Routes (via API Gateway proxy):
     POST /api/v1/auth/refresh          — Cognito token refresh
     POST /api/v1/auth/logout           — revoke the refresh token, clear the auth cookies (DVP-TSK-B41)
     GET  /api/v1/app/refresh           — Clear-Site-Data: cache, storage, executionContexts (DVP-TSK-B42)
-    GET  /api/v1/auth/github-token     — GitHub App installation access token
     OPTIONS /api/v1/auth/*             (CORS preflight)
 
 Auth (POST /refresh):
@@ -14,10 +13,13 @@ Auth (POST /refresh):
     Calls Cognito InitiateAuth with REFRESH_TOKEN_AUTH flow.
     Returns new id_token as an HttpOnly cookie + session timestamp cookie.
 
-Auth (GET /github-token):
-    Requires valid Cognito session cookie (enceladus_id_token).
-    Returns a short-lived GitHub App installation access token for
-    direct api.github.com reads (read:deployments, actions scopes).
+Removed (ENC-TSK-T62 / ENC-ISS-934):
+    GET /api/v1/auth/github-token used to return a GitHub App installation
+    token to any request that carried a cookie named enceladus_id_token; the
+    cookie was never verified. The handler, its gateway route and the App
+    token minting are gone from this function. This Lambda mints no GitHub
+    credential and no route here may return one. A GET on that path now falls
+    through to the 405 below.
 
 Environment variables:
     COGNITO_USER_POOL_ID        us-east-1_b2D0V3E1k
@@ -25,9 +27,6 @@ Environment variables:
     COGNITO_REGION              default: us-east-1
     COGNITO_HOSTED_LOGOUT       optional kill-switch for the Hosted-UI logout hop: unset/'true' = on,
                                 'false' = POST /auth/logout returns logout_url null (DVP-TSK-B41)
-    GITHUB_APP_ID               GitHub App numeric ID
-    GITHUB_INSTALLATION_ID      Installation ID for NX-2021-L org
-    GITHUB_PRIVATE_KEY_SECRET   Secrets Manager secret name (default: devops/github-app/private-key)
 
 CORS:
     Allows https://jreese.net only. Returns CORS headers on every response.
@@ -52,12 +51,6 @@ from botocore.exceptions import BotoCoreError, ClientError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # sibling module when loaded by path (tests)
 import passkeys  # ENC-TSK-Q83: thin passkey routes (does not import this module)
 
-from enceladus_shared.github_app_auth import (
-    GitHubAppConfig,
-    generate_app_jwt as _shared_generate_app_jwt,
-    get_installation_token as _shared_get_installation_token,
-)
-
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -65,8 +58,6 @@ from enceladus_shared.github_app_auth import (
 COGNITO_REGION = os.environ.get("COGNITO_REGION", "us-east-1")
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "us-east-1_b2D0V3E1k")
 COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "6q607dk3liirhtecgps7hifmlk")
-# Lambda deployment region — used for Secrets Manager (secret lives co-located with Lambda)
-LAMBDA_REGION = os.environ.get("AWS_REGION", "us-west-2")
 CORS_ORIGIN = "https://enceladus.jreese.net"
 ID_TOKEN_MAX_AGE = 3600       # 1 hour
 SESSION_COOKIE_MAX_AGE = 3600  # 1 hour
@@ -101,10 +92,6 @@ WEBUI_OAUTH_REDIRECT_URI = os.environ.get(
     "WEBUI_OAUTH_REDIRECT_URI",
     "https://enceladus-gamma.jreese.net/api/v1/auth/callback",
 )
-GITHUB_APP_ID = os.environ.get("GITHUB_APP_ID", "")
-GITHUB_INSTALLATION_ID = os.environ.get("GITHUB_INSTALLATION_ID", "")
-GITHUB_PRIVATE_KEY_SECRET = os.environ.get("GITHUB_PRIVATE_KEY_SECRET", "devops/github-app/private-key")
-GITHUB_API_BASE = "https://api.github.com"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -192,30 +179,6 @@ def _error(status_code: int, message: str) -> Dict:
     return _response(status_code, {"success": False, "error": message})
 
 
-# ---------------------------------------------------------------------------
-# GitHub App token vending
-# ---------------------------------------------------------------------------
-
-# ENC-TSK-O07 (ENC-ISS-621 C4): minting/caching/retry hardening now lives in
-# enceladus_shared.github_app_auth. These wrappers keep the local call
-# signatures call sites already use.
-_GITHUB_APP_CONFIG = GitHubAppConfig(
-    app_id=GITHUB_APP_ID,
-    installation_id=GITHUB_INSTALLATION_ID,
-    private_key_secret=GITHUB_PRIVATE_KEY_SECRET,
-    region=LAMBDA_REGION,
-    api_base=GITHUB_API_BASE,
-)
-
-
-def _generate_app_jwt() -> str:
-    return _shared_generate_app_jwt(_GITHUB_APP_CONFIG)
-
-
-def _get_installation_token() -> str:
-    return _shared_get_installation_token(_GITHUB_APP_CONFIG)
-
-
 def _extract_id_token(event: Dict) -> Optional[str]:
     """Extract enceladus_id_token from Cookie header or event.cookies."""
     for pair in _iter_cookie_pairs(event):
@@ -266,25 +229,6 @@ def _refresh_tokens(refresh_token: str) -> Dict[str, str]:
         "id_token": id_token,
         "access_token": result.get("AccessToken", ""),
     }
-
-
-# ---------------------------------------------------------------------------
-# GitHub token handler
-# ---------------------------------------------------------------------------
-
-def _handle_github_token(event: Dict) -> Dict:
-    id_token = _extract_id_token(event)
-    if not id_token:
-        return _error(401, "Not authenticated. Sign in first.")
-
-    try:
-        gh_token = _get_installation_token()
-    except ValueError as exc:
-        logger.error("github token vend failed: %s", exc)
-        return _error(502, "GitHub token unavailable")
-
-    logger.info("github installation token vended")
-    return _response(200, {"token": gh_token, "expires_in": 3600})
 
 
 # ---------------------------------------------------------------------------
@@ -824,9 +768,6 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
         (event.get("requestContext") or {}).get("http", {}).get("path")
         or event.get("path", "")
     )
-
-    if method == "GET" and path.rstrip("/").endswith("/github-token"):
-        return _handle_github_token(event)
 
     # ENC-TSK-K95: Cognito Hosted-UI authorization-code callback for the v4
     # cockpit (same-origin login, no Lambda@Edge).
