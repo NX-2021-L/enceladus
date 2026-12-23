@@ -558,7 +558,7 @@ def _tool_namespace(tool_name: str) -> str:
         return "projects"
     if name.startswith("tracker_"):
         return "tracker"
-    if name in {"checkout_task", "release_task", "advance_task_status", "append_worklog", "validate_commit_complete"}:
+    if name in {"checkout_task", "release_task", "checkout_recover", "web_verify", "advance_task_status", "append_worklog", "validate_commit_complete"}:
         return "checkout"
     if name.startswith("documents_") or name == "check_document_policy":
         return "documents"
@@ -1691,7 +1691,10 @@ CLIENT_AUDIT_HEADERS = {
 WRITE_AUDIT_TOOLS = frozenset({
     "tracker_create", "tracker_set", "documents_put", "documents_patch",
     "checkout_task", "release_task", "advance_task_status", "append_worklog",
+    "checkout_recover",  # ENC-TSK-T66-0P
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
+    "github_commit_create",  # ENC-TSK-T66-0O
+    "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
@@ -4144,7 +4147,8 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "Compact read-only discovery surface over governed Enceladus resources. "
                 "Use action + arguments to access project, tracker, document, deploy, changelog, "
                 "governance, reference, source code (code.repos, code.tree, code.search, code.get), "
-                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status) "
+                "pull requests and CI (github.pr.status, github.pr.list, github.ci.failure, github.deploy.status), "
+                "Actions runs (github.run.list, github.run.jobs, github.deploy.lambda for a Lambda deploy's evidence) "
                 "and health lookups. "
                 "action=actions.schemas lists action schemas and annotations; the full list is large, so pass "
                 "names (an array of action names) or via (search, execute or coordination) to ask for fewer."
@@ -4313,7 +4317,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
                 "github.pr.update_branch brings its head up to date, "
                 "github.pr.update sets its title and description (the desk keeps its own CCI block), "
-                "github.pr.close and github.pr.reopen close and reopen it."
+                "github.pr.close and github.pr.reopen close and reopen it. "
+                "Runs: github.run.rerun re-runs a finished run, github.run.start starts one GitHub holds as action_required, "
+                "github.run.dispatch starts a workflow_dispatch workflow; an Environment gate is always io's."
             ),
             inputSchema={
                 "type": "object",
@@ -6242,6 +6248,60 @@ def _raw_tool_definitions() -> list[Tool]:
                     },
                 },
                 "required": ["record_id", "governance_hash"],
+            },
+        ),
+        Tool(
+            name="checkout_recover",
+            description=(
+                "Clear a task's checkout that is stuck behind a dead agent session (ENC-TSK-T66-0P). "
+                "Pass your own ENC-SES id as provider and its Session Claim ID as sci. The checkout service clears "
+                "it only when the holder's session is verifiably ended (absent, retired, or past its claim TTL); a live "
+                "holder's checkout is never touched, and a holder that is not an agent session is refused. "
+                "If you hold the checkout yourself this is an ordinary release."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {
+                        "type": "string",
+                        "description": "The task record ID whose checkout is stuck.",
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Your own agent session id (ENC-SES-...).",
+                    },
+                    "sci": {
+                        "type": "string",
+                        "description": "Your Session Claim ID returned by agent.claim.",
+                    },
+                    "governance_hash": {
+                        "type": "string",
+                        "description": "Current governance hash for write authorization.",
+                    },
+                },
+                "required": ["record_id", "provider", "sci", "governance_hash"],
+            },
+        ),
+        Tool(
+            name="web_verify",
+            description=(
+                "Check that a deployed site answers, and get the web_deploy_evidence for deploy-success (ENC-TSK-T66-0S). "
+                "The checkout service makes one GET over https to a host registered on the task's own components "
+                "(a component whose component_address_class is https_url) and returns only url, http_status and "
+                "checked_at: pass those three as transition_evidence.web_deploy_evidence. No redirect is followed, "
+                "no request header of yours is sent, and addresses that are not publicly routable are refused. "
+                "Needs your ENC-SES id, its Session Claim ID, and the active checkout on the task."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "description": "The task you hold the checkout on."},
+                    "url": {"type": "string", "description": "The https URL to check; its host must be registered on one of the task's components."},
+                    "provider": {"type": "string", "description": "Your own agent session id (ENC-SES-...)."},
+                    "sci": {"type": "string", "description": "Your Session Claim ID returned by agent.claim."},
+                    "governance_hash": {"type": "string", "description": "Current governance hash for write authorization."},
+                },
+                "required": ["record_id", "url", "provider", "sci", "governance_hash"],
             },
         ),
         Tool(
@@ -10648,6 +10708,76 @@ async def _release_task(args: dict) -> list[TextContent]:
     return _result_text(resp)
 
 
+async def _checkout_recover(args: dict) -> list[TextContent]:
+    """checkout_recover -- clear a checkout stuck behind a dead session (ENC-TSK-T66-0P; the route is ENC-TSK-O37).
+
+    A thin client of POST .../task/{id}/recover. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID; only a verifiably ended holder's checkout is cleared; a live holder is
+    refused with 409."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    record_id = args["record_id"]
+    try:
+        project_id, record_type, rid = _parse_record_id(record_id)
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"checkout.recover only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    if not provider or not sci:
+        return _result_text({
+            "error": "provider (your own ENC-SES id) and sci (your Session Claim ID) are required for checkout.recover",
+            "required_fields": ["provider", "sci"],
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/recover", payload=payload)
+    return _result_text(resp)
+
+
+async def _web_verify(args: dict) -> list[TextContent]:
+    """web_verify -- web_deploy_evidence for a task that deploys a site (ENC-TSK-T66-0S, lane D gap G2).
+
+    A thin client of POST .../task/{id}/web_verify. Every rule is the checkout service's: the caller is a live agent
+    session with a valid Session Claim ID that holds the checkout, the host is registered on the task's own components,
+    the address must be publicly routable, and only url, http_status and checked_at come back."""
+    governance_error = _require_governance_hash(args)
+    if governance_error:
+        return _result_text({"error": governance_error})
+
+    try:
+        project_id, record_type, rid = _parse_record_id(args["record_id"])
+    except ValueError as exc:
+        return _result_text({"error": str(exc)})
+    if record_type != "task":
+        return _result_text({"error": f"web.verify only applies to tasks, not {record_type}"})
+
+    provider = (args.get("provider") or "").strip()
+    sci = (args.get("sci") or "").strip()
+    url = args.get("url")
+    missing = [n for n, v in (("provider", provider), ("sci", sci), ("url", url if isinstance(url, str) and url.strip() else "")) if not v]
+    if missing:
+        return _result_text({
+            "error": "provider (your own ENC-SES id), sci (your Session Claim ID) and url are required for web.verify",
+            "required_fields": missing,
+        })
+    payload: Dict[str, Any] = {
+        "provider": provider,
+        "sci": sci,
+        "url": url,
+        "governance_hash": args.get("governance_hash", ""),
+    }
+    resp = _checkout_api_request("POST", f"/{project_id}/{record_type}/{rid}/web_verify", payload=payload)
+    return _result_text(resp)
+
+
 async def _advance_task_status(args: dict) -> list[TextContent]:
     """advance_task_status — Advance a task's lifecycle status via the checkout service."""
     governance_error = _require_governance_hash(args)
@@ -11630,6 +11760,58 @@ async def _github_pr_update_branch(args: dict) -> list[TextContent]:
     return await _desk_write("github.pr.update_branch", args)
 
 
+async def _github_commit_create(args: dict) -> list[TextContent]:
+    """github.commit.create (ENC-TSK-T66-0O): commit files, or the inverse of one commit, to an agent/* branch; never forced."""
+    return await _desk_write("github.commit.create", args)
+async def _github_run_jobs(args: dict) -> list[TextContent]:
+    """github.run.jobs: every job of a run (or one job) with the fields deploy-success validates; no log text."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.jobs", passed)))
+
+
+async def _github_deploy_lambda(args: dict) -> list[TextContent]:
+    """github.deploy.lambda (ENC-TSK-T66-0P): the Lambda deploy evidence of a Gen2 deploy job, read from its log."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.deploy.lambda", passed)))
+
+
+async def _github_run_list(args: dict) -> list[TextContent]:
+    """github.run.list: the Actions runs of a branch or a bare commit, optionally one workflow file."""
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.list", passed)))
+
+
+# ENC-TSK-T66-0R: the Actions run desk writes (github.run.rerun, github.run.start, github.run.dispatch). The logic is in
+# mcp_server/desk_runs.py; the transport is the pull request verbs' own (one POST on the checkout-service API, never retried).
+def _run_write_client():
+    from mcp_server.desk_runs import RunWriteClient
+
+    return RunWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+
+
+async def _run_write(action: str, args: dict) -> list[TextContent]:
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    return _result_text(await asyncio.to_thread(lambda: _run_write_client().write(action, passed)))
+
+
+async def _github_run_rerun(args: dict) -> list[TextContent]:
+    """github.run.rerun: re-run a finished run (its failed jobs by default); never retried automatically."""
+    return await _run_write("github.run.rerun", args)
+
+
+async def _github_run_start(args: dict) -> list[TextContent]:
+    """github.run.start: start a run GitHub holds as action_required. Never an Environment approval."""
+    return await _run_write("github.run.start", args)
+
+
+async def _github_run_dispatch(args: dict) -> list[TextContent]:
+    """github.run.dispatch: start a workflow_dispatch workflow on a ref; returns the run it started when it can be found."""
+    return await _run_write("github.run.dispatch", args)
+
+
 async def _github_pr_update(args: dict) -> list[TextContent]:
     """github.pr.update: the title and description of the task's own open pull request (ENC-TSK-T66-0Q)."""
     return await _desk_write("github.pr.update", args)
@@ -12032,6 +12214,8 @@ _TOOL_HANDLERS = {
     # ENC-FTR-037: Checkout service tools
     "checkout_task": _checkout_task,
     "release_task": _release_task,
+    "checkout_recover": _checkout_recover,
+    "web_verify": _web_verify,
     "advance_task_status": _advance_task_status,
     "append_worklog": _append_worklog,
     "validate_commit_complete": _validate_commit_complete,
@@ -12075,6 +12259,13 @@ _TOOL_HANDLERS = {
     "github_pr_open": _github_pr_open,
     "github_pr_merge": _github_pr_merge,
     "github_pr_update_branch": _github_pr_update_branch,
+    "github_commit_create": _github_commit_create,
+    "github_run_jobs": _github_run_jobs,
+    "github_run_list": _github_run_list,
+    "github_deploy_lambda": _github_deploy_lambda,
+    "github_run_rerun": _github_run_rerun,
+    "github_run_start": _github_run_start,
+    "github_run_dispatch": _github_run_dispatch,
     "github_pr_update": _github_pr_update,
     "github_pr_close": _github_pr_close,
     "github_pr_reopen": _github_pr_reopen,

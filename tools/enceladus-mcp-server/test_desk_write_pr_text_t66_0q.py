@@ -126,7 +126,7 @@ def test_the_registration_is_complete_and_the_caps_copies_carry_the_new_actions(
     ]
     assert raw[0] == raw[1] == raw[2]
     caps = {x["name"]: x for x in json.loads(raw[0])["actions"]}
-    assert len(caps) == 136
+    assert len(caps) >= 136  # 136 after T66-0Q; later lanes add actions (T66-0R: +5), so the floor is what this test owns
     for name in NEW:
         assert name in caps and set(caps[name]["inputSchema"]["required"]) >= {"record_id", "pr_number", "provider", "sci"}
     assert {"title", "description"} <= set(caps["github.pr.update"]["inputSchema"]["properties"])

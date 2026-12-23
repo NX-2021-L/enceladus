@@ -111,6 +111,10 @@ from enceladus_shared.github_app_auth import (
 )
 
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
+import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
+import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
+import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
+import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -1435,10 +1439,34 @@ def _lookup_token(token_id: str) -> Optional[dict]:
             "task_id": item.get("task_id", {}).get("S"),
             "project_id": item.get("project_id", {}).get("S"),
             "created_at": item.get("created_at", {}).get("S"),
+            # ENC-TSK-T66-0P: a CCI a task moved back past is kept, marked superseded, so a pull request of the
+            # earlier pass can still be shown to belong to the task; the commit gate refuses it (status != active)
+            "status": item.get("status", {}).get("S") or "active",
+            "superseded_at": item.get("superseded_at", {}).get("S"),
+            "superseded_by": item.get("superseded_by", {}).get("S"),
         }
     except ClientError as exc:
         logger.warning("Token lookup failed for %s: %s", token_id, exc)
         return None
+
+
+def _supersede_token(token_id: str, by: str) -> bool:
+    """Write a token record back marked superseded, every other attribute kept (ENC-TSK-T66-0P). Uses the
+    function's existing GetItem and PutItem on the table; no new grant. True when the record is now superseded."""
+    try:
+        resp = _ddb.get_item(TableName=CHECKOUT_TOKENS_TABLE, Key={"pk": {"S": token_id}})
+        item = resp.get("Item")
+        if not item:
+            return False
+        item = dict(item)
+        item["status"] = {"S": "superseded"}
+        item["superseded_at"] = {"S": datetime.now(timezone.utc).isoformat()}
+        item["superseded_by"] = {"S": str(by or "")}
+        _ddb.put_item(TableName=CHECKOUT_TOKENS_TABLE, Item=item)
+        return True
+    except ClientError as exc:
+        logger.warning("Token supersede failed for %s: %s", token_id, exc)
+        return False
 
 
 def _delete_token(token_id: str) -> None:
@@ -3641,6 +3669,25 @@ def _invoke_assistant(
         )
 
 
+def _closed_gate_base_branch(task: dict, owner: str, repo: str) -> str:
+    """ENC-TSK-T66-0P (lane D, G7): the branch a code_only close compares its commit with.
+
+    The task's own github_base_branch wins; otherwise a task that deploys to gamma compares with the repo
+    registry's working branch (enceladus: v4/main), and anything else stays on main. The registry is read only
+    when a gamma task needs it, and a registry that cannot be read leaves main (the stricter answer).
+    """
+    entry = None
+    explicit = str(task.get("github_base_branch") or "").strip()
+    if not explicit and str(task.get("deploy_target") or "").strip().lower() == "gamma":
+        try:
+            registry = _desk_writes._code_repos.load_registry(_ddb, PROJECTS_TABLE)
+            found = _desk_writes._code_repos.lookup(registry, f"{owner}/{repo}")
+            entry = found["entry"] if found else None
+        except Exception as exc:  # noqa: BLE001 - any failure leaves main
+            logger.warning("closed gate: the repo registry could not be read (%s); base stays main", type(exc).__name__)
+    return _gaps.closed_base_branch(task, entry)
+
+
 def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     """POST .../advance — Advance status with gate validation + token issuance."""
     target_status = (body.get("target_status") or "").strip().lower()
@@ -3733,10 +3780,26 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             },
         )
 
+    # ENC-TSK-T66-0P (lane D, G4): the one re-entry and the backward moves the tracker's own tables allow.
+    # None for every forward move, so every forward gate below answers exactly as before.
+    nonforward = _gaps.classify(current_status, target_status, transition_type, ALLOWED_TRANSITIONS_BY_TYPE)
+    # pr -> committed with a new commit_sha is a commit, not a bare revert: the committed gate below runs in full
+    # (validate, new CCI, commit_sha set); the tracker still decides whether its own revert rule wants a reason.
+    recommit = _gaps.is_recommit(nonforward, target_status, transition_evidence)
+    if recommit:
+        nonforward = None
+        # The tracker wants a revert_reason on every backward move, and lane C's action sends only the commit. So the
+        # service supplies its own reason; one the agent gives still wins.
+        if not _gaps.revert_reason(transition_evidence):
+            transition_evidence = dict(transition_evidence)
+            transition_evidence["revert_reason"] = (
+                f"new commit {str(transition_evidence.get('commit_sha') or '').strip()[:12]} on the open pull request"
+            )
+
     if target_status != "in-progress":
         # in-progress is handled by checkout below; all other statuses are arc-gated
         allowed = ALLOWED_TRANSITIONS_BY_TYPE.get(transition_type, [])
-        if target_status not in allowed:
+        if nonforward is None and target_status not in allowed:
             return _validation_error(
                 400,
                 (
@@ -3901,7 +3964,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     # Parent tasks (those with subtask_ids) cannot advance from coding-complete
     # onward unless all direct children have reached at least that same stage.
     # Children with shortened arcs (no_code at 'closed') satisfy any stage.
-    if target_status != "in-progress":
+    if target_status != "in-progress" and nonforward is None:
         subtask_error = _validate_subtask_gate(
             project_id, task_id, task, target_status,
         )
@@ -3910,8 +3973,67 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
 
     # --- Per-status gate logic ---
     response_extras: dict = {}
+    recommit_pending: Optional[Tuple[str, str]] = None  # (new CCI, old CCI) until the tracker accepts the move
 
-    if target_status == "in-progress":
+    if nonforward is not None:
+        # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
+        # checks and the arc check ran above); the holder check and the reason are here. Evidence gates apply to
+        # forward moves only, as in the tracker: a revert carries its reason instead.
+        if not active_session:
+            return _validation_error(
+                409,
+                f"Task must be checked out to move from '{current_status}' to '{target_status}'. Use checkout first.",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                example_fix=_example_checkout_fix(task_id),
+            )
+        if provider != session_id:
+            return _validation_error(
+                409,
+                f"Task is checked out by '{session_id}'. Only the holder can move it from "
+                f"'{current_status}' to '{target_status}'; got '{provider}'.",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                extra_details={"checkout_holder": session_id},
+            )
+        nf_reason = _gaps.revert_reason(transition_evidence)
+        if nonforward.needs_reason and not nf_reason:
+            return _validation_error(
+                400,
+                f"Moving {task_id} back from '{current_status}' to '{target_status}' requires "
+                "transition_evidence.revert_reason (a non-empty sentence saying why).",
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                required_fields=["transition_evidence.revert_reason"],
+                example_fix=_example_advance_fix(task_id, target_status, provider or session_id or "<provider>", transition_type),
+            )
+        if nonforward.resets_pass:
+            # The reset marker is written BEFORE the move, and the move is refused if it cannot be written: a marker
+            # without a move only makes the later gates stricter, a move without a marker would let the earlier
+            # pass's merge and deploy evidence satisfy them again.
+            try:
+                mark_status, _mark = _log_task(
+                    project_id, task_id,
+                    _gaps.reset_marker_note(nonforward, provider, nf_reason),
+                    provider=provider, governance_hash=governance_hash,
+                )
+            except Exception as exc:  # noqa: BLE001 - typed refusal below, nothing was moved
+                logger.warning("non-forward move on %s: reset marker write raised %s", task_id, type(exc).__name__)
+                mark_status = 0
+            if mark_status not in (200, 201):
+                return _validation_error(
+                    503,
+                    f"The reset marker for moving {task_id} back from '{current_status}' to '{target_status}' could not "
+                    "be written, so the task was not moved. Nothing changed; retry.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                )
+        response_extras["non_forward"] = {
+            "kind": nonforward.kind, "from": current_status, "to": target_status,
+            "evidence_of_the_earlier_pass_reset": nonforward.resets_pass,
+        }
+
+    elif target_status == "in-progress":
         # Delegate to checkout handler (checkout + advance); ENC-TSK-S39-0B: reuse the task read above
         return _handle_checkout(project_id, task_id, body, prefetched_task=task)
 
@@ -3938,6 +4060,24 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
 
     elif target_status == "committed":
         # Unreachable for no_code (blocked by ALLOWED_TRANSITIONS_BY_TYPE above)
+        if recommit:
+            # ENC-TSK-T66-0P: committing again from pr is a move back, so it keeps the move-back caller checks
+            if not active_session:
+                return _validation_error(
+                    409,
+                    f"Task must be checked out to move from '{current_status}' to 'committed'. Use checkout first.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                    example_fix=_example_checkout_fix(task_id),
+                )
+            if provider != session_id:
+                return _validation_error(
+                    409,
+                    f"Task is checked out by '{session_id}'. Only the holder can commit again from 'pr'; got '{provider}'.",
+                    task_id=task_id, current_status=current_status, target_status=target_status,
+                    transition_type=transition_type, provider=provider or session_id,
+                    extra_details={"checkout_holder": session_id},
+                )
         commit_sha = (transition_evidence.get("commit_sha") or "").strip()
         if not commit_sha:
             return _validation_error(
@@ -4027,10 +4167,17 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             )
 
         # Generate + store Commit Complete ID
+        previous_cci = task.get("commit_complete_id", "")
         cci = _generate_token("CCI")
         _store_token(cci, "CCI", task_id, project_id)
-        # Store on task record
-        _set_task_field(project_id, task_id, "commit_complete_id", cci, provider=provider)
+        if recommit:
+            # ENC-TSK-T66-0P: committing again on an open pull request. The task keeps its earlier CCI until the tracker
+            # has accepted the move; only then is the new one written to the task and the earlier one superseded (kept
+            # on file as this task's, so the commit gate refuses it and its own pull request is still provable).
+            recommit_pending = (cci, previous_cci)
+        else:
+            # Store on task record
+            _set_task_field(project_id, task_id, "commit_complete_id", cci, provider=provider)
         response_extras["commit_complete_id"] = cci
         response_extras["commit_approval_id_consumed"] = cai_on_record
 
@@ -4089,6 +4236,18 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 target_status=target_status,
                 transition_type=transition_type,
                 provider=provider or session_id,
+                required_fields=["pr_id", "merged_at"],
+            )
+        # ENC-TSK-T66-0P (lane D, G4): after the task went back to rework its commit, the pull request of the
+        # earlier pass is stale evidence. Nothing changes for a task that never went back.
+        stale_reason = _gaps.stale_merge_reason(
+            _gaps.reset_time(task.get("history")), task.get("merge_evidence"), pr_id, merged_at,
+        )
+        if stale_reason:
+            return _validation_error(
+                409, stale_reason,
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
                 required_fields=["pr_id", "merged_at"],
             )
         owner = transition_evidence.get("owner")
@@ -4185,6 +4344,16 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                     required_fields=[ev_label],
                 )
         transition_evidence[ev_key] = evidence_obj
+        # ENC-TSK-T66-0P (lane D, G4): a deploy, lambda or web evidence object stamped before the task went back
+        # to rework its commit is the earlier pass's evidence.
+        stale_ev = _gaps.stale_evidence_reason(_gaps.reset_time(task.get("history")), ev_key, evidence_obj)
+        if stale_ev:
+            return _validation_error(
+                409, stale_ev,
+                task_id=task_id, current_status=current_status, target_status=target_status,
+                transition_type=transition_type, provider=provider or session_id,
+                required_fields=[ev_label],
+            )
         if components:
             try:
                 component_required_policies = (
@@ -4284,7 +4453,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                             provider=provider or session_id,
                             required_fields=["transition_evidence.owner", "transition_evidence.repo"],
                         )
-                    base_branch = (task.get("github_base_branch") or "main").strip() or "main"
+                    base_branch = _closed_gate_base_branch(task, owner, repo)
                     valid, reason = _validate_code_on_main_evidence(
                         owner, repo, evidence_obj, base_branch=base_branch
                     )
@@ -4397,6 +4566,9 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         governance_hash=governance_hash,
     )
     if advance_status not in (200, 201):
+        if recommit_pending:
+            # the tracker refused: the task still carries its earlier CCI, and the new one is not left behind
+            _delete_token(recommit_pending[0])
         return _validation_error(
             advance_status,
             advance_result.get("error", f"Status advance failed (HTTP {advance_status})"),
@@ -4408,6 +4580,25 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             extra_details={"tracker_response": advance_result},
         )
 
+    # --- Post-advance: a re-commit's new CCI goes onto the task, the earlier one is superseded ---
+    if recommit_pending:
+        new_cci, old_cci = recommit_pending
+        ls, _ = _set_task_field(project_id, task_id, "commit_complete_id", new_cci, provider=provider)
+        if ls not in (200, 201):
+            # The task still carries its earlier CCI, so that one stays valid: it is superseded only once the task
+            # carries the new one, and the new record is removed. Advance to committed again to retry.
+            logger.warning("re-commit on %s: the new CCI could not be written to the task (HTTP %s)", task_id, ls)
+            _delete_token(new_cci)
+            response_extras.pop("commit_complete_id", None)
+            response_extras["commit_complete_id_warning"] = (
+                "the move to committed was accepted but the new CCI could not be written to the task; "
+                "the earlier CCI is still the task's and is still valid. Advance to committed again to retry."
+            )
+        elif old_cci and old_cci != new_cci:
+            response_extras["commit_complete_id_superseded"] = old_cci
+            if not _supersede_token(old_cci, provider or session_id):
+                response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"
+
     # --- Post-advance: clear tokens on deploy-success ---
     if target_status == "deploy-success":
         cai_on_record = task.get("commit_approval_id", "")
@@ -4418,6 +4609,44 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         if cci_on_record:
             _delete_token(cci_on_record)
             _set_task_field(project_id, task_id, "commit_complete_id", "", provider=provider)
+
+    # --- ENC-TSK-T66-0P (lane D, G4): after a move backward, drop the earlier pass's evidence ---
+    if nonforward is not None:
+        cleared: list = []
+        issued: list = []
+        if nonforward.clear_tokens:
+            for field, token_key in (("commit_approval_id", "CAI"), ("commit_complete_id", "CCI")):
+                old_token = task.get(field, "")
+                if old_token:
+                    if token_key == "CCI":
+                        # kept on file, marked superseded: lane A's held_ccis proves from this record that the task's
+                        # earlier pull request is its own, and the commit gate refuses a superseded CCI
+                        if not _supersede_token(old_token, provider or session_id):
+                            response_extras.setdefault("non_forward", {})["supersede_warning"] = (
+                                f"{old_token} could not be marked superseded"
+                            )
+                    else:
+                        _delete_token(old_token)
+                    _set_task_field(project_id, task_id, field, "", provider=provider)
+                    cleared.append(token_key)
+        if nonforward.issue_cai and uses_github_pr:
+            new_cai = _generate_token("CAI")
+            _store_token(new_cai, "CAI", task_id, project_id)
+            _set_task_field(project_id, task_id, "commit_approval_id", new_cai, provider=provider)
+            response_extras["commit_approval_id"] = new_cai
+            issued.append("CAI")
+        _log_task(
+            project_id, task_id,
+            _gaps.audit_note(nonforward, provider, nf_reason, cleared, issued),
+            provider=provider, governance_hash=governance_hash,
+        )
+        if nonforward.resets_pass:
+            # a task that went back is not for the arc walker to push forward again on its own
+            ls, _ = _set_task_field(project_id, task_id, "auto_walk_opt_out", True, provider=provider)
+            if ls not in (200, 201):
+                logger.warning("non-forward move on %s: auto_walk_opt_out was not latched (HTTP %s)", task_id, ls)
+        response_extras["non_forward"]["cleared"] = cleared
+        response_extras["non_forward"]["issued"] = issued
 
     # --- Release checkout on close ---
     if target_status == "closed":
@@ -4514,6 +4743,15 @@ def _handle_validate_cci(cci_id: str) -> dict:
             "valid": False,
             "token_id": cci_id,
             "reason": "commit-complete-id not recognized by checkout service",
+        })
+
+    if token_record.get("status") == "superseded":
+        # the task moved back past this commit; its work is not what the pull request now carries
+        return _response(409, {
+            "valid": False,
+            "token_id": cci_id,
+            "reason": "commit-complete-id was superseded: the task went back and was committed again",
+            "superseded_at": token_record.get("superseded_at"),
         })
 
     return _response(200, {
@@ -5034,9 +5272,69 @@ def _desk_deps() -> "_desk_writes.Deps":
     )
 
 
+def _web_verify_strict_claim(session_id: str, sci: Any) -> None:
+    """The desk's strict claim check, re-raised as web.verify's own typed refusal."""
+    try:
+        _desk_strict_claim(session_id, sci)
+    except _desk_writes.DeskWriteError as exc:
+        raise _web_verify.WebVerifyError(exc.status, exc.code, exc.message, **dict(exc.details)) from None
+
+
+def _web_verify_components(component_ids: Any) -> list:
+    """The registry rows of the task's components, reduced to the two address fields. Missing rows are left out."""
+    out = []
+    for cid in component_ids or []:
+        resp = _ddb.get_item(
+            TableName=COMPONENTS_TABLE,
+            Key={"component_id": {"S": str(cid)}},
+            ProjectionExpression="component_id, component_address, component_address_class",
+        )
+        item = resp.get("Item")
+        if not item:
+            continue
+        out.append({
+            "component_id": str(cid),
+            "component_address": (item.get("component_address") or {}).get("S", ""),
+            "component_address_class": (item.get("component_address_class") or {}).get("S", ""),
+        })
+    return out
+
+
+def _web_verify_deps() -> "_web_verify.Deps":
+    return _web_verify.Deps(
+        get_task=_get_task,
+        strict_claim=_web_verify_strict_claim,
+        load_components=_web_verify_components,
+        resolve=_web_verify.system_resolve,
+        fetch=_web_verify.pinned_get,
+    )
+
+
+def _handle_web_verify(project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/web_verify (ENC-TSK-T66-0S): the three values of web_deploy_evidence, fetched here."""
+    status, out = _web_verify.run(_web_verify_deps(), project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
 def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
-    """POST .../task/{id}/pr_open | pr_merge | pr_update_branch."""
-    status, out = _desk_writes.run(verb, _desk_deps(), project_id, task_id, body)
+    """POST .../task/{id}/pr_open | pr_merge | pr_update_branch | commit_create."""
+    deps = _desk_deps()
+    if verb in _desk_commit.VERBS:  # ENC-TSK-T66-0O: its own table; the audit line goes through Deps.log
+        status, out = _desk_commit.run(verb, deps, project_id, task_id, body)
+    else:
+        status, out = _desk_writes.run(verb, deps, project_id, task_id, body)
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
+
+
+def _handle_desk_run(verb: str, project_id: str, task_id: str, body: dict) -> dict:
+    """POST .../task/{id}/run_rerun | run_start | run_dispatch (ENC-TSK-T66-0R). Same wiring as the pull request verbs."""
+    status, out = _desk_runs.run(verb, _desk_deps(), project_id, task_id, body)
     if out.get("success"):
         return _response(status, out)
     details = {k: v for k, v in out.items() if k not in ("success", "message")}
@@ -5132,9 +5430,19 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
                 return _handle_log(project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for log")
 
-        if action in _desk_writes.VERBS:  # ENC-TSK-T66-0B
+        if action == _web_verify.VERB:  # ENC-TSK-T66-0S
+            if method == "POST":
+                return _handle_web_verify(project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
+
+        if action in _desk_writes.VERBS or action in _desk_commit.VERBS:  # ENC-TSK-T66-0B, T66-0O
             if method == "POST":
                 return _handle_desk_write(action, project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
+
+        if action in _desk_runs.VERBS:  # ENC-TSK-T66-0R
+            if method == "POST":
+                return _handle_desk_run(action, project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for {action}")
 
         if action == "status":
@@ -5279,6 +5587,7 @@ def _wa_tool_for(method: str, raw_path: str) -> Tuple[str, str, str]:
             ("advance", "POST"): "checkout.advance", ("log", "POST"): "checkout.append_worklog",
             ("pr_open", "POST"): "checkout.pr_open", ("pr_merge", "POST"): "checkout.pr_merge",
             ("pr_update_branch", "POST"): "checkout.pr_update_branch",
+            ("commit_create", "POST"): "checkout.commit_create",
         }.get((action, method), f"checkout.{action}")
         return tool, parsed["project_id"], parsed["task_id"]
     if parsed.get("route") == "plan_action":

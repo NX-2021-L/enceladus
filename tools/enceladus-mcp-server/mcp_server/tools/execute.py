@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 from mcp.types import TextContent
 
 from mcp_server.meta_support import (
+    echo_arguments,
     meta_tool_error,
     meta_tool_success,
     raw_call_summary,
@@ -196,11 +197,11 @@ def resolve_call(
         "v": 1,
         "surface": SURFACE_ID,
         "action": action,
-        "arguments": step_args,
+        "arguments": echo_arguments(entry["tool"], step_args),
         "schemaHash": schema_hash,
         # Enceladus actions resolve to MCP tool handlers (which call the HTTP APIs); the
         # handler name is the stable route-level identifier, there is no single HTTP path.
-        "underlying": [{"handler": entry["tool"], "method": "TOOL", "path": f"mcp://{SURFACE_ID}/tools/{entry['tool']}", "body": step_args}],
+        "underlying": [{"handler": entry["tool"], "method": "TOOL", "path": f"mcp://{SURFACE_ID}/tools/{entry['tool']}", "body": echo_arguments(entry["tool"], step_args)}],
         "sideEffects": side_effects,
         "sentence": f"{title} ({'read-only' if not side_effects['writeCount'] else 'writes ' + side_effects['kinds'][0]}) via {entry['tool']}",
         "placeholders": _placeholders(contract),
@@ -407,7 +408,7 @@ def _prepare_step(
     ]
     if inject_errors:
         error_message = f"Arguments for action '{action}' failed validation"
-        summary = {"tool": entry["tool"], "arguments": step_args, "status": "invalid", "error_code": "validation_failed"}
+        summary = {"tool": entry["tool"], "arguments": echo_arguments(entry["tool"], step_args), "status": "invalid", "error_code": "validation_failed"}
         return bad(
             {
                 "step": index, "action": action, "status": "invalid", "error": error_message,
@@ -419,7 +420,7 @@ def _prepare_step(
         )
     step_args.update(entry.get("inject") or {})
     step_dry_run = overall_dry_run or _truthy_dry_run(raw_step.get("dry_run", False)) or arguments_dry_run
-    summary = {"tool": entry["tool"], "arguments": step_args, "status": "dry_run" if step_dry_run else "pending"}
+    summary = {"tool": entry["tool"], "arguments": echo_arguments(entry["tool"], step_args), "status": "dry_run" if step_dry_run else "pending"}
 
     if entry.get("requires_governance_hash") and not step_args.get("governance_hash"):
         error_message = f"Action '{action}' requires governance_hash"
