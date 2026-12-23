@@ -63,11 +63,6 @@
       "template": "infrastructure/cloudformation/02-compute.yaml"
     },
     {
-      "logical_id": "AuthRefreshFunction",
-      "function_name": "!Sub \"auth-refresh${EnvironmentSuffix}\"",
-      "template": "infrastructure/cloudformation/02-compute.yaml"
-    },
-    {
       "logical_id": "DeployOrchestratorFunction",
       "function_name": "!Sub \"devops-deploy-orchestrator${EnvironmentSuffix}\"",
       "template": "infrastructure/cloudformation/02-compute.yaml"
@@ -250,8 +245,8 @@
     "source": "fallback_snapshot"
   },
   "totals": {
-    "enceladus_layer_attachments": 46,
+    "enceladus_layer_attachments": 45,
     "devops_pinned_fetch_consumers": 2,
-    "cross_repo_total": 48
+    "cross_repo_total": 47
   }
 }
