@@ -818,7 +818,7 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
             "RETURN DISTINCT n"
         )
 
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, record_id=record_id, project_id=project_id)
         nodes = [_node_to_dict(rec["n"]) for rec in result]
 
@@ -911,7 +911,7 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     edges = []
     seen_ids: set = set()
     seen_edges: set = set()
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS)
         for rec in result:
             start_node = rec.get("start")
@@ -952,17 +952,30 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
         return {"error": "from_record_id and to_record_id required for path search"}
     max_depth = min(int(params.get("depth", 5)), MAX_DEPTH)
 
-    cypher = (
-        f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
-        "WHERE a.record_id = $from_id AND a.project_id = $project_id "
-        "AND b.record_id = $to_id AND b.project_id = $project_id "
-        "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
-        "RETURN path"
-    )
+    _repo = _graph_repo.as_repository(driver)
+    if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+        # Aura keeps the in-search path predicate: the shortest path that avoids Project hubs.
+        cypher = (
+            f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
+            "RETURN path"
+        )
+    else:
+        # ENC-TSK-T83-0D: shortestPath bound in a WITH clause (the form FalkorDB accepts).
+        cypher = (
+            "MATCH (a), (b) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            f"WITH a, b, shortestPath((a)-[*..{max_depth}]-(b)) AS path "
+            "WHERE path IS NOT NULL AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
+            "RETURN path"
+        )
 
     paths = []
     nodes = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, from_id=from_id, to_id=to_id, project_id=project_id)
         for rec in result:
             path = rec["path"]
@@ -1027,7 +1040,7 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
 
     nodes = []
     seen = set()
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
         for rec in result:
             main_node = _node_to_dict(rec["n"])
@@ -2653,9 +2666,10 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             "MATCH (anchor {record_id: $rid, project_id: $pid}) "
             "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
             "AND target.record_id <> $rid "
-            f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+            "WITH anchor, target, "
+            f"shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) AS path "
             "UNWIND relationships(path) AS rel "
-            "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
+            "WITH DISTINCT toString(id(rel)) AS edge_id, type(rel) AS etype, "
             "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
             "RETURN edge_id, etype, s, e"
         )
@@ -4200,7 +4214,7 @@ def _handle_embeddings_for(event: Dict) -> Dict:
     start = time.time()
     found: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             result = session.run(cypher, project_id=project_id, record_ids=record_ids)
             for record in result:
                 rid = record["record_id"]
@@ -4312,7 +4326,7 @@ def _handle_health(event: Dict) -> Dict:
 
     try:
         start = time.time()
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             session.run("RETURN 1 AS health").single()
 
         signals = {"vector": False, "graph": False, "keyword": False}

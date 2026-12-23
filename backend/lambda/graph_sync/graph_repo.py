@@ -39,6 +39,10 @@ _RETURN_RE = re.compile(r"(?<![A-Za-z_])RETURN\s+(.*)$", re.S)
 _ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
+class UnsupportedOnEngine(RuntimeError):
+    """The engine refuses this operation (graph data science, fulltext index procedures)."""
+
+
 class UnbatchableStatement(ValueError):
     """A captured statement the UNWIND rewrite cannot express safely."""
 
@@ -263,6 +267,18 @@ class GraphRepository:
         raise NotImplementedError
 
     scores_on_neo4j_scale = True
+    engine_name = "unknown"
+    supports_gds = False
+
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        """Auto-commit write. Returns counters: nodes_created, nodes_deleted, relationships_created,
+        relationships_deleted, properties_set (an absent key means 0)."""
+        raise NotImplementedError
+
+    def require_gds(self) -> None:
+        """Raise UnsupportedOnEngine unless this engine runs graph data science procedures."""
+        if not self.supports_gds:
+            raise UnsupportedOnEngine(f"graph data science is not available on engine {self.engine_name!r}")
 
     def verify_connectivity(self) -> None:
         raise NotImplementedError
@@ -295,7 +311,9 @@ class Neo4jRepository(GraphRepository):
         self._state: Dict[NodeKey, Dict[str, Any]] = {}
         self._carry_ms = 0.0  # node-state reads, folded into the next batch's per-record share
 
-    engine = "neo4j"
+    engine = "neo4j"  # legacy string; seam code reads engine_name (contract DOC-6D90798EF35E)
+    engine_name = "neo4j"
+    supports_gds = True
 
     @property
     def driver(self) -> Any:
@@ -318,6 +336,15 @@ class Neo4jRepository(GraphRepository):
         with self._driver.session() as s:
             return list(s.run(query, **params))
 
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            counters = s.run(query, **params).consume().counters
+        keys = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted",
+                "properties_set")
+        return {k: int(getattr(counters, k, 0) or 0) for k in keys}
+
     def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
         params = dict(parameters or {})
         params.update(kwargs)
@@ -331,10 +358,10 @@ class Neo4jRepository(GraphRepository):
         t0 = time.perf_counter()
         try:
             self._driver.verify_connectivity()
-            return {"engine": self.engine, "healthy": True,
+            return {"engine": self.engine_name, "healthy": True,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
         except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
-            return {"engine": self.engine, "healthy": False,
+            return {"engine": self.engine_name, "healthy": False,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(exc)}
 
     def close(self) -> None:
@@ -495,6 +522,14 @@ class GraphEngineUnavailable(RuntimeError):
     """The requested engine has no adapter in this package."""
 
 
+def _falkordb_layer() -> Any:
+    try:
+        import falkordb_graph_adapter as _layer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise GraphEngineUnavailable("falkordb adapter layer (DVP-TSK-M98) is not attached") from exc
+    return _layer
+
+
 def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
     """Slot for the FalkorDB adapter. It arrives as a shared Lambda layer built by io-kit's CI
     (DVP-TSK-M98); until that layer is attached the import fails and the engine is refused."""
@@ -511,10 +546,7 @@ def as_repository(handle: Any) -> GraphRepository:
         return handle
     import os
 
-    which = (os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
-    if which != "neo4j":
-        raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
-    return Neo4jRepository(handle)
+    return bind_repository(handle)
 
 def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options: Any) -> GraphRepository:
     """Wrap an engine handle (the per-container object ``open_repository(...).driver`` returned)
@@ -525,6 +557,8 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
     if which == "neo4j":
         return Neo4jRepository(handle, **repo_options)
+    if which == "falkordb":
+        return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
 
@@ -559,5 +593,6 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
         )
         return Neo4jRepository(driver, **repo_options)
     if which == "falkordb":
-        return _falkordb_adapter_factory()(creds, driver_options=driver_options, **repo_options)
+        return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
+                                                 **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

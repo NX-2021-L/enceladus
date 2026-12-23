@@ -164,7 +164,15 @@ class TestBatchedWrites(unittest.TestCase):
         # Exactly one session.run call for the whole (small) batch -- not N.
         run_calls = [c for c in driver.calls if "UNWIND $rows" in c[0]]
         self.assertEqual(len(run_calls), 1)
-        self.assertIn("elementId(r)", run_calls[0][0])
+        self.assertIn("toString(id(r))", run_calls[0][0])
+
+    def test_legacy_element_ids_use_element_id_on_neo4j_only(self):
+        driver = _FakeDriver()
+        fwr._apply_reinforcement(driver, {"e1": 2, "4:abc:7": 3}, delta=0.2, mu=0.2)
+        stmts = [c[0] for c in driver.calls if "UNWIND $rows" in c[0]]
+        self.assertEqual(len(stmts), 2)
+        self.assertTrue(any("toString(id(r))" in q for q in stmts))
+        self.assertTrue(any("elementId(r) = row.edge_id" in q for q in stmts))
 
     def test_reinforcement_chunks_large_batches(self):
         driver = _FakeDriver()

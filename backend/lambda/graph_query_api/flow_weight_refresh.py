@@ -79,6 +79,8 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+import graph_repo as _graph_repo  # ENC-TSK-T83-0D: repository seam
+
 logger = logging.getLogger(__name__)
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO)
@@ -271,21 +273,30 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
     edge_ids = list(flow_by_edge.keys())
     if not edge_ids:
         return []
-    cypher = (
+    # ENC-TSK-T83-0D: edge ids are toString(id(r)) (engine-neutral). Ids minted before this change
+    # are elementId strings (they contain ':'); only Neo4j can still match those, so the legacy
+    # statement runs on Neo4j alone and ages out with the telemetry window.
+    tmpl = (
         "UNWIND $rows AS row "
-        "MATCH ()-[r]-() WHERE elementId(r) = row.edge_id "
+        "MATCH ()-[r]-() WHERE {match} = row.edge_id "
         "WITH DISTINCT r, row "
         "SET r.flow_weight = coalesce(r.flow_weight, $default) "
         "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
     )
+    cypher = tmpl.format(match="toString(id(r))")
+    legacy_cypher = tmpl.format(match="elementId(r)")
+    repo = _graph_repo.as_repository(driver)
+    legacy_ok = getattr(repo, "engine_name", "neo4j") == "neo4j"
     try:
-        with driver.session() as session:
-            for i in range(0, len(edge_ids), chunk_size):
-                chunk = edge_ids[i:i + chunk_size]
-                rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in chunk]
-                session.run(
-                    cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT,
-                ).consume()
+        with repo.session() as session:
+            for stmt, ids in ((cypher, [e for e in edge_ids if ":" not in str(e)]),
+                              (legacy_cypher, [e for e in edge_ids if ":" in str(e)] if legacy_ok else [])):
+                for i in range(0, len(ids), chunk_size):
+                    chunk = ids[i:i + chunk_size]
+                    rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in chunk]
+                    session.run(
+                        stmt, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT,
+                    ).consume()
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return []
@@ -302,14 +313,16 @@ def _apply_decay(driver, touched_edge_ids: List[str], mu: float, edge_types: Lis
     if not edge_types:
         return
     edge_union = "|".join(edge_types)
+    repo = _graph_repo.as_repository(driver)
+    legacy = " AND NOT elementId(r) IN $touched" if getattr(repo, "engine_name", "neo4j") == "neo4j" else ""
     cypher = (
         f"MATCH ()-[r:{edge_union}]-() "
-        "WHERE NOT elementId(r) IN $touched "
+        f"WHERE NOT toString(id(r)) IN $touched{legacy} "
         "WITH DISTINCT r "
         "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
     )
     try:
-        with driver.session() as session:
+        with repo.session() as session:
             session.run(
                 cypher, touched=touched_edge_ids, mu=mu, default=FLOW_WEIGHT_DEFAULT,
             ).consume()

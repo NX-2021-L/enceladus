@@ -127,3 +127,60 @@ def test_bind_repository_carries_invocation_options(monkeypatch):
     monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
     with pytest.raises(graph_repo.GraphEngineUnavailable):
         graph_repo.bind_repository(d)
+
+
+def test_contract_attributes_and_gds_refusal(monkeypatch):
+    repo = graph_repo.Neo4jRepository(_Driver())
+    assert repo.engine_name == "neo4j" and repo.supports_gds is True
+    repo.require_gds()
+
+    class _NoGds(graph_repo.GraphRepository):
+        engine_name = "falkordb"
+
+    with pytest.raises(graph_repo.UnsupportedOnEngine):
+        _NoGds().require_gds()
+
+
+def test_write_returns_counters():
+    class _Counters:
+        nodes_created = 2
+        properties_set = 5
+
+    class _Summary:
+        counters = _Counters()
+
+    class _Res:
+        def consume(self):
+            return _Summary()
+
+    class _S:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def run(self, q, **p):
+            return _Res()
+
+    class _D:
+        def session(self, **kw):
+            return _S()
+
+    out = graph_repo.Neo4jRepository(_D()).write("CREATE (n)")
+    assert out == {"nodes_created": 2, "nodes_deleted": 0, "relationships_created": 0,
+                   "relationships_deleted": 0, "properties_set": 5}
+
+
+def test_falkordb_binding_delegates_to_layer(monkeypatch):
+    seen = {}
+    layer = types.ModuleType("falkordb_graph_adapter")
+    layer.open_repository = lambda creds, **kw: seen.update(open=(creds, kw)) or "opened"
+    layer.bind_repository = lambda handle, **kw: seen.update(bind=(handle, kw)) or "bound"
+    monkeypatch.setitem(sys.modules, "falkordb_graph_adapter", layer)
+    monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
+    assert graph_repo.open_repository({"FALKORDB_URL": "u"}, timeout_ms=5) == "opened"
+    assert seen["open"][1]["engine"] is None and seen["open"][1]["timeout_ms"] == 5
+    assert graph_repo.bind_repository("H", batching=False) == "bound"
+    assert seen["bind"] == ("H", {"engine": None, "batching": False})
+    assert graph_repo.as_repository("H") == "bound"
