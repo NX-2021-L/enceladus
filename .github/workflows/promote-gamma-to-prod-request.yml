@@ -118,8 +118,11 @@ jobs:
             --head-ref "auto/promote-v4main-to-main-${SHA:0:8}" \
             --base-file "$marker" --head-file "$head_file")
           echo "$decision"
-          frozen=$(echo "$decision" | python3 -c "import sys,json; print(str(json.load(sys.stdin)['frozen']).lower())")
-          reason=$(echo "$decision" | python3 -c "import sys,json; print(json.load(sys.stdin)['reason'])")
+          # The tool writes exactly one JSON object to stdout and its annotations to stderr; parse only the JSON line
+          # anyway, so a stray extra line can never turn a correct "frozen" answer into a failed step.
+          decision_json=$(printf '%s\n' "$decision" | grep -m1 '^{')
+          frozen=$(echo "$decision_json" | python3 -c "import sys,json; print(str(json.load(sys.stdin)['frozen']).lower())")
+          reason=$(echo "$decision_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['reason'])")
           echo "frozen=$frozen" >> "$GITHUB_OUTPUT"
           if [ "$frozen" = "true" ]; then
             {
