@@ -64,7 +64,7 @@ class Get:
 def test_run_jobs_makes_one_get_with_the_checked_arguments():
     get = Get()
     out = get.client().read("github.run.jobs", {"repo": REPO, "run_id": "900"})
-    assert out["success"] is True and get.calls == [("/run/jobs", {"repo": REPO, "run_id": "900"}, 22.0)]
+    assert out["success"] is True and get.calls == [("/run/jobs", {"repo": REPO, "run_id": "900"}, 26.0)]
     get = Get()
     get.client().read("github.run.jobs", {"repo": REPO, "job_id": 7})
     assert get.calls[0][1] == {"repo": REPO, "job_id": "7"}
@@ -361,3 +361,58 @@ def test_the_schema_offers_io_word_on_start_and_rerun_only():
         props = ACTION_INPUT_SCHEMAS[tool]["properties"]
         assert props["io_word"]["type"] == "boolean" and "io_word" not in ACTION_INPUT_SCHEMAS[tool]["required"]
     assert "io_word" not in ACTION_INPUT_SCHEMAS["github_run_dispatch"]["properties"]
+
+
+# ------------------------------------------------------------------------------------------ include_body and log_tail
+
+def test_include_body_goes_to_the_route_only_when_true_and_the_default_query_is_unchanged():
+    get = Get(answer=(200, {"success": True, "repo": REPO}))
+    get.client().read("github.pr.status", {"repo": REPO, "number": 7})
+    get.client().read("github.pr.status", {"repo": REPO, "number": 7, "include_body": False})
+    get.client().read("github.pr.status", {"repo": REPO, "number": 7, "include_body": True})
+    assert get.calls[0][1] == {"repo": REPO, "number": "7"} and get.calls[1][1] == {"repo": REPO, "number": "7"}
+    assert get.calls[2][1] == {"repo": REPO, "number": "7", "include_body": "true"} and get.calls[0][2] == 20.0
+
+
+def test_log_tail_goes_to_the_route_only_with_job_id_and_only_when_true():
+    get = Get()
+    get.client().read("github.run.jobs", {"repo": REPO, "job_id": 7})
+    get.client().read("github.run.jobs", {"repo": REPO, "job_id": 7, "log_tail": True})
+    assert get.calls[0][1] == {"repo": REPO, "job_id": "7"} and get.calls[1][1] == {"repo": REPO, "job_id": "7", "log_tail": "true"}
+    out = get.client().read("github.run.jobs", {"repo": REPO, "run_id": 7, "log_tail": True})
+    assert out["error"]["code"] == "INVALID_INPUT" and "job_id" in out["error"]["message"] and len(get.calls) == 2
+
+
+@pytest.mark.parametrize("action,args,name", [
+    ("github.pr.status", {"repo": REPO, "number": 7, "include_body": "yes"}, "include_body"),
+    ("github.run.jobs", {"repo": REPO, "job_id": 7, "log_tail": 1}, "log_tail"),
+])
+def test_a_non_boolean_flag_is_refused_before_any_call(action, args, name):
+    get = Get()
+    out = get.client().read(action, args)
+    assert out["error"]["code"] == "INVALID_INPUT" and name in out["error"]["message"] and not get.calls
+
+
+def test_the_flags_belong_to_their_own_action_only():
+    get = Get()
+    for action, args in (("github.run.list", {"repo": REPO, "ref": "v4/main", "log_tail": True}), ("github.pr.list", {"repo": REPO, "include_body": True}),
+                         ("github.ci.failure", {"repo": REPO, "number": 7, "include_body": True}), ("github.run.jobs", {"repo": REPO, "job_id": 7, "include_body": True})):
+        out = get.client().read(action, args)
+        assert out["error"]["code"] == "UNKNOWN_ARGUMENT", action
+    assert not get.calls
+
+
+def test_a_body_answer_is_scrubbed_again_and_a_write_answer_still_has_no_title_or_body():
+    get = Get(answer=(200, {"success": True, "repo": REPO, "body": f"token {TOKEN}", "review_state": "approved"}))
+    out = get.client().read("github.pr.status", {"repo": REPO, "number": 7, "include_body": True})
+    assert TOKEN not in json.dumps(out) and out["review_state"] == "approved"
+    post = Post(answer=(200, {"success": True, "verb": "run_rerun", "repo": REPO, "title": "SECRET", "body": "SECRET"}))
+    assert "SECRET" not in json.dumps(post.client().write("github.run.rerun", args_for("github.run.rerun")))
+
+
+def test_the_schemas_offer_the_two_flags_as_optional_booleans():
+    from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
+
+    for tool, flag in (("github_pr_status", "include_body"), ("github_run_jobs", "log_tail")):
+        schema = ACTION_INPUT_SCHEMAS[tool]
+        assert schema["properties"][flag]["type"] == "boolean" and flag not in schema.get("required", [])

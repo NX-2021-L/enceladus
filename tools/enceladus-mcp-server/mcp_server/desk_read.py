@@ -56,7 +56,7 @@ TIMEOUT_SECONDS: Dict[str, float] = {
     "github.pr.list": 20.0,
     "github.ci.failure": 26.0,
     "github.deploy.status": 20.0,
-    "github.run.jobs": 22.0,
+    "github.run.jobs": 26.0,
     "github.run.list": 20.0,
 }
 
@@ -84,6 +84,16 @@ def _positive_int(args: Mapping[str, Any], name: str) -> Optional[int]:
     return number
 
 
+def _flag(args: Mapping[str, Any], name: str) -> bool:
+    """An optional true/false argument: absent or false is false; anything but a boolean is refused."""
+    value = args.get(name)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise refusal(400, "INVALID_INPUT", f"{name} must be true or false.")
+    return value
+
+
 def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
     """Check the arguments and return the query string of the route. Nothing is spent on a bad request."""
     repo = args.get("repo")
@@ -97,6 +107,8 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
         if number is None:
             raise refusal(400, "INVALID_INPUT", "number (the pull request number) is required; github.pr.list lists the open ones.")
         query["number"] = str(number)
+        if _flag(args, "include_body"):
+            query["include_body"] = "true"
     elif action == "github.ci.failure":
         number, run_id = _positive_int(args, "number"), _positive_int(args, "run_id")
         if (number is None) == (run_id is None):
@@ -115,6 +127,10 @@ def build_query(action: str, args: Mapping[str, Any]) -> Dict[str, str]:
         if (run_id is None) == (job_id is None):
             raise refusal(400, "INVALID_INPUT", "give exactly one of run_id (a workflow run: github.run.list lists them) or job_id (one job).")
         query["run_id" if run_id is not None else "job_id"] = str(run_id if run_id is not None else job_id)
+        if _flag(args, "log_tail"):
+            if job_id is None:
+                raise refusal(400, "INVALID_INPUT", "log_tail reads one job's log: give job_id (github.run.jobs with run_id lists the jobs), not run_id.")
+            query["log_tail"] = "true"
     elif action == "github.run.list":
         ref, head_sha = args.get("ref"), args.get("head_sha")
         has_ref = ref is not None and ref != ""
