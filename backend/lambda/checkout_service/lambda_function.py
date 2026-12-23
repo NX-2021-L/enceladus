@@ -5028,18 +5028,10 @@ def _desk_deps() -> "_desk_writes.Deps":
     )
 
 
-def _desk_audit(project_id: str, task_id: str, line: str, provider: str, governance_hash: Any) -> None:
-    """One worklog line on the task (ids and counts only, never content). Raises on failure; the verb reports it."""
-    status, result = _log_task(project_id, task_id, line, provider, governance_hash)
-    if status not in (200, 201):
-        raise RuntimeError(f"worklog append answered {status}")
-
-
 def _handle_desk_write(verb: str, project_id: str, task_id: str, body: dict) -> dict:
     """POST .../task/{id}/pr_open | pr_merge | pr_update_branch | commit_create."""
     deps = _desk_deps()
-    if verb in _desk_commit.VERBS:  # ENC-TSK-T66-0O
-        deps.audit = _desk_audit
+    if verb in _desk_commit.VERBS:  # ENC-TSK-T66-0O: its own table; the audit line goes through Deps.log
         status, out = _desk_commit.run(verb, deps, project_id, task_id, body)
     else:
         status, out = _desk_writes.run(verb, deps, project_id, task_id, body)

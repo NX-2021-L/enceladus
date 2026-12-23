@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-23T11:05:48Z",
+  "generatedAt": "2026-12-23T11:20:47Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3236,7 +3236,7 @@
           },
           "branch": {
             "type": "string",
-            "description": "An agent/* branch, agent/<task-id>-<slug>. Created if it does not exist; otherwise moved forward, never forced."
+            "description": "This task's own branch: agent/<the task id in lower case>-<slug>, for example agent/enc-tsk-t66-0o-fix. Created if it does not exist; otherwise moved forward, never forced."
           },
           "base_sha": {
             "type": "string",

@@ -327,7 +327,13 @@ _COMMIT_REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "never forces a ref. Rebuild your change on branch_tip (read its files with code.get, ref set to the branch) and call "
         "github.commit.create again.",
     ),
-    "BRANCH_NOT_ALLOWED": (_R4, "caller", "A commit through the desk goes to an agent/* branch only. Name it agent/<task-id>-<slug>."),
+    "BRANCH_NOT_ALLOWED": (_R4, "caller", "A commit through the desk goes to an agent/* branch only. Name it agent/<task-id, lower case>-<slug>."),
+    "BRANCH_NOT_THIS_TASKS": (
+        _R4, "caller",
+        "A commit goes only to this task's own branch: name it agent/<the task id in lower case>-<slug>, for example "
+        "agent/enc-tsk-t66-0o-fix for ENC-TSK-T66-0O. A parent task's id does not cover its children's branches. A branch of "
+        "another name is accepted only while its tip is this task's own commit.",
+    ),
     "PATH_INVALID": (_R9, "caller", "Use a relative path inside the repo: no leading slash, no '..', no .git, no empty segment. Nothing was written."),
     "WORKFLOW_PATH_REFUSED": (
         _R7, "io",
@@ -336,8 +342,8 @@ _COMMIT_REFUSALS: Dict[str, Tuple[str, str, str]] = {
     ),
     "SECRET_PATTERN_REFUSED": (
         _R2, "caller",
-        "details.path names the file whose content matches one of the repo's secret patterns (the match is never shown). "
-        "Remove the value and refer to it by name or from the environment. Nothing was written.",
+        "details.path names the file (or details.field the commit message) that matches one of the repo's secret patterns (the "
+        "match is never shown). Remove the value and refer to it by name or from the environment. Nothing was written.",
     ),
     "TOO_MANY_FILES": (_R9, "caller", _SIZES),
     "FILE_TOO_LARGE": (_R9, "caller", _SIZES),

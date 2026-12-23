@@ -86,16 +86,12 @@ _FILE_KEYS = frozenset({"path", "content", "content_base64", "delete", "mode"})
 
 AGENT_BRANCH_RULE = (
     "A commit through the desk goes to an agent/* branch only (BRD DOC-DAA271DB76AF 3.2): never to the working branch "
-    "or production. Name the branch agent/<task-id>-<slug>."
+    "or production. Name the branch agent/<task id in lower case>-<slug>."
 )
 
 
-# The desk's Deps stays as lane A defines it. A commit needs two more things, passed as optional attributes on the
-# same object and read with getattr: ``audit`` (writes one worklog line) and ``clock`` (tests replace it).
-def _audit_of(deps: Any) -> Optional[Callable[[str, str, str, str, Any], None]]:
-    return getattr(deps, "audit", None)
-
-
+# The desk's Deps stays as lane A defines it (its ``log`` field writes the audit line). The one extra, a clock that tests
+# replace, is an optional attribute read with getattr.
 def _clock_of(deps: Any) -> Callable[[], float]:
     return getattr(deps, "clock", None) or time.monotonic
 
@@ -191,6 +187,13 @@ def parse_request(body: Mapping[str, Any]) -> Request:
             raise _fail(400, "INVALID_INPUT", "message must be a non-empty string without NUL")
         if len(message) > MAX_MESSAGE_CHARS:
             raise _fail(400, "MESSAGE_TOO_LONG", f"the commit message is over {MAX_MESSAGE_CHARS} characters")
+        if _secret_in(message):
+            raise _fail(
+                422, "SECRET_PATTERN_REFUSED",
+                "the commit message matches one of the repo's secret patterns (tools/secrets_guard.sh), so nothing was written. "
+                "Remove the value from the message.",
+                field="message",
+            )
     elif revert_of is None:
         raise _fail(400, "INVALID_INPUT", "message is required")
 
@@ -528,6 +531,30 @@ def _message_of(req: Request, task_id: str, provider: str) -> str:
     return f"{text}\n\nEnceladus-Task: {task_id}\nEnceladus-Session: {provider}\n"
 
 
+def _branch_prefix(task_id: str) -> str:
+    return "agent/" + task_id.strip().lower()
+
+
+def _name_is_this_tasks(branch: str, task_id: str, task: Mapping[str, Any]) -> bool:
+    """agent/<task id, lower case> then the end or '-'. A parent's id is a prefix of its children's, so a branch that
+    belongs to one of the task's own children (by the task's subtask_ids) is not this task's."""
+    prefix = _branch_prefix(task_id)
+    if not (branch == prefix or branch.startswith(prefix + "-")):
+        return False
+    for child in task.get("subtask_ids") or []:
+        c = _branch_prefix(str(child))
+        if branch == c or branch.startswith(c + "-"):
+            return False
+    return True
+
+
+def _branch_rule(task_id: str) -> str:
+    return (
+        f"A commit goes only to this task's own branch: name it {_branch_prefix(task_id)}-<slug> (or exactly "
+        f"{_branch_prefix(task_id)}). An existing branch of another name is accepted only while its tip is this task's own commit."
+    )
+
+
 def _check_task_state(caller: "_dw.Caller", task_id: str) -> None:
     task = caller.task
     status = str(task.get("status") or "").lower()
@@ -556,7 +583,13 @@ def commit_create(deps: Any, project_id: str, task_id: str, body: Mapping[str, A
     gh = _Gh(deps, caller, now() + DEADLINE_SECONDS)
     trees = _Trees(gh)
 
+    owned = _name_is_this_tasks(req.branch, task_id, caller.task)
+    own_commit = str(caller.task.get("commit_sha") or "").lower()
+    if not owned and not _dw.SHA_RE.match(own_commit):
+        raise _fail(403, "BRANCH_NOT_THIS_TASKS", _branch_rule(task_id), branch=req.branch)
     tip = _branch_tip(gh, req.branch)
+    if not owned and tip != own_commit:  # another name: only a branch that still ends at this task's own commit
+        raise _fail(403, "BRANCH_NOT_THIS_TASKS", _branch_rule(task_id), branch=req.branch)
     created_branch = tip is None
     if tip is not None:
         if tip != req.base_sha:
@@ -670,7 +703,7 @@ def _move_ref(gh: _Gh, req: Request, tip: Optional[str], commit_sha: str) -> Non
 def _audit(deps: Any, project_id: str, task_id: str, body: Mapping[str, Any], caller: "_dw.Caller", req: Request,
            commit_sha: str, changed: int) -> bool:
     """One worklog line, ids and counts only. Never a path, a message or any content."""
-    writer = _audit_of(deps)
+    writer = getattr(deps, "log", None)  # lane A's Deps.log: the function's own worklog append, (status, body)
     if writer is None:
         return False
     what = f"revert_of={req.revert_of} paths={changed}" if req.revert_of else f"files={changed} bytes={req.total_bytes}"
@@ -679,11 +712,14 @@ def _audit(deps: Any, project_id: str, task_id: str, body: Mapping[str, Any], ca
         f"base={req.base_sha} commit={commit_sha} {what}"
     )
     try:
-        writer(project_id, task_id, line, caller.provider, body.get("governance_hash"))
-        return True
+        status, _ = writer(project_id, task_id, line, caller.provider, body.get("governance_hash"))
     except Exception as exc:  # noqa: BLE001 - the commit stands; say the line is missing
         logger.warning("[WARNING] commit audit line not written: %s", type(exc).__name__)
         return False
+    if status not in (200, 201):
+        logger.warning("[WARNING] commit audit line not written: worklog answered %s", status)
+        return False
+    return True
 
 
 VERBS = {"commit_create": commit_create}

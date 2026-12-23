@@ -393,7 +393,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet mcp==1.26.0 jsonschema pytest
           export PYTHONPATH="$PWD/backend/lambda/shared_layer/python"
-          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py -q -p no:cacheprovider
+          python3 -m pytest tools/enceladus-mcp-server/test_action_registry_parity.py tools/enceladus-mcp-server/test_*_t66_*.py -q -p no:cacheprovider
           python3 tools/enceladus-mcp-server/parity/emit_caps.py --check
 
       # ENC-TSK-T63-0B (ENC-PLN-109, BRD DOC-DAA271DB76AF 5.1 / D-09): the shared
@@ -458,7 +458,7 @@ jobs:
           set -euo pipefail
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
-          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_writes_t66_0b.py test_desk_commit_t66_0o.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+          AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_*_t66_*.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
 
   frontend-ui-tests:
     name: Frontend UI Tests

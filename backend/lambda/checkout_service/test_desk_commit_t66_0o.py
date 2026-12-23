@@ -221,6 +221,7 @@ class Env:
         self.lease_repos = NO_LEASE
         self.lease_api_base = "https://coord.example"
         self.audit_exc = None
+        self.audit_status = 200
         self.audits = []
         self.reads = 0
         self.calls = []
@@ -236,7 +237,7 @@ class Env:
             lease=self.lease, gh=self.gh, advance=lambda *a: (200, {}), lease_repos=self.lease_repos,
             lease_api_base=self.lease_api_base,
         )
-        d.audit = self.audit
+        d.log = self.log  # lane A's Deps.log: (project_id, task_id, description, provider, governance_hash) -> (status, body)
         d.clock = self.clock
         return d
 
@@ -257,10 +258,13 @@ class Env:
             raise self.lease_exc
         return self.lease_body
 
-    def audit(self, project_id, task_id, line, provider, gov):
+    def log(self, project_id, task_id, line, provider, gov):
         if self.audit_exc:
             raise self.audit_exc
+        if self.audit_status != 200:
+            return self.audit_status, {}
         self.audits.append((project_id, task_id, line, provider, gov))
+        return 200, {"success": True}
 
     def gh(self, method, path, perms, body):
         self.calls.append((method, path, dict(perms), body))
@@ -416,9 +420,14 @@ def test_the_audit_line_holds_ids_and_counts_and_never_content_paths_or_the_mess
 
 
 def test_a_failed_audit_write_leaves_the_commit_and_says_so():
-    env = Env(audit_exc=RuntimeError("x"))
-    st, out = go(env)
-    assert st == 200 and out["audit_logged"] is False and env.git.refs["agent/enc-tsk-t66-0o-x"] == out["commit_sha"]
+    for env in (Env(audit_exc=RuntimeError("x")), Env(audit_status=503)):
+        st, out = go(env)
+        assert st == 200 and out["audit_logged"] is False and env.git.refs["agent/enc-tsk-t66-0o-x"] == out["commit_sha"]
+    d = Env().deps()
+    d.log = None  # a Deps built without the audit writer
+    env = Env()
+    st, out = dc.run("commit_create", d if False else env.deps(), PROJECT, TASK, body(base_sha=env.base))
+    assert st == 200
 
 
 # ------------------------------------------------------------------------------------------------ the ref rules
@@ -809,7 +818,7 @@ def test_revert_inverts_one_commit_without_downloading_any_content():
     env, c1, tip = history()
     st, out = go(env, base_sha=tip, files=None, revert_of=c1, message=None) if False else dc.run(
         "commit_create", env.deps(), PROJECT, TASK,
-        {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": tip, "revert_of": c1})
+        {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": tip, "revert_of": c1})
     assert st == 200, out
     f = env.git.files_of(out["commit_sha"])
     assert f["README.md"] == ("100644", b"hello\n")          # the deleted file is back
@@ -829,7 +838,7 @@ def test_revert_of_a_merge_commit_goes_against_its_first_parent():
     merge = g.commit({"README.md": ("100644", "hello\n"), "run.sh": ("100755", "#!/bin/sh\necho hi\n"), "src/a.txt": ("100644", "a1\n"),
                       "src/deep/b.txt": ("100644", "b1\n"), "feature.txt": ("100644", "f\n")}, parents=[env.base, side], message="merge", branch="v4/main")
     out = dc.run("commit_create", env.deps(), PROJECT, TASK, {"provider": SES, "sci": SCI, "governance_hash": GOV,
-                                                               "branch": "agent/rev", "base_sha": merge, "revert_of": merge, "message": "Revert the merge"})[1]
+                                                               "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": merge, "revert_of": merge, "message": "Revert the merge"})[1]
     assert out["success"] is True and "feature.txt" not in env.git.files_of(out["commit_sha"])
 
 
@@ -838,22 +847,22 @@ def test_revert_conflict_lists_the_paths_and_writes_nothing():
     later = env.git.commit({"run.sh": ("100644", "#!/bin/sh\necho hi\n"), "src/a.txt": ("100644", "a3 changed after\n"), "src/n.txt": ("100644", "n1\n"),
                             "src/deep/b.txt": ("100644", "b1\n"), "later.txt": ("100644", "l\n")}, parents=[tip], branch="v4/main")
     st, out = dc.run("commit_create", env.deps(), PROJECT, TASK,
-                     {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": later, "revert_of": c1})
+                     {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": later, "revert_of": c1})
     assert st == 409 and out["code"] == "REVERT_CONFLICT" and out["paths"] == ["src/a.txt"] and out["count"] == 1
-    assert not env.writes() and "agent/rev" not in env.git.refs
+    assert not env.writes() and "agent/enc-tsk-t66-0o-rev" not in env.git.refs
 
 
 def test_revert_needs_the_commit_to_be_in_the_branch_history():
     env, c1, tip = history()
     other = env.git.commit({"zzz": ("100644", "z")}, parents=[env.base])
     out = refused(dc.run("commit_create", env.deps(), PROJECT, TASK,
-                         {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": tip, "revert_of": other}), "REVERT_NOT_IN_HISTORY", 422)
+                         {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": tip, "revert_of": other}), "REVERT_NOT_IN_HISTORY", 422)
     assert not env.writes()
 
 
 def test_revert_of_a_root_commit_or_an_unknown_commit_is_refused():
     env, c1, tip = history()
-    base_args = {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": tip}
+    base_args = {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": tip}
     refused(dc.run("commit_create", env.deps(), PROJECT, TASK, dict(base_args, revert_of=env.base)), "REVERT_ROOT_COMMIT", 422)
     refused(dc.run("commit_create", env.deps(), PROJECT, TASK, dict(base_args, revert_of="9" * 40)), "BASE_NOT_FOUND", 422)
     assert not env.writes()
@@ -864,7 +873,7 @@ def test_revert_refuses_a_workflow_path_and_a_commit_that_changes_nothing():
     g = env.git
     files = {"README.md": ("100644", "hello\n"), "run.sh": ("100755", "#!/bin/sh\necho hi\n"), "src/a.txt": ("100644", "a1\n"), "src/deep/b.txt": ("100644", "b1\n")}
     wf = g.commit(dict(files, **{".github/workflows/ci.yml": ("100644", "name: x\n")}), parents=[env.base], branch="v4/main")
-    args = {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": wf, "revert_of": wf}
+    args = {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": wf, "revert_of": wf}
     out = refused(dc.run("commit_create", env.deps(), PROJECT, TASK, args), "WORKFLOW_PATH_REFUSED", 403)
     assert out["path"] == ".github/workflows/ci.yml" and not env.writes()
     empty = g.commit(files, parents=[env.base], branch="v4/main")
@@ -877,9 +886,9 @@ def test_revert_is_the_same_branch_and_caller_rules():
     st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, dict(args, branch="v4/main"))
     assert st == 403 and out["code"] == "BRANCH_NOT_ALLOWED" and not env.calls
     env.task = dict(env.task, status="open")
-    st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, dict(args, branch="agent/rev"))
+    st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, dict(args, branch="agent/enc-tsk-t66-0o-rev"))
     assert st == 409 and out["code"] == "NOT_AT_COMMIT_STAGE" and not env.writes()
-    st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, dict(args, branch="agent/rev", files=[{"path": "a", "content": "x"}]))
+    st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, dict(args, branch="agent/enc-tsk-t66-0o-rev", files=[{"path": "a", "content": "x"}]))
     assert st == 400 and "not both" in out["message"]
 
 
@@ -890,37 +899,31 @@ def test_a_revert_touching_too_many_paths_is_refused_with_the_limit():
     files = {"README.md": ("100644", "hello\n"), "run.sh": ("100755", "#!/bin/sh\necho hi\n"), "src/a.txt": ("100644", "a1\n"), "src/deep/b.txt": ("100644", "b1\n")}
     big = g.commit(dict(files, **many), parents=[env.base], branch="v4/main")
     out = refused(dc.run("commit_create", env.deps(), PROJECT, TASK,
-                         {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/rev", "base_sha": big, "revert_of": big}), "REVERT_TOO_LARGE", 413)
+                         {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-rev", "base_sha": big, "revert_of": big}), "REVERT_TOO_LARGE", 413)
     assert str(dc.MAX_REVERT_PATHS) in out["message"] and not env.writes()
 
 
 # ------------------------------------------------------------------------------------------------ the wiring
 
 
-def test_the_function_routes_the_verb_audits_through_the_worklog_and_keeps_content_out():
+def test_the_function_routes_the_verb_and_the_audit_line_goes_through_deps_log(monkeypatch):
     spec = importlib.util.spec_from_file_location("checkout_lf_t66_0o", os.path.join(HERE, "lambda_function.py"))
     lf = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lf)
     src = open(os.path.join(HERE, "lambda_function.py")).read()
     assert "action in _desk_writes.VERBS or action in _desk_commit.VERBS" in src
     assert '("commit_create", "POST"): "checkout.commit_create"' in src
-    logged = []
-    lf._log_task = lambda project, task, description, provider=None, governance_hash=None: (logged.append((project, task, description, provider, governance_hash)) or (200, {}))
-    lf._desk_audit("enceladus", TASK, "line with ids", SES, GOV)
-    assert logged == [("enceladus", TASK, "line with ids", SES, GOV)]
-    lf._log_task = lambda *a, **k: (500, {})
-    with pytest.raises(RuntimeError):
-        lf._desk_audit("enceladus", TASK, "x", SES, GOV)
-    # the deps the handler builds carry the audit writer for the commit verb only
+    assert lf._desk_deps().log is lf._desk_log  # lane A's audit writer: the function's own worklog append
     seen = {}
 
     def fake_run(verb, deps, project, task, b):
-        seen["audit"] = getattr(deps, "audit", None)
+        seen["verb"] = verb
+        seen["log"] = deps.log
         return 200, {"success": True, "verb": verb}
 
-    lf._desk_commit.run = fake_run
+    monkeypatch.setattr(lf._desk_commit, "run", fake_run)
     lf._handle_desk_write("commit_create", "enceladus", TASK, {})
-    assert seen["audit"] is lf._desk_audit
+    assert seen == {"verb": "commit_create", "log": lf._desk_log}
 
 
 def test_the_new_routes_are_declared_in_both_templates():
@@ -936,3 +939,78 @@ def test_the_module_adds_no_iam_and_no_workflows_scope():
     assert dc.PERMISSIONS == {"contents": "write"}
     assert "workflows" not in dc.PERMISSIONS and "pull_requests" not in dc.PERMISSIONS
     assert "boto3" not in src and "dynamodb" not in src.lower()
+
+
+# ------------------------------------------------------------------------------------------------ whose branch, and the message
+
+
+@pytest.mark.parametrize("branch", ["agent/enc-tsk-t66-0o", "agent/enc-tsk-t66-0o-x", "agent/enc-tsk-t66-0o-fix/part2"])
+def test_a_branch_named_for_this_task_is_accepted(branch):
+    env = Env()
+    st, out = go(env, branch=branch)
+    assert st == 200 and env.git.refs[branch] == out["commit_sha"]
+
+
+@pytest.mark.parametrize("branch", [
+    "agent/enc-tsk-t66-0b-x", "agent/enc-tsk-t66-0ox", "agent/enc-tsk-t66-0", "agent/enc-tsk-t66", "agent/other", "agent/ENC-TSK-T66-0O-x",
+    "agent/enc-tsk-t66-0o_x", "agent/x-enc-tsk-t66-0o",
+])
+def test_a_branch_that_is_not_this_tasks_is_refused_before_any_call_and_the_rule_is_said(branch):
+    env = Env()
+    st, out = go(env, branch=branch)
+    assert st == 403 and out["code"] == "BRANCH_NOT_THIS_TASKS" and out["branch"] == branch
+    assert "agent/enc-tsk-t66-0o-<slug>" in out["message"]
+    assert env.calls == []  # a task with no commit of its own yet makes no GitHub call to say so
+
+
+def test_another_tasks_existing_branch_is_refused_even_when_it_exists():
+    env = Env()
+    env.git.refs["agent/enc-tsk-t66-0b-x"] = env.base
+    env.task = dict(env.task, commit_sha="1" * 40)
+    out = refused(go(env, branch="agent/enc-tsk-t66-0b-x"), "BRANCH_NOT_THIS_TASKS", 403)
+    assert not env.writes()
+
+
+def test_a_branch_of_another_name_is_accepted_only_while_its_tip_is_this_tasks_own_commit():
+    env = Env()
+    own = env.git.commit({"mine": ("100644", "m")}, parents=[env.base])
+    env.git.refs["agent/legacy-name"] = own
+    env.task = dict(env.task, commit_sha=own)
+    st, out = go(env, branch="agent/legacy-name", base_sha=own)
+    assert st == 200 and env.git.refs["agent/legacy-name"] == out["commit_sha"]
+    # the tip has moved on to someone else's commit: refused, nothing written
+    env2 = Env()
+    own2 = env2.git.commit({"mine": ("100644", "m")}, parents=[env2.base])
+    other = env2.git.commit({"theirs": ("100644", "t")}, parents=[own2])
+    env2.git.refs["agent/legacy-name"] = other
+    env2.task = dict(env2.task, commit_sha=own2)
+    refused(go(env2, branch="agent/legacy-name", base_sha=other), "BRANCH_NOT_THIS_TASKS", 403)
+    assert not env2.writes()
+    # a new branch of another name is never created, whatever the task's commit
+    env3 = Env()
+    env3.task = dict(env3.task, commit_sha=env3.base)
+    refused(go(env3, branch="agent/brand-new"), "BRANCH_NOT_THIS_TASKS", 403)
+    assert not env3.writes()
+
+
+def test_a_parents_id_does_not_match_its_childrens_branches_by_prefix():
+    env = Env()
+    env.task = dict(env.task, task_id="ENC-TSK-T66", subtask_ids=["ENC-TSK-T66-0O", "ENC-TSK-T66-0B"])
+    child = "agent/enc-tsk-t66-0o-x"
+    refused(dc.run("commit_create", env.deps(), PROJECT, "ENC-TSK-T66", body(branch=child, base_sha=env.base)), "BRANCH_NOT_THIS_TASKS", 403)
+    assert not env.writes()
+    st, out = dc.run("commit_create", env.deps(), PROJECT, "ENC-TSK-T66", body(branch="agent/enc-tsk-t66-parent-work", base_sha=env.base))
+    assert st == 200, out
+
+
+def test_the_commit_message_is_scanned_for_secret_patterns_like_the_files():
+    env = Env()
+    value = secret("ghp")
+    st, out = go(env, message=f"deploy with {value} now")
+    assert st == 422 and out["code"] == "SECRET_PATTERN_REFUSED" and out["field"] == "message" and "path" not in out
+    assert value not in json.dumps(out)
+    assert_no_call(env)
+    # and a revert's message too
+    st, out = dc.run("commit_create", env.deps(), PROJECT, TASK, {"provider": SES, "sci": SCI, "governance_hash": GOV, "branch": "agent/enc-tsk-t66-0o-x",
+                                                                   "base_sha": env.base, "revert_of": "c" * 40, "message": value})
+    assert st == 422 and out["code"] == "SECRET_PATTERN_REFUSED"

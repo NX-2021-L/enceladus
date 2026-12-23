@@ -11071,7 +11071,7 @@
         },
         "branch_and_base": {
           "type": "behavior",
-          "definition": "branch must match agent/<name> (403 BRANCH_NOT_ALLOWED when it does not start with agent/, 400 INVALID_INPUT when malformed). base_sha is 40 lowercase hex. If the branch exists base_sha must be its tip, else 409 HEAD_MOVED with branch_tip and nothing changes. If it does not exist base_sha must be the working branch's tip or an ancestor of it (the registry's default_ref, else the repo's default branch), else 422 BASE_NOT_ON_WORKING_BRANCH. An unknown commit is 422 BASE_NOT_FOUND."
+          "definition": "branch must match agent/<name> (403 BRANCH_NOT_ALLOWED when it does not start with agent/, 400 INVALID_INPUT when malformed) and must be this task's own: agent/<the task id in lower case> followed by the end or '-' and a slug (403 BRANCH_NOT_THIS_TASKS otherwise). A parent task's id does not cover its children's branches (by the task's subtask_ids). A branch of another name is accepted only when it already exists and its tip is the task's own commit_sha; a new branch of another name is never created. base_sha is 40 lowercase hex. If the branch exists base_sha must be its tip, else 409 HEAD_MOVED with branch_tip and nothing changes. If it does not exist base_sha must be the working branch's tip or an ancestor of it (the registry's default_ref, else the repo's default branch), else 422 BASE_NOT_ON_WORKING_BRANCH. An unknown commit is 422 BASE_NOT_FOUND."
         },
         "files": {
           "type": "array",
@@ -11079,7 +11079,7 @@
         },
         "refusals_before_any_call": {
           "type": "array",
-          "definition": "A path under .github/workflows (case-insensitive) is 403 WORKFLOW_PATH_REFUSED; an absolute path, a '.' or '..' segment, an empty segment, a backslash, a control character or a .git segment is 400 PATH_INVALID; content that matches the PATTERN of tools/secrets_guard.sh (a test pins the two as identical) is 422 SECRET_PATTERN_REFUSED naming the path and never the match; over the limits is 413 TOO_MANY_FILES, FILE_TOO_LARGE or REQUEST_TOO_LARGE."
+          "definition": "A path under .github/workflows (case-insensitive) is 403 WORKFLOW_PATH_REFUSED; an absolute path, a '.' or '..' segment, an empty segment, a backslash, a control character or a .git segment is 400 PATH_INVALID; content that matches the PATTERN of tools/secrets_guard.sh (a test pins the two as identical) is 422 SECRET_PATTERN_REFUSED naming the path (or field message for the commit message) and never the match; over the limits is 413 TOO_MANY_FILES, FILE_TOO_LARGE or REQUEST_TOO_LARGE."
         },
         "limits": {
           "type": "object",
@@ -11099,7 +11099,7 @@
         },
         "audit": {
           "type": "behavior",
-          "definition": "One worklog line on the task after success, ids and counts only: session, repo, branch, base sha, commit sha and the file or path count (or revert_of). No path, message or content is written; if the line cannot be written the commit stands and audit_logged is false."
+          "definition": "One worklog line on the task after success, written through the route's Deps.log (the function's own worklog append): ids and counts only: session, repo, branch, base sha, commit sha and the file or path count (or revert_of). No path, message or content is written; if the line cannot be written the commit stands and audit_logged is false."
         },
         "echo": {
           "type": "behavior",

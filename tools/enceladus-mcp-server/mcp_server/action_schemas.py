@@ -755,7 +755,10 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             ),
             "provider": _PROVIDER,
             "sci": _SCI,
-            "branch": _str("An agent/* branch, agent/<task-id>-<slug>. Created if it does not exist; otherwise moved forward, never forced."),
+            "branch": _str(
+                "This task's own branch: agent/<the task id in lower case>-<slug>, for example agent/enc-tsk-t66-0o-fix. Created if it "
+                "does not exist; otherwise moved forward, never forced."
+            ),
             "base_sha": _str(
                 "40 hex. The branch's current tip; for a new branch, a commit on the repo's working branch. code.tree on the ref "
                 "returns the commit it read. If the branch moved, nothing changes and the answer is HEAD_MOVED with branch_tip."
