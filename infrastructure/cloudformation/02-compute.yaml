@@ -5789,19 +5789,16 @@ Resources:
                   Resource:
                     - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker"
                 - !Ref AWS::NoValue
-              # ENC-TSK-T66-0J: the delivery-lease filing and apply read one session record (GetItem), and nothing
-              # else here reads agent-sessions on the grant's behalf. Gamma only, base table only, ONE action: no
-              # UpdateItem (the heartbeat and worklog-mirror writes are older, best-effort and separate), no Query, no
-              # index. Production's equivalent is a separate, unmerged change that waits for io's word.
-              - !If
-                - IsGamma
-                - Sid: AgentSessionsGammaRead
-                  Effect: Allow
-                  Action:
-                    - dynamodb:GetItem
-                  Resource:
-                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
-                - !Ref AWS::NoValue
+              # ENC-TSK-T66-0J: the delivery-lease filing and apply read one session record (GetItem). ONE action on
+              # ONE base table, on both planes: no UpdateItem (the heartbeat and worklog-mirror writes are older,
+              # best-effort and separate), no Query, no index, no other table. The production grant needs io's word
+              # (a production permission) and is prepared on its own branch; the gamma grant shipped first.
+              - Sid: AgentSessionsRead
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:
