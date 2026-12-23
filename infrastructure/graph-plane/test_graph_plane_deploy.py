@@ -110,5 +110,48 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("HostEndpoint=h.internal", out)
 
 
+class WorkflowConditionTests(unittest.TestCase):
+    """A job whose needs chain contains a job that can be skipped (it has an `if`) is itself skipped by the implicit
+    success() unless its own `if` carries an explicit status function. That made the apply job skip on every gamma run,
+    because health_gate (production only) is always skipped there (ENC-TSK-T84-0S)."""
+
+    STATUS = ("always()", "!cancelled()", "success()", "failure()")
+
+    def test_jobs_downstream_of_skippable_jobs_have_a_status_function(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyYAML not installed")
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml"
+        jobs = yaml.safe_load(path.read_text())["jobs"]
+
+        def needs(name):
+            n = jobs[name].get("needs", [])
+            return [n] if isinstance(n, str) else list(n)
+
+        def closure(name, seen=None):
+            seen = set() if seen is None else seen
+            for d in needs(name):
+                if d not in seen:
+                    seen.add(d)
+                    closure(d, seen)
+            return seen
+
+        for name in jobs:
+            if any("if" in jobs[d] for d in closure(name)):
+                cond = str(jobs[name].get("if", ""))
+                self.assertTrue(any(s in cond for s in self.STATUS), f"job {name} needs a skippable job but has no status function in its if")
+
+    def test_apply_does_not_read_the_string_form_of_plan_only(self):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyYAML not installed")
+        path = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml"
+        apply_if = str(yaml.safe_load(path.read_text())["jobs"]["apply"]["if"])
+        self.assertIn("!inputs.plan_only", apply_if)
+        self.assertNotIn("github.event.inputs.plan_only", apply_if)
+
+
 if __name__ == "__main__":
     unittest.main()

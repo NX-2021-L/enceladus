@@ -326,6 +326,12 @@ jobs:
               --query 'Changes[].{Action:ResourceChange.Action,Resource:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
+          # The same table in the job log: one line per resource (action, logical id, type, replacement) and a count by action.
+          rows=$(aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
+            --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output text)
+          echo "change set for ${STACK_NAME}: ${arn}"
+          printf '%s\n' "${rows}" | awk 'NF {printf "  %-8s %-26s %-36s replacement=%s\n", $1, $2, $3, ($4 == "" || $4 == "None") ? "-" : $4}'
+          printf '%s\n' "${rows}" | awk 'NF {c[$1]++; n++} END {for (a in c) printf "  count %s=%d\n", a, c[a]; printf "  count total=%d\n", n}'
           # A replacement or removal of the host or its data volume is never applied by this lane.
           if aws cloudformation describe-change-set --region "${AWS_REGION}" --change-set-name "${arn}" \
               --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True'].ResourceChange.LogicalResourceId" --output text | grep -Eq 'FalkorDbHost|DataVolume|PlaneBucket'; then
@@ -333,8 +339,12 @@ jobs:
             exit 1
           fi
 
+      - name: Report the plan decision (values printed unmasked)
+        if: ${{ always() }}
+        run: echo "has_changes=${{ steps.cs.outputs.has_changes }} plan_only=${{ inputs.plan_only }} part=${{ github.event.inputs.part }} plane=${{ github.event.inputs.plane }}"
+
       - name: Discard the change set and any empty stack (plan_only)
-        if: ${{ always() && github.event.inputs.plan_only == 'true' && github.event.inputs.part != 'image' }}
+        if: ${{ always() && inputs.plan_only && github.event.inputs.part != 'image' }}
         run: |
           set -euo pipefail
           # plan_only leaves nothing behind: delete this run's change set, then the stack if the plan was a first create
@@ -355,7 +365,9 @@ jobs:
   apply:
     name: Apply inside the plane's environment gate
     needs: [prepare, plan]
-    if: needs.plan.outputs.has_changes == 'true' && github.event.inputs.plan_only != 'true'
+    # An explicit status function is required: without one GitHub applies success(), which is false when ANY job in the needs
+    # chain was skipped, and health_gate is skipped on every gamma run (ENC-TSK-T84-0S).
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.plan.result == 'success' && needs.plan.outputs.has_changes == 'true' && !inputs.plan_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ github.event.inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
