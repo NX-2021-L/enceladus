@@ -362,17 +362,6 @@
       "recorded": "2026-08-23",
       "owner_record": "ENC-ISS-662",
       "reason": "Pre-existing on v4/main, recorded by ENC-TSK-O99 rather than silently widened. enceladus-data manages this resource under a physical name predating the enceladus-*/devops-* naming convention (verified live 2026-08-23: enceladus-data/ProjectsTable -> physical `projects`, UPDATE_COMPLETE), and DynamoDBTableOps/SnsTopicOps reach only those two prefixes. The stack deploys today because these resources are not being modified -- but any change to them, or any replacement, fails at apply and rolls the stack back, which is exactly the ENC-ISS-660 hazard sitting on the production data plane. Closing it means widening the deploy role onto production data tables, which is a security decision for io and NOT something ENC-TSK-O99 takes unilaterally. Tracked by ENC-ISS-662. The gamma renderings are already reachable via table/*-gamma, so only the production plane is exposed."
-    },
-    {
-      "template": "02-compute.yaml",
-      "logical_id": "CodeReadLogGroup",
-      "type": "AWS::Logs::LogGroup",
-      "action": "logs:CreateLogGroup",
-      "arn": "arn:aws:logs:us-west-2:356364570033:log-group:/aws/lambda/enceladus-code-read",
-      "plane": "production",
-      "recorded": "2026-12-23",
-      "owner_record": "ENC-TSK-T99",
-      "reason": "ENC-PLN-109 W1-D (ENC-TSK-T64-0D) added enceladus-code-read. The CFN deploy role's managed policy enceladus-cfn-deploy-logs-ops v3 grants the log group lifecycle for the GAMMA name only (recorded in infrastructure/iam/enceladus-cfn-deploy-logs-ops.live.policy.json). Production's two ARNs are in infrastructure/iam/enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json, which is io's to apply with the next promotion; until then the production compute apply would be denied logs:CreateLogGroup and roll back. When io applies it, move the held file over the live one: this exception then stops firing and fails the build, which is the cue to delete it."
     }
   ]
 }
