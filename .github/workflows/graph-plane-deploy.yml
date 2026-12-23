@@ -27,6 +27,11 @@ on:
         type: choice
         required: true
         options: [network, image, host, function]
+      plan_only:
+        description: "Run prepare and plan only: print the change set summary, then discard the change set (and a stack left in REVIEW_IN_PROGRESS); apply is skipped"
+        type: boolean
+        required: false
+        default: false
       cost_pr:
         description: "Pull request number carrying io's cost-approved label (required for network and host)"
         type: string
@@ -249,6 +254,7 @@ jobs:
       CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
       STACK_NAME: ${{ needs.prepare.outputs.stack_name }}
       TEMPLATE: ${{ needs.prepare.outputs.template }}
+      PLAN_ONLY: ${{ github.event.inputs.plan_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -326,10 +332,29 @@ jobs:
             exit 1
           fi
 
+      - name: Discard the change set and any empty stack (plan_only)
+        if: ${{ always() && github.event.inputs.plan_only == 'true' && github.event.inputs.part != 'image' }}
+        run: |
+          set -euo pipefail
+          # plan_only leaves nothing behind: delete this run's change set, then the stack if the plan was a first create
+          # (a stack that has only ever held a change set sits in REVIEW_IN_PROGRESS and holds no resources).
+          arn="${{ steps.cs.outputs.changeset_arn }}"
+          if [ -n "${arn}" ]; then
+            aws cloudformation delete-change-set --region "${AWS_REGION}" --change-set-name "${arn}" || true
+          fi
+          status=$(aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${STACK_NAME}" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)
+          if [ "${status}" = "REVIEW_IN_PROGRESS" ]; then
+            aws cloudformation delete-stack --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+            aws cloudformation wait stack-delete-complete --region "${AWS_REGION}" --stack-name "${STACK_NAME}"
+            echo "plan_only: change set and empty stack ${STACK_NAME} discarded" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "plan_only: change set discarded; stack ${STACK_NAME} is ${status} and untouched" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
   apply:
     name: Apply inside the plane's environment gate
     needs: [prepare, plan]
-    if: needs.plan.outputs.has_changes == 'true'
+    if: needs.plan.outputs.has_changes == 'true' && github.event.inputs.plan_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ github.event.inputs.plane == 'gamma' && 'v4-gamma' || 'v3-prod' }}
