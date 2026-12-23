@@ -61,7 +61,7 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
                   # ENC-TSK-J61 / ENC-FTR-120: a job that declares a GitHub
                   # Environment emits sub=repo:...:environment:<name> instead of
                   # the ref-based sub, so the gated CFN deploy lanes (plan/apply
@@ -1272,7 +1272,7 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
                   # ENC-TSK-J64 / ENC-FTR-120: environment-scoped jobs (gated UI
                   # prod lane + iam-* patch workflows assuming this role) emit
                   # environment-form subs. Additive; ref subs retained.
@@ -1631,7 +1631,7 @@ Resources:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main:*"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
       Policies:
         - PolicyName: BuildArtifactsPolicy
           PolicyDocument:
