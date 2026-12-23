@@ -46,7 +46,7 @@ Parameters:
     # DVP-TSK-928: Default moved :12 -> :15 (02-compute.yaml's current pin) for the NEW production stack. The live
     # gamma stack is unaffected: an existing parameter keeps its previous value (UsePreviousValue), it does not
     # re-read the Default. The publisher uses stdlib + boto3 only, so the layer is not load-bearing.
-    Default: arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:15
+    Default: arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16
     Description: Shared enceladus_shared layer ARN (mirrors 02-compute.yaml pin).
   # DVP-TSK-928: Cognito user-pool auth for the PWA subscriber. NEW parameters: a deploy that does not pass them
   # takes these Defaults (an existing parameter keeps its previous value via UsePreviousValue, a new one does not),
