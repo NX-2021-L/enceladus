@@ -333,6 +333,18 @@ Resources:
               # returns LimitExceeded. Managed policies are the only surface with headroom
               # (14 of a 20 quota attached). Future logs grants must extend that managed
               # policy; do NOT add them here expecting them to apply. See ENC-ISS-692.
+              #
+              # ENC-TSK-T99 (ENC-PLN-109): the managed policy is now recorded in the repo.
+              # infrastructure/iam/enceladus-cfn-deploy-logs-ops.live.policy.json is what is applied
+              # (v3, 2026-12-23: v2's CfnMetricFilterOps plus CodeReadLogGroupLifecycle for
+              # /aws/lambda/enceladus-code-read-gamma, gamma only). tools/cfn_deploy_role_reach_guard.py
+              # reads it as a grant source. ROLLBACK: v2 is the same document without the
+              # CodeReadLogGroupLifecycle statement (set v2 as the default version).
+              # HELD FOR io, NOT APPLIED: infrastructure/iam/enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json
+              # adds production's two ARNs (/aws/lambda/enceladus-code-read and :*), so the production
+              # compute apply can create that log group. Until io applies it the guard carries one dated
+              # exception for CodeReadLogGroup on the production plane; applying it makes the exception
+              # fire and fail the build, which is the cue to move the held file over the live one.
               - Sid: LogsReadOnly
                 Effect: Allow
                 Action:

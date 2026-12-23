@@ -58,3 +58,16 @@ lands.
 - ENC-TSK-F58 (this task) \u2014 Phase 0 Foundation
 - ENC-TSK-F60 \u2014 Phase 2 Deploy Workflow (consumes these roles)
 - ENC-FTR-090 AC-3 \u2014 OIDC env-scoped trust policy invariant
+
+## Managed policies recorded from live (ENC-TSK-T99)
+
+The CFN deploy role's log grants live in the managed policy `enceladus-cfn-deploy-logs-ops`,
+applied by hand because the role's inline budget is full (see the comment in
+`infrastructure/cloudformation/04-github-roles.yaml`).
+
+- `enceladus-cfn-deploy-logs-ops.live.policy.json` is exactly what is applied (v3). It is a
+  plain IAM document. `tools/cfn_deploy_role_reach_guard.py` reads it as a grant source.
+  v2 is the rollback: the same document without the `CodeReadLogGroupLifecycle` statement.
+- `enceladus-cfn-deploy-logs-ops.held-for-io.production.policy.json` is v3 plus production's
+  two log-group ARNs for `enceladus-code-read`. It is NOT applied and the guard does not read
+  it. Applying it is io's, with the production promotion.
