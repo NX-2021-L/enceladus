@@ -105,6 +105,8 @@ import subprocess
 import sys
 import tempfile
 
+# ENC-TSK-T96: moved :15 -> :16 (scoped mint, ENC-TSK-T63-0B) together with the template Default,
+# the workflow override and 06-appsync-events.yaml.
 # AC-4 canonical pin. ENC-TSK-O94 (ENC-ISS-656) moved this :10 -> :12.
 # History: :10 was the appconfig_flags-bearing superset of :7 (ENC-TSK-H24 / ENC-FTR-103).
 # :12 is in turn a pure-Python superset of :10 adding github_app_auth, record_extensions,
@@ -113,7 +115,7 @@ import tempfile
 # would-be downgrade. Moving a function to a new layer version and bumping this pin are
 # ONE change, not two.
 CANONICAL_SHARED_LAYER_ARN = (
-    "arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:15"
+    "arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16"
 )
 
 # ENC-TSK-H28 / ENC-ISS-385: the sanctioned compute-deploy workflow that MUST pass

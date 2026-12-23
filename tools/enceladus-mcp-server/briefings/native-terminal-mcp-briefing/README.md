@@ -1,5 +1,8 @@
 # Native Terminal MCP Briefing (Minimal)
 
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
+
 This folder contains terminal-optimized init files for MCP-only Enceladus sessions.
 
 ## Required Files

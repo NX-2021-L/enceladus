@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-23.10",
-  "updated_at": "2026-12-23T05:10:00Z",
+  "version": "2026-12-23.17",
+  "updated_at": "2026-12-23T06:10:00Z",
   "last_change_summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
@@ -2706,7 +2706,7 @@
         },
         "server_instructions": {
           "type": "string",
-          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W0 form: what the connector is, the four tools, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request.",
+          "definition": "The text every MCP client reads at initialize (ENC-TSK-T63-0A). One source: ENCELADUS_MCP_SERVER_INSTRUCTIONS in tools/enceladus-mcp-server/tool_defer_loading.py. Passed to the Server constructor in server.py (streamable endpoint) and returned as the top-level instructions member of the initialize result by coordination_api; never nested inside serverInfo, where clients do not read it. W1 form (ENC-TSK-T64-0E): what the connector is, the four tools, the code read actions (code.repos, code.tree, code.search, code.get), the instruction to call code.repos before saying a repo cannot be read, and the short form of the GitHub rule block. Under 1,200 characters; names no action that is not live; each wave that adds an action edits it in the same pull request. Unit tests check every code.* name in the text against the action registry.",
           "usage_guidance": "Changes with each wave by pull request. The rule block version it cites must equal server_instructions_rule_block_version (unit test test_tool_defer_loading.py)."
         },
         "server_instructions_rule_block_version": {
@@ -10640,9 +10640,212 @@
           "definition": "search(ping.list, {project_id?, state?: armed|fired|cancelled|expired|all}) -> GET /api/v1/coordination/pings. Newest first, at most 50 rows, plus count and devices_enabled. Each row carries overdue=true when armed with its overdue push already sent."
         }
       }
+    },
+    "github.installation_repos": {
+      "description": "ENC-TSK-T98 / BRD DOC-DAA271DB76AF 5.2 and 5.3: GET /api/v1/github/code/installation-repos on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Lists every repository the GitHub App installation covers, so code.repos can show unclassified ones. Names only: no description, visibility, URL or token. Every page of GitHub's /installation/repositories is read; a failed page, a count that does not match GitHub's total, a name that is not owner/name, or a walk past 5000 repositories fails the whole call with 502 UPSTREAM_GITHUB, never a partial list. The answer is cached in the container for 5 minutes; a failure is never cached. The token is the one listing scope of the shared mint (repositories 'all', permissions exactly metadata read), minted, used and dropped inside one function, never cached, returned or logged.",
+      "fields": {
+        "repos": {
+          "type": "list<string>",
+          "definition": "Repository full names as owner/name, sorted case-insensitively, deduplicated."
+        },
+        "count": {
+          "type": "integer",
+          "definition": "The number of names in repos."
+        },
+        "errors": {
+          "type": "list<string>",
+          "definition": "403 PERMISSION_DENIED (not internal-key), 502 UPSTREAM_GITHUB (carries GitHub's status when GitHub answered; a 403 is not an authorization defect, ENC-LSN-074)."
+        }
+      }
+    },
+    "github.code_snapshot_fill": {
+      "description": "ENC-TSK-T64-0C / BRD DOC-DAA271DB76AF 5.3 (flow steps 1 to 3, store, D-10, A-5, T-5): the snapshot fill. POST /api/v1/github/code/snapshot on github_integration (proxy route in 03-api.yaml). Internal-key callers only. Resolves the repo from the registry (enceladus_shared/code_repos.py; an excluded repo is 403 REPO_EXCLUDED and an unclassified repo is 404 REPO_NOT_REGISTERED, both before any GitHub call or mint), resolves the ref to a commit with one GitHub call, and when no snapshot exists for that commit fetches the commit's tarball with a token narrowed to contents read on that one repo and stores it. A second request for the same commit makes no GitHub call beyond the ref lookup. No response carries a token.",
+      "fields": {
+        "repo": {
+          "type": "string",
+          "definition": "owner/name of a repo on a project record. Optional when project_id names a project with exactly one readable repo."
+        },
+        "project_id": {
+          "type": "string",
+          "definition": "The project whose record is read. A project reads only repos on its own record (D-18)."
+        },
+        "ref": {
+          "type": "string",
+          "definition": "Branch, tag or commit name. Absent means the registry entry's default_ref, else the repo's default branch (HEAD). No ref is written into code."
+        },
+        "snapshot.key": {
+          "type": "string",
+          "definition": "<prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket (jreese-net). The prefix is '' on production and 'gamma/' on gamma; a gamma function configured with any other prefix fails closed (PLANE_PREFIX_MISMATCH). One object per commit."
+        },
+        "snapshot.filled": {
+          "type": "boolean",
+          "definition": "true when this call stored the tarball; false when one already existed."
+        },
+        "errors": {
+          "type": "list<string>",
+          "definition": "400 INVALID_INPUT, 400 REPO_REQUIRED, 403 PERMISSION_DENIED (not internal-key), 403 REPO_EXCLUDED, 404 REPO_NOT_REGISTERED, 404 REF_NOT_FOUND, 413 SNAPSHOT_TOO_LARGE (limit 150 MB), 502 UPSTREAM_GITHUB (carries GitHub's status; a 403 is not an authorization defect, ENC-LSN-074), 504 FILL_TIMEOUT, 500 SNAPSHOT_STORE_ERROR."
+        },
+        "retention": {
+          "type": "string",
+          "definition": "Objects under code-snapshots/ and gamma/code-snapshots/ expire after 30 days by lifecycle rule (infrastructure/s3-lifecycle/jreese-net.json, rules enc-pln100-code-snapshots-current-30d and enc-pln100-gamma-code-snapshots-current-30d). A snapshot is a rebuildable cache (A-5)."
+        }
+      }
+    },
+    "projects.code_repos": {
+      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table.",
+      "fields": {
+        "code_repos": {
+          "type": "list<object>",
+          "default": [],
+          "definition": "The project's repo registry entries. Absent or empty means the project reads no repo through the registry, whatever its parent, its children or its single repo field hold.",
+          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, default_ref, tied_to_other_people, scan_run_id, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
+        },
+        "code_repos.repo": {
+          "type": "string",
+          "definition": "The repo as owner/name. A https://github.com/ URL form is accepted on input and stored as owner/name. Comparison is case-insensitive. One home: the same repo on two projects is refused (409 DUPLICATE_REPO)."
+        },
+        "code_repos.read_class": {
+          "type": "enum",
+          "enum": [
+            "readable",
+            "excluded"
+          ],
+          "definition": "readable: the code read surface may serve the repo. excluded: it may not; the refusal names io's rule and the evidence that would change it (A-15). Independent of write (D-28)."
+        },
+        "code_repos.write": {
+          "type": "boolean",
+          "definition": "The desk's write flag. A read-excluded repo may carry it, so its tasks still use the desk; on such a repo the desk returns names, states and links and no log text or file content (D-28)."
+        },
+        "code_repos.merge_mark": {
+          "type": "enum",
+          "enum": [
+            "io_word",
+            "when_green"
+          ],
+          "default": "io_word",
+          "definition": "io's standing word for a merge on the repo (D-23, D-26). Absent is treated as io_word. The mark changes only by io. enceladus is io_word; the gamma lane becomes when_green at W5, a change io makes then."
+        },
+        "code_repos.default_ref": {
+          "type": "string",
+          "definition": "Optional default read ref (a branch or tag name). Where none is given the repo's default branch applies."
+        },
+        "code_repos.tied_to_other_people": {
+          "type": "boolean",
+          "default": false,
+          "definition": "io sets this flag on a repo that holds data tied to other people (A-15). With read_class readable it requires scan_run_id (D-25)."
+        },
+        "code_repos.scan_run_id": {
+          "type": "string",
+          "definition": "The run id of a clean scan of the repo: the repo's own secrets scan plus a check for names, addresses, phone numbers and e-mail addresses in tracked files. The report holds counts and paths, never values. Refused combination: read_class readable, tied_to_other_people true, no scan_run_id (400 SCAN_RUN_REQUIRED on PUT, 422 on seed)."
+        },
+        "code_repos.note": {
+          "type": "string",
+          "definition": "Optional short text, 1 to 200 characters: counts and states, never values."
+        },
+        "code_repos_updated_at": {
+          "type": "string",
+          "definition": "UTC time of the last write of code_repos."
+        },
+        "code_repos_updated_by": {
+          "type": "string",
+          "definition": "The principal that wrote it: the human's email on a PUT, the auth mode or service name on the seed."
+        }
+      }
+    },
+    "project_service.reference_row_adoption": {
+      "description": "ENC-TSK-T64-0I: POST /api/v1/projects (project_service _handle_create) step 7 writes the tracker row reference#<name>. When that conditional put fails with ConditionalCheckFailedException and the existing row is record_type reference of the same project (item_id equal to the name or unset), the row belongs to an earlier copy of the project: it is adopted, not overwritten, and the create carries on. Any other existing row, or any other error, fails the create at tracker_reference_row and rolls back the projects entry, as before.",
+      "fields": {
+        "initialization.tracker_reference_row": {
+          "type": "enum",
+          "enum": [
+            "created",
+            "adopted"
+          ],
+          "definition": "created: step 7 wrote the reference row. adopted: a same-name reference row already existed and was kept as it was.",
+          "usage_guidance": "Rollback rule: a step 8 (S3 reference doc) failure deletes the tracker reference row only when this create made it (created). After an adoption the row was not this create's to make, so rollback removes the projects entry only. Step 8 still writes the reference doc from the template, as for any create."
+        }
+      }
+    },
+    "code_read.function": {
+      "description": "ENC-TSK-T64-0D / BRD DOC-DAA271DB76AF 5.3 and A-3: the code read function (Lambda enceladus-code-read, enceladus-code-read-gamma on gamma). Invoked directly with lambda:Invoke by the MCP server (devops-coordination-api-lambda-role) after the snapshot fill (github.code_snapshot_fill) has resolved the repo, the ref and the commit. No HTTP route, no key, no GitHub value. Contract at the top of backend/lambda/code_read/lambda_function.py.",
+      "fields": {
+        "request": {
+          "type": "object",
+          "definition": "{action: get|search|tree, repo: owner/name, ref: string, commit: 40 lowercase hex, args: object}. repo, ref and commit are what the fill returned. A key, an unknown field or an HTTP-shaped event is refused (400 INVALID_INPUT, 403 PERMISSION_DENIED)."
+        },
+        "args.get": {
+          "type": "object",
+          "definition": "path, line_start?, line_end?. At most 400 lines or 64 KB a call (413 RANGE_TOO_LARGE); a binary file answers 415 BINARY_FILE with type and size only."
+        },
+        "args.search": {
+          "type": "object",
+          "definition": "pattern, regex? (default false, literal), path_glob?, context_lines? (0 to 5), max_results? (default 50, cap 200). The search runs in a bounded subprocess with an empty environment; 504 SEARCH_TIMEOUT returns the matches found so far with truncated true. count is exact up to count_bound (1000)."
+        },
+        "args.tree": {
+          "type": "object",
+          "definition": "path?, depth? (cap 4). Entries are file, dir or link; a link has no target."
+        },
+        "response": {
+          "type": "object",
+          "definition": "One object with integer status and boolean success. 200 carries repo, ref, commit, links_skipped (only when not zero) and the result. A refusal carries error {code, message}."
+        },
+        "snapshot.key": {
+          "type": "string",
+          "definition": "Built inside the function: <prefix>code-snapshots/<owner>/<repo>/<commit>.tar.gz in the plane's bucket; the prefix is '' on production and 'gamma/' on gamma (PLANE_PREFIX_MISMATCH fails closed). A missing object answers 404 SNAPSHOT_NOT_FOUND."
+        },
+        "unpack": {
+          "type": "string",
+          "definition": "Refused whole (422 SNAPSHOT_REJECTED with a reason): absolute path, parent reference, device or fifo, duplicate or collision, one file over 50 MB, unpacked total over 300 MB, more than 60000 members; the tarball is capped at 150 MB (413 SNAPSHOT_TOO_LARGE). A symbolic or hard link is skipped as an entry: never written, never followed, counted in links_skipped, listed by code.tree as type link, and code.get on it answers 422 LINK_NOT_READABLE."
+        },
+        "errors": {
+          "type": "array",
+          "definition": "400 INVALID_INPUT, 403 PERMISSION_DENIED, 404 PATH_NOT_FOUND, 404 SNAPSHOT_NOT_FOUND, 413 RANGE_TOO_LARGE, 413 SNAPSHOT_TOO_LARGE, 415 BINARY_FILE, 422 PATTERN_INVALID, 422 SNAPSHOT_REJECTED, 422 LINK_NOT_READABLE, 504 SEARCH_TIMEOUT, 500 PLANE_UNKNOWN, 500 PLANE_PREFIX_MISMATCH, 500 CODE_READ_ERROR. REPO_NOT_REGISTERED, REPO_EXCLUDED, REF_NOT_FOUND and UPSTREAM_GITHUB come from the fill and are surfaced by the caller."
+        },
+        "role": {
+          "type": "string",
+          "definition": "s3:GetObject on the plane's code-snapshots prefix and its own log stream writes; no Secrets Manager, no DynamoDB, no other function. Only devops-coordination-api-lambda-role may invoke it (resource policy CodeReadInvokeByMcp in 02-compute.yaml)."
+        }
+      }
+    },
+    "mcp_server.code_read_actions": {
+      "description": "ENC-FTR-155 / ENC-TSK-T64-0E (BRD DOC-DAA271DB76AF 5.3): code-mode MCP surface for reading source code. Four read-only actions under the search tool, named code.* so the provider can change without renaming them (D-15). Unflagged: they read a snapshot of a repo the registry marks readable and refuse everything else. Flow for tree, get and search: (1) POST /api/v1/github/code/snapshot on github_integration with the internal key the server holds (it resolves the repo from the registry, refuses unclassified and excluded repos before any GitHub call, resolves the ref to a commit and fills the snapshot when it is missing); (2) a direct boto3 invoke, RequestResponse, of enceladus-code-read (enceladus-code-read-gamma on gamma) with {action: get|search|tree, repo, ref, commit, args}. Only repo, ref and commit come from the fill's answer; the snapshot location is never passed on and never returned, and every response is scrubbed of token-shaped text (T-5). Implemented in tools/enceladus-mcp-server/mcp_server/code_read.py.",
+      "fields": {
+        "code.repos": {
+          "type": "search_action",
+          "definition": "search(code.repos) -> every repo with its state: readable, excluded or unclassified, its default read ref and its project. Registry from GET /api/v1/coordination/code-repos; unclassified repos come from the installation's repo list (GET /api/v1/github/code/installation-repos, internal key, {repos: [owner/name]}), which is feature-detected. Without it counts.unclassified is null and unclassified_known is false: unknown is never reported as zero (ENC-TSK-T98 adds the route)."
+        },
+        "code.tree": {
+          "type": "search_action",
+          "definition": "search(code.tree, {repo | project_id, ref?, path?, depth?}) -> entries [{path, name, type file|dir|link, size?}], depth (cap 4; depth_applied is returned when clamped), truncated, links_skipped?; plus repo, ref, commit."
+        },
+        "code.get": {
+          "type": "search_action",
+          "definition": "search(code.get, {repo | project_id, ref?, path, line_start?, line_end?}) -> text, line_start, line_end, total_lines, blob_id, size, truncated, next_line_start?; plus repo, ref, commit. At most 400 lines or 64 KB a call; a larger range is refused 413 RANGE_TOO_LARGE before any call is spent."
+        },
+        "code.search": {
+          "type": "search_action",
+          "definition": "search(code.search, {repo | project_id, ref?, pattern, regex?, path_glob?, context_lines? 0-5, max_results? default 50, cap 200}) -> matches [{path, line, text, before, after}], count, count_exact, count_bound, files_scanned, truncated; plus repo, ref, commit. Literal unless regex is true. The read function bounds a search at 8 s; on SEARCH_TIMEOUT the partial matches come back with truncated true and a notice. max_results_applied is returned when clamped."
+        },
+        "time_budget": {
+          "type": "behavior",
+          "definition": "The MCP function has 30 s. The server budgets 27 s: the fill is bounded at 17 s (15 s for a search), and the read needs 6 s left (12 s for a search: 8 s search plus unpack). A first fill that does not finish in its bound returns 504 SNAPSHOT_PREPARING, retryable, 'the snapshot is being prepared'; the fill keeps running in github_integration, so the second call hits the cache. SNAPSHOT_NOT_FOUND from the read function right after a successful fill refills once, then returns a retryable error."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "Every refusal is {success: false, error: {code, status, message, retryable, details}} and the message names the rule it comes from and whose step is next ('Rule: ... Next step (io|caller|platform): ...'); details carry rule, next_step_owner and next_step. From the fill: REPO_NOT_REGISTERED 404 and REPO_EXCLUDED 403 (io's step; the session reports it and does not read the repo another way), REF_NOT_FOUND 404, UPSTREAM_GITHUB 502 (carries upstream_status; a 403 is not called an authorization defect, ENC-LSN-074), SNAPSHOT_TOO_LARGE 413, FILL_TIMEOUT 504, SNAPSHOT_STORE_ERROR 500, PERMISSION_DENIED 403. From the read function: PATH_NOT_FOUND 404, RANGE_TOO_LARGE 413, BINARY_FILE 415 (type and size), PATTERN_INVALID 422, SNAPSHOT_REJECTED 422 (reason), LINK_NOT_READABLE 422, SEARCH_TIMEOUT 504 (partial result), PLANE_UNKNOWN and PLANE_PREFIX_MISMATCH 500. From the server: INVALID_INPUT 400 (arguments are checked before any call), SNAPSHOT_PREPARING 504, READ_TIMEOUT 504, READ_UNAVAILABLE 502."
+        },
+        "no_token_no_location": {
+          "type": "behavior",
+          "definition": "No code action response carries a token or a snapshot location (T-5, second half). Keys named snapshot, bucket, key, s3_key, s3_uri, location, token, authorization and credentials are dropped at any depth; token-shaped text (ghp_/ghs_/gho_/ghu_/ghr_, github_pat_, AKIA keys, Bearer values, private key headers) is replaced by [redacted-token] and counted in redacted_token_matches."
+        },
+        "connection_health.code_capabilities": {
+          "type": "object",
+          "definition": "search(system.connection_health) gains code_capabilities: {actions: the code.* actions present in the registry, unclassified_repo_count: integer or null when unknown, rule_block_version: GITHUB_RULE_BLOCK_VERSION}. The count is cached per container for 5 minutes and health waits at most 2.5 s for it, so a slow answer is reported as null and lands in the cache for the next call (T-20)."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T83-0A (ENC-PLN-111 W2.1): the graph repository seam gains a read surface (read, health, verify_connectivity, close) and one adapter factory, graph_repo.open_repository(creds, engine=None, driver_options=None); engine from arg or env GRAPH_ENGINE (default neo4j; falkordb is a slot for the io-kit layer DVP-TSK-M98 and raises GraphEngineUnavailable until it is attached). The eight driver opens (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup, probe_standing_projection, tools/backfill_graph.py) now open through it with their existing driver options; no behaviour change on Aura. graph_repo.py ships to the other functions through .build_extras.",
+  "change_summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12000,25 +12203,40 @@
     {
       "version": "2026-12-23.06",
       "date": "2026-12-23",
-      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
+      "summary": "ENC-TSK-T64-0A (ENC-PLN-109 W1-A, BRD DOC-DAA271DB76AF 5.2): a project record gains code_repos, the repo registry. One resolver (enceladus_shared/code_repos.py, vendored to coordination_api through .build_extras) answers every new path; no parent or child fallback; a readable mark on an entry tied to other people is refused without a scan run id; routes GET code-repos, GET and PUT projects/{id}/code-repos, POST code-repos/seed. The single repo field is unchanged for the checkout service."
     },
     {
       "version": "2026-12-23.07",
       "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0I (ENC-PLN-109 W1-A3): project_service create adopts a same-name tracker reference row left by an earlier copy (initialization.tracker_reference_row = adopted) instead of failing step 7; the adopted row is never overwritten and a step 8 failure after an adoption rolls back the projects entry only. A conflicting row fails as before."
+    },
+    {
+      "version": "2026-12-23.12",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T64-0E (ENC-PLN-109 W1-E, BRD DOC-DAA271DB76AF sections 5.3 and 5.8): the code read surface on the MCP server. New entity mcp_server.code_read_actions: search actions code.repos, code.tree, code.get and code.search, which take the snapshot fill of github_integration (internal key) and then invoke the read function enceladus-code-read(-gamma); only repo, ref and commit pass on, never a snapshot location or a token. Connection health gains code_capabilities (actions, unclassified repo count, rule block version). mcp_server.deferred_tool_loading.server_instructions takes its W1 form (names the code actions; rule-block v1 unchanged, 1,191 characters). Caps snapshots, ui-v2 parity map, search tool description and the pointer line on AGENTS.md and the four briefing packs updated."
+    },
+    {
+      "version": "2026-12-23.13",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.14",
+      "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(); the pathway-edge statement binds shortestPath in a WITH clause and returns toString(id(rel)) instead of elementId; _query_path keeps the in-search predicate on Neo4j and uses the WITH-bound form on other engines. flow_weight_refresh matches edges by toString(id(r)); ids minted before this change (elementId strings containing ':') are still matched by elementId on Neo4j only. Behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.08",
+      "version": "2026-12-23.15",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.09",
+      "version": "2026-12-23.16",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendment A3 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded) and vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); _hybrid_vector_ranks and dedup_convergence no longer name a vector index. _query_adjacency, _query_sheaf_cohomology, the three laplacian reads, dedup_convergence, inproc_ppr and flow_weight_refresh watermark read through repo.session(). Pathway-telemetry edge ids (edge_participation[].edge_id, edges_traversed[].edge_id) are now the stable triple source|TYPE|target instead of an elementId; flow_weight_refresh matches relationships on that triple, and legacy elementId ids are still matched on Neo4j only. _query_path reads the relationship type as r.type. Behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.10",
+      "version": "2026-12-23.17",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
     }

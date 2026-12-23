@@ -22,3 +22,8 @@ backend/lambda/shared_layer/python/enceladus_shared/content_store.py
 # vendors the single source file to the function root as `github_app_auth`; the function imports it
 # ahead of the layer and falls back to enceladus_shared.github_app_auth once a layer that has it is pinned.
 backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py
+
+# ENC-TSK-T64-0A (BRD DOC-DAA271DB76AF 5.2, D-17): the repo registry's one resolver. A pure module (no AWS
+# import at load), vendored to the function root from its one source in the shared layer, so no layer publish
+# is needed; the function imports `code_repos` and falls back to enceladus_shared.code_repos.
+backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
