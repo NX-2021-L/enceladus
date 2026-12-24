@@ -1774,6 +1774,21 @@ class RepairFromExportTests(unittest.TestCase):
                         self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
                         done += 1
                 return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:") and "SET x += r.props" in cypher:
+                self.writes.append(cypher)
+                t = cypher.split("-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                done = 0
+                for r in params["rows"]:
+                    ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
+                    ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
+                           for i in (ia, ib)):
+                        continue
+                    for q in self.rels:
+                        if q[0] == t and q[1] == ia and q[2] == ib:
+                            q[3].update(r["props"])
+                            done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
                 self.writes.append(cypher)
                 done = 0
@@ -1899,6 +1914,25 @@ class RepairFromExportTests(unittest.TestCase):
         ev = self._run(eng, s3)
         self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
         self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
+
+    def test_a_changed_property_of_a_single_existing_edge_is_set_from_the_export_but_flow_weight_is_not_touched(self):
+        def drift(eng, old, new):
+            eng.rels = [(t, a, b, dict(p)) for t, a, b, p in eng.rels]
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, flow_weight=0.9))   # stale weight in the engine, a different flow_weight too
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8, flow_weight=0.2))
+        eng, s3 = self._build(drift, export)
+        dry = self._run(eng, s3)
+        self.assertEqual(dry["relationship_property_updates"], {"would_write": 1})
+        self.assertEqual(dry["would_write"]["relationships"], 0)             # nothing is created
+        done = self._run(eng, s3, apply=True)
+        self.assertEqual(done["relationship_property_updates"]["written"], 1)
+        self.assertTrue(done["passed"])
+        self.assertEqual(eng.rels[0][3]["weight"], 0.8)                      # the export's value is set
+        self.assertEqual(eng.rels[0][3]["flow_weight"], 0.9)                 # the left-out property is not sent
+        self.assertEqual(done["after"]["relationship_property_updates"], 0)
 
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
@@ -2082,6 +2116,17 @@ class RepairShapeChecksTests(unittest.TestCase):
                     self.nodes[r["k"]] = dict(r["props"], **({"embedding": r["vecs"]["embedding"]} if r.get("vecs") else {}))
                     done += 1
                 return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:") and "SET x += r.props" in cypher:
+                done = 0
+                for r in params["rows"]:
+                    ends = (self.nodes[r["s"]], self.nodes[r["e"]])
+                    if any(e.get("updated_at") is not None and e["updated_at"][:19] >= params["start"] for e in ends):
+                        continue
+                    for x in self.rels:
+                        if x[0] == r["s"] and x[1] == r["e"]:
+                            x[2].update(r["props"])
+                            done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
                 done = 0
                 for r in params["rows"]:
@@ -2112,11 +2157,13 @@ class RepairShapeChecksTests(unittest.TestCase):
         checks = ops.repair_shape_checks(e)
         self.assertEqual([c["name"] for c in checks], ["repair_node_merge_with_time_condition", "repair_node_vector_set",
                                                        "repair_single_edge_merge_on_create_with_both_end_conditions",
-                                                       "repair_several_edges_create", "properties_function_on_a_node_and_a_relationship"])
+                                                       "repair_several_edges_create", "repair_relationship_property_update_keeps_other_properties",
+                                                       "properties_function_on_a_node_and_a_relationship"])
         self.assertTrue(all(c["ok"] and c["required"] for c in checks), [c for c in checks if not c["ok"]])
         for text in (ops.repair_node_cypher("`RepairA`", "record_id"), ops.repair_node_cypher("`RepairA`", "record_id", ["embedding"]),
                      ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge"),
-                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")):
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create"),
+                     ops.repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO")):
             self.assertIn(text, e.log)  # the statements the repair sends are the ones proven
 
     def test_an_engine_that_refuses_a_shape_makes_that_case_red_with_the_reason(self):

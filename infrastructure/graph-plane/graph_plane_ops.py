@@ -1764,6 +1764,16 @@ def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str
     return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
 
 
+def repair_rel_update_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
+    """ENC-TSK-T85-0W: the properties of the ONE existing edge of a type between two ends are set from the export (SET x += r.props, never a
+    removal), only while both ends are older than $start (or without updated_at), as in the other repair writes."""
+    return (f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}})-[x:{_ident(rtype)}]->"
+            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+            f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
+            f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) "
+            f"SET x += r.props RETURN count(x) AS w")
+
+
 REPAIR_PROPERTIES_READ = "MATCH (n:`RepairA` {record_id: $rid}) RETURN properties(n) AS pr"
 REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`]->(:`RepairA` {record_id: $b}) RETURN properties(r) AS pr"
 
@@ -1831,6 +1841,20 @@ def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:
         return [{"edges": counts()[1]}]
 
     checks.append(_check("repair_several_edges_create", many_q, many_check, lambda r: r[0]["edges"] == 2))
+
+    upd_q = repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO")
+
+    def update_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(one_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 1, "reason": "a"}}], "start": start})
+        w1 = fn.query(upd_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 9}}], "start": start})
+        held = fn.query(upd_q, {"rows": [{"s": "R1", "e": "R2", "props": {"weight": 9}}], "start": start})  # R2 is newer than start
+        r = fn.query(REPAIR_REL_PROPERTIES_READ, {"a": "R1", "b": "R4"})
+        return [{"w": w1[0]["w"] if w1 else None, "held": held[0]["w"] if held else 0, "rel": r[0]["pr"] if r else None, "edges": counts()[1]}]
+
+    checks.append(_check("repair_relationship_property_update_keeps_other_properties", upd_q, update_check,
+                         lambda r: r[0]["w"] == 1 and r[0]["held"] == 0 and r[0]["edges"] == 1 and isinstance(r[0]["rel"], dict)
+                         and r[0]["rel"].get("weight") == 9 and r[0]["rel"].get("reason") == "a"))
 
     def props_check() -> List[Dict[str, Any]]:
         seed()
@@ -1954,6 +1978,7 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
         else:
             c["extra_counted_not_deleted"] += 1
     rel_creates: List[Dict[str, Any]] = []
+    rel_updates: List[Dict[str, Any]] = []
     for rk in sorted(set(ex_rels) | set(fk_rels)):
         rtype, sl, sk, el, ek = rk
         c = cls["relationships"][rtype]
@@ -1979,9 +2004,16 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
                     missing_digests[d] -= 1
                     c["missing"] += 1
             c["extra_counted_not_deleted"] += max(len(f) - len(e), 0)
+        elif len(e) == 1 and len(f) == 1:
+            # ENC-TSK-T85-0W: one edge on each side, other properties differ (weight, confidence, reason, provenance, is_inverse): the export's
+            # values are set on it (the left-out flow-weight properties are not sent), only while both ends are older than the export start
+            keep = {k: v for k, v in e[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
+            rel_updates.append({"rk": rk, "props": keep, "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
+                                "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
+            c["property_updated_from_export"] += 1
         else:
-            c["property_differences_counted_not_repaired"] += n_missing  # same number of edges, other properties
-    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "timing": timing,
+            c["property_differences_counted_not_repaired"] += n_missing  # several edges of the type between the ends: counted only
+    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "rel_updates": rel_updates, "timing": timing,
             "changed_since_export": {"nodes": len(changed_nodes)}}
 
 
@@ -2015,6 +2047,7 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                           "per_type": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["relationships"].items())},
                           "totals": _repair_totals(plan["cls"]), "would_write": {"nodes": len(plan["node_repairs"]),
                                                                                   "relationships": len(plan["rel_creates"])},
+                          "relationship_property_updates": {"would_write": len(plan["rel_updates"])},
                           "deletes": 0, "timing": plan["timing"],
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
                                    "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
@@ -2055,12 +2088,26 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
             else:
                 written_rels += w
             held_rels += len(chunk) - w
+    ugroups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for item in plan["rel_updates"]:
+        rtype, sl, sk, el, ek = item["rk"]
+        ugroups[(rtype, sl, item["skp"], el, item["ekp"])].append({"s": sk, "e": ek, "props": item["props"]})
+    updated_rels = held_updates = 0
+    for (rtype, sl, skp, el, ekp), rows in ugroups.items():
+        for chunk in _batches(rows, REPAIR_BATCH):
+            res = fn.query(repair_rel_update_cypher(sl, skp, el, ekp, rtype), {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            updated_rels += w
+            held_updates += len(chunk) - w
+    ev["relationship_property_updates"]["written"] = updated_rels
+    ev["relationship_property_updates"]["held_back"] = held_updates
     ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels}
     ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
     after = _plan_repair(fn, s3, bucket, prefix, node_page, page)
     ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),
                                                                            "relationships": len(after["rel_creates"])}}
-    ev["passed"] = not after["node_repairs"] and not after["rel_creates"]
+    ev["after"]["relationship_property_updates"] = len(after["rel_updates"])
+    ev["passed"] = not after["node_repairs"] and not after["rel_creates"] and not after["rel_updates"]
     return ev
 
 
