@@ -55,11 +55,15 @@ class _Fn(ops.GraphFunction):
 
     def query(self, cypher, params=None, graph=None):
         self.log.append((cypher, params))
+        if cypher.startswith("UNWIND $rows"):
+            self.loaded = True
         if "UNWIND labels(n)" in cypher:
             return [{"label": k, "c": v} for k, v in self.counts["labels"].items()]
         if "type(r) AS t" in cypher:
             return [{"t": k, "c": v} for k, v in self.counts["types"].items()]
         if "RETURN count(n) AS c" in cypher:
+            if not getattr(self, "loaded", False):
+                return [{"c": self.counts.get("existing", 0)}]
             return [{"c": self.counts["nodes"]}]
         if "RETURN count(r) AS c" in cypher:
             return [{"c": self.counts["rels"]}]
@@ -99,7 +103,7 @@ class ExportLoadTests(unittest.TestCase):
     def test_dry_run_writes_nothing(self):
         fn = _Fn(GOOD)
         ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
-        self.assertEqual(fn.log, [])
+        self.assertEqual([c for c, _ in fn.log], ["MATCH (n) RETURN count(n) AS c"])  # one read, no write
         self.assertEqual(ev["export_rows"], {"nodes": 3, "relationships": 2})
 
     def test_unsafe_label_is_refused(self):
@@ -172,6 +176,68 @@ def _export_with_vectors():
     return s3
 
 
+class LoadSafetyTests(unittest.TestCase):
+    def test_a_non_empty_target_is_refused_and_nothing_is_written(self):
+        fn = _Fn(dict(GOOD, existing=7))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertIn("not empty", ev["refused"])
+        self.assertEqual(ev["existing_nodes_in_target"], 7)
+        self.assertFalse(any(c.startswith(("UNWIND", "CREATE")) for c, _ in fn.log))
+
+    def test_the_dry_run_reports_the_count_and_writes_nothing(self):
+        fn = _Fn(dict(GOOD, existing=3))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["existing_nodes_in_target"], 3)
+        self.assertTrue(all(c.startswith("MATCH (n) RETURN count") for c, _ in fn.log))
+
+    def test_an_unreadable_target_is_refused_not_assumed_empty(self):
+        class _Broken(_Fn):
+            def query(self, cypher, params=None, graph=None):
+                if "RETURN count(n) AS c" in cypher:
+                    raise RuntimeError("down")
+                return super().query(cypher, params, graph)
+
+        ev = ops.export_load(_Broken(GOOD), _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertTrue(str(ev["existing_nodes_in_target"]).startswith("unknown"))
+
+    def test_a_node_without_labels_is_listed_and_the_count_accounts_for_it(self):
+        s3 = _export()
+        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+        s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {}}, {"id": "2", "labels": ["Task"], "properties": {}},
+                             {"id": "3", "labels": ["Project"], "properties": {}}, {"id": "4", "labels": [], "properties": {"x": 1}}])
+        man = json.loads(s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"])
+        man["node_count"] = 4
+        s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"] = json.dumps(man).encode()
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, s3, "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["nodes_not_loaded"], [{"id": "4", "reason": "node has no label"}])
+        self.assertFalse(any("CREATE (n:)" in c for c, _ in fn.log))
+        self.assertTrue(ev["passed"])
+
+    def test_batches_are_bounded_by_bytes_as_well_as_rows(self):
+        rows = [{"v": "x" * 1000} for _ in range(10)]
+        out = list(ops._batches(rows, n=500, max_bytes=3500))
+        self.assertGreater(len(out), 1)
+        self.assertTrue(all(len(json.dumps(b)) < 4300 for b in out))
+        self.assertEqual(sum(len(b) for b in out), 10)
+        self.assertEqual(list(ops._batches([{"v": "y" * 5000}], max_bytes=100)), [[{"v": "y" * 5000}]])  # an oversize row goes alone
+        self.assertEqual([len(b) for b in ops._batches(list(range(1200)), n=500)], [500, 500, 200])
+
+    def test_the_invoke_client_never_retries(self):
+        seen = {}
+
+        def fake_client(service, config=None, **kw):
+            seen["config"] = config
+            return MagicMock(invoke=MagicMock(return_value={"Payload": io.BytesIO(b"{}")}))
+
+        from unittest.mock import patch
+        with patch("boto3.client", fake_client):
+            ops.GraphFunction("gamma", "g")._boto_invoke({"op": "health"})
+        self.assertEqual(seen["config"].retries, {"total_max_attempts": 1})
+
+
 class VectorTests(unittest.TestCase):
     def test_dry_run_reports_vector_fields(self):
         ev = ops.export_load(_Fn(GOOD), _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
@@ -181,7 +247,7 @@ class VectorTests(unittest.TestCase):
         fn = _Fn(GOOD)
         with self.assertRaises(ValueError):
             ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r")
-        self.assertEqual(fn.log, [])
+        self.assertEqual([c for c, _ in fn.log], ["MATCH (n) RETURN count(n) AS c"])  # one read, no write
 
     def test_vecf32_mode_converts_only_the_rows_that_have_one(self):
         fn = _Fn(GOOD)

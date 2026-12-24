@@ -44,6 +44,7 @@ PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 BATCH = 500
+BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); keep a batch well under it
 EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
 
 
@@ -60,7 +61,7 @@ class GraphFunction:
         import boto3
         from botocore.config import Config
 
-        client = boto3.client("lambda", config=Config(retries={"max_attempts": 2}, read_timeout=60, connect_timeout=5))
+        client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1}, read_timeout=60, connect_timeout=5))
         resp = client.invoke(FunctionName=self.name, InvocationType="RequestResponse",
                              Payload=json.dumps(payload, default=str).encode())
         raw = resp["Payload"].read()
@@ -458,9 +459,19 @@ def _split_vectors(props: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Lis
     return plain, vecs
 
 
-def _batches(rows: List[Any], n: int = BATCH) -> Iterable[List[Any]]:
-    for i in range(0, len(rows), n):
-        yield rows[i:i + n]
+def _batches(rows: List[Any], n: int = BATCH, max_bytes: int = BATCH_BYTES) -> Iterable[List[Any]]:
+    """At most ``n`` rows and about ``max_bytes`` of JSON per batch (a row larger than the byte bound goes alone)."""
+    batch: List[Any] = []
+    size = 0
+    for row in rows:
+        rb = len(json.dumps(row, default=str))
+        if batch and (len(batch) >= n or size + rb > max_bytes):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += rb
+    if batch:
+        yield batch
 
 
 def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False,
@@ -486,6 +497,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 
     by_labels: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
     first_label: Dict[str, str] = {}
+    unlabeled: List[Dict[str, Any]] = []
     vector_fields: Dict[str, Dict[str, Any]] = {}
     n_total = 0
     for row in _read_ndjson_gz(nodes_raw):
@@ -500,9 +512,12 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
             plain, vecs = props, {}
         elif vectors == "skip":
             vecs = {}
-        by_labels[(key, tuple(sorted(vecs)))].append({"id": nid, "props": plain, "vecs": vecs})
-        first_label[nid] = key[0] if key else ""
         n_total += 1
+        first_label[nid] = key[0] if key else ""
+        if not key:  # "CREATE (n:)" is a syntax error; list the node with its reason instead
+            unlabeled.append({"id": nid, "reason": "node has no label"})
+            continue
+        by_labels[(key, tuple(sorted(vecs)))].append({"id": nid, "props": plain, "vecs": vecs})
 
     by_rel: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     not_loaded: List[Dict[str, Any]] = []
@@ -522,12 +537,24 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
                                  for k, v in sorted(vector_fields.items())}
     evidence["vectors_mode"] = vectors or "(not chosen)"
+    evidence["nodes_not_loaded"] = unlabeled
+    try:  # the target must be empty: a second run or a wrong key would add a second copy to a graph in use
+        existing = int(fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"])
+        evidence["existing_nodes_in_target"] = existing
+    except Exception as exc:  # noqa: BLE001
+        existing = None
+        evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
     if vector_fields and not vectors and not dry_run:
         raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
                          + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
     if dry_run:
         evidence["not_loaded"] = not_loaded
         evidence["passed"] = None
+        return evidence
+    if existing != 0:
+        evidence["refused"] = ("target graph is not empty (or its size could not be read); nothing was loaded: "
+                               "use a fresh --graph key")
+        evidence["passed"] = False
         return evidence
 
     labels_used = sorted({k[0][0] for k in by_labels if k[0]})
@@ -568,7 +595,8 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
                      "label_differences": label_diff, "type_differences": type_diff,
                      "not_loaded": not_loaded, "not_loaded_count": listed,
                      "relationships_unexplained": unexplained})
-    nodes_equal = got_nodes == manifest.get("node_count") and not label_diff
+    evidence["nodes_not_loaded_count"] = len(unlabeled)
+    nodes_equal = got_nodes + len(unlabeled) == manifest.get("node_count") and not label_diff
     # V1 as filed: every count equals the manifest, and any relationship that is not loaded is listed with its reason
     evidence["passed"] = bool(nodes_equal and unexplained == 0
                               and all(d["graph"] == d["manifest"] - sum(
