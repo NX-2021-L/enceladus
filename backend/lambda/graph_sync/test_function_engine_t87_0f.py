@@ -341,15 +341,27 @@ def test_a_failed_transaction_statement_raises_with_its_index():
     assert "statement 1" in str(exc.value)
 
 
-def test_a_function_name_without_a_graph_key_or_the_reverse_is_a_wrong_setting_not_a_fall_back(monkeypatch):
+def test_a_function_name_without_a_graph_key_raises(monkeypatch):
     monkeypatch.delenv("FALKORDB_GRAPH", raising=False)
-    monkeypatch.delenv("FALKORDB_FUNCTION_NAME", raising=False)
-    monkeypatch.setenv("GRAPH_DUAL_WRITE_GRAPH", "enceladus")
+    monkeypatch.delenv("GRAPH_DUAL_WRITE_GRAPH", raising=False)
+    monkeypatch.setenv("FALKORDB_FUNCTION_NAME", "fn-gamma")
     with pytest.raises(graph_repo.GraphEngineUnavailable) as exc:
         graph_repo.function_engine_from_env({})
-    assert "FALKORDB_FUNCTION_NAME" in str(exc.value)
+    assert "GRAPH_DUAL_WRITE_GRAPH" in str(exc.value)
+
+
+def test_a_graph_key_without_a_function_name_goes_the_direct_way_only_with_the_url(monkeypatch):
+    monkeypatch.delenv("FALKORDB_FUNCTION_NAME", raising=False)
+    monkeypatch.delenv("FALKORDB_URL", raising=False)
+    monkeypatch.setenv("GRAPH_DUAL_WRITE_GRAPH", "enceladus")
+    with pytest.raises(graph_repo.GraphEngineUnavailable):
+        graph_repo.function_engine_from_env({})                                  # graph key alone: neither way is usable
+    assert graph_repo.function_engine_from_env({"FALKORDB_URL": "redis://h"}) is None   # the kit's direct connection
+    monkeypatch.setenv("FALKORDB_URL", "redis://h")
+    assert graph_repo.function_engine_from_env({}) is None
+    monkeypatch.delenv("FALKORDB_URL")
     monkeypatch.delenv("GRAPH_DUAL_WRITE_GRAPH")
-    assert graph_repo.function_engine_from_env({}) is None                     # neither set: not a function setup
+    assert graph_repo.function_engine_from_env({}) is None                       # neither set: not a function setup
 
 
 def test_a_transaction_reply_with_a_failed_index_or_a_failed_entry_raises_never_looks_successful():

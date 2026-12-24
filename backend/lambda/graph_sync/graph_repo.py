@@ -1168,9 +1168,14 @@ def function_engine_from_env(creds: Optional[Dict[str, str]] = None, *, client: 
     graph = (os.environ.get("GRAPH_DUAL_WRITE_GRAPH") or os.environ.get("FALKORDB_GRAPH") or (creds or {}).get("FALKORDB_GRAPH") or "").strip()
     if not fn and not graph:
         return None
-    if not fn or not graph:  # one of the two is set: a wrong setting, never a silent fall back to the direct connection
-        raise GraphEngineUnavailable("function-backed engine: " + ("FALKORDB_FUNCTION_NAME" if not fn else
-                                     "GRAPH_DUAL_WRITE_GRAPH (or FALKORDB_GRAPH)") + " is not set")
+    if not fn:
+        # a graph key alone is a valid setting for the kit's direct connection, but only together with its URL
+        if (creds or {}).get("FALKORDB_URL") or os.environ.get("FALKORDB_URL"):
+            return None
+        raise GraphEngineUnavailable("a graph key is set without FALKORDB_FUNCTION_NAME and without FALKORDB_URL: "
+                                     "neither the function nor the direct connection can be used")
+    if not graph:  # a function name without a graph key is a wrong setting, never a silent fall back
+        raise GraphEngineUnavailable("function-backed engine: GRAPH_DUAL_WRITE_GRAPH (or FALKORDB_GRAPH) is not set")
     try:
         timeout = float(os.environ.get("GRAPH_FUNCTION_CALL_TIMEOUT_S", FUNCTION_CALL_TIMEOUT_S))
     except ValueError:
