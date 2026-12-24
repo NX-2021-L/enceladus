@@ -24,6 +24,10 @@ _NOTIFICATION_ID_MAX = 512
 _EXISTING_ARN_RE = re.compile(r"Endpoint (arn:[^\s]+) already exists")
 
 
+class NotConfigured(Exception):
+    """The plane's platform application does not exist (or SNS will not take the request for it)."""
+
+
 def platform_app_arn(environment: str) -> str:
     return os.environ.get(ENVIRONMENTS[environment][0], "").strip()
 
@@ -51,6 +55,7 @@ def error_code(exc: Exception) -> str:
 def create_endpoint(sns: Any, app_arn: str, token: str) -> str:
     """Create or revive the platform endpoint for ``token`` and return its ARN.
 
+    Raises NotConfigured on NotFound / InvalidParameter from the create call.
     CreatePlatformEndpoint is idempotent for equal attributes and raises
     InvalidParameter naming the ARN when they differ. A disabled endpoint is
     returned as is, so the attributes are written in both cases."""
@@ -58,9 +63,13 @@ def create_endpoint(sns: Any, app_arn: str, token: str) -> str:
         arn = sns.create_platform_endpoint(PlatformApplicationArn=app_arn, Token=token)["EndpointArn"]
     except Exception as exc:  # noqa: BLE001
         match = _EXISTING_ARN_RE.search(str(exc))
-        if error_code(exc) != "InvalidParameter" or not match:
+        code = error_code(exc)
+        if code == "InvalidParameter" and match:
+            arn = match.group(1)
+        elif code in ("NotFound", "NotFoundException", "InvalidParameter"):
+            raise NotConfigured(code) from None
+        else:
             raise
-        arn = match.group(1)
     sns.set_endpoint_attributes(EndpointArn=arn, Attributes={"Enabled": "true", "Token": token})
     return arn
 

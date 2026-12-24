@@ -236,6 +236,9 @@ def _register_native(pk: str, body: Dict[str, Any]) -> Dict[str, Any]:
                      "endpoint": {"S": arn},
                      "endpoint_hash": {"S": hashlib.sha256(arn.encode("utf-8")).hexdigest()}})
         ddb.put_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Item=item)
+    except native_push.NotConfigured as exc:
+        d.logger.warning("native push not configured: %s", exc)
+        return d._error(503, "native push not configured", retryable=False)
     except Exception as exc:  # noqa: BLE001
         d.logger.error("native device registration failed: %s", native_push.error_code(exc))
         return d._error(500, "Failed to save device.")

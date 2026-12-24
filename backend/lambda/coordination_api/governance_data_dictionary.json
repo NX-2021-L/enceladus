@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.42",
-  "updated_at": "2026-12-23T20:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive.",
+  "version": "2026-12-23.43",
+  "updated_at": "2026-12-23T21:00:00Z",
+  "last_change_summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11449,7 +11449,7 @@
       }
     },
     "notifications.native": {
-      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. An empty platform application ARN answers 503 'native push not configured'.",
+      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. A missing platform application (or empty ARN setting) answers 503 'native push not configured'.",
       "fields": {
         "platform": {
           "type": "string",
@@ -11484,11 +11484,11 @@
         },
         "NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX": {
           "type": "setting",
-          "definition": "SNS APNS_SANDBOX platform application ARN (stack parameter NotifyApnsPlatformAppArnSandbox); empty = off."
+          "definition": "SNS APNS_SANDBOX platform application ARN, computed by 02-compute.yaml as app/APNS_SANDBOX/enceladus-notify<environment suffix>. io creates the application under that name; until it exists registration answers 503."
         },
         "NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION": {
           "type": "setting",
-          "definition": "SNS APNS platform application ARN (stack parameter NotifyApnsPlatformAppArnProduction); empty = off."
+          "definition": "SNS APNS platform application ARN, computed by 02-compute.yaml as app/APNS/enceladus-notify<environment suffix>. io creates the application under that name; until it exists registration answers 503."
         },
         "notification_id": {
           "type": "string",
@@ -11546,7 +11546,7 @@
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive.",
+  "change_summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13005,6 +13005,11 @@
       "version": "2026-12-23.42",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive."
+    },
+    {
+      "version": "2026-12-23.43",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'."
     }
   ]
 }

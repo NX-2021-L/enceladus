@@ -128,6 +128,14 @@ class TestRegistration(NativeBase):
         self.assertEqual("native push not configured", out["error"])
         self.assertEqual([], self.rows())
 
+    def test_missing_platform_application_is_503(self):
+        for code, message in (("NotFound", "PlatformApplication does not exist"),
+                              ("InvalidParameter", "Invalid parameter: PlatformApplicationArn")):
+            self.sns.create_error = _err(code, message)
+            status, out = self.call("POST", "subscribe", self.native_body())
+            self.assertEqual((503, "native push not configured"), (status, out["error"]), code)
+        self.assertEqual([], self.rows())
+
     def test_sns_failure_stores_nothing(self):
         self.sns.create_error = _err("AuthorizationError", f"token {TOKEN}")
         with self.assertLogs(level="ERROR") as logs:

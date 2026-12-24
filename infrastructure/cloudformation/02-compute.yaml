@@ -442,20 +442,6 @@ Parameters:
       Adaptive-trigger threshold — minimum new Handoffs in the lookback window
       before the HCE runs a full cycle on a scheduled fire.
 
-  # ENC-TSK-U10 (ENC-PLN-115): Amazon SNS platform applications for Apple push. Not a CloudFormation
-  # resource type: io creates them once per plane and sets these ARNs on that plane's stack
-  # (`aws cloudformation deploy` keeps a stored value). Empty keeps native push off.
-  NotifyApnsPlatformAppArnSandbox:
-    Type: String
-    Default: ""
-    AllowedPattern: '^$|^arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:app/APNS_SANDBOX/[A-Za-z0-9_.-]+$'
-    Description: ENC-TSK-U10 - APNS_SANDBOX platform application ARN (Xcode development builds).
-  NotifyApnsPlatformAppArnProduction:
-    Type: String
-    Default: ""
-    AllowedPattern: '^$|^arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:app/APNS/[A-Za-z0-9_.-]+$'
-    Description: ENC-TSK-U10 - APNS platform application ARN (production-signed builds).
-
 Conditions:
   # ENC-TSK-U10-0B: the native push policy exists only once a platform application ARN is set.
   HasApnsSandboxApp: !Not [!Equals [!Ref NotifyApnsPlatformAppArnSandbox, ""]]
@@ -641,10 +627,12 @@ Resources:
           # AppBaseUrl override, so the prod default used to leak in; prod still renders !Ref AppBaseUrl.
           APP_BASE_URL: !If [IsGamma, https://enceladus-gamma.jreese.net/, !Ref AppBaseUrl]
           VAPID_SUBJECT: "https://jreese.net"
-          # ENC-TSK-U10: native iPhone push. The space id names this plane in the push payload.
+          # ENC-TSK-U10: native iPhone push. The space id names this plane in the push payload. The SNS
+          # platform applications are not a CloudFormation resource type: io creates them once per plane
+          # under the names enceladus-notify<suffix>. Until then registration answers 503.
           NOTIFY_SPACE_ID: !If [IsGamma, enceladus-gamma, enceladus]
-          NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX: !Ref NotifyApnsPlatformAppArnSandbox
-          NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION: !Ref NotifyApnsPlatformAppArnProduction
+          NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}"
+          NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS/enceladus-notify${EnvironmentSuffix}"
           # ENC-TSK-I71 (ENC-FTR-117 AC#8), backported to v4 by ENC-TSK-J91: idle-sweep
           # backstop config. Enable flag read by lambda_function; threshold read by
           # config.py / agent_id_alloc.sweep_idle_sessions. ENC-ISS-441 / ENC-TSK-J94:
