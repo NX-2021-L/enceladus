@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.18",
+  "version": "2026-12-24.19",
   "updated_at": "2026-12-24T07:42:04Z",
-  "last_change_summary": "ENC-TSK-U34 (asked by io 2026-12-23): agents can ask for a new repository. New escalation mutation_type repo_add, filed against the task that needs it; payload {repo, private?, description?, tied_to_other_people?}. io's approval in his queue is the only thing that creates or registers one: the apply creates it in the App's organization (private unless the card says public), or adopts one that exists without changing it, and adds its entry to the project's code_repos with no merge mark, so merges need io's word. PUT projects/{id}/code-repos also accepts {escalation_id} from the internal key, and only for a card that io approved, unchanged since, while it is being applied. The create token carries exactly metadata read and repository_creation write (CREATE_REPOSITORY_SCOPE, one call site); the App must be granted Repository creation before the first use. No delete, visibility or settings call exists. A new repository starts with one commit (a README), without branch rules or a deploy gate. A missing App permission is answered with one plain sentence that names it.",
+  "last_change_summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13157,6 +13157,11 @@
       "version": "2026-12-24.18",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U34 (asked by io 2026-12-23): agents can ask for a new repository. New escalation mutation_type repo_add, filed against the task that needs it; payload {repo, private?, description?, tied_to_other_people?}. io's approval in his queue is the only thing that creates or registers one: the apply creates it in the App's organization (private unless the card says public), or adopts one that exists without changing it, and adds its entry to the project's code_repos with no merge mark, so merges need io's word. PUT projects/{id}/code-repos also accepts {escalation_id} from the internal key, and only for a card that io approved, unchanged since, while it is being applied. The create token carries exactly metadata read and repository_creation write (CREATE_REPOSITORY_SCOPE, one call site); the App must be granted Repository creation before the first use. No delete, visibility or settings call exists. A new repository starts with one commit (a README), without branch rules or a deploy gate. A missing App permission is answered with one plain sentence that names it."
+    },
+    {
+      "version": "2026-12-24.19",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on."
     }
   ]
 }

@@ -693,23 +693,43 @@ def sink_from_env(wait_s: Optional[float] = None) -> Optional[Callable[..., None
 class FunctionReadRepository(GraphRepository):
     """Read-only repository over the in-network graph function (``op=query``), for comparing a
     second engine against the primary (ENC-TSK-T85-0D). ``query``/``query_one``/``read`` return
-    rows as plain dicts keyed by the column names the function reports. No write path."""
+    rows as plain dicts keyed by the column names the function reports. No write path.
+
+    Time bound, stated exactly (ENC-TSK-T85-0G): the client never retries (``total_max_attempts`` 1:
+    in botocore ``max_attempts`` counts RETRIES, so a read timeout would run twice), each read times
+    out after ``read_timeout_s`` (default 8), and one budget of ``budget_s`` (default 20) counted from
+    the first call covers every read of this repository: a read that would start after it raises
+    SecondaryBudgetExceeded. The worst case is the budget plus ONE read (budget + connect + read
+    timeout), not the sum of all reads."""
 
     engine = "falkordb"
     engine_name = "falkordb"
 
-    def __init__(self, function_name: str, graph: str, *, client: Any = None) -> None:
+    def __init__(self, function_name: str, graph: str, *, client: Any = None, read_timeout_s: float = 8.0,
+                 budget_s: float = 20.0, endpoint_url: Optional[str] = None) -> None:
         self._fn = function_name
         self._graph = graph
         self._client = client
+        self._read_timeout_s = float(read_timeout_s)
+        self._budget_s = float(budget_s)
+        self._endpoint_url = endpoint_url
+        self._t0: Optional[float] = None
 
     def _invoke(self, op: str, **fields: Any) -> Dict[str, Any]:
+        now = time.perf_counter()
+        if self._t0 is None:
+            self._t0 = now
+        elif now - self._t0 >= self._budget_s:
+            raise SecondaryBudgetExceeded(f"comparison budget of {self._budget_s:g} s used up")
         if self._client is None:
             import boto3
             from botocore.config import Config
 
-            self._client = boto3.client("lambda", config=Config(retries={"max_attempts": 1},
-                                                                read_timeout=28, connect_timeout=2))
+            kwargs: Dict[str, Any] = {"config": Config(retries={"total_max_attempts": 1},
+                                                       read_timeout=self._read_timeout_s, connect_timeout=2)}
+            if self._endpoint_url:
+                kwargs["endpoint_url"] = self._endpoint_url
+            self._client = boto3.client("lambda", **kwargs)
         payload = json.dumps(dict(fields, op=op), default=str).encode()
         resp = self._client.invoke(FunctionName=self._fn, InvocationType="RequestResponse", Payload=payload)
         raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
@@ -751,7 +771,17 @@ class FunctionReadRepository(GraphRepository):
 def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
     fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
     graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
-    return FunctionReadRepository(fn, graph) if fn and graph else None
+    if not (fn and graph):
+        return None
+
+    def _f(name: str, default: float) -> float:
+        try:
+            return float(os.environ.get(name, default))
+        except ValueError:
+            return default
+
+    return FunctionReadRepository(fn, graph, read_timeout_s=_f("GRAPH_STATS_COMPARE_READ_TIMEOUT_S", 8.0),
+                                  budget_s=_f("GRAPH_STATS_COMPARE_BUDGET_S", 20.0))
 
 
 class _RecordingTx:
