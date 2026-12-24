@@ -1,5 +1,5 @@
 {
- "about": "ENC-TSK-T87-0F criterion 3: the read statements of the six graph functions for the gamma statement run (DOC-8522F1D7D3E8 and the document of this list). class RUN = run on both engines and compare by rule; REFUSED = Neo4j-only, the right answer on FalkorDB is a refusal, never run; DIALECT = FalkorDB rejects the Neo4j form, the right answer is that rejection (listed) and the FalkorDB form of falkordb_forms.py is run instead. Source: the statement snapshot over v4/main 5dae250c. HELPER (read-compare, ENC-TSK-T87-0H): a statement that is not one of the readers' own, added so that a statement whose result the engine does not fix can be compared by what it does fix (R62: for R26, which targets are reached and the length of a shortest path).",
+ "about": "ENC-TSK-T87-0F criterion 3: the read statements of the six graph functions for the gamma statement run (DOC-8522F1D7D3E8 and the document of this list). class RUN = run on both engines and compare by rule; REFUSED = Neo4j-only, the right answer on FalkorDB is a refusal, never run; DIALECT = FalkorDB rejects the Neo4j form, the right answer is that rejection (listed) and the FalkorDB form of falkordb_forms.py is run instead. Source: the statement snapshot over v4/main 5dae250c. HELPER (read-compare, ENC-TSK-T87-0H): a statement that is not one of the readers' own, added so that a statement whose result the engine does not fix can be compared by what it does fix (R62: for R26, which targets are reached and the length of a shortest path; R63: for R02, the shortest distance of each neighbour).",
  "statements": [
   {
    "id": "R01",
@@ -785,6 +785,22 @@
    ],
    "statement": "MATCH (anchor {record_id: $rid, project_id: $pid}) MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid AND target.record_id <> $rid MATCH path = shortestPath((anchor)-[:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO*1..3]-(target)) RETURN target.record_id AS target, length(path) AS hops",
    "falkordb_form": "MATCH (anchor {record_id: $rid, project_id: $pid}) MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid AND target.record_id <> $rid WITH anchor, target, shortestPath((anchor)-[:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO*1..3]-(target)) AS path WHERE path IS NOT NULL RETURN target.record_id AS target, length(path) AS hops"
+  },
+  {
+   "id": "R63",
+   "class": "HELPER",
+   "helper_for": "R02",
+   "rule": "pathlen",
+   "callers": [
+    "read-compare helper of gqa._query_neighbors: the shortest distance of each neighbour, the value R02 computes (dist) and does not return"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH (start)-[r*1..2]-(neighbor) WHERE start.record_id = $record_id AND start.project_id = $project_id WITH start, neighbor, min(size(r)) AS dist RETURN neighbor.record_id AS target, dist AS hops LIMIT $limit",
+   "falkordb_form": "MATCH p = (start)-[*1..2]-(neighbor) WHERE start.record_id = $record_id AND start.project_id = $project_id WITH start, neighbor, min(length(p)) AS dist RETURN neighbor.record_id AS target, dist AS hops LIMIT $limit"
   }
  ]
 }

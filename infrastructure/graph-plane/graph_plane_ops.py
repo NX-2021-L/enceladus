@@ -2810,6 +2810,9 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
         if out["result"] == "differs" and i in canon.INFORMATIVE_IDS:
             out = dict(out, result="informative_difference",
                        note="each engine picks its own shortest path; the helper statement %s decides" % next(h for h, s in listed.items() if s.get("helper_for") == i))
+        if out["result"] not in ("equal", "expected_difference", "informative_difference") and i in canon.FLOW_WEIGHT_NOTE_IDS:
+            out = dict(out, note="possible cause: the score uses flow_weight, which gamma's FalkorDB copy does not follow until ENC-TSK-T85-0K is on "
+                                 "and a strict reload is done; not hidden, still a difference")
         return out
 
     first_pass = {i: verdict(i, neo[i], fal[i], None) for i in run_ids}

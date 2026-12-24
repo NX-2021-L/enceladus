@@ -67,8 +67,9 @@ def dialect_rows(stmt_id, params, engine):
     rule = canon.rule_of(LISTED[stmt_id])
     a = params.get("record_id") or params.get("rid") or params.get("from_id") or "A"
     if rule == "neighbors":
-        return ["neighbor", "start", "path_lists"], [{"neighbor": _gnode(2, "B-" + a), "start": _gnode(1, a),
-                                                      "path_lists": [[{"type": "R", "start": a, "end": "B-" + a}]]}]
+        direct = [{"type": "R", "start": a, "end": "B-" + a}]
+        two_hop = [[{"type": "R", "start": a, "end": "m%d" % k}, {"type": "R", "start": "m%d" % k, "end": "B-" + a}] for k in range(10)]
+        return ["neighbor", "start", "path_lists"], [{"neighbor": _gnode(2, "B-" + a), "start": _gnode(1, a), "path_lists": [direct] + two_hop}]
     if rule == "path":
         p = {"$graph": "path", "nodes": [_gnode(1, a), _gnode(2, params["to_id"])],
              "relationships": [{"$graph": "relationship", "id": 9, "type": "R", "start": 1, "end": 2, "properties": {}}]}
@@ -379,7 +380,7 @@ def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=N
 def test_equal_engines_pass_and_every_statement_is_accounted_for():
     ev, lam = run_command()
     assert ev["passed"] is True and ev["differing_statements"] == []
-    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 50
+    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 51
     assert len(ev["refused_by_design"]) == 12 and all(not r["sent_to_engine"] for r in ev["refused_by_design"])
     assert len(ev["dialect"]) == 7 and ev["dialect_forms_compared"] is True
     assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"}
@@ -534,7 +535,7 @@ def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkey
 def test_the_evidence_names_where_each_falkordb_form_came_from():
     ev, _ = run_command()
     src = {s["id"]: s["falkordb_form_from"] for s in ev["statements"] if "falkordb_form_from" in s}
-    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52", "R62"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52", "R62", "R63"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
 
 
 # ---- compare only what the statement fixes -----------------------------------------------------------------------------------------
@@ -548,8 +549,7 @@ def different_but_right(sid, params, rows):
     if sid in ("R04", "R17"):
         rows = [dict(r, neighbors=list(reversed(r["neighbors"]))) for r in rows]
     if sid == "R02":
-        extra = [{"type": "R", "start": "x", "end": "y"}, {"type": "R", "start": "y", "end": "z"}]
-        rows = [dict(r, path_lists=[extra] + r["path_lists"]) for r in rows]      # a longer path first: the shortest length is the same
+        rows = [dict(r, path_lists=r["path_lists"][1:9]) for r in rows]           # this engine lists only eight of the LONG paths, not the direct one
     if sid == "R26":
         rows = [dict(r, e="T9") for r in rows]                                     # a different shortest path, same ends and length
     return rows
@@ -565,7 +565,7 @@ def test_engines_that_answer_correctly_but_differently_pass_the_run():
 
 
 def test_one_row_that_is_really_missing_fails_the_run_in_every_kind_of_statement():
-    for sid in ("R06", "R04", "R12", "R19", "R02", "R62", "R51", "R52"):
+    for sid in ("R06", "R04", "R12", "R19", "R02", "R62", "R63", "R51", "R52"):
         def drop(s, params, rows, _sid=sid):
             return rows[:-1] if s == _sid else rows
 
@@ -574,7 +574,7 @@ def test_one_row_that_is_really_missing_fails_the_run_in_every_kind_of_statement
 
 
 def test_limits_that_could_cut_an_unordered_or_tied_result_are_lifted_and_a_full_result_fails_as_a_cap():
-    for sid in ("R02", "R04", "R12", "R17", "R19", "R20", "R24"):
+    for sid in ("R02", "R04", "R12", "R17", "R19", "R20", "R24", "R63"):
         assert canon.bind_runs(LISTED[sid])[0][1]["limit"] == canon.LIMIT_ALL == 10000, sid
     assert canon.bind_runs(LISTED["R06"])[0][1]["limit"] == 500            # an ordered, deterministic cut keeps its limit
     assert canon.rule_of(LISTED["R04"]) == canon.rule_of(LISTED["R17"]) == "ids"
@@ -599,3 +599,25 @@ def test_the_helper_is_listed_runs_on_both_engines_and_the_backup_function_accep
     ev, _ = run_command()
     r62 = next(s for s in ev["statements"] if s["id"] == "R62")
     assert r62["class"] == "HELPER" and r62["result"] == "equal"
+
+
+def test_a_wrong_shortest_distance_fails_through_the_helper_while_the_listed_paths_are_not_compared():
+    def wrong_dist(sid, params, rows):
+        return [dict(r, hops=r["hops"] + 1) if sid == "R63" and r["target"] == "T1" else r for r in rows]
+
+    ev, _ = run_command(fal_tamper=wrong_dist)
+    bad = {s["id"]: s for s in ev["statements"] if s["result"] not in ("equal", "expected_difference", "informative_difference")}
+    assert set(bad) == {"R63"} and bad["R63"]["differing"][0]["key"] == "T1" and ev["passed"] is False
+    assert LISTED["R63"]["class"] == "HELPER" and LISTED["R63"]["helper_for"] == "R02" and "min(size(r))" in LISTED["R63"]["statement"]
+    assert "min(length(p))" in LISTED["R63"]["falkordb_form"]
+
+
+def test_a_difference_in_the_r24_score_stays_a_difference_and_names_the_flow_weight_as_a_possible_cause():
+    def skew(sid, params, rows):
+        return [dict(r, score=r["score"] + 0.5) for r in rows] if sid == "R24" else rows
+
+    ev, _ = run_command(fal_tamper=skew)
+    r24 = next(s for s in ev["statements"] if s["id"] == "R24")
+    assert r24["result"] not in ("equal", "informative_difference") and "flow_weight" in r24["note"] and "ENC-TSK-T85-0K" in r24["note"]
+    assert ev["passed"] is False and "R24" in ev["differing_statements"]
+    assert "note" not in next(s for s in ev["statements"] if s["id"] == "R19")

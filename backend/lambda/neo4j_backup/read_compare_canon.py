@@ -34,17 +34,22 @@ RESULT_ORDERED = ("ranked",)
 # The seven statements FalkorDB rejects in their Neo4j text (class DIALECT in the list have no rule of their own): the Neo4j text runs on Neo4j, the
 # FalkorDB form (DOC-6605B603BA99) runs on FalkorDB, and the two are compared by these rules.
 DIALECT_RULES = {"R12": "ids", "R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels",
-                 "R62": "pathlen"}
+                 "R62": "pathlen", "R63": "pathlen"}
 SPECIAL_RULES = ("neighbors", "path", "pathway", "pathlen", "export_nodes", "export_rels")
 # What the statement fixes, and only that, is compared (a statement whose engines may legitimately choose differently is not a difference):
 #  * R04 and R17 have LIMIT and no ORDER BY, so their rows are a set, not a ranking;
 #  * a LIMIT that may cut an unordered or tied result is lifted above the whole result (LIMIT_ALL); a result that reaches it fails as a cap;
 #  * R26's edges depend on which shortest path an engine picks: its difference is informative, and the helper R62 (targets reached and the
-#    length of a shortest path) is the statement that decides.
+#    length of a shortest path) is the statement that decides;
+#  * R02 returns an arbitrary eight of a neighbour's paths, so only neighbour and start are compared; the distance it computes and does not
+#    return (dist) is compared through the helper R63.
+#  * R24 scores with flow_weight, which gamma's FalkorDB copy does not follow until ENC-TSK-T85-0K is on and a strict reload is done: a
+#    difference is NOT hidden; its evidence names the flow weight as a possible cause (FLOW_WEIGHT_NOTE_IDS).
 RULE_OVERRIDES = {"R04": "ids", "R17": "ids"}
 LIMIT_ALL = 10000
-LIMIT_ALL_IDS = ("R02", "R04", "R12", "R17", "R19", "R20", "R24")
+LIMIT_ALL_IDS = ("R02", "R04", "R12", "R17", "R19", "R20", "R24", "R63")
 INFORMATIVE_IDS = ("R26",)
+FLOW_WEIGHT_NOTE_IDS = ("R24",)
 EXPORT_PAGES = {"neo4j": {"export_nodes": 500, "export_rels": 500}, "falkordb": {"export_nodes": 200, "export_rels": 1000}}
 
 
@@ -163,8 +168,7 @@ def _special_row(rule, row):
     """(key, cells) of one row of a DIALECT statement, engine-independent: sets of record ids, path length and ends, stable triples."""
     if rule == "neighbors":
         n, s = canon(row["neighbor"]), canon(row["start"])
-        shortest = min((len(p) for p in row["path_lists"]), default=0)   # the listed paths are an arbitrary eight; their shortest length is compared
-        return n[1], [n[1], s[1], shortest]
+        return n[1], [n[1], s[1]]   # the listed paths are an arbitrary eight: not compared; the distance is the helper R63's
     if rule == "path":
         p = canon(row["path"])
         nodes = p[1]
