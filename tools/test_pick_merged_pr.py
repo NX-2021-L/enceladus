@@ -35,6 +35,20 @@ class PickTests(unittest.TestCase):
         ]
         self.assertEqual((2165, "2026-12-24T09:19:33Z"), pmp.pick(pulls, SHA))
 
+    def test_ui_run_51575471839_the_job_took_2181_instead_of_2183(self):
+        # Deploy UI run 51575471839 on v4/main 1e7d90b0 (the merge of PR 2183, merged 11:28:29Z): the
+        # Record deploy job took .[0] of the list and recorded PR 2181, an open pull request of another
+        # lane whose branch had merged v4/main 1e7d90b0 in, and then the DPL submit failed. The open one
+        # lists first; its merge_commit_sha is a test merge, not the deployed commit.
+        deployed = "1e7d90b06aa8588db25f65dcb6907be6f6976f25"
+        pulls = [
+            pr(2181, None, "9" * 40, "open"),
+            pr(2183, "2026-12-24T11:28:29Z", deployed, "closed"),
+        ]
+        self.assertEqual((2183, "2026-12-24T11:28:29Z"), pmp.pick(pulls, deployed, "Merge pull request #2183 from NX-2021-L/agent/ENC-ISS-992-feed-escalation-pane"))
+        # and with the list empty (API unavailable) the commit message alone still names 2183
+        self.assertEqual((2183, ""), pmp.pick([], deployed, "Merge pull request #2183 from NX-2021-L/agent/ENC-ISS-992-feed-escalation-pane"))
+
     def test_an_open_pull_request_is_never_chosen_even_if_it_is_the_only_one(self):
         self.assertEqual((None, ""), pmp.pick([pr(2159, merge_sha=SHA)], SHA))
 
