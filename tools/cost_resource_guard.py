@@ -40,8 +40,19 @@ Pattern: declare the capability, do not instantiate it (DOC-323ED181F51D 3.2).
 Known live findings live in tools/cost_resource_guard_nonprod_allowlist.json
 with a dated reason. The cost-approved label does not bypass this scan.
 
+Metric dimension allow-list (ENC-TSK-T75-0E, E-B4, test T-E5; --scan-metrics): a static scan of Python
+source for CloudWatch metric dimensions, found two ways in any non-test .py file that calls put_metric_data
+or builds an EMF envelope (CloudWatchMetrics): an EMF ``"Dimensions": [[...]]`` list, and a
+``{"Name": <str>, "Value": ...}`` dimension dict. Also AWS::Logs::MetricFilter MetricTransformations
+Dimensions in infrastructure/ templates. Each dimension NAME must be in tools/metric_dimension_allowlist.json
+``allowed_dimensions``, or the (file, dimension) pair listed under ``exceptions`` with a dated reason. A new
+dimension multiplies billed metric series, so adding one is an allow-list edit that needs io's review; the
+cost-approved label does not bypass this scan. Limits: dimension names built at run time (variables) are not
+seen; non-Python emitters are not scanned.
+
 Usage:
   cost_resource_guard.py --base <sha> --head <sha> [--cost-approved]
+  cost_resource_guard.py --scan-metrics [--metrics-allowlist FILE]
   cost_resource_guard.py --scan-nonprod [--scan-root DIR] [--allowlist FILE]
   cost_resource_guard.py --base-file old.yaml --head-file new.yaml
 Environment: COST_APPROVED=true is equivalent to --cost-approved.
@@ -53,6 +64,8 @@ Exit 2 = the guard could not run (bad usage, git failure, missing PyYAML).
 from __future__ import annotations
 
 import argparse
+import ast
+import json
 import os
 import re
 import subprocess
@@ -502,6 +515,138 @@ def scan_nonprod(root: str, repo_root: str = ".", allowlist: Optional[dict] = No
     return failures, allowed, warnings
 
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-T75-0E: metric dimension allow-list scan (T-E5)
+# ---------------------------------------------------------------------------
+METRICS_ALLOWLIST = "tools/metric_dimension_allowlist.json"
+METRICS_PY_ROOTS = ("backend", "tools")
+_METRICS_SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", "cutover-safety-net",
+                      "cost_resource_guard_fixtures"}
+
+MetricFinding = Tuple[str, int, str]  # (file, line, dimension)
+
+
+def _is_test_file(path: str) -> bool:
+    name = os.path.basename(path)
+    return name.startswith("test_") or name.endswith("_test.py") or "/tests/" in path.replace(os.sep, "/")
+
+
+def metric_dimensions_in_source(src: str, file: str = "<src>") -> List[MetricFinding]:
+    """Dimension names declared in one Python source (see the module docstring for the two shapes)."""
+    if "put_metric_data" not in src and "CloudWatchMetrics" not in src:
+        return []
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return []
+    found: List[MetricFinding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        keys = [k.value if isinstance(k, ast.Constant) else None for k in node.keys]
+        if "Dimensions" in keys:
+            value = node.values[keys.index("Dimensions")]
+            if isinstance(value, (ast.List, ast.Tuple)):
+                for elt in value.elts:
+                    if isinstance(elt, (ast.List, ast.Tuple)):  # EMF: [["tool"], ["tool", "Mode"]]
+                        for inner in elt.elts:
+                            if isinstance(inner, ast.Constant) and isinstance(inner.value, str):
+                                found.append((file, inner.lineno, inner.value))
+        if "Name" in keys and "Value" in keys:
+            name = node.values[keys.index("Name")]
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                found.append((file, name.lineno, name.value))
+    return found
+
+
+def metric_dimensions_in_template(tpl: dict, file: str = "<template>") -> List[MetricFinding]:
+    """Dimension names on AWS::Logs::MetricFilter MetricTransformations."""
+    found: List[MetricFinding] = []
+    for _lid, res in _resources(tpl).items():
+        if not isinstance(res, dict) or res.get("Type") != "AWS::Logs::MetricFilter":
+            continue
+        for mt in _props(res).get("MetricTransformations") or []:
+            dims = mt.get("Dimensions") if isinstance(mt, dict) else None
+            for d in dims or []:
+                key = d.get("Key") if isinstance(d, dict) else None
+                if isinstance(key, str):
+                    found.append((file, 0, key))
+    return found
+
+
+def load_metrics_allowlist(path: str) -> dict:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    allowed = data.get("allowed_dimensions")
+    if not isinstance(allowed, list) or not all(isinstance(x, str) for x in allowed):
+        raise ValueError("allowed_dimensions must be a list of strings")
+    return data
+
+
+def collect_metric_dimensions(repo_root: str = ".", py_roots: Iterable[str] = METRICS_PY_ROOTS,
+                              template_root: str = NONPROD_ROOT) -> List[MetricFinding]:
+    found: List[MetricFinding] = []
+    root = Path(repo_root)
+    for top in py_roots:
+        for dirpath, dirnames, filenames in os.walk(root / top):
+            dirnames[:] = [d for d in dirnames if d not in _METRICS_SKIP_DIRS]
+            for fname in sorted(filenames):
+                full = Path(dirpath) / fname
+                rel = str(full.relative_to(root))
+                if not fname.endswith(".py") or _is_test_file(rel):
+                    continue
+                try:
+                    src = full.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                found.extend(metric_dimensions_in_source(src, rel))
+    tdir = root / template_root
+    if tdir.is_dir():
+        for tpath in sorted(tdir.glob("*.yaml")):
+            try:
+                tpl = load_template_text(tpath.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            found.extend(metric_dimensions_in_template(tpl, str(tpath.relative_to(root))))
+    return found
+
+
+def check_metric_dimensions(found: List[MetricFinding], allow: dict) -> Tuple[List[MetricFinding], List[str]]:
+    """(violations, stale-exception warnings). Pure: tested directly."""
+    allowed = set(allow.get("allowed_dimensions") or [])
+    exceptions = {(e["file"], e["dimension"]): e for e in allow.get("exceptions") or []}
+    used = set()
+    violations: List[MetricFinding] = []
+    for file, line, dim in found:
+        if dim in allowed:
+            continue
+        if (file, dim) in exceptions:
+            used.add((file, dim))
+            continue
+        violations.append((file, line, dim))
+    warnings = [f"stale metric-dimension exception {f}:{d} (no longer emitted); remove it"
+                for (f, d) in sorted(set(exceptions) - used)]
+    return violations, warnings
+
+
+def run_metrics_scan(violations: List[MetricFinding], warnings: List[str], annotate: bool = False, out=None) -> int:
+    out = out or sys.stdout
+    for w in warnings:
+        print(f"WARN {w}", file=out)
+    for file, line, dim in violations:
+        msg = (f"metric dimension '{dim}' is not in {METRICS_ALLOWLIST} allowed_dimensions "
+               "(each new dimension multiplies billed series; add it there with io's review)")
+        if annotate:
+            print(f"::error file={file},line={line},title=metric-dimension::{msg}", file=out)
+        else:
+            print(f"FAIL {file}:{line}: {msg}", file=out)
+    if violations:
+        print(f"cost-resource-guard --scan-metrics: {len(violations)} dimension(s) outside the allow-list", file=out)
+        return 1
+    print("cost-resource-guard --scan-metrics: OK, every metric dimension is allow-listed", file=out)
+    return 0
+
+
 def run_scan(failures, allowed, warnings, annotate: bool = False, out=None) -> int:
     out = out or sys.stdout
     for w in warnings:
@@ -597,11 +742,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="full scan: C3 resources must be gated off in non-prod stages (DVP-TSK-B89)")
     ap.add_argument("--scan-root", default=NONPROD_ROOT, help="template directory for --scan-nonprod")
     ap.add_argument("--allowlist", default=NONPROD_ALLOWLIST, help="allow-list JSON for --scan-nonprod")
+    ap.add_argument("--scan-metrics", action="store_true",
+                    help="metric dimension allow-list scan (ENC-TSK-T75-0E, T-E5); the label does not bypass")
+    ap.add_argument("--metrics-allowlist", default=METRICS_ALLOWLIST, help="allow-list JSON for --scan-metrics")
     ap.add_argument("--cost-approved", action="store_true",
                     help=f"PR carries the '{APPROVAL_LABEL}' label (also env COST_APPROVED=true)")
     args = ap.parse_args(argv)
     approved = args.cost_approved or os.environ.get("COST_APPROVED", "").strip().lower() == "true"
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
+    if args.scan_metrics:
+        try:
+            allow = load_metrics_allowlist(str(Path(args.repo_root) / args.metrics_allowlist))
+            found = collect_metric_dimensions(args.repo_root)
+            violations, warns = check_metric_dimensions(found, allow)
+            return run_metrics_scan(violations, warns, annotate=annotate)
+        except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
+            print(f"::error::cost-resource-guard --scan-metrics could not run: {exc}")
+            return 2
     if args.scan_nonprod:
         try:
             allow = load_allowlist(str(Path(args.repo_root) / args.allowlist))

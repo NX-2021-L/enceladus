@@ -953,10 +953,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1495,10 +1491,6 @@ Resources:
       Role: !GetAtt ProjectServiceRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1558,10 +1550,6 @@ Resources:
       Role: !GetAtt FeedQueryRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1617,10 +1605,6 @@ Resources:
       Role: !GetAtt CoordinationMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1664,10 +1648,6 @@ Resources:
       Role: !GetAtt DeployIntakeRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1732,10 +1712,6 @@ Resources:
       Role: !GetAtt ReferenceSearchRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1787,10 +1763,6 @@ Resources:
       # the browser token route) and imports nothing from enceladus_shared, so the
       # shared layer, the GITHUB_* variables and the App-key grant are gone.
       Layers:
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1853,10 +1825,6 @@ Resources:
       Role: !GetAtt DeployOrchestratorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -1911,10 +1879,6 @@ Resources:
       Role: !GetAtt DeployFinalizeRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -1971,10 +1935,6 @@ Resources:
       Role: !GetAtt DeployDecideRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -2027,10 +1987,6 @@ Resources:
       Role: !GetAtt DeployParityValidatorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -2118,10 +2074,6 @@ Resources:
       Description: Event-driven mobile feed publisher triggered by DynamoDB Streams via SQS FIFO
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           # DVP-TSK-B09 (isolation W4c): writer-first phase -- writes go to the content bucket AND the legacy bucket,
@@ -2218,10 +2170,6 @@ Resources:
       Role: !GetAtt GovernanceAuditRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
@@ -2261,10 +2209,6 @@ Resources:
       Role: !GetAtt DocPrepRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -2309,10 +2253,6 @@ Resources:
       Role: !GetAtt BedrockActionsRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -2360,10 +2300,6 @@ Resources:
       Role: !GetAtt ChangelogApiRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -2564,10 +2500,6 @@ Resources:
       Layers:
         - !Ref SharedLayerArn
         - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
-        - !If
           - FalkorDBStageOn
           - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
           - !Ref AWS::NoValue
@@ -2711,10 +2643,8 @@ Resources:
       Role: !GetAtt GraphQueryApiRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
+        # ENC-TSK-T77: no AppConfig extension layer. energy_function.py and corroboration.py read localhost:2772 only when
+        # *_FUNCTION_APPCONFIG_CONFIGURATION is set (it is set on neither plane) and fall back to {} otherwise; re-attach with that setting.
         - !If
           - FalkorDBStageOn
           - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
@@ -2840,10 +2770,6 @@ Resources:
       Role: !GetAtt ConvergenceTelemetryRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           CONVERGENCE_TABLE: !Sub "enceladus-convergence-telemetry${EnvironmentSuffix}"
@@ -2902,10 +2828,6 @@ Resources:
       Role: !GetAtt Neo4jBackupRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
         - !If
           - FalkorDBStageOn
           - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
@@ -2970,10 +2892,6 @@ Resources:
       Role: !GetAtt MemoryConsolidationRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -3043,10 +2961,6 @@ Resources:
       Role: !GetAtt HandoffConsolidationEngineRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           PROJECT_ID: enceladus
@@ -3109,10 +3023,6 @@ Resources:
       Role: !GetAtt UnlearningRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -3184,10 +3094,6 @@ Resources:
       Role: !GetAtt EnvDriftAuditorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           TRACKER_API_BASE: https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com/api/v1/tracker
@@ -3926,10 +3832,6 @@ Resources:
       Layers:
         - !Ref SharedLayerArn
         - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
-        - !If
           - FalkorDBStageOn
           - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
           - !Ref AWS::NoValue
@@ -4032,10 +3934,6 @@ Resources:
       Role: !GetAtt PercolationMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           GRAPH_QUERY_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/tracker/graphsearch"
@@ -4133,10 +4031,6 @@ Resources:
       Role: !GetAtt CorpusEntropyEngineRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           TRACKER_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/tracker"
@@ -4252,10 +4146,6 @@ Resources:
       Role: !GetAtt CorpusEntropyGdmpRemediationRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENT_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/documents"
@@ -4516,6 +4406,9 @@ Resources:
       Threshold: 0.1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # SQS -> Lambda Event Source Mappings
@@ -9933,6 +9826,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # Recompute-failure alarm — the canonical record cannot rotate if the
   # storage-event recompute Lambda is erroring.
@@ -9955,6 +9851,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # The drift-checker itself failing is a blind-spot — alarm on its errors too.
   GovernanceDriftCheckErrorsAlarm:
@@ -9976,6 +9875,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # ENC-PLN-068 / DOC-BDDE755DB874 — Rhythm Cycle (gamma only)
