@@ -144,6 +144,19 @@ class DualWriteTests(unittest.TestCase):
         ddb.update_item.side_effect = RuntimeError("ddb")
         self.assertFalse(lf._mark_source_secondary(img, 7, True, ddb=ddb))  # never raises
 
+    def test_embedding_set_is_rewritten_to_vecf32_for_the_secondary_only(self):
+        q = "MATCH (n:Task {record_id: $rid}) SET n.embedding = $embedding,     n.embedding_text_hash = $hash"
+        out = graph_repo.to_secondary_dialect(q)
+        self.assertIn("n.embedding = vecf32($embedding)", out)
+        self.assertIn("n.embedding_text_hash = $hash", out)
+        plain = "MERGE (n:Task {record_id: $rid}) SET n += $props"
+        self.assertEqual(graph_repo.to_secondary_dialect(plain), plain)
+        client = MagicMock()
+        client.invoke.return_value = {"StatusCode": 200}
+        graph_repo.lambda_invoke_sink("fn", "g", client=client)([(q, {"rid": "X", "embedding": [0.1], "hash": "h"})])
+        sent = json.loads(client.invoke.call_args.kwargs["Payload"])
+        self.assertIn("vecf32($embedding)", sent["cypher"])
+
     def test_lambda_invoke_sink_payload_and_function_error(self):
         client = MagicMock()
         client.invoke.return_value = {"StatusCode": 200}

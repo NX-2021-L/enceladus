@@ -620,6 +620,15 @@ def dual_write_enabled() -> bool:
     return (os.environ.get("GRAPH_DUAL_WRITE") or "off").strip().lower() in ("on", "true", "1")
 
 
+_EMBEDDING_SET_RE = re.compile(r"(\.embedding\s*=\s*)\$(\w+)")
+
+
+def to_secondary_dialect(query: str) -> str:
+    """The one rewrite the secondary needs. A plain list property is an ordinary array on FalkorDB, which no vector
+    index sees; an embedding must be stored as vecf32(...). Every other statement replays unchanged."""
+    return _EMBEDDING_SET_RE.sub(r"\1vecf32($\2)", query)
+
+
 def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) -> Callable[[Statements], None]:
     """Sink that replays statements on the in-network graph function (``op=query``) by direct
     invoke. The function holds the FalkorDB connection; callers never see its credentials."""
@@ -636,7 +645,8 @@ def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) ->
                 holder["c"] = boto3.client("lambda", config=Config(retries={"max_attempts": 1},
                                                                     read_timeout=5, connect_timeout=2))
         for query, params in statements:
-            payload = json.dumps({"op": "query", "graph": graph, "cypher": query, "params": params},
+            payload = json.dumps({"op": "query", "graph": graph, "cypher": to_secondary_dialect(query),
+                                  "params": params},
                                  default=str).encode()
             resp = holder["c"].invoke(FunctionName=function_name, InvocationType="RequestResponse",
                                       Payload=payload)
