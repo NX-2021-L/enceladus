@@ -425,8 +425,11 @@
       "notes": "guard"
     },
     "shared-layer-build.yml": {
-      "class": "inert",
-      "notes": "ENC-TSK-P13. Classified inert against the ENC-FTR-120 invariant, same basis as _build.yml: publish-layer-version CREATES a new enceladus-shared version but REPOINTS NOTHING. No running function moves until a separate CloudFormation deploy passes a new SharedLayerArn parameter, and that deploy is itself gated. Defence in depth on top of that: the publish job is workflow_dispatch-only (if: github.event_name == 'workflow_dispatch'), and the real AWS call is additionally guarded by if: inputs.dry_run == false with dry_run defaulting true. The pull_request/push path runs only verify-and-build, which makes zero AWS calls. If a future change makes this workflow set SharedLayerArn or invoke a deploy, it must be reclassified prod-mutating."
+      "class": "conditional",
+      "notes": "ENC-TSK-P13 / ENC-TSK-U07-0M (ENC-ISS-967): the publish job runs in an Environment chosen by ref (main -> prod, else gamma), so a layer version is published only after io approves it on main. verify-and-build makes zero AWS calls. Earlier classification inert argued that a new layer version repoints nothing until a gated CloudFormation deploy passes it; the publish is a production write all the same, so it is gated.",
+      "gated_jobs": [
+        "publish"
+      ]
     },
     "surgical-fix-request.yml": {
       "class": "inert",

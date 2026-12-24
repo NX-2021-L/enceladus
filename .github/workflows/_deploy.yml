@@ -529,7 +529,10 @@ jobs:
     # succeeded, regardless of upstream skips. (ENC-TSK-I60: build now runs on
     # dispatch/call too, but this guard remains correct for the push-to-main path.)
     if: always() && needs.resolve.result == 'success'
-    environment: ${{ needs.resolve.outputs.environment }}
+    # ENC-TSK-U07-0M: was needs.resolve.outputs.environment, which comes from a script step and cannot be proven statically. The
+    # resolve job derives the same value: TARGET is inputs.target_environment, defaulting to gamma, and envs/<TARGET>.yaml says
+    # environment: <TARGET>. Only an explicit prod input reaches Environment prod.
+    environment: ${{ (inputs.target_environment || 'gamma') == 'prod' && 'prod' || 'gamma' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
 

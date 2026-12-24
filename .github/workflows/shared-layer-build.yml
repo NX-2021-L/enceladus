@@ -193,6 +193,9 @@ jobs:
     name: Publish layer version (workflow_dispatch only; dry_run gates the real AWS call)
     needs: verify-and-build
     if: ${{ github.event_name == 'workflow_dispatch' }}
+    # ENC-TSK-U07-0M (ENC-ISS-967): publishing a layer version waits at Environment prod when run on main; a v4/** run uses gamma.
+    # The Build role's trust must carry these Environment subjects first (04-github-roles.yaml, same branch).
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'gamma' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

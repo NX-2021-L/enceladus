@@ -337,6 +337,7 @@ jobs:
           set -euo pipefail
           python3 tools/prod_gate_coverage_guard.py
           python3 -m unittest tools.test_prod_gate_coverage_guard
+          python3 -m unittest tools.test_workflow_environment_expressions  # ENC-TSK-U07-0M: the Environments the desk may rely on
 
       - name: UI CDN stack recovery is prod fail-closed (ENC-ISS-816)
         run: python3 -m unittest tools.test_ui_cdn_stack_recovery -v

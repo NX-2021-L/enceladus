@@ -609,7 +609,9 @@ jobs:
     # PROD plane now needs an explicit allow_apply=true instead of merely omitting
     # target_environment. Both paths still land on the prod Environment and
     # still wait for io.
-    environment: ${{ needs.plan.outputs.environment_suffix == '-gamma' && 'gamma' || 'prod' }}
+    # ENC-TSK-U07-0M: statically provable (dispatch input and ref only, no needs.* output): gamma for a push to v4/** or an explicit gamma
+    # input, prod otherwise, i.e. only on main or an explicit prod input. The desk reads this expression to prove the gate.
+    environment: ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && startsWith(github.ref, 'refs/heads/v4/'))) && 'gamma' || 'prod' }}
 
     steps:
       - name: Checkout
