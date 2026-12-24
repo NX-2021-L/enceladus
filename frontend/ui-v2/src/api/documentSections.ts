@@ -6,6 +6,7 @@
  * transport as api/documents.ts / api/documentManifest.ts.
  */
 import { API_BASE, SessionExpiredError } from './client'
+import { fetchGovernanceHash } from './actions'
 import type { DocumentOutlineEntry } from './documentManifest'
 
 export interface SectionAnchor {
@@ -24,7 +25,6 @@ export interface PatchSectionRequest {
   include_heading: boolean
   rebase_headings: boolean
   caused_by: string
-  governance_hash?: string
 }
 
 export interface PatchSectionResponse {
@@ -86,6 +86,8 @@ export async function patchSection(
   documentId: string,
   request: PatchSectionRequest,
 ): Promise<PatchSectionResponse> {
+  // The server refuses a section write without it (as ENC-TSK-R93 for whole documents).
+  const governance_hash = await fetchGovernanceHash()
   const url = `${API_BASE}/documents/${encodeURIComponent(documentId)}/sections`
   const res = await fetch(url, {
     method: 'POST',
@@ -96,7 +98,7 @@ export async function patchSection(
     },
     credentials: 'include',
     cache: 'no-store',
-    body: JSON.stringify(request),
+    body: JSON.stringify({ ...request, governance_hash }),
   })
 
   if (res.status === 401) throw new SessionExpiredError()
