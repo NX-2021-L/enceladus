@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.48",
+  "version": "2026-12-23.49",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *.",
+  "last_change_summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11521,7 +11521,7 @@
       }
     },
     "notifications.answer": {
-      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, refuses an approve above the risk limit, then decides through the existing decide function with the etag, the server-read callHash and the target version carried in the notification_id. Without an Idempotency-Key header the key is hex SHA-256 of notification_id, a line feed and action_id. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing.",
+      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, refuses an approve above the risk limit, then decides through the existing decide function with the etag, the server-read callHash and the target version carried in the notification_id. Without an Idempotency-Key header the key is hex SHA-256 of notification_id, a line feed and action_id. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing. The route applies the same Content-Type and Origin guard as approve/deny, before parsing. Another approver pressing the same button after a decision is told 'Already approved.' or 'Already denied.'.",
       "fields": {
         "action_id": {
           "type": "string",
@@ -11534,7 +11534,7 @@
         },
         "proof_method": {
           "type": "string",
-          "definition": "notification_action:<action id> on the decision log entry and decision record of a decision made from a notification; the inbox routes are unchanged."
+          "definition": "notification_action:<action id> on the decision log entry and decision record of a decision made from a notification; the inbox routes are unchanged. The gates schema accepts ^notification_action:[a-z_]{1,64}$."
         },
         "state": {
           "type": "string",
@@ -11566,13 +11566,13 @@
             "high",
             "critical"
           ],
-          "definition": "Highest card risk a notification button may approve (02-compute.yaml, per plane; default high). A card above it, or with a missing or unknown risk, answers state open_app with no decision. Deny and deny_with_note are not limited."
+          "definition": "Highest server risk a notification button may approve (02-compute.yaml, per plane; default critical, owner ruling). The server risk is the higher of the stored risk and the kind/mutation default, so a missing or unknown stored risk takes the default. An unknown setting refuses. Above it: state open_app, no decision. Deny and deny_with_note are not limited."
         }
       },
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *.",
+  "change_summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13061,6 +13061,11 @@
       "version": "2026-12-23.48",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *."
+    },
+    {
+      "version": "2026-12-23.49",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods."
     }
   ]
 }

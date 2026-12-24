@@ -61,7 +61,8 @@ class Base(unittest.TestCase):
             body["text"] = text
         event = {"requestContext": {"http": {"method": "POST", "path": notification_answers.ROUTE}},
                  "rawPath": notification_answers.ROUTE,
-                 "headers": headers if headers is not None else ({"idempotency-key": key} if key else {}),
+                 "headers": headers if headers is not None else dict(
+                     {"content-type": "application/json"}, **({"idempotency-key": key} if key else {})),
                  "body": json.dumps(body) if raw is None else raw}
         with mock.patch.object(lf, "_authenticate", return_value=(claims or CLAIMS, None)):
             resp = lf.lambda_handler(event, None)
@@ -130,7 +131,7 @@ class TestOutcomes(Base):
     def test_non_requested_status(self):
         self.item = _escalation_item(status="denied_with_guidance")
         self.item["risk"] = "high"
-        self.assert_refused(self.answer(), "already_decided", "Already denied with guidance.")
+        self.assert_refused(self.answer(), "already_decided", "Already denied.")
 
     def test_candidates_card(self):
         self.item = _strict_item(risk="high", candidates=json.dumps([{"id": "a"}, {"id": "b"}]))
@@ -194,25 +195,39 @@ class TestSeenVersion(Base):
 class TestApproveRiskLimit(Base):
     LIMIT = "NOTIFY_ANSWER_MAX_APPROVE_RISK"
 
-    def test_at_the_limit_is_approved(self):
-        for limit, risk in (("", "high"), ("medium", "medium"), ("critical", "critical"), ("high", "low")):
-            self.item = _escalation_item()
-            self.item["risk"] = risk
-            with mock.patch.dict(os.environ, {self.LIMIT: limit}):
-                self.assertTrue(self.answer(key=f"k-{risk}")[1]["ok"], (limit, risk))
+    def producer_card(self, kind, risk):
+        """A card the hub only records (no mutation), so the kind's own default applies."""
+        item = _strict_item(kind=kind, risk=risk, source_principal="producer-a", mutation_type="")
+        if risk is None:
+            del item["risk"]
+        return item
 
-    def test_above_the_limit_or_unknown_is_refused(self):
-        for limit, risk in (("", "critical"), ("low", "medium"), ("high", "severe"), ("critical", None),
-                            ("critical", ""), ("everything", "low")):
-            self.item["risk"] = risk
-            if risk is None:
-                del self.item["risk"]
+    def test_default_limit_lets_a_button_approve_critical(self):
+        self.item["risk"] = "critical"
+        with mock.patch.dict(os.environ, {self.LIMIT: ""}):
+            self.assertTrue(self.answer()[1]["ok"])
+
+    def test_at_the_limit_is_approved(self):
+        for limit, kind, risk in (("medium", "reconciliation", "medium"), ("high", "reconciliation", "low"),
+                                  ("medium", "reconciliation", None), ("medium", "reconciliation", "severe")):
+            self.item = self.producer_card(kind, risk)
+            with mock.patch.dict(os.environ, {self.LIMIT: limit}):
+                self.assertTrue(self.answer()[1]["ok"], (limit, kind, risk))
+
+    def test_above_the_limit_is_refused(self):
+        cards = (("high", self.producer_card("reconciliation", "critical")),
+                 ("low", self.producer_card("reconciliation", None)),            # default medium
+                 ("high", self.producer_card("security", "low")),                # default critical
+                 ("medium", dict(_escalation_item(), risk="low")),               # a mutation is high
+                 ("everything", self.producer_card("reconciliation", "low")))    # unknown setting
+        for limit, item in cards:
+            self.item = item
             with mock.patch.dict(os.environ, {self.LIMIT: limit}):
                 self.assert_refused(self.answer(), "open_app", "Open Enceladus to decide this one.")
 
     def test_deny_is_always_allowed(self):
         for action, text in (("deny", None), ("deny_with_note", "no")):
-            self.item = _escalation_item()                      # no stored risk
+            self.item = _escalation_item()
             with mock.patch.dict(os.environ, {self.LIMIT: "low"}):
                 self.assertTrue(self.answer(action, text=text, key=f"k-{action}")[1]["ok"])
 
@@ -239,9 +254,20 @@ class TestIdempotency(Base):
         self.answer(nid=nid)
         writes = len(self.writes)
         self.assertEqual("card_changed", self.answer("deny", nid=nid)[1]["state"])
-        self.assertEqual("card_changed", self.answer(nid=nid, claims=dict(CLAIMS, sub="other-sub"))[1]["state"])
         self.assertEqual("already_decided", self.answer("deny", nid=nid, key="k-2")[1]["state"])
         self.assertEqual(writes, len(self.writes))
+
+    def test_second_approver_pressing_the_same_button_is_told_the_status(self):
+        for action, line in (("approve", "Already approved."), ("deny", "Already denied.")):
+            self.item = dict(_escalation_item(), risk="high")
+            nid = self.nid()
+            self.answer(action, nid=nid)
+            writes = len(self.writes)
+            if action == "approve":
+                self.item["status"] = "applied"          # what the applier leaves behind
+            code, out = self.answer(action, nid=nid, claims=dict(CLAIMS, sub="other-sub"))
+            self.assertEqual((200, False, line, "already_decided"), (code, out["ok"], out["line"], out["state"]))
+            self.assertEqual(writes, len(self.writes))
 
     def test_concurrent_decision_is_reported_not_repeated(self):
         class Conflict(Exception):
@@ -284,6 +310,29 @@ class TestAuthAndBody(Base):
             "enceladus", "ENC-ESC-001", "approve", {"body": "{}", "headers": {}}, CLAIMS)
         self.assertEqual(200, resp["statusCode"], resp["body"])
         self.assertEqual("none", self.log()[0]["proof_method"])
+
+
+class TestRequestGuard(Base):
+    def assert_guarded(self, headers, status, reason):
+        for action in ("approve", "deny"):
+            code, out = self.answer(action, headers=headers)
+            self.assertEqual((status, reason), (code, out["reason"]), headers)
+        self.assertEqual([], self.writes)
+        lf._read_escalation_item.assert_not_called()
+
+    def test_form_posts_are_refused(self):
+        for content_type in ("text/plain", "application/x-www-form-urlencoded", ""):
+            self.assert_guarded({"content-type": content_type}, 415, "content_type_required")
+
+    def test_foreign_and_null_origins_are_refused(self):
+        for origin in ("https://evil.example", "null"):
+            self.assert_guarded({"content-type": "application/json", "origin": origin},
+                                403, "origin_not_allowed")
+
+    def test_the_app_shape_passes(self):
+        # JSON, an Idempotency-Key and no Origin.
+        code, out = self.answer(headers={"Content-Type": "application/json", "Idempotency-Key": "k"})
+        self.assertEqual((200, True), (code, out["ok"]), out)
 
 
 class TestRouteTemplate(unittest.TestCase):

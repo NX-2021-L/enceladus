@@ -15,7 +15,7 @@ import os
 import re
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from native_push import SUBJECT_VERSION_RE
+from native_push import SUBJECT_VERSION_RE, server_risk
 from notify_v2 import _NOTIFY_RISKS
 
 ROUTE = "/api/v1/coordination/notifications/answer"
@@ -38,8 +38,14 @@ _UNKNOWN = (False, "Open Enceladus.", "unknown_notification")
 Outcome = Tuple[bool, str, str]
 
 
+# Card statuses after a verdict, as the person knows them.
+_STATUS_WORDS = {"applying": "approved", "applied": "approved", "failed": "approved",
+                 "denied_with_guidance": "denied"}
+
+
 def _already(status: str) -> Outcome:
-    return (False, f"Already {status.replace('_', ' ') or 'decided'}.", "already_decided")
+    word = _STATUS_WORDS.get(status, status.replace("_", " ")) or "decided"
+    return (False, f"Already {word}.", "already_decided")
 
 
 def _reply(d: Any, outcome: Outcome) -> Dict[str, Any]:
@@ -90,7 +96,8 @@ def _replay(d: Any, escalation: Dict[str, Any], log: list, prior: Dict[str, Any]
 def _prior_decision(d: Any, escalation: Dict[str, Any], key: str, action_id: str, etag: str,
                     note: str, claims: Dict[str, Any]) -> Optional[Outcome]:
     """None when ``key`` is unused on this card. A used key answers the first result only for
-    the same principal, action, card etag and note; anything else is refused."""
+    the same principal, action, card etag and note. Another approver (the same button gives the
+    same key) is told the card's status; anything else is refused as changed."""
     log = d._escalation_decision_log(escalation)
     prior = next((e for e in log if e.get("event") == "decided" and e.get("idempotencyKey") == key), None)
     if prior is None:
@@ -98,9 +105,10 @@ def _prior_decision(d: Any, escalation: Dict[str, Any], key: str, action_id: str
     if not d._verify_decision_chain(log)[0]:
         return _OPEN
     actor = prior.get("actor") if isinstance(prior.get("actor"), dict) else {}
+    if str(actor.get("sub") or "") != str(claims.get("sub") or ""):
+        return _already(str(escalation.get("status") or ""))
     if (prior.get("proof_method") != f"notification_action:{action_id}"
             or d._gate_etag_norm(str(prior.get("cardEtag") or "")) != etag
-            or str(actor.get("sub") or "") != str(claims.get("sub") or "")
             or str(prior.get("note") or "") != note):
         return _CHANGED
     return _replay(d, escalation, log, prior)
@@ -150,13 +158,13 @@ def _from_decide(d: Any, resp: Dict[str, Any], action_id: str) -> Optional[Outco
     return _ERROR
 
 
-def _within_approve_limit(escalation: Dict[str, Any]) -> bool:
-    """True when the card's stored risk is at or below NOTIFY_ANSWER_MAX_APPROVE_RISK (default
-    high). An unknown or missing risk, or an unknown setting, is above the limit."""
-    limit = os.environ.get("NOTIFY_ANSWER_MAX_APPROVE_RISK", "").strip().lower() or "high"
-    risk = escalation.get("risk")
-    return (limit in _NOTIFY_RISKS and risk in _NOTIFY_RISKS
-            and _NOTIFY_RISKS.index(risk) <= _NOTIFY_RISKS.index(limit))
+def _within_approve_limit(d: Any, escalation: Dict[str, Any]) -> bool:
+    """True when the server's risk for the card (the one the push showed) is at or below
+    NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical). A missing or unknown stored risk takes the
+    kind's default. An unknown setting refuses."""
+    limit = os.environ.get("NOTIFY_ANSWER_MAX_APPROVE_RISK", "").strip().lower() or "critical"
+    risk = server_risk(escalation, d._escalation_subject_type(escalation), d._GATE_KIND_DEFAULTS)
+    return limit in _NOTIFY_RISKS and _NOTIFY_RISKS.index(risk) <= _NOTIFY_RISKS.index(limit)
 
 
 def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
@@ -192,7 +200,7 @@ def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
         return _reply(d, _CHANGED)
     if d._escalation_json_attr(escalation, "candidates"):
         return _reply(d, _CHOOSE)
-    if verdict == "approve" and not _within_approve_limit(escalation):
+    if verdict == "approve" and not _within_approve_limit(d, escalation):
         return _reply(d, _OPEN)
 
     body: Dict[str, Any] = {}
@@ -226,6 +234,11 @@ _HANDLERS: Dict[str, Callable[..., Dict[str, Any]]] = {"escalation": _answer_esc
 
 
 def handle(d: Any, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    # ENC-TSK-U13 / ENC-ISS-961: the same cross-site guard as approve/deny, before parsing.
+    refusal = d._decision_request_guard(event)
+    if refusal is not None:
+        d._log_escalation_refusal("", "", "notification_answer", event, refusal)
+        return refusal
     if (not d._is_cognito_session(claims) or not d._is_human_cognito_principal(claims)
             or not d._is_allowlisted_escalation_decider(claims)):
         return d._error(403, "Answering a notification requires an allow-listed human approver.")
