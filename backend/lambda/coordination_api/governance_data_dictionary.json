@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.33",
-  "updated_at": "2026-12-24T20:40:00Z",
-  "last_change_summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes.",
+  "version": "2026-12-24.35",
+  "updated_at": "2026-12-24T22:00:00Z",
+  "last_change_summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3712,6 +3712,15 @@
         "ownership_claims_updated_by": {
           "type": "string",
           "definition": "The human decider who last wrote ownership_claims; server set."
+        },
+        "required_checks": {
+          "type": "array",
+          "item_type": "string",
+          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it.",
+          "usage_guidance": "Set it only where the repository has the workflow, and run that workflow on every pull request (no path filter), or tasks of the component cannot advance once the check enforces.",
+          "example": [
+            "NX-2021-L/intelligence:.github/workflows/design-fidelity.yml"
+          ]
         }
       }
     },
@@ -11735,6 +11744,41 @@
           "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
         }
       }
+    },
+    "checkout_service.required_checks": {
+      "description": "The required workflow checks of a task's components at merged-main (ENC-TSK-U76, required_checks.py).",
+      "fields": {
+        "REQUIRED_CHECKS_MODE": {
+          "type": "string",
+          "definition": "Environment variable of the checkout service: off, observe or enforce. Unset or unknown is observe. It does not follow the scope check's mode row.",
+          "enum": [
+            "off",
+            "observe",
+            "enforce"
+          ]
+        },
+        "components": {
+          "type": "string",
+          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. In enforce, a move without a scope verdict is refused."
+        },
+        "run": {
+          "type": "string",
+          "definition": "The newest pull_request run of the workflow file on the head commit must have concluded success. Missing, skipped, neutral, unfinished and unreadable do not pass."
+        },
+        "error_code": {
+          "type": "string",
+          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_SCOPE_VERDICT, 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
+          "enum": [
+            "REQUIRED_CHECKS_NOT_PASSED",
+            "REQUIRED_CHECKS_NO_SCOPE_VERDICT",
+            "REQUIRED_CHECKS_UNREADABLE"
+          ]
+        },
+        "record": {
+          "type": "string",
+          "definition": "The advance answer carries required_checks (mode, head commit, each workflow's result and run URL) and a [REQUIRED-CHECKS] worklog line keeps it on the task."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
@@ -13376,6 +13420,11 @@
       "version": "2026-12-24.33",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes."
+    },
+    {
+      "version": "2026-12-24.35",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs."
     }
   ]
 }

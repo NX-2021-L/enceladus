@@ -213,6 +213,49 @@ def _files_of(host: Any, registry: Mapping[str, Any], repo: str, commit: Optiona
 
 
 # ---------------------------------------------------------------------------
+# required_checks (ENC-TSK-U76): workflow files that must have passed on a pull
+# request's head commit before a task of the component moves to merged-main
+# ---------------------------------------------------------------------------
+
+REQUIRED_CHECKS_MAX = 10
+_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
+
+
+def required_checks(host: Any, value: Any) -> List[str]:
+    """The list to store: exact workflow files that exist, in the form claims use. An empty list clears."""
+    name = "required_checks"
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        raise refuse("CLAIM_SYNTAX", "required_checks must be a list of 'owner/repo:path' strings", name)
+    if not value:
+        return []
+    if len(value) > REQUIRED_CHECKS_MAX:
+        raise refuse("CLAIM_SYNTAX", f"at most {REQUIRED_CHECKS_MAX} required checks", name)
+    registry = known_repos(host)
+    listings: Dict[str, Any] = {}
+    out = set()
+    for raw in value:
+        try:
+            claim = rules.parse_claim(canonical([raw], registry)[0])
+        except rules.ClaimError as exc:
+            raise refuse("CLAIM_SYNTAX", str(exc), name) from exc
+        if claim.form != "file" or not _WORKFLOW_PATH_RE.fullmatch(claim.path):
+            raise refuse("CLAIM_SYNTAX",
+                         f"{raw!r} is not one workflow file under .github/workflows/", name)
+        entry = _entry(registry, claim.repo)
+        if not entry or entry.get("read_class") == "excluded":
+            raise refuse("CLAIM_REPO_UNKNOWN", f"{claim.repo} is not a readable repository of the code registry", name)
+        if claim.repo.lower() not in listings:
+            try:
+                listings[claim.repo.lower()] = _files_of(host, registry, claim.repo)
+            except store.TreeUnavailable as exc:
+                raise refuse("OWNERSHIP_TREE_UNAVAILABLE", str(exc), name, repo=claim.repo) from exc
+        if claim.path not in listings[claim.repo.lower()]["files"]:
+            raise refuse("CLAIM_PATH_NOT_FOUND", f"{claim.path} is not a file of {claim.repo}", name)
+        out.add(str(claim))
+    return sorted(out)
+
+
+# ---------------------------------------------------------------------------
 # Judging a write
 # ---------------------------------------------------------------------------
 

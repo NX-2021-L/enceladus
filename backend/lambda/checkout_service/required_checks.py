@@ -1,0 +1,209 @@
+"""ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): the required workflow checks of a task's components at merged-main.
+
+A component row may list ``required_checks``: workflow files in the exact-file form claims use
+(``owner/repo:.github/workflows/design-fidelity.yml``). At merged-main every listed file of the pull request's
+repository needs a run on the pull request's head commit, event ``pull_request``, whose newest run concluded
+``success``. A skipped, neutral, unfinished, missing or unreadable run does not pass.
+
+The components are the pinned ``checkout_components`` and the owners the scope verdict named for the changed
+files, never the task's current ``components``.
+
+This check has its own switch, REQUIRED_CHECKS_MODE: off, observe (the default, logs only) or enforce. It does
+not follow the scope check's mode row. Reads only; lambda_function writes the log line.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+OFF, OBSERVE, ENFORCE = "off", "observe", "enforce"
+MODE_ENV = "REQUIRED_CHECKS_MODE"
+FIELD = "required_checks"
+BUDGET_SECONDS = 6.0
+REQUEST_SECONDS = 3.0
+PAGE = 100
+MAX_PAGES = 5
+
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_ENTRY_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+):(\.github/workflows/[^/*]+\.ya?ml)$")
+
+REFUSED = "REQUIRED_CHECKS_NOT_PASSED"
+UNREADABLE = "REQUIRED_CHECKS_UNREADABLE"
+NO_VERDICT = "REQUIRED_CHECKS_NO_SCOPE_VERDICT"
+
+
+class Unreadable(Exception):
+    """A read this check rests on did not answer in full."""
+
+
+@dataclass
+class Deps:
+    #: component_id -> the registry row as a plain dict, None when there is no such row. Raises when unreadable.
+    component: Callable[[str], Optional[Mapping[str, Any]]]
+    #: (repo, path, timeout) -> (status, body): one GitHub GET, actions and pull_requests read, this repository only
+    github: Callable[[str, str, float], Tuple[int, Any]]
+    clock: Callable[[], float] = time.monotonic
+
+
+def mode() -> str:
+    value = os.environ.get(MODE_ENV, "").strip().lower()
+    return value if value in (OFF, ENFORCE) else OBSERVE
+
+
+def _ids(value: Any) -> List[str]:
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    return [str(v).strip() for v in value if str(v or "").strip()]
+
+
+def _verdict_owners(verdict: Optional[Mapping[str, Any]]) -> Optional[List[str]]:
+    """The owners of the changed files, None when there is no verdict to read them from."""
+    if not isinstance(verdict, Mapping) or verdict.get("result") not in ("pass", "fail"):
+        return None
+    owners = verdict.get("owners")
+    if not isinstance(owners, Mapping):
+        return None
+    return [str(cid) for cid in owners]
+
+
+def _required(deps: Deps, components: List[str], repo: str) -> Dict[str, List[str]]:
+    """workflow path -> the components that require it, for one repository."""
+    required: Dict[str, List[str]] = {}
+    for component_id in components:
+        try:
+            row = deps.component(component_id)
+        except Exception as exc:  # noqa: BLE001
+            raise Unreadable(f"component {component_id}: {type(exc).__name__}") from exc
+        entries = (row or {}).get(FIELD)
+        if not entries:
+            continue
+        if not isinstance(entries, (list, tuple, set)):
+            raise Unreadable(f"component {component_id}: {FIELD} is not a list")
+        for entry in entries:
+            found = _ENTRY_RE.match(str(entry))
+            if not found:
+                raise Unreadable(f"component {component_id}: {FIELD} entry {entry!r} is not a workflow file")
+            if found.group(1).lower() == repo.lower():
+                required.setdefault(found.group(2), []).append(component_id)
+    return required
+
+
+def _get(deps: Deps, repo: str, path: str, deadline: float) -> Mapping[str, Any]:
+    left = deadline - deps.clock()
+    if left <= 0:
+        raise Unreadable("time budget spent")
+    try:
+        status, body = deps.github(repo, f"/repos/{repo}{path}", min(REQUEST_SECONDS, left))
+    except Exception as exc:  # noqa: BLE001
+        raise Unreadable(f"GitHub: {type(exc).__name__}") from exc
+    if status != 200 or not isinstance(body, Mapping):
+        raise Unreadable(f"GitHub answered {status}")
+    return body
+
+
+def _runs(deps: Deps, repo: str, head: str, deadline: float) -> List[Mapping[str, Any]]:
+    runs: List[Mapping[str, Any]] = []
+    for page in range(1, MAX_PAGES + 1):
+        data = _get(deps, repo, f"/actions/runs?head_sha={head}&event=pull_request&per_page={PAGE}&page={page}",
+                    deadline)
+        batch = data.get("workflow_runs")
+        total = data.get("total_count")
+        if not isinstance(batch, list) or not isinstance(total, int):
+            raise Unreadable("the run list is malformed")
+        runs.extend(batch)
+        if len(runs) >= total:
+            return runs
+        if not batch:
+            break
+    raise Unreadable("the run list was cut short")
+
+
+def _order(run: Mapping[str, Any]) -> Tuple[int, int, int]:
+    return tuple(int(run.get(k) or 0) for k in ("run_number", "run_attempt", "id"))
+
+
+def _result_of(runs: List[Mapping[str, Any]], workflow: str, head: str) -> Dict[str, Any]:
+    mine = [
+        r for r in runs
+        if str(r.get("path") or "").split("@", 1)[0] == workflow
+        and r.get("event") == "pull_request" and r.get("head_sha") == head
+    ]
+    if not mine:
+        return {"workflow": workflow, "result": "missing"}
+    newest = max(mine, key=_order)
+    result = str(newest.get("conclusion") or newest.get("status") or "unknown")
+    return {"workflow": workflow, "result": result, "run_id": newest.get("id"), "url": newest.get("html_url")}
+
+
+def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, Any]], repo: str,
+          pr_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(refusal, record). The refusal is set only in enforce. The record is None when the check is off or has
+    nothing to keep on the task."""
+    current = mode()
+    if current == OFF:
+        return None, None
+    record: Dict[str, Any] = {"mode": current, "repo": repo, "pr_id": int(pr_id), "checks": []}
+    code = ""
+    why = ""
+    try:
+        owners = _verdict_owners(verdict)
+        components = sorted(set(_ids(task.get("checkout_components"))) | set(owners or []))
+        required = _required(deps, components, repo)
+        if required:
+            deadline = deps.clock() + BUDGET_SECONDS
+            head = str((_get(deps, repo, f"/pulls/{int(pr_id)}", deadline).get("head") or {}).get("sha") or "")
+            if not _SHA_RE.match(head):
+                raise Unreadable("the pull request names no head commit")
+            record["head_sha"] = head
+            runs = _runs(deps, repo, head, deadline)
+            for workflow, component_ids in sorted(required.items()):
+                record["checks"].append({**_result_of(runs, workflow, head), "component_ids": component_ids})
+        failed = [c for c in record["checks"] if c["result"] != "success"]
+        if failed:
+            code = REFUSED
+            why = "; ".join(f"{c['workflow']}: {c['result']}" for c in failed)
+        elif owners is None:
+            code = NO_VERDICT
+            why = "there is no scope verdict, so the owners of the changed files are not known"
+    except Unreadable as exc:
+        code, why = UNREADABLE, str(exc)
+    if not code and not record["checks"]:
+        return None, None
+    record["result"] = "fail" if code else "pass"
+    if code:
+        record["code"], record["why"] = code, why
+    logger.info("[REQUIRED-CHECKS] mode=%s result=%s code=%s repo=%s pr=%s", current, record["result"],
+                code or "-", repo, pr_id)
+    if current != ENFORCE:
+        return None, record if record["checks"] else None  # without a run to keep, the log line is all
+    if not code:
+        return None, record
+    return {
+        "status": 503 if code == UNREADABLE else 409,
+        "code": code,
+        "message": f"merged-main refused: required checks of pull request #{pr_id} of {repo} have not passed: {why}. "
+                   "Nothing was written.",
+        "details": record,
+    }, record
+
+
+def note(record: Mapping[str, Any]) -> str:
+    """The worklog line that keeps the runs on the task."""
+    checks = ", ".join(
+        f"{c['workflow']}={c['result']}" + (f" {c['url']}" if c.get("url") else "") for c in record.get("checks", [])
+    )
+    text = f"[REQUIRED-CHECKS] mode={record['mode']} result={record['result']} pr={record['pr_id']}"
+    if record.get("head_sha"):
+        text += f" head={record['head_sha']}"
+    if record.get("code"):
+        text += f" code={record['code']}"
+    if checks:
+        text += f" | {checks}"
+    return text
