@@ -109,6 +109,8 @@ export interface ComponentProposal {
   /* Ownership claims (ENC-TSK-U25-0G; shapes of build contract DOC-55C8B13918F7 section 9). Absent on older proposals. */
   proposal_type?: 'component' | 'manifest' | string
   ownership_claims?: string[]
+  /** Workflow files a merged-main move requires (ENC-TSK-U84). Approval keeps the proposal's list. */
+  required_checks?: string[]
   changes?: ProposalChange[]
   repo?: string
   review?: ProposalReview
@@ -118,6 +120,7 @@ export interface ProposalChange {
   action: 'create' | 'set_claims' | string
   component_id: string
   ownership_claims?: string[]
+  required_checks?: string[]
   display_name?: string
 }
 

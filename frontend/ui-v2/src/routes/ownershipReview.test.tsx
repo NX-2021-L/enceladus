@@ -194,6 +194,37 @@ describe('queue', () => {
   })
 })
 
+describe('required checks (ENC-TSK-U84)', () => {
+  const CHECK = `${REPO}:.github/workflows/ci.yml`
+  const single = (r: object) => ({ ...BASE, display_name: 'Widget', ownership_claims: [`${REPO}:a/**`], requested_minimum_transition_type: 'code_only', ...r })
+  async function show(proposal: object) {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal })))
+    await review()
+  }
+  const listed = () => [...host!.querySelectorAll('ul[aria-label="Required checks"] li')].map((l) => l.textContent)
+
+  it('lists the checks a proposal names', async () => {
+    await show(single({ required_checks: [CHECK] }))
+    expect(listed()).toEqual([CHECK])
+  })
+  it('says when a proposal names none', async () => {
+    await show(single({}))
+    expect(listed()).toEqual([])
+    expect(host!.textContent).toContain('No required checks.')
+  })
+  it('shows them on a component a manifest creates', async () => {
+    await show({ ...MANIFEST, changes: [{ ...MANIFEST.changes[0], required_checks: [CHECK] }] })
+    const item = host!.querySelector('details')!
+    await act(async () => { item.open = true; item.dispatchEvent(new Event('toggle')) })
+    expect(listed()).toEqual([CHECK])
+  })
+  it('shows them in the queue row', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ required_checks: [CHECK] })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    expect(host!.textContent).toContain(`Required checks: ${CHECK}`)
+  })
+})
+
 describe('rules', () => {
   it('reads claims, the class rule and the unchecked state', () => {
     expect(claimLines(' a/b:x y \n\n a/b:z ')).toEqual(['a/b:x y', 'a/b:z'])

@@ -107,6 +107,19 @@ def test_propose_passes_claims_on():
     assert "proposal_type" not in payload and "changes" not in payload
 
 
+def test_propose_passes_required_checks_on():
+    checks = [f"{REPO}:.github/workflows/ci.yml"]
+    for value in (checks, []):
+        _, sent = _call(server._component_propose, {
+            "display_name": "A", "project_id": "enceladus", "required_checks": value, "governance_hash": "h"})
+        assert sent[0][2]["required_checks"] == value
+    _, sent = _call(server._component_propose, {
+        "display_name": "A", "project_id": "enceladus", "governance_hash": "h"})
+    assert "required_checks" not in sent[0][2]
+    from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
+    assert "required_checks" in ACTION_INPUT_SCHEMAS["component_propose"]["properties"]
+
+
 def test_propose_a_repository_manifest():
     changes = [{"action": "set_claims", "component_id": "comp-a", "ownership_claims": [f"{REPO}:a/**"]}]
     _, sent = _call(server._component_propose, {

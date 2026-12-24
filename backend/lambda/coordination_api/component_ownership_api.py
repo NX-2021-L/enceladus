@@ -843,6 +843,8 @@ def _manifest_change(host: Any, raw: Any, index: int, project_id: str) -> Dict[s
         if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
             raise Refused(400, f"{where}.{name} must be a list of strings", field=f"{where}.{name}")
         change[name] = value
+    if raw.get("required_checks") is not None:  # ENC-TSK-U84
+        change["required_checks"] = required_checks(host, raw["required_checks"])
     return change
 
 
@@ -908,7 +910,7 @@ def _manifest_rows(
             "source_paths": change.get("source_paths") or [],
             "ownership_claims": claims,
         }
-        for name in (*_MANIFEST_CREATE_FIELDS, *host._COMPONENT_CAPABILITY_FIELDS):
+        for name in (*_MANIFEST_CREATE_FIELDS, *host._COMPONENT_CAPABILITY_FIELDS, "required_checks"):
             if change.get(name):
                 row[name] = change[name]
         creates.append((change, row))
