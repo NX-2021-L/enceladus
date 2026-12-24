@@ -1440,7 +1440,10 @@ class CompareGraphsTests(unittest.TestCase):
         engine = [(l, dict(p)) for l, p in self.VNODES]
         engine[0][1].update({"n": 3.0, "w": 0.5000000000001, "title": "one"})  # 3 vs 3.0; 0.5 vs 0.5 at 13 digits
         engine[0][1].pop("gone", None)                                        # null on one side, absent on the other
-        engine[0][1]["embedding"] = [0.2] * 256                               # other float values: same presence
+        engine[0][1]["embedding"] = [0.2] * 256                               # other float values: now a DIFFERENT vector
+        self.assertFalse(self._vrun(engine)["values_agree"])
+        import struct
+        engine[0][1]["embedding"] = [struct.unpack("<f", struct.pack("<f", 0.1))[0]] * 256  # the float32 rounding of the same vector: equal
         self.assertTrue(self._vrun(engine)["values_agree"])
         no_vec = [(l, {k: v for k, v in p.items() if k != "embedding"}) for l, p in engine]
         self.assertFalse(self._vrun(no_vec)["values_agree"])  # a missing vector is a difference
@@ -1448,6 +1451,19 @@ class CompareGraphsTests(unittest.TestCase):
         self.assertFalse(self._vrun(listdiff)["values_agree"])  # a list is compared in order
         booldiff = [(l, dict(p, n=True) if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in engine]
         self.assertFalse(self._vrun(booldiff)["values_agree"])  # True is not 1
+
+    def test_vectors_compare_at_float32_exactly_between_float32_and_by_rounding_against_doubles(self):
+        import struct
+        f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+        d = [0.1 * i + 0.0000001234 for i in range(1, 300)]
+        a, b = ops.property_digest({"embedding": d}), ops.property_digest({"embedding": [f32(x) for x in d]})
+        self.assertEqual(a, b)                                    # double against its float32 rounding: equal at float32 precision
+        self.assertEqual(ops.property_digest({"embedding": [f32(x) for x in d]}), b)  # float32 against float32: exact
+        self.assertNotEqual(a, ops.property_digest({"embedding": d[:-1] + [d[-1] + 0.01]}))  # a real difference shows
+        self.assertNotEqual(a, ops.property_digest({"embedding": d[:-1]}))                    # and so does the dimension
+        ev = self._vrun(self.VNODES)
+        self.assertEqual(ev["values"]["vector_precision"], "float32")
+        self.assertIn("float32", ev["values"]["vectors"])
 
     def test_a_relationship_property_difference_is_found_by_type(self):
         rp = {("RELATED_TO", 0, 1): {"weight": 0.7, "source_id": "x"}}

@@ -1215,8 +1215,8 @@ def _node_key(labels: Any, record_id: Any, project_id: Any) -> Tuple[str, Option
 def canonical_value(v: Any) -> Any:
     """The rule that makes the two engines' values equal (ENC-TSK-T85-0R): bool stays bool; a number that is integral is the int (1 and 1.0
     are one value) and any other number is the float rounded to 12 significant digits; a string is exact; a list is element by element in
-    order; null is the same as absent (FalkorDB keeps a null key, Neo4j drops it); a vector is only 'a vector' (its floats differ in
-    the last digits between engines and are not compared: presence is)."""
+    order; null is the same as absent (FalkorDB keeps a null key, Neo4j drops it); a vector is compared as float32 (vector_digest):
+    FalkorDB stores float32, Neo4j's export holds doubles, so both sides are rounded to float32 first."""
     if isinstance(v, bool) or v is None or isinstance(v, str):
         return v
     if isinstance(v, int):
@@ -1232,6 +1232,18 @@ def canonical_value(v: Any) -> Any:
     return str(v)
 
 
+def vector_digest(vec: List[float]) -> str:
+    """sha256 over the vector as float32 (little endian): FalkorDB stores vecf32, Neo4j's export holds doubles, so both are rounded to
+    float32 before they are compared. Two FalkorDB exports of one graph give the same digest exactly; a FalkorDB export against a Neo4j
+    export is equal at float32 precision (and says so in the evidence)."""
+    import hashlib
+    import struct
+
+    h = hashlib.sha256()
+    h.update(struct.pack("<%df" % len(vec), *[float(x) for x in vec]))
+    return h.hexdigest()
+
+
 def property_digest(props: Optional[Dict[str, Any]]) -> str:
     import hashlib
 
@@ -1239,7 +1251,12 @@ def property_digest(props: Optional[Dict[str, Any]]) -> str:
     for k, v in sorted((props or {}).items()):
         if v is None:
             continue
-        out[k] = "<vector>" if (_is_vector(v) or k == "embedding") else canonical_value(v)
+        if _is_vector(v):
+            out[k] = {"vector_float32": vector_digest(v), "dim": len(v)}
+        elif k == "embedding":
+            out[k] = "<vector>"  # not a list of numbers (an engine's own vector type): presence only
+        else:
+            out[k] = canonical_value(v)
     return hashlib.sha256(json.dumps(out, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -1356,7 +1373,9 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
 
     per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
     per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
-    values: Dict[str, Any] = {"rule": canonical_value.__doc__, "compared": values_error is None}
+    values: Dict[str, Any] = {"rule": canonical_value.__doc__, "compared": values_error is None, "vector_precision": "float32",
+                              "vectors": "compared as float32 (each float rounded to float32, dimension kept); equal exactly between "
+                                         "two FalkorDB exports, equal at float32 precision against a Neo4j export"}
     if values_error is None:
         values["per_label"] = _values_summary(ex_vals, fk_vals)
         values["per_type"] = _values_summary(ex_rel_vals, fk_rel_vals)
