@@ -101,6 +101,7 @@ FALKORDB_NODE_PAGE = 200      # nodes carry titles, descriptions and a 256-float
 FALKORDB_REL_PAGE = 1000
 RESPONSE_LIMIT_BYTES = 6291556  # a synchronous Lambda response may not exceed this
 NEAR_LIMIT = 0.8                # an answer above this share of the limit halves the page size for the pages after it
+EXPORT_ATTEMPTS = 2             # a FalkorDB export that fails its consistency check is repeated once, time allowing
 FALKORDB_SUBDIR = "falkordb/"   # under <prefix><env>/, so the plane's read grant on neo4j-backups/<env>/* covers it and latest.json is its own
 
 
@@ -177,12 +178,18 @@ def _get_cloudwatch():
     return _cloudwatch
 
 
-def _source_engine():
-    """Which graph this run exports. Neo4j unless the stage is falkordb or BACKUP_SOURCE_ENGINE says falkordb (the way to export the second
-    engine while Neo4j is still the primary, for the round-trip proof)."""
-    forced = (os.environ.get("BACKUP_SOURCE_ENGINE") or "").strip().lower()
-    if forced in ("neo4j", "falkordb"):
-        return forced
+def _source_engine(event=None):
+    """Which graph this run exports. Neo4j unless the stage is falkordb, or the INVOCATION says source_engine=falkordb (the way to export the
+    second engine while Neo4j is still the primary, for the round-trip proof). An invocation can ask for falkordb only where the function
+    is wired to the graph function (FALKORDB_FUNCTION_NAME set); anywhere else it is an error, never a silent Neo4j export. No environment
+    variable chooses the engine other than the stage itself."""
+    asked = ((event or {}).get("source_engine") or "").strip().lower() if isinstance(event, dict) else ""
+    if asked:
+        if asked not in ("neo4j", "falkordb"):
+            raise BackupError("config", "source_engine must be neo4j or falkordb, got %r" % asked)
+        if asked == "falkordb" and not (os.environ.get("FALKORDB_FUNCTION_NAME") or os.environ.get("GRAPH_DUAL_WRITE_FUNCTION")):
+            raise BackupError("config", "source_engine=falkordb needs FALKORDB_FUNCTION_NAME: this function is not wired to a graph function")
+        return asked
     return "falkordb" if (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "falkordb" else "neo4j"
 
 
@@ -419,7 +426,7 @@ def relationship_record(row):
     }
 
 
-def export_nodes(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None):
+def export_nodes(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None, eid_key=None):
     """Stream every node into ``sink(record)``. Returns (count, per_label_counts). ``seen`` (FalkorDB only) collects the distinct ids."""
     per_label = Counter()
     count = 0
@@ -433,12 +440,14 @@ def export_nodes(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=Non
             count += 1
             if seen is not None:
                 seen.add(rec["eid"])
+            if eid_key is not None:
+                eid_key[rec["eid"]] = rec["key"]
             for label in rec["labels"]:
                 per_label[label] += 1
     return count, dict(sorted(per_label.items()))
 
 
-def export_relationships(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None):
+def export_relationships(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None, eid_key=None, rel_check=None):
     """Stream every relationship into ``sink(record)``. Returns (count, per_type_counts)."""
     per_type = Counter()
     count = 0
@@ -452,6 +461,15 @@ def export_relationships(driver, sink, page_size=PAGE_SIZE, database=None, max_p
             count += 1
             if seen is not None:
                 seen.add(rec["eid"])
+            if eid_key is not None and rel_check is not None:
+                # FalkorDB hands a deleted entity's id to a new one: a relationship exported after the node file may name an id that now
+                # belongs to another node. The key the relationship row carries must be the key the node file holds for that id.
+                for end in ("start", "end"):
+                    e = rec[end + "_eid"]
+                    if e not in eid_key:
+                        rel_check["dangling"] = rel_check.get("dangling", 0) + 1
+                    elif eid_key[e] != rec[end + "_key"]:
+                        rel_check["key_mismatch"] = rel_check.get("key_mismatch", 0) + 1
             per_type[rec["type"]] += 1
     return count, dict(sorted(per_type.items()))
 
@@ -462,12 +480,14 @@ def collect_schema_falkordb(reader):
     rows = reader.read("CALL db.indexes()")
     indexes = []
     for r in rows:
-        labels = r.get("label")
+        label = r.get("label")
         types = r.get("types") or {}
-        kinds = sorted({t for v in types.values() for t in (v if isinstance(v, list) else [v])}) or ["RANGE"]
-        indexes.append({"name": "fk_%s_%s" % (labels, "_".join(r.get("properties") or [])), "type": kinds[0],
-                        "entityType": str(r.get("entitytype", "NODE")), "labelsOrTypes": [labels] if labels else None,
-                        "properties": list(r.get("properties") or []), "state": r.get("status"), "options": r.get("options")})
+        for prop in (r.get("properties") or []):
+            kinds = types.get(prop) or ["RANGE"]
+            for kind in (kinds if isinstance(kinds, list) else [kinds]):  # one entry per property AND type: a label may hold a range and a vector index
+                indexes.append({"name": "fk_%s_%s_%s" % (label, prop, str(kind).lower()), "type": str(kind).upper(),
+                                "entityType": str(r.get("entitytype", "NODE")), "labelsOrTypes": [label] if label else None,
+                                "properties": [prop], "state": r.get("status"), "options": (r.get("options") or {}).get(prop)})
     labels = [r["label"] for r in reader.read("CALL db.labels() YIELD label RETURN label")]
     rel_types = [r["relationshipType"] for r in reader.read("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")]
     return {
@@ -603,10 +623,12 @@ def _graph_counts(reader):
     return {"nodes": int(n[0]["c"]) if n else -1, "relationships": int(r[0]["c"]) if r else -1}
 
 
-def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_rels):
+def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_rels, rel_check=None):
     """Rows move under writes (a row can be read twice or missed at a page boundary). The distinct ids exported must lie inside the range
     the counts read before and after span, give or take no more than the change between those two counts; a row written twice (rows !=
-    distinct ids) is red at once. Both counts and the verdict go into the manifest."""
+    distinct ids) is red at once. A relationship whose end key differs from the key the node file holds for that id (an id handed to
+    another node) is red at once; an end missing from the node file is counted and red above the change between the relationship counts.
+    All counts and the verdict go into the manifest."""
     out = {"ok": True}
     for kind, distinct, rows in (("nodes", distinct_nodes, rows_nodes), ("relationships", distinct_rels, rows_rels)):
         b, a = before[kind], after[kind]
@@ -617,29 +639,29 @@ def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_
         out[kind] = {"count_before": b, "count_after": a, "rows_written": rows, "distinct_ids": distinct, "change_between_counts": change,
                      "gap_outside_range": gap, "ok": ok}
         out["ok"] = out["ok"] and ok
+    rc = rel_check or {}
+    mismatch, dangling = int(rc.get("key_mismatch", 0)), int(rc.get("dangling", 0))
+    ends_ok = mismatch == 0 and dangling <= out["relationships"]["change_between_counts"]
+    out["relationships"].update({"key_mismatch": mismatch, "dangling": dangling, "ends_ok": ends_ok})
+    out["relationships"]["ok"] = out["relationships"]["ok"] and ends_ok
+    out["ok"] = out["ok"] and ends_ok
     return out
 
 
-def _run_export(driver, cfg, creds, database, stage):
-    s3 = _get_s3()
-    started = datetime.now(timezone.utc)
-    t0 = time.monotonic()
-    run_ts = started.strftime("%Y%m%dT%H%M%SZ")
-    fk = _is_falkordb(driver)
-    sub = FALKORDB_SUBDIR if fk else ""  # "" for Neo4j: every key below is then exactly what it always was
-    run_prefix = "%s%s/%s%s/%s/" % (cfg["prefix"], cfg["env"], sub, started.strftime("%Y/%m/%d"), run_ts)
-    bucket = cfg["bucket"]
+def _export_data(driver, s3, bucket, run_prefix, database, stage, fk):
+    """The node and relationship files of one attempt. With the engine at neo4j this is the code that always ran, in the same order and
+    with the same stage names; with FalkorDB it also reads the counts before and after and returns the consistency verdict."""
     files = {}
-    seen_nodes = seen_rels = None
+    seen_nodes = seen_rels = eid_key = rel_check = None
     counts_before = None
     if fk:  # ENC-TSK-T85-0J: rows move under writes, so the counts are read before and after and the distinct ids are counted
-        seen_nodes, seen_rels = set(), set()
+        seen_nodes, seen_rels, eid_key, rel_check = set(), set(), {}, {}
         counts_before = _graph_counts(driver)
 
     stage.set("export_nodes")
     nodes_spool = GzipNdjsonSpool()
     try:
-        node_count, per_label = export_nodes(driver, nodes_spool.write_record, PAGE_SIZE, database, seen=seen_nodes)
+        node_count, per_label = export_nodes(driver, nodes_spool.write_record, PAGE_SIZE, database, seen=seen_nodes, eid_key=eid_key)
         logger.info("[INFO] streamed %d nodes", node_count)
         stage.set("upload_nodes")
         files["nodes"] = _upload_spool(s3, nodes_spool, bucket, run_prefix + "nodes.ndjson.gz")
@@ -650,7 +672,7 @@ def _run_export(driver, cfg, creds, database, stage):
     rels_spool = GzipNdjsonSpool()
     try:
         rel_count, per_type = export_relationships(
-            driver, rels_spool.write_record, PAGE_SIZE, database, seen=seen_rels
+            driver, rels_spool.write_record, PAGE_SIZE, database, seen=seen_rels, eid_key=eid_key, rel_check=rel_check
         )
         logger.info("[INFO] streamed %d relationships", rel_count)
         stage.set("upload_relationships")
@@ -663,10 +685,44 @@ def _run_export(driver, cfg, creds, database, stage):
     consistency = None
     if fk:
         stage.set("consistency")
-        consistency = _consistency(counts_before, _graph_counts(driver), len(seen_nodes), len(seen_rels), node_count, rel_count)
-        if not consistency["ok"]:
-            # no manifest and no latest.json: the run stays incomplete by the format's own rule
-            raise BackupError("consistency", "rows moved under writes by more than the counts changed: %s" % json.dumps(consistency))
+        consistency = _consistency(counts_before, _graph_counts(driver), len(seen_nodes), len(seen_rels), node_count, rel_count, rel_check)
+    return {"files": files, "node_count": node_count, "per_label": per_label, "rel_count": rel_count, "per_type": per_type,
+            "consistency": consistency}
+
+
+def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
+    s3 = _get_s3()
+    started = datetime.now(timezone.utc)
+    t0 = time.monotonic()
+    run_ts = started.strftime("%Y%m%dT%H%M%SZ")
+    fk = _is_falkordb(driver)
+    sub = FALKORDB_SUBDIR if fk else ""  # "" for Neo4j: every key below is then exactly what it always was
+    run_prefix = "%s%s/%s%s/%s/" % (cfg["prefix"], cfg["env"], sub, started.strftime("%Y/%m/%d"), run_ts)
+    bucket = cfg["bucket"]
+    attempts = []
+    while True:
+        t_attempt = time.monotonic()
+        data = _export_data(driver, s3, bucket, run_prefix, database, stage, fk)
+        if not fk:
+            break
+        c = data["consistency"]
+        attempts.append({"attempt": len(attempts) + 1, "ok": c["ok"], "seconds": round(time.monotonic() - t_attempt, 1),
+                         "nodes_gap": c["nodes"]["gap_outside_range"], "relationships_gap": c["relationships"]["gap_outside_range"],
+                         "key_mismatch": c["relationships"]["key_mismatch"], "dangling": c["relationships"]["dangling"]})
+        if c["ok"]:
+            break
+        # one relationship deleted and recreated during the export is normal traffic: read everything once more, if the time allows
+        left = time_left_s() if time_left_s else None
+        took = time.monotonic() - t_attempt
+        if len(attempts) >= EXPORT_ATTEMPTS or (left is not None and left < 1.5 * took + 60):
+            raise BackupError("consistency", "rows moved under writes by more than the counts changed (attempts: %s): %s"
+                              % (json.dumps(attempts), json.dumps(c)))
+        logger.warning("[WARN] consistency failed on attempt %d (%s); exporting again", len(attempts), json.dumps(attempts[-1]))
+    files = data["files"]
+    node_count, per_label, rel_count, per_type = data["node_count"], data["per_label"], data["rel_count"], data["per_type"]
+    consistency = data["consistency"]
+    if fk:
+        consistency = dict(consistency, attempt=len(attempts), attempts=attempts)
 
     stage.set("schema")
     schema = collect_schema(driver, database)
@@ -764,7 +820,7 @@ def lambda_handler(event, context):
         stage.set("config")
         cfg = _config()
 
-        engine = _source_engine()
+        engine = _source_engine(event)
         if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
             creds, database = {}, None
             stage.set("connect")
@@ -783,7 +839,8 @@ def lambda_handler(event, context):
 
         if dry_run:
             return _dry_run(driver, database, stage)
-        return _run_export(driver, cfg, creds, database, stage)
+        left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if hasattr(context, "get_remaining_time_in_millis") else None
+        return _run_export(driver, cfg, creds, database, stage, left)
     except Exception as exc:
         logger.exception(
             "[ERROR] stage=%s %s: %s", stage.name, type(exc).__name__, exc

@@ -563,6 +563,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(watermark_check(fn, forms))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        checks.extend(export_page_checks(fn))  # ENC-TSK-T85-0J: the exporter's page statements, proven on the engine before any export
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
@@ -843,6 +844,74 @@ def watermark_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
 
     return _check("watermark_write_without_datetime", stmt, run,
                   lambda rows: len(rows) == 1 and rows[0].get("wm") == 1234567890123 and rows[0].get("lr") == 1234567890123)
+
+
+def _backup_module() -> Any:
+    """neo4j_backup/lambda_function.py loaded by path, so the check runs the SAME page statements the exporter sends."""
+    import importlib.util
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "lambda_function.py"))
+    spec = importlib.util.spec_from_file_location("neo4j_backup_for_plane", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
+    """The exporter's two FalkorDB page statements run on the scratch graph with a read-back (ENC-TSK-T85-0J): ids are integers and keyset
+    paging by id works; a node that carries a vector returns it as a LIST OF NUMBERS (the export needs the floats); the relationship page
+    carries integer start/end ids that are the node ids and the end keys."""
+    bk = _backup_module()
+    out: List[Dict[str, Any]] = []
+
+    def seed() -> None:
+        fn.query("MATCH (n:ExpA) DETACH DELETE n")
+        fn.query("CREATE (a:ExpA {record_id: 'E1', title: 't', embedding: vecf32([0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0])}), "
+                 "(b:ExpA {record_id: 'E2'}), (a)-[:RELATED_TO {w: 1}]->(b)")
+
+    def nodes() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})
+        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 1})
+        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": one[0]["eid"], "page": 10}) if one else []
+        return [{"rows": rows, "first_page": one, "next_page": nxt}]
+
+    def nodes_ok(r: List[Dict[str, Any]]) -> bool:
+        d = r[0]
+        rows = d["rows"]
+        by = {x["props"].get("record_id"): x for x in rows}
+        vec = by.get("E1", {}).get("props", {}).get("embedding")
+        return (len(rows) == 2 and all(isinstance(x["eid"], int) and isinstance(x["labels"], list) and x["labels"] == ["ExpA"] for x in rows)
+                and isinstance(vec, list) and len(vec) == 8 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vec)
+                and abs(vec[0] - 0.5) < 1e-6 and len(d["first_page"]) == 1 and len(d["next_page"]) == 1
+                and d["next_page"][0]["eid"] > d["first_page"][0]["eid"]
+                and {d["first_page"][0]["eid"], d["next_page"][0]["eid"]} == {x["eid"] for x in rows})
+
+    out.append(_check("exporter_node_page_by_id_with_vector_as_list", bk.NODE_PAGE_CYPHER_FALKORDB, nodes, nodes_ok))
+
+    def rels() -> List[Dict[str, Any]]:
+        seed()
+        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})}
+        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10}), "ids": n}]
+
+    def rels_ok(r: List[Dict[str, Any]]) -> bool:
+        rows, ids = r[0]["rows"], r[0]["ids"]
+        if len(rows) != 1:
+            return False
+        x = rows[0]
+        return (isinstance(x["eid"], int) and x["type"] == "RELATED_TO" and x["props"].get("w") == 1
+                and x["start_eid"] == ids.get("E1") and x["end_eid"] == ids.get("E2")
+                and x["start_key"] == "E1" and x["end_key"] == "E2"
+                and x["start_labels"] == ["ExpA"] and x["end_labels"] == ["ExpA"])
+
+    out.append(_check("exporter_relationship_page_by_id_with_end_keys", bk.REL_PAGE_CYPHER_FALKORDB, rels, rels_ok))
+    try:
+        fn.query("MATCH (n:ExpA) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
 
 
 def derived_index_spec() -> List[Tuple[str, str, int]]:

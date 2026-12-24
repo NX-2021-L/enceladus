@@ -73,12 +73,17 @@ class FakeReader:
         return sel
 
 
+EV = {"source_engine": "falkordb"}
+
+
 @pytest.fixture
 def wired(monkeypatch):
     monkeypatch.setenv("BACKUP_BUCKET", "test-backup-bucket")
     monkeypatch.setenv("BACKUP_PREFIX", "neo4j-backups/")
     monkeypatch.setenv("BACKUP_ENV", "gamma")
-    monkeypatch.setenv("BACKUP_SOURCE_ENGINE", "falkordb")
+    monkeypatch.setenv("FALKORDB_FUNCTION_NAME", "enceladus-graph-gamma-fn")
+    monkeypatch.delenv("BACKUP_SOURCE_ENGINE", raising=False)
+    monkeypatch.delenv("GRAPH_ENGINE", raising=False)
     monkeypatch.setattr(lf, "_neo4j_creds", None)
 
     def _wire(reader, node_page=4, rel_page=4):
@@ -103,7 +108,7 @@ def _manifest(s3):
 def test_the_export_lands_under_its_own_prefix_with_fk_ids_and_a_consistency_block(wired):
     reader = FakeReader()
     s3, cw = wired(reader)
-    out = lf.lambda_handler({}, None)
+    out = lf.lambda_handler(EV, None)
     assert out["ok"] and out["node_count"] == 10 and out["rel_count"] == 7
     key, m = _manifest(s3)
     assert key.startswith("neo4j-backups/gamma/falkordb/")
@@ -124,7 +129,7 @@ def test_the_export_lands_under_its_own_prefix_with_fk_ids_and_a_consistency_blo
 def test_the_plane_reads_the_export_back_with_its_integrity_checks(wired):
     reader = FakeReader(n_nodes=9, n_rels=6)
     s3, _ = wired(reader)
-    lf.lambda_handler({}, None)
+    lf.lambda_handler(EV, None)
     spec = importlib.util.spec_from_file_location("graph_plane_ops_for_0j", _HERE / ".." / ".." / ".." / "infrastructure" / "graph-plane" / "graph_plane_ops.py")
     ops = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ops)
@@ -142,7 +147,7 @@ def test_the_plane_reads_the_export_back_with_its_integrity_checks(wired):
 def test_pages_halve_when_an_answer_comes_near_the_limit(wired):
     reader = FakeReader(n_nodes=40, n_rels=0, bytes_per_row=int(lf.RESPONSE_LIMIT_BYTES * 0.9 / 8))  # 8 rows would be 90% of the limit
     s3, _ = wired(reader, node_page=8)
-    lf.lambda_handler({}, None)
+    lf.lambda_handler(EV, None)
     sizes = [p for k, _a, p in reader.requested if k == "nodes"]
     assert sizes[:3] == [8, 4, 4]  # the first answer was at 90% of the limit: the pages after it have half the rows (4 rows are at 45%, no further halving)
     assert _manifest(s3)[1]["node_count"] == 40  # and nothing was lost
@@ -152,7 +157,7 @@ def test_a_page_refused_for_size_is_read_again_from_the_same_place_with_half_the
     reader = FakeReader(n_nodes=20, n_rels=0)
     reader.refuse_above_rows = 5
     s3, _ = wired(reader, node_page=16)
-    lf.lambda_handler({}, None)
+    lf.lambda_handler(EV, None)
     node_reads = [(a, p) for k, a, p in reader.requested if k == "nodes"]
     assert node_reads[:3] == [(-1, 16), (-1, 8), (-1, 4)]  # same place (after = -1), half each time, until it fits
     _key, m = _manifest(s3)
@@ -164,7 +169,7 @@ def test_a_single_row_that_does_not_fit_fails_loudly_and_writes_no_manifest(wire
     reader.refuse_above_rows = 0
     s3, _ = wired(reader, node_page=4)
     with pytest.raises(lf.BackupError) as e:
-        lf.lambda_handler({}, None)
+        lf.lambda_handler(EV, None)
     assert "one row does not fit" in str(e.value)
     assert not [k for k in s3.order if k.endswith("manifest.json") or k.endswith("latest.json")]
 
@@ -178,14 +183,14 @@ def test_rows_that_move_under_writes_by_more_than_the_counts_changed_make_the_ex
         if r.reads == 5:  # after the node pages the graph has lost 2 nodes: the counts read at the end say 10
             r.counts_override = {"nodes": 10, "relationships": 0}
     reader.before_read = drop
-    out = lf.lambda_handler({}, None)  # 12 exported, counts 12 -> 10: 12 lies inside [10, 12]: fine
+    out = lf.lambda_handler(EV, None)  # 12 exported, counts 12 -> 10: 12 lies inside [10, 12]: fine
     assert out["ok"]
     # now the dangerous case: 12 exported, but both counts say 7 (a row read twice or nodes never there): red
     reader2 = FakeReader(n_nodes=12, n_rels=0)
     reader2.counts_override = {"nodes": 7, "relationships": 0}
     s3b, _ = wired(reader2, node_page=4)
     with pytest.raises(lf.BackupError) as e:
-        lf.lambda_handler({}, None)
+        lf.lambda_handler(EV, None)
     assert "consistency" in str(e.value) or "rows moved" in str(e.value)
     assert not [k for k in s3b.order if k.endswith("manifest.json") or k.endswith("latest.json")]
 
@@ -202,7 +207,7 @@ def test_a_row_written_twice_is_red_even_when_the_counts_agree(wired):
         return rows
     reader.read = dup
     with pytest.raises(lf.BackupError):
-        lf.lambda_handler({}, None)
+        lf.lambda_handler(EV, None)
 
 
 def test_the_consistency_rule_in_numbers():
@@ -221,20 +226,153 @@ def test_neo4j_statements_and_keys_are_the_pre_existing_ones():
     assert lf._eid("4:abc:12") == "4:abc:12" and lf._eid(12) == "fk:12"
 
 
-def test_the_source_engine_follows_the_stage_unless_forced(monkeypatch):
-    monkeypatch.delenv("BACKUP_SOURCE_ENGINE", raising=False)
+def test_the_source_engine_follows_the_stage_or_the_invocation(monkeypatch):
     monkeypatch.delenv("GRAPH_ENGINE", raising=False)
-    assert lf._source_engine() == "neo4j"
+    monkeypatch.delenv("FALKORDB_FUNCTION_NAME", raising=False)
+    assert lf._source_engine({}) == "neo4j"
     monkeypatch.setenv("GRAPH_ENGINE", "dual-write")
-    assert lf._source_engine() == "neo4j"  # reads and the nightly export stay on Neo4j while it is the primary
+    assert lf._source_engine({}) == "neo4j"  # reads and the nightly export stay on Neo4j while it is the primary
     monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
-    assert lf._source_engine() == "falkordb"
-    monkeypatch.setenv("BACKUP_SOURCE_ENGINE", "neo4j")
-    assert lf._source_engine() == "neo4j"
+    assert lf._source_engine({}) == "falkordb"
+    # an environment variable no longer chooses the engine
+    monkeypatch.setenv("BACKUP_SOURCE_ENGINE", "falkordb")
+    monkeypatch.setenv("GRAPH_ENGINE", "dual-write")
+    assert lf._source_engine({}) == "neo4j"
 
 
-def test_the_falkordb_schema_is_shaped_for_the_planes_reader():
+def test_the_invocation_can_ask_for_falkordb_only_where_the_function_is_wired_to_the_graph_function(monkeypatch):
+    monkeypatch.delenv("FALKORDB_FUNCTION_NAME", raising=False)
+    monkeypatch.delenv("GRAPH_DUAL_WRITE_FUNCTION", raising=False)
+    with pytest.raises(lf.BackupError) as e:
+        lf._source_engine({"source_engine": "falkordb"})
+    assert "FALKORDB_FUNCTION_NAME" in str(e.value)  # an error, never a silent Neo4j export
+    with pytest.raises(lf.BackupError):
+        lf._source_engine({"source_engine": "postgres"})
+    monkeypatch.setenv("FALKORDB_FUNCTION_NAME", "fn")
+    assert lf._source_engine({"source_engine": "falkordb"}) == "falkordb"
+    assert lf._source_engine({"source_engine": "neo4j"}) == "neo4j"
+
+
+def test_the_falkordb_schema_has_one_entry_per_property_and_type():
     reader = FakeReader()
+    orig = reader.read
+
+    def read(cypher, params=None, **kw):
+        if cypher.startswith("CALL db.indexes()"):
+            return [{"label": "Task", "properties": ["embedding", "record_id"],
+                     "types": {"embedding": ["VECTOR"], "record_id": ["RANGE", "FULLTEXT"]}, "status": "OPERATIONAL",
+                     "options": {"embedding": {"dimension": 256}}}]
+        return orig(cypher, params, **kw)
+    reader.read = read
     schema = lf.collect_schema(reader)
-    assert schema["constraints"] == [] and schema["vector_indexes"][0]["labelsOrTypes"] == ["Task"]
+    got = sorted((i["properties"][0], i["type"]) for i in schema["indexes"])
+    assert got == [("embedding", "VECTOR"), ("record_id", "FULLTEXT"), ("record_id", "RANGE")]
+    assert [i["options"] for i in schema["indexes"] if i["type"] == "VECTOR"] == [{"dimension": 256}]
+    assert len(schema["vector_indexes"]) == 1 and schema["constraints"] == []
     assert schema["labels"] == ["Task"] and schema["relationship_types"] == ["RELATED_TO"]
+
+
+def _reuse(reader, ids_from=1):
+    """After the node file is read an id is handed to ANOTHER node: the relationship rows still carry the old keys."""
+    def before(r, n):
+        if n == r.reuse_at:
+            r.nodes_after = True
+    reader.reuse_at = None
+    return before
+
+
+def test_a_reused_id_makes_the_relationship_end_key_differ_from_the_node_file_and_the_export_red(wired):
+    reader = FakeReader(n_nodes=6, n_rels=4)
+    s3, _ = wired(reader, node_page=10, rel_page=10)
+    orig = reader.read
+
+    def read(cypher, params=None, **kw):
+        rows = orig(cypher, params, **kw)
+        if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+            rows[0]["start_key"] = "SOME-OTHER-NODE"  # the id now belongs to another node: the key the row carries differs
+        return rows
+    reader.read = read
+    with pytest.raises(lf.BackupError) as e:
+        lf.lambda_handler(EV, None)
+    assert "key_mismatch" in str(e.value)
+    assert not [k for k in s3.order if k.endswith("manifest.json") or k.endswith("latest.json")]
+
+
+def test_an_endpoint_missing_from_the_node_file_is_counted_and_red_only_above_the_change_between_the_counts(wired):
+    reader = FakeReader(n_nodes=6, n_rels=4)
+    s3, _ = wired(reader, node_page=10, rel_page=10)
+    orig = reader.read
+    state = {"calls": 0}
+
+    def read(cypher, params=None, **kw):
+        rows = orig(cypher, params, **kw)
+        if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+            rows[0]["start_eid"] = 999  # a node created after the node file was read
+            rows[0]["start_key"] = "NEW"
+        if cypher.startswith("MATCH ()-[r]->() RETURN count(r)"):
+            state["calls"] += 1
+            return [{"c": 4 if state["calls"] == 1 else 5}]  # the relationship count moved by one
+        return rows
+    reader.read = read
+    out = lf.lambda_handler(EV, None)  # one dangling end, change 1: tolerated and counted
+    assert out["ok"]
+    _k, m = _manifest(s3)
+    assert m["consistency"]["relationships"]["dangling"] == 1 and m["consistency"]["relationships"]["change_between_counts"] == 1
+    # two dangling ends against a change of 1 is red
+    reader2 = FakeReader(n_nodes=6, n_rels=4)
+    s3b, _ = wired(reader2, node_page=10, rel_page=10)
+    orig2 = reader2.read
+    st2 = {"calls": 0}
+
+    def read2(cypher, params=None, **kw):
+        rows = orig2(cypher, params, **kw)
+        if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+            for x in rows[:2]:
+                x["end_eid"] = 998
+        if cypher.startswith("MATCH ()-[r]->() RETURN count(r)"):
+            st2["calls"] += 1
+            return [{"c": 4 if st2["calls"] == 1 else 5}]
+        return rows
+    reader2.read = read2
+    with pytest.raises(lf.BackupError):
+        lf.lambda_handler(EV, None)
+
+
+def test_a_failed_consistency_is_repeated_once_and_the_manifest_names_the_attempt(wired):
+    reader = FakeReader(n_nodes=8, n_rels=4)
+    s3, _ = wired(reader, node_page=10, rel_page=10)
+    orig = reader.read
+    state = {"count_calls": 0}
+
+    def read(cypher, params=None, **kw):
+        if cypher.startswith("MATCH (n) RETURN count(n)"):
+            state["count_calls"] += 1
+            # attempt 1: counts say 5 and 5 while 8 were read (red); attempt 2: 8 and 8 (fine)
+            return [{"c": 5 if state["count_calls"] <= 2 else 8}]
+        return orig(cypher, params, **kw)
+    reader.read = read
+    out = lf.lambda_handler(EV, None)
+    assert out["ok"]
+    _k, m = _manifest(s3)
+    assert m["consistency"]["attempt"] == 2
+    assert [a["ok"] for a in m["consistency"]["attempts"]] == [False, True]
+
+
+def test_a_second_failure_or_too_little_time_is_red_with_the_attempts_in_the_error(wired):
+    reader = FakeReader(n_nodes=8, n_rels=0)
+    reader.counts_override = {"nodes": 5, "relationships": 0}
+    s3, _ = wired(reader, node_page=10)
+    with pytest.raises(lf.BackupError) as e:
+        lf.lambda_handler(EV, None)
+    assert '"attempt": 2' in str(e.value)  # both attempts are named
+    # with no time left the second attempt is not tried
+    class Ctx:
+        @staticmethod
+        def get_remaining_time_in_millis():
+            return 20_000
+    reader2 = FakeReader(n_nodes=8, n_rels=0)
+    reader2.counts_override = {"nodes": 5, "relationships": 0}
+    wired(reader2, node_page=10)
+    with pytest.raises(lf.BackupError) as e2:
+        lf.lambda_handler(EV, Ctx())
+    assert '"attempt": 2' not in str(e2.value) and '"attempt": 1' in str(e2.value)

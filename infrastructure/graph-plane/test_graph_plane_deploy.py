@@ -191,6 +191,33 @@ class OpsWorkflowTests(unittest.TestCase):
         self.assertIn("_MAX_EVIDENCE", fn)
         self.assertIn("bad evidence chunk", fn)
 
+    def test_the_backup_function_gets_the_graph_key_only_where_the_other_two_sites_do(self):
+        """ENC-TSK-T85-0J: production and gamma at stage neo4j render the backup function exactly as before (the new key is absent there)."""
+        template = load_template_refusing_duplicate_keys((self.root / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text())
+        res = template["Resources"]
+
+        def site(name):
+            return res[name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
+
+        backup = site("Neo4jBackupFunction")
+        for other in ("GraphSyncFunction", "GraphHealthMetricsFunction"):
+            self.assertEqual(backup, site(other), other)  # the identical !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref AWS::NoValue]
+        self.assertEqual(backup[0], "FalkorDBStageOn")
+        cond = template["Conditions"]["FalkorDBStageOn"]
+        # the tags are dropped by the loader: !And [ !Not [ !Equals [ !Ref A, "" ] ], !Not [ !Equals [ !Ref B, "neo4j" ] ] ] reads as
+        # [ [ ["A", ""] ], [ ["B", "neo4j"] ] ]: true when every referenced parameter differs from its value
+        terms = [(x[0][0], x[0][1]) for x in cond]
+        self.assertEqual(terms, [("EnvironmentSuffix", ""), ("GraphEngineStage", "neo4j")])
+
+        def stage_on(suffix, stage):
+            vals = {"EnvironmentSuffix": suffix, "GraphEngineStage": stage}
+            return all(vals[ref] != value for ref, value in terms)
+
+        self.assertFalse(stage_on("", "neo4j"))            # production now: key absent
+        self.assertFalse(stage_on("", "dual-write"))       # production never carries the stage conditions
+        self.assertFalse(stage_on("-gamma", "neo4j"))      # gamma at stage neo4j: key absent, the function renders as before
+        self.assertTrue(stage_on("-gamma", "dual-write"))  # gamma with dual-write on: key present
+
     def test_the_template_has_one_graph_function_and_no_repeated_key(self):
         text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
         template = load_template_refusing_duplicate_keys(text)  # raises on any repeated key at any level

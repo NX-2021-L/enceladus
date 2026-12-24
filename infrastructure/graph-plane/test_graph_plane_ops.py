@@ -381,6 +381,12 @@ class ExportLoadTests(unittest.TestCase):
 
 
 class StatementRunTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.object(ops, "export_page_checks", lambda fn: [])  # their own class below runs them against an emulated engine
+        p.start()
+        self.addCleanup(p.stop)
+
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
 
@@ -787,6 +793,8 @@ class DualWriteFormTests(unittest.TestCase):
             pass
 
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
         self.assertTrue(ops.statement_run(fn, "abcdef123456")["passed"])
         base = fn.query
@@ -804,6 +812,8 @@ class DualWriteFormTests(unittest.TestCase):
 
     def test_accepted_without_a_matching_read_back_fails_the_run(self):
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
                           ("embedding_set", [{"has": False, "hash": None}]),
                           ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
@@ -1031,6 +1041,65 @@ class EnsureIndexesTests(unittest.TestCase):
     def test_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
+
+
+class ExportPageChecksTests(unittest.TestCase):
+    """ENC-TSK-T85-0J: the exporter's page statements as statement-run cases, against a small emulation of the engine."""
+
+    class _E:
+        graph = "scratch"
+
+        _UNSET = object()
+
+        def __init__(self, vec_as=_UNSET, reject=None):
+            self.vec_as, self.reject, self.log = vec_as, reject, []
+            self.nodes = []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if self.reject and self.reject in cypher:
+                raise RuntimeError("engine refused")
+            params = params or {}
+            if cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
+                self.nodes = []
+                return []
+            if cypher.startswith("CREATE (a:ExpA"):
+                vec = [0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0]
+                self.nodes = [{"eid": 7, "labels": ["ExpA"], "props": {"record_id": "E1", "title": "t", "embedding": vec if self.vec_as is self._UNSET else self.vec_as}},
+                              {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
+                return []
+            if cypher.startswith("MATCH (n) WHERE id(n) >"):
+                return [dict(n) for n in self.nodes if n["eid"] > params["after"]][:params["page"]]
+            if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+                return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
+                         "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
+            raise AssertionError(cypher)
+
+    def test_both_pass_and_the_vector_is_a_list_of_numbers(self):
+        checks = ops.export_page_checks(self._E())
+        self.assertEqual([c["name"] for c in checks], ["exporter_node_page_by_id_with_vector_as_list", "exporter_relationship_page_by_id_with_end_keys"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in checks), checks)
+
+    def test_a_vector_that_is_not_a_list_of_numbers_fails_the_node_case(self):
+        for bad in ("<vecf32 object>", None, ["a", "b", "c", "d", "e", "f", "g", "h"], [0.5] * 3):
+            checks = ops.export_page_checks(self._E(vec_as=bad))
+            self.assertFalse(checks[0]["ok"], bad)
+
+    def test_an_engine_that_refuses_a_page_statement_makes_that_case_red(self):
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(r)"))[1]["ok"])
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(n)"))[0]["ok"])
+
+    def test_the_cases_are_part_of_the_statement_run_and_gate_it(self):
+        from unittest import mock
+        t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        red = [{"name": "exporter_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "export_page_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("exporter_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
 
 
 class CouldNotRunTests(unittest.TestCase):
