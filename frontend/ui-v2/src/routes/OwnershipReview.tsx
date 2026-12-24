@@ -3,13 +3,15 @@ import { useState } from 'react'
 import { Alert, Button } from '../design-system'
 import { listProposalFiles, type ClaimConflict, type ComponentProposal, type ProposalChange, type ProposalFilesPage } from '../api/components'
 import { claimDiff, conflictsOf, filesRead, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
+import { RecordId } from '../components/RecordId'
+import { TextWithIds } from '../components/TextWithIds'
 
 function ConflictLine({ c }: { c: ClaimConflict }) {
   if (!c.claim) return <li>{c.message ?? c.proposal_ref ?? 'Unnamed conflict'}</li>
   return (
     <li>
-      <code>{c.claim}</code>{c.component_id ? <> ({c.component_id})</> : null} overlaps <code>{c.conflicts_with?.claim ?? 'an unnamed claim'}</code>
-      {' '}held by <strong>{c.conflicts_with?.component_id ?? c.proposal_ref ?? 'an unnamed component'}</strong>
+      <code>{c.claim}</code>{c.component_id ? <> (<RecordId id={c.component_id} />)</> : null} overlaps <code>{c.conflicts_with?.claim ?? 'an unnamed claim'}</code>
+      {' '}held by <strong><TextWithIds text={c.conflicts_with?.component_id ?? c.proposal_ref ?? 'an unnamed component'} /></strong>
     </li>
   )
 }
@@ -133,7 +135,7 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
   return (
     <details className="ev2-own__change" onToggle={(e) => { if (e.currentTarget.open) setOpened(true) }}>
       <summary>
-        <span className="ev2-reg__id">{change.component_id}</span>
+        <RecordId id={change.component_id} className="ev2-reg__id" nested />
         <span className="ev2-queue__sug">
           {diff ? `${plural(diff.lost.length, 'claim')} lost · ${diff.gained.length} gained` : plural(claims.length, 'claim')}
           {files === undefined ? '' : ` · ${plural(files, 'newly owned file')}`}

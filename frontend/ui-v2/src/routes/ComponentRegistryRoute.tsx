@@ -21,6 +21,7 @@ import {
 import { RequiresIoQueue } from './RequiresIoQueue'
 import { ComponentActions, EdgeList, LifecycleTrack, RegisterComponent } from './ComponentActions'
 import './componentRegistry.css'
+import { RecordId } from '../components/RecordId'
 
 const PAGE = 25
 const SEGMENTS: { id: RegistrySegment; label: string }[] = [
@@ -67,7 +68,10 @@ export function ComponentRegistryRoute() {
       id: 'component', header: 'Component', sortingField: 'component_id',
       cell: (c: RegistryComponent) => (
         <span className="ev2-reg__comp">
-          <Link to="/component-registry/$componentId" params={{ componentId: c.component_id }} className="ev2-reg__id">{c.component_id}</Link>
+          <span className="enc-record-link-copyable">
+            <Link to="/component-registry/$componentId" params={{ componentId: c.component_id }} className="ev2-reg__id">{c.component_id}</Link>
+            <CopyIdButton id={c.component_id} />
+          </span>
           <span className="ev2-reg__name">{c.component_name}</span>
         </span>
       ),
@@ -133,7 +137,7 @@ function NotFound({ id }: { id: string }) {
   return (
     <div className="ev2-page">
       <PageHeader title="Component not found" />
-      <Alert type="warning" header={`${id} was not found`}>
+      <Alert type="warning" header={<><RecordId id={id} /> was not found</>}>
         It does not exist or has been archived. <Link to="/component-registry">Back to the registry</Link>
       </Alert>
     </div>
@@ -148,7 +152,7 @@ export function ComponentDetailRoute() {
     queryFn: ({ signal }) => getComponent(componentId, { signal }),
     retry: false,
   })
-  if (query.isPending) return <div className="ev2-page"><PageHeader title={componentId} /><p>Loading…</p></div>
+  if (query.isPending) return <div className="ev2-page"><PageHeader title={<RecordId id={componentId} className="" />} /><p>Loading…</p></div>
   const c = query.data
   const archived = c && (c.status === 'archived' || c.lifecycle_status === 'archived')
   if (query.isError || !c || archived) return <NotFound id={componentId} />
@@ -170,8 +174,7 @@ export function ComponentDetailRoute() {
     <div className="ev2-page">
       <PageHeader title={c.component_name} />
       <div className="ev2-reg__detailhead">
-        <span className="ev2-reg__id">{c.component_id}</span>
-        <CopyIdButton id={c.component_id} />
+        <RecordId id={c.component_id} className="ev2-reg__id" />
       </div>
       <LifecycleTrack status={c.lifecycle_status} />
       <ComponentActions c={c} />

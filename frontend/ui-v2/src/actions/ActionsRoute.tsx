@@ -8,6 +8,7 @@ import { createActionsTransport } from '../api/actions'
 import { ACTION_COMMANDS } from './commands'
 import { SURFACE, loadActionRegistry } from './registry'
 import './actions.css'
+import { RecordId } from '../components/RecordId'
 
 export const EXECUTE_REQUIRES = 'io-dev-admin'
 const degraded = createDegradedCounter()
@@ -113,7 +114,7 @@ function ActionForm({ contract, via }: { contract: ActionContract; via: (a: stri
         <div className="actions-receipt" aria-label="Receipt">
           <h2>{receipt.ok ? 'Receipt' : 'Failed'}{receipt.stale ? ' (registry changed, preview again)' : ''}</h2>
           {receipt.filled.map((f) => (
-            <p key={f.pointer}>{f.label}: <code>{f.id}</code></p>
+            <p key={f.pointer}>{f.label}: <code><RecordId id={f.id} className="" /></code></p>
           ))}
           {receipt.unfilled.map((u) => (
             <p key={u.pointer}>{u.label}: not returned by the server</p>

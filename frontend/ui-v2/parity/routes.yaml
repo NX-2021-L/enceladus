@@ -152,6 +152,7 @@ routes:
       - "GET /api/v1/coordination/components"
       - "GET /api/v1/coordination/components/{id}"
       - "GET /api/v1/coordination/components/{id}/{action}"
+      - "GET /api/v1/projects"
       - "POST /api/v1/coordination/components"
     auth: "session"
     surface: "enceladus"
@@ -160,6 +161,7 @@ routes:
     handlers:
       - "GET /api/v1/coordination/components"
       - "GET /api/v1/coordination/components/{ref}"
+      - "GET /api/v1/projects"
       - "POST /api/v1/coordination/components"
     auth: "session"
     surface: "enceladus"
@@ -169,6 +171,7 @@ routes:
       - "GET /api/v1/coordination/components"
       - "GET /api/v1/coordination/components/{id}"
       - "GET /api/v1/coordination/components/{id}/{action}"
+      - "GET /api/v1/projects"
       - "POST /api/v1/coordination/components"
     auth: "session"
     surface: "enceladus"
@@ -185,6 +188,7 @@ routes:
     component: "frontend/ui-v2/src/routes/SessionDetailRoute.tsx"
     handlers:
       - "GET /api/v1/coordination/agents/sessions/{id}"
+      - "GET /api/v1/projects"
     auth: "session"
     surface: "enceladus"
   - path: "/agent/$agentTypeId"
