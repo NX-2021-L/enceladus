@@ -660,6 +660,71 @@ class ExportFormatError(ValueError):
     """The export is not in the format the writer produces; nothing was read past the point of the mismatch."""
 
 
+# ENC-TSK-T85-0P: graph_sync's relationship edge upsert/delete name the label that _infer_label_from_id gives each end. This is a
+# COPY of that function and its map (backend/lambda/graph_sync/lambda_function.py); a test loads the real one and compares them on
+# every id shape, so a change there fails here. It exists only to COUNT, before a release, the nodes that function would not match.
+_ID_PREFIX_TO_LABEL = {"TSK": "Task", "ISS": "Issue", "FTR": "Feature", "PLN": "Plan", "LSN": "Lesson", "DOC": "Document",
+                       "GEN": "Generation", "REC": "Recipe", "RUN": "RecipeRun", "DPL": "DeploymentDecision",
+                       "SES": "AgentSession", "AGT": "AgentIdentity"}
+
+
+def infer_label_from_id(record_id: str) -> str:
+    if not record_id:
+        return ""
+    parts = record_id.split("-")
+    if parts[0].upper() == "DOC":
+        return "Document"
+    if parts[0].lower() == "comp":
+        return "Component"
+    if parts[0].upper() == "CRED":
+        return "AgentCredential"
+    if len(parts) < 2:
+        return ""
+    return _ID_PREFIX_TO_LABEL.get(parts[1].upper(), "")
+
+
+class EdgeLabelCensus:
+    """Counts only, no ids in the output. Per node: its record_id (bare, as graph_sync's _bare_id), its labels, the label inferred from it.
+    differs: (label, inferred label) -> nodes, for a node that has labels and an inferred label it does not carry (the edge match
+    by the inferred label would skip it). no_inference: label -> nodes whose id gives no label (their match stays label-less).
+    more_than_one_label: record_ids that occur under more than one label (the label-less match reaches all of them today)."""
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.without_record_id = 0
+        self.differs: Dict[str, int] = collections.defaultdict(int)
+        self.no_inference: Dict[str, int] = collections.defaultdict(int)
+        self.matches = 0
+        self._labels_by_id: Dict[str, set] = collections.defaultdict(set)
+
+    def add(self, labels: List[str], props: Dict[str, Any]) -> None:
+        self.nodes += 1
+        rid = props.get("record_id")
+        if not isinstance(rid, str) or not rid:
+            self.without_record_id += 1
+            return
+        rid = rid.split("#", 1)[-1]
+        key = ":".join(sorted(labels)) or "(no label)"
+        self._labels_by_id[rid].add(key)
+        inferred = infer_label_from_id(rid)
+        if not inferred:
+            self.no_inference[key] += 1
+        elif inferred in labels:
+            self.matches += 1
+        else:
+            self.differs[f"{key} -> {inferred}"] += 1
+
+    def summary(self) -> Dict[str, Any]:
+        multi = sum(1 for v in self._labels_by_id.values() if len(v) > 1)
+        return {"nodes": self.nodes, "nodes_without_record_id": self.without_record_id,
+                "inferred_label_matches": self.matches,
+                "label_differs_from_inferred": dict(sorted(self.differs.items())),
+                "label_differs_total": sum(self.differs.values()),
+                "no_label_inferred_by_label": dict(sorted(self.no_inference.items())),
+                "record_ids_under_more_than_one_label": multi,
+                "zero": sum(self.differs.values()) == 0 and multi == 0}
+
+
 def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
     missing = [k for k in NODE_KEYS if k not in row]
     if missing:
@@ -924,9 +989,11 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     np_nodes: Dict[str, int] = {}
     np_rels: Dict[str, int] = {}
     np_examples: List[Dict[str, Any]] = []
+    census = EdgeLabelCensus()
     for row in _read_ndjson_gz(nodes_raw):
         nid, labels, props = _node_fields(row)
         key = tuple(sorted(labels))
+        census.add(labels, props)
         _count_non_primitive(np_nodes, np_examples, ":".join(key) or "(no label)", nid, props)
         plain, vecs = _split_vectors(props)
         for vk, vv in vecs.items():
@@ -980,6 +1047,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     evidence["non_primitive_properties"] = {"nodes": np_nodes, "relationships": np_rels,
                                             "total": sum(np_nodes.values()) + sum(np_rels.values()),
                                             "examples": np_examples}
+    evidence["edge_label_census"] = census.summary()  # ENC-TSK-T85-0P: what the labelled edge match would skip (0 = ship as is)
     evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
                                  for k, v in sorted(vector_fields.items())}
     evidence["vectors_mode"] = vectors or "(not chosen)"

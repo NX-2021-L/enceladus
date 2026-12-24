@@ -979,7 +979,7 @@ class EnsureIndexesTests(unittest.TestCase):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
 
 
-class EnsureIndexesTests(unittest.TestCase):
+class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vector-index class above: a repeated class name hides the first
     """ENC-TSK-T85-0O: ordinary indexes on FalkorDB, derived from the seam's own statements and the source schema."""
 
     def _golden(self):
@@ -1152,6 +1152,56 @@ class EnsureIndexesTests(unittest.TestCase):
         finally:
             ops.GraphFunction._boto_invoke = orig
             sys.modules.pop("boto3", None)
+
+
+class EdgeLabelCensusTests(unittest.TestCase):
+    """ENC-TSK-T85-0P: before graph_sync names the inferred label on both ends of an edge, the dry run counts the nodes it would skip."""
+
+    def _ev(self, nodes):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        return ops.export_load(_Fn(GOOD), _export(node_rows=rows, rel_rows=[]), "b", "neo4j-backups/gamma/", "r", dry_run=True)["edge_label_census"]
+
+    def test_a_clean_graph_is_zero(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+                      (["Component"], {"record_id": "comp-x"}), (["Document"], {"record_id": "DOC-AB12"}),
+                      (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A02"})])
+        self.assertTrue(c["zero"])
+        self.assertEqual((c["nodes"], c["inferred_label_matches"], c["nodes_without_record_id"]), (6, 5, 1))
+        self.assertEqual(c["label_differs_total"], 0)
+
+    def test_a_differing_label_is_counted_per_pair_without_ids(self):
+        c = self._ev([(["Issue"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-TSK-A02"}),
+                      (["Plan"], {"record_id": "ENC-TSK-A03"}), (["Task"], {"record_id": "ENC-TSK-A04"})])
+        self.assertEqual(c["label_differs_from_inferred"], {"Issue -> Task": 2, "Plan -> Task": 1})
+        self.assertEqual(c["label_differs_total"], 3)
+        self.assertFalse(c["zero"])
+        self.assertNotIn("ENC-TSK-A01", json.dumps(c))
+
+    def test_one_record_id_under_two_labels_is_counted_and_an_id_with_no_inference_is_listed_by_label(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task", "Extra"], {"record_id": "ENC-TSK-A01"}),
+                      (["Widget"], {"record_id": "weird"})])
+        self.assertEqual(c["record_ids_under_more_than_one_label"], 1)
+        self.assertEqual(c["no_label_inferred_by_label"], {"Widget": 1})
+        self.assertFalse(c["zero"])
+
+    def test_the_copy_of_the_inference_equals_graph_syncs_function_on_every_id_shape(self):
+        import importlib.util
+        import os
+        import sys
+        gs_dir = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_sync")
+        spec = importlib.util.spec_from_file_location("graph_sync_for_census_parity", os.path.join(gs_dir, "lambda_function.py"))
+        gs = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, gs_dir)
+        try:
+            spec.loader.exec_module(gs)
+        finally:
+            sys.path.remove(gs_dir)
+        self.assertEqual(ops._ID_PREFIX_TO_LABEL, gs.ID_PREFIX_TO_LABEL)
+        ids = ["", "ENC-TSK-A01", "ENC-ISS-1", "ENC-FTR-9", "ENC-PLN-1", "ENC-LSN-1", "ENC-DOC-1", "DOC-ABC", "doc-abc", "comp-x",
+               "COMP-X", "CRED-0f", "ENC-SES-029", "ENC-AGT-1", "ENC-GEN-1", "DVP-REC-1", "DVP-RUN-1", "DVP-DPL-1", "ENC-xyz-1",
+               "LEGACYFLAT", "a-b", "-", "ENC-tsk-1", "x'; DROP"]
+        for rid in ids:
+            self.assertEqual(ops.infer_label_from_id(rid), gs._infer_label_from_id(rid), rid)
 
 
 class CouldNotRunTests(unittest.TestCase):
