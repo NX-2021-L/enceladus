@@ -640,6 +640,7 @@ def test_vendored_modules_are_declared():
         "backend/lambda/shared_layer/python/enceladus_shared/code_repos.py",
         "backend/lambda/github_integration/desk_reads.py",
         "backend/lambda/coordination_api/cookie_write_guard.py",  # ENC-TSK-U19
+        "backend/lambda/coordination_api/component_ownership.py",  # ENC-TSK-U27
     ]
     root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
     for ln in lines:
