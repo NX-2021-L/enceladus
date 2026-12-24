@@ -121,6 +121,25 @@ describe('restored cockpit layout on the hub data', () => {
     expect(container.querySelector('[data-testid="gate-inbox-panel"]')).toBeNull()
   })
 
+  it('shows no pending number while the list loads or after a failed first read, and 0 only when the list is empty', async () => {
+    let answer: (r: Response) => void = () => {}
+    authFetch.mockImplementation((url: unknown) =>
+      String(url).includes('pending') ? new Promise<Response>((r) => { answer = r }) : Promise.resolve(json(listBody(TERMINAL))))
+    await mount(<EscalationsRoute />)
+    expect(container.textContent).toContain('Loading escalations')
+    expect(container.querySelector('h1')?.textContent).not.toMatch(/\d/)
+    await act(async () => { answer(json(listBody([]))) })
+    await flush()
+    expect(container.querySelector('h1')?.textContent).toContain('0 pending')
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    authFetch.mockImplementation(async () => { throw new TypeError('Failed to fetch') })
+    await mount(<EscalationsRoute />)
+    expect(container.querySelector('h1')?.textContent).toContain('Escalations')
+    expect(container.querySelector('h1')?.textContent).not.toMatch(/\d/)
+  })
+
   it('?escalations=legacy is inert: the pre-kit renderer is gone and the current cockpit renders (DVP-TSK-B34)', async () => {
     window.history.replaceState(null, '', '/escalations?escalations=legacy')
     expect(window.location.search).toBe('?escalations=legacy')
