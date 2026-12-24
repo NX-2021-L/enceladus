@@ -1742,7 +1742,10 @@ Resources:
                   - lambda:GetAlias
                   - lambda:CreateAlias
                   - lambda:UpdateAlias
-                Resource: "*"
+                # Function ARNs of gamma only (DOC-EB2444E3B0F8 4.5; the live role already reads this).
+                Resource:
+                  - !Sub "arn:aws:lambda:us-west-2:${AWS::AccountId}:function:*-gamma"
+                  - !Sub "arn:aws:lambda:us-west-2:${AWS::AccountId}:function:*-gamma:*"
               # ENC-TSK-N80 / ENC-ISS-591: lifecycle hygiene verbs for _deploy.yml's
               # SnapStart heal + version prune. UpdateFunctionConfiguration on the
               # bare gamma function ARNs only; DeleteFunction on VERSION-QUALIFIED
