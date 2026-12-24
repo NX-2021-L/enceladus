@@ -1078,17 +1078,21 @@ def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
     carries integer start/end ids that are the node ids and the end keys."""
     bk = _backup_module()
     out: List[Dict[str, Any]] = []
+    # The exporter's statements read EVERY node of a graph, so these cases run on their own, empty key: the run's scratch graph already holds
+    # what the other cases seeded (statement run 51592622819 read the first run's graph as "not exactly 2 nodes"). The expectations stay exact.
+    run_graph = fn.graph
+    fn.graph = f"{run_graph}-exp"
 
     def seed() -> None:
-        fn.query("MATCH (n:ExpA) DETACH DELETE n")
+        fn.query("MATCH (n) DETACH DELETE n")  # the key is this check's own; empty it before every seeding
         fn.query("CREATE (a:ExpA {record_id: 'E1', title: 't', embedding: vecf32([0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0])}), "
                  "(b:ExpA {record_id: 'E2'}), (a)-[:RELATED_TO {w: 1}]->(b)")
 
     def nodes() -> List[Dict[str, Any]]:
         seed()
-        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})
-        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 1})
-        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": one[0]["eid"], "page": 10}) if one else []
+        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10})
+        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 1})
+        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": one[0]["eid"] + 1, "page": 10}) if one else []
         return [{"rows": rows, "first_page": one, "next_page": nxt}]
 
     def nodes_ok(r: List[Dict[str, Any]]) -> bool:
@@ -1106,8 +1110,8 @@ def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
 
     def rels() -> List[Dict[str, Any]]:
         seed()
-        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})}
-        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10}), "ids": n}]
+        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10})}
+        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10}), "ids": n}]
 
     def rels_ok(r: List[Dict[str, Any]]) -> bool:
         rows, ids = r[0]["rows"], r[0]["ids"]
@@ -1121,9 +1125,11 @@ def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
 
     out.append(_check("exporter_relationship_page_by_id_with_end_keys", bk.REL_PAGE_CYPHER_FALKORDB, rels, rels_ok))
     try:
-        fn.query("MATCH (n:ExpA) DETACH DELETE n")
-    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty key
+    except Exception:  # noqa: BLE001 - nothing else reads this key
         pass
+    finally:
+        fn.graph = run_graph
     return out
 
 

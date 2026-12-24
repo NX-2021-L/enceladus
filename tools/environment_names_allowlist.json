@@ -160,6 +160,16 @@
       "path": "tools/prod_gate_baseline.json",
       "contains": "V4Gamma",
       "reason": "AWS physical IAM name (not renamed in this change, the lead decides): notes naming the role GitHubActions-V4Gamma-DeployRole and its policy Sids"
+    },
+    {
+      "path": "tools/graphsearch_probe.py",
+      "contains": "ELR_PROFILE = {\"gamma\": \"v4-gamma\"",
+      "reason": "ELR profile name (the ELR itself names its environments prod and v4-gamma and refuses gamma; outside this repository's rename): the one mapping line from this repository's environment name to the ELR's"
+    },
+    {
+      "path": "tools/ranking_baseline.py",
+      "contains": "ELR_PROFILE = {\"gamma\": \"v4-gamma\"",
+      "reason": "ELR profile name (the ELR itself names its environments prod and v4-gamma and refuses gamma; outside this repository's rename): the one mapping line from this repository's environment name to the ELR's"
     }
   ]
 }
