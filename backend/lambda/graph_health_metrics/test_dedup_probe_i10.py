@@ -116,13 +116,18 @@ class PublishTests(unittest.TestCase):
         published = lf._publish_dedup_signals(signals)
         self.assertEqual(len(cw.put_calls), 1)
         self.assertEqual(cw.put_calls[0]["namespace"], lf.DEDUP_NAMESPACE)
+        # ENC-TSK-T75-0D: only the two series the probe reads back stay CloudWatch metrics;
+        # the other eleven are returned (and logged) but not published.
         names = {m["MetricName"] for m in cw.put_calls[0]["data"]}
-        for expected in (
+        self.assertEqual(names, {"AutoMergeCount", "WalkBackCount"})
+        for logged_only in (
             "DuplicatePairStock", "Precision1RecoveryProxy", "Precision1Baseline",
             "RecallCeiling", "NewDuplicateFlow", "DuplicateLCCSize",
             "NonTrivialComponentCount", "AutoMergeWalkBackRate", "WalkBackRateBreachedFloor",
         ):
-            self.assertIn(expected, names)
+            self.assertIn(logged_only, published)
+            self.assertNotIn(logged_only, names)
+        self.assertEqual(len(published), 13)
         self.assertEqual(published["DuplicatePairStock"], 7.0)
         self.assertEqual(published["WalkBackRateBreachedFloor"], 1.0)
 
