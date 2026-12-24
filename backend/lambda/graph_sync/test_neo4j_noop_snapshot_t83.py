@@ -30,8 +30,37 @@ def _first_diff(a, b):
     return None if len(a) == len(b) else "length"
 
 
+# ENC-TSK-T85-0P: the ONLY intentional changes to a Neo4j statement since the pre-seam tree. The golden file stays as
+# generated at 8b76abc4; each entry names the call, the statement's position, the exact old text and the exact new
+# text (the snapshot's relationship is ENC-TSK-1 -> ENC-TSK-2, both Task ends). Anything else that differs still fails.
+INTENTIONAL_CHANGES = {
+    ("gs._upsert_relationship_edge", 2): (
+        "MATCH (s {record_id: $source_id}), (t {record_id: $target_id}) MERGE",
+        "MATCH (s:Task {record_id: $source_id}), (t:Task {record_id: $target_id}) MERGE"),
+    ("gs._delete_relationship_edge", 0): (
+        "MATCH (s {record_id: $source_id})-[r:",
+        "MATCH (s:Task {record_id: $source_id})-[r:"),
+}
+
+
+def _golden_with_intentional_changes(golden):
+    out = copy.deepcopy(golden)
+    for c in out:
+        for (call, pos), (old, new) in INTENTIONAL_CHANGES.items():
+            if c["call"] != call:
+                continue
+            text = c["statements"][pos]["text"]
+            assert old in text, (call, pos)
+            text = text.replace(old, new, 1)
+            if call == "gs._delete_relationship_edge":
+                assert "]->(t {record_id: $target_id}) DELETE r" in text, text  # the delete names both ends
+                text = text.replace("]->(t {record_id: $target_id}) DELETE r", "]->(t:Task {record_id: $target_id}) DELETE r", 1)
+            c["statements"][pos]["text"] = text
+    return out
+
+
 def test_neo4j_statements_are_byte_identical_to_the_pre_seam_tree():
-    golden = json.load(open(GOLDEN))
+    golden = _golden_with_intentional_changes(json.load(open(GOLDEN)))
     got = _snapshot()
     assert _first_diff(golden, got) is None, _first_diff(golden, got)
     assert got == golden
@@ -58,3 +87,11 @@ def test_negative_control_the_comparison_notices_a_changed_statement():
         if c["call"] == "fwr._apply_decay":
             c["statements"][0]["text"] = c["statements"][0]["text"].replace("elementId(r)", "id(r)")
     assert _first_diff(golden, tampered) == "fwr._apply_decay"
+
+
+def test_exactly_two_statements_differ_from_the_untouched_golden_file():
+    golden = json.load(open(GOLDEN))
+    got = _snapshot()
+    assert len(golden) == len(got)
+    changed = sorted(g["call"] for g, n in zip(golden, got) if g != n)
+    assert changed == ["gs._delete_relationship_edge", "gs._upsert_relationship_edge"], changed
