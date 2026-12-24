@@ -203,7 +203,7 @@ COORDINATION_TABLE = os.environ.get("COORDINATION_TABLE", "coordination-requests
 TRACKER_TABLE = os.environ.get("TRACKER_TABLE", "devops-project-tracker")
 PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE", "projects")
 # ENC-TSK-M27 deploy-nudge (2026-07-08): the queue-read surfaces below merged in
-# #958 but the v4-gamma affected-set detector (tools/compute_affected_targets.py
+# #958 but the gamma affected-set detector (tools/compute_affected_targets.py
 # resolve_last_deployed_sha) raced a concurrent CFN stack deploy that posted its
 # own success Deployment record for the same commit, so base_sha==head_sha and
 # the Lambda deploy step skipped this function (0 functions deployed). This
@@ -1107,6 +1107,22 @@ try:
 except ImportError:  # source tree, tests, or after the layer carries the scoped mint
     from enceladus_shared.github_app_auth import GitHubAppConfig as _GitHubAppConfig
     from enceladus_shared.github_app_auth import get_installation_token as _shared_get_installation_token
+
+
+# ENC-TSK-T64-0A (BRD DOC-DAA271DB76AF 5.2): the repo registry's one resolver. The build
+# vendors its single source (shared_layer/python/enceladus_shared/code_repos.py) to the function
+# root through .build_extras, so no layer publish is needed; source tree and tests take the fallback.
+try:
+    import code_repos as _code_repos
+except ImportError:  # source tree, tests, or once a layer carrying it is pinned
+    from enceladus_shared import code_repos as _code_repos
+
+# ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. Same packaging as above:
+# one source in the shared layer, vendored to the function root by .build_extras.
+try:
+    import delivery_lease as _delivery_lease
+except ImportError:  # source tree, tests, or once a layer carrying it is pinned
+    from enceladus_shared import delivery_lease as _delivery_lease
 
 
 def _github_queue_scope() -> Dict[str, Any]:
@@ -11353,6 +11369,81 @@ def _render_escalation_diff(
                 field: {"current": target.get(field), "requested": requested}
                 for field, requested in field_values.items()
             }
+    elif mutation_type == "delivery_lease":
+        # ENC-TSK-T66-0A: io sees who holds the repo now, who would, and the exact end time he would be
+        # approving. The deadline counts from his APPROVAL (not from the apply), so the end shown is the
+        # one that holds if he approves at the rendered time; the card says so in its own line.
+        repo = str(payload.get("repo") or "")
+        ttl_raw = payload.get("ttl_days")
+        ttl = ttl_raw if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) else _delivery_lease.DEFAULT_TTL_DAYS
+        rendered = _gate_now()
+        # The end io is approving is the EARLIER of the ttl and the session's own claim limit: a lease ends with its
+        # session, and a claim (SCI) lasts SCI_TTL_SECONDS from claimed_at. If claimed_at cannot be read the ttl end is
+        # kept and the card says so, never a guess.
+        ttl_end = rendered + dt.timedelta(days=ttl)
+        ends_at = ttl_end
+        end_basis = "the lease's own time limit"
+        claim_note = ""
+        sid = str(payload.get("session_id") or "")
+        claimed_at = None
+        try:
+            node = _agent_id_alloc.get_session(sid) if sid else None
+            raw_claimed = str((node or {}).get("claimed_at") or "").strip()
+            if raw_claimed:
+                claimed_at = dt.datetime.fromisoformat(raw_claimed.replace("Z", "+00:00"))
+                if claimed_at.tzinfo is None:
+                    claimed_at = claimed_at.replace(tzinfo=dt.timezone.utc)
+        except Exception:  # noqa: BLE001 - the card must render even if the session read fails
+            claimed_at = None
+        if claimed_at is not None:
+            claim_end = claimed_at + dt.timedelta(seconds=_agent_id_alloc.SCI_TTL_SECONDS)
+            if claim_end < ttl_end:
+                ends_at = claim_end
+                end_basis = "the session's claim limit"
+        else:
+            claim_note = "The session's claim time could not be read, so this is the lease's own time limit; the session's claim may end it sooner."
+        idle_hours = _agent_id_alloc.AGENT_SESSIONS_IDLE_THRESHOLD_SECONDS / 3600
+        idle_hours_text = str(int(idle_hours)) if float(idle_hours).is_integer() else f"{idle_hours:g}"
+        diff["field"] = "delivery_lease"
+        diff["current"] = None
+        diff["requested"] = {
+            "repo": repo,
+            "session_id": payload.get("session_id"),
+            "ttl_days": ttl,
+            "ends_at_if_approved_now": _gate_fmt(ends_at),
+            "ends_at_basis": end_basis,
+            "counts_from": "your approval, not from when it is applied",
+            "also_ends": f"It also ends if the session is idle for {idle_hours_text} hours or ends.",
+        }
+        if claim_note:
+            diff["requested"]["ends_at_note"] = claim_note
+        # io's word for merges, in plain words beside the repo and end time. The branch is the repo's
+        # registry entry (default_ref), never a literal; production is never part of it. A repo whose entry has no
+        # default_ref has no separate working branch (its default branch is production), so the card never offers
+        # merging there, whatever the payload says.
+        mwg = payload.get("merge_when_green") is True
+        branch = ""
+        try:
+            registry = _code_repos.load_registry(_get_ddb(), PROJECTS_TABLE)
+            found = _code_repos.lookup(registry, repo)
+            branch = str(((found or {}).get("entry") or {}).get("default_ref") or "")
+        except Exception:  # noqa: BLE001 - the card must render even if the registry read fails
+            branch = ""
+        mwg = mwg and bool(branch)
+        diff["requested"]["merge_when_green"] = mwg
+        diff["requested"]["merge_permission"] = (
+            f"May merge pull requests into {branch} when all checks pass, without asking you each time. "
+            "Production is never included."
+            if mwg else
+            "May not merge without asking you. Production is never included."
+        )
+        try:
+            project = str(escalation.get("project_id") or "")
+            held = _delivery_lease.read(_get_ddb(), TRACKER_TABLE, project, repo) if project and repo else None
+        except Exception:  # noqa: BLE001 - the card must render even if the read fails
+            held = None
+        if held and not held.get("revoked_at"):
+            diff["current"] = {"session_id": held.get("session_id"), "deadline": held.get("deadline")}
     if diff.get("field"):
         diff["before"] = {diff["field"]: diff.get("current")}
         diff["after"] = {diff["field"]: diff.get("requested")}
@@ -11391,7 +11482,7 @@ def _handle_queue_paused_approvals(event: Dict[str, Any], claims: Dict[str, Any]
     """GET /api/v1/coordination/queue/paused-approvals -- ENC-TSK-M27 AC1.
 
     Surfaces GitHub Actions workflow runs currently blocked on a required
-    reviewer for the v3-prod Environment (the promote-gamma-to-prod lane's
+    reviewer for the prod Environment (the promote-gamma-to-prod lane's
     manual approval gate). Cognito-only, same as the escalations feed --
     this is the human "Requires io" queue view, not an agent surface.
     Read-only: two GitHub GET calls per request (list + pending_deployments
@@ -11428,10 +11519,12 @@ def _handle_queue_paused_approvals(event: Dict[str, Any], claims: Dict[str, Any]
                 str((dep.get("environment") or {}).get("name") or "")
                 for dep in deployments
             ]
-        # Only surface runs actually paused on the v3-prod Environment gate;
+        # Only surface runs actually paused on the prod Environment gate;
         # if pending_deployments couldn't be read, fall back to including the
         # run rather than silently dropping a real approval need.
-        if environments and not any(env.lower() == "v3-prod" for env in environments):
+        # ENC-TSK-T84: the environment was renamed v3-prod -> prod; runs paused before the rename still report the old
+        # name, so both are accepted (deprecated: drop the old one once no such run can exist).
+        if environments and not any(env.lower() in ("prod", "v3-prod") for env in environments):
             continue
         paused.append({
             "id": run_id,
@@ -12201,7 +12294,7 @@ def _apply_escalation_via_tracker(project_id: str, escalation_id: str,
     )
 
 
-for _legacy_subject_type in ("deploy_arc_change", "direct_state_override"):
+for _legacy_subject_type in ("deploy_arc_change", "direct_state_override", "delivery_lease"):  # delivery_lease: ENC-TSK-T66-0A
     register_escalation_applier(_legacy_subject_type, _apply_escalation_via_tracker)
 
 
@@ -12412,6 +12505,42 @@ def _log_escalation_refusal(
         line["client_subject_version"] = str(sent.get("subject_version", sent.get("subjectVersion")) or "")
         line["live_subject_version"] = str(out.get("subject_version") or "")
     logger.warning("escalation decision refused %s", json.dumps(line, sort_keys=True))
+
+
+def _decision_origins() -> Set[str]:
+    """Origins this plane lets decide: the app's own (APP_BASE_URL), CORS_ORIGIN and the hub shells.
+
+    APP_BASE_URL is the plane's web app address. CORS_ORIGIN alone is not enough: a stack may
+    carry an older override that is not the address the app is served from.
+    """
+    own = {CORS_ORIGIN.rstrip("/")}
+    app = str(os.environ.get("APP_BASE_URL") or "").strip()
+    if app.startswith("https://"):
+        host = app[len("https://"):].split("/", 1)[0].strip()
+        if host and "@" not in host:
+            own.add(f"https://{host}")
+    if _hub_exchange is None:
+        return own
+    return _hub_exchange.shell_origins(own)
+
+
+def _decision_request_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """ENC-TSK-U13 / ENC-ISS-961: refuse a cross-site forged decision before anything is read.
+
+    The session cookie is SameSite=None and authenticates these routes, so the request
+    itself has to show it was not an HTML form post. A form cannot send application/json;
+    a script on another site needs a CORS preflight to do it. Returns the refusal, or None.
+    """
+    content_type = _gate_header(event, "Content-Type").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return _error(415, "Content-Type must be application/json.", reason="content_type_required")
+    origin = _gate_header(event, "Origin").rstrip("/")
+    present = any(str(k).lower() == "origin" for k in (event.get("headers") or {}))
+    allowed = present and origin in _decision_origins()
+    cross_site = _gate_header(event, "Sec-Fetch-Site").lower() == "cross-site"
+    if (present or cross_site) and not allowed:
+        return _error(403, "This origin may not decide.", reason="origin_not_allowed")
+    return None
 
 
 def _handle_escalation_decision(
@@ -17500,6 +17629,271 @@ def _handle_projects_get(project_id: str) -> Dict[str, Any]:
     return _response(200, {"project": project})
 
 
+def _code_repos_problem_response(status: int, message: str, problems: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """RFC 9457-shaped refusal; the first problem's code leads (SCAN_RUN_REQUIRED, DUPLICATE_REPO, ...)."""
+    code = str((problems[0] if problems else {}).get("code") or "INVALID_INPUT")
+    return _error(status, message, code=code, errors=problems)
+
+
+def _code_repos_view(registry: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    rows = []
+    for k in sorted(registry):
+        row = registry[k]
+        entry = dict(row["entry"])
+        entry["project_id"] = row["project_id"]
+        entry["effective_merge_mark"] = _code_repos.effective_merge_mark(row["entry"])
+        rows.append(entry)
+    return {
+        "entries": rows,
+        "count": len(rows),
+        "readable": _code_repos.readable_repos(registry),
+        "writable": _code_repos.writable_repos(registry),
+        "unclassified": "fails closed",
+    }
+
+
+def _handle_code_repos_registry(event: Dict[str, Any]) -> Dict[str, Any]:
+    """GET /api/v1/coordination/code-repos -- the registry computed from every project record."""
+    try:
+        registry = _code_repos.load_registry(_get_ddb(), PROJECTS_TABLE)
+    except Exception as exc:
+        logger.exception("Failed to load the repo registry")
+        return _error(500, f"Failed to load repo registry: {exc}")
+    return _response(200, _code_repos_view(registry))
+
+
+def _handle_project_code_repos_get(project_id: str) -> Dict[str, Any]:
+    """GET /api/v1/coordination/projects/{id}/code-repos -- this record's entries only (D-18)."""
+    ddb = _get_ddb()
+    try:
+        resp = ddb.get_item(
+            TableName=PROJECTS_TABLE,
+            Key={"project_id": _serialize(project_id)},
+            ConsistentRead=True,
+            ProjectionExpression="project_id, code_repos",
+        )
+    except Exception as exc:
+        logger.exception("Failed to get code_repos for %s", project_id)
+        return _error(500, f"Failed to get project: {exc}")
+    item = resp.get("Item")
+    if not item:
+        return _error(404, f"Project '{project_id}' not found")
+    entries = _code_repos.project_entries(_deserialize(item))
+    for e in entries:
+        e["effective_merge_mark"] = _code_repos.effective_merge_mark(e)
+    return _response(200, {"project_id": project_id, "entries": entries, "count": len(entries)})
+
+
+def _code_repos_actor(claims: Dict[str, Any]) -> str:
+    claims = claims or {}
+    return str(claims.get("email") or claims.get("service_name") or claims.get("auth_mode") or "unknown")[:128]
+
+
+def _write_project_code_repos(project_id: str, entries: List[Dict[str, Any]], claims: Dict[str, Any],
+                              *, create_only: bool) -> None:
+    ddb = _get_ddb()
+    # The projects table, named statically (not **kwargs) so the write_kind stamp guard resolves it
+    # as a different table: this record feeds no tracker or documents event source mapping.
+    ddb.update_item(
+        TableName=PROJECTS_TABLE,
+        Key={"project_id": _serialize(project_id)},
+        UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+        ExpressionAttributeValues={
+            ":v": _serialize(entries),
+            ":t": _serialize(_now_z()),
+            ":a": _serialize(_code_repos_actor(claims)),
+        },
+        ConditionExpression=(
+            "attribute_exists(project_id) AND attribute_not_exists(code_repos)"
+            if create_only else "attribute_exists(project_id)"
+        ),
+    )
+
+
+def _handle_project_code_repos_put(project_id: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """PUT /api/v1/coordination/projects/{id}/code-repos -- replace this record's list.
+
+    io only (D-23, D-25, D-27: after the seed a mark changes only by io). The list is validated
+    whole; a readable mark on an entry tied to other people needs a scan run id.
+    """
+    denied = _require_component_decider(claims)
+    if denied:
+        return denied
+    try:
+        body = _json_body(event)
+    except ValueError as exc:
+        return _error(400, str(exc))
+    entries, problems = _code_repos.validate_entries(body.get("entries"))
+    if problems:
+        return _code_repos_problem_response(400, "code_repos entries refused", problems)
+    ddb = _get_ddb()
+    try:
+        if not ddb.get_item(TableName=PROJECTS_TABLE, Key={"project_id": _serialize(project_id)},
+                            ProjectionExpression="project_id").get("Item"):
+            return _error(404, f"Project '{project_id}' not found")
+        others = [r for r in _code_repos.load_registry(ddb, PROJECTS_TABLE).items()
+                  if r[1]["project_id"] != project_id]
+        taken = {k: v["project_id"] for k, v in others}
+        clash = [
+            {"pointer": f"/entries/{i}/repo", "code": "DUPLICATE_REPO",
+             "message": f"{e['repo']} is already listed under project '{taken[e['repo'].lower()]}'"}
+            for i, e in enumerate(entries) if e["repo"].lower() in taken
+        ]
+        if clash:
+            return _code_repos_problem_response(409, "a repo has one home", clash)
+        _write_project_code_repos(project_id, entries, claims, create_only=False)
+    except Exception as exc:
+        logger.exception("Failed to write code_repos for %s", project_id)
+        return _error(500, f"Failed to write code_repos: {exc}")
+    logger.info("[SUCCESS] code_repos set project=%s entries=%d actor=%s", project_id, len(entries), _code_repos_actor(claims))
+    return _response(200, {"project_id": project_id, "entries": entries, "count": len(entries)})
+
+
+# ---------------------------------------------------------------------------
+# ENC-TSK-T66-0A: the delivery lease (BRD DOC-DAA271DB76AF 5.5, D-24, A-14).
+#
+# A lease is created ONLY by io's approval of a delivery_lease card (tracker_mutation apply). These
+# two routes only read it and end it:
+#   GET  /api/v1/coordination/delivery-leases?repo=owner/name[&session_id=ENC-SES-...]
+#   POST /api/v1/coordination/delivery-leases/revoke   {"repo": "owner/name"}   (io only)
+# ---------------------------------------------------------------------------
+
+def _lease_home_project(repo: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """(project_id, error response) for the project whose registry record lists this repo."""
+    name = _delivery_lease.normalize_repo(repo)
+    if not name:
+        return None, _error(400, "repo must be 'owner/name'")
+    registry = _code_repos.load_registry(_get_ddb(), PROJECTS_TABLE)
+    found = _code_repos.lookup(registry, name)
+    if not found:
+        return None, _error(404, _code_repos.unclassified_refusal(name), code="REPO_NOT_REGISTERED")
+    return str(found["project_id"]), None
+
+
+def _lease_session_status(session_id: str) -> Optional[str]:
+    session = _agent_id_alloc.get_session(session_id)
+    return str(session.get("status") or "") if session else None
+
+
+def _handle_delivery_lease_get(event: Dict[str, Any]) -> Dict[str, Any]:
+    """GET /api/v1/coordination/delivery-leases -- the lease on a repo, or a check for one session."""
+    qs = event.get("queryStringParameters") or {}
+    repo = str(qs.get("repo") or "").strip()
+    project_id, err = _lease_home_project(repo)
+    if err:
+        return err
+    session_id = str(qs.get("session_id") or "").strip()
+    try:
+        if session_id:
+            result = _delivery_lease.check(
+                _get_ddb(), TRACKER_TABLE, project_id=project_id, repo=repo, session_id=session_id,
+                session_status=_lease_session_status,
+            )
+            body = {"repo": repo, "session_id": session_id, **result.as_dict()}
+            if not result.allowed:
+                body["rule"] = _delivery_lease.WRITE_VERB_REFUSAL
+            return _response(200, body)
+        lease = _delivery_lease.read(_get_ddb(), TRACKER_TABLE, project_id, repo)
+    except Exception as exc:
+        logger.exception("delivery lease read failed")
+        return _error(500, f"Failed to read the delivery lease: {type(exc).__name__}")
+    return _response(200, {"repo": repo, "lease": _delivery_lease._public_view(lease) if lease else None})
+
+
+def _require_lease_revoker(claims: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """io's revoke: BOTH existing checks, each on its own. The allow-list alone is not enough, because
+    machine users in the human pool carry genuine ID tokens (ENC-TSK-M12); the human-principal check
+    alone is not enough, because any human in the pool is not io. None when the caller may revoke."""
+    if _is_human_cognito_principal(claims) and _is_allowlisted_escalation_decider(claims):
+        return None
+    logger.warning(
+        "delivery lease revoke refused: auth_mode=%r token_use=%r email=%r",
+        (claims or {}).get("auth_mode"), (claims or {}).get("token_use"), (claims or {}).get("email"),
+    )
+    return _error(
+        403,
+        "Ending a delivery lease requires an interactive human Cognito ID token for an identity on the "
+        "approver allowlist. Internal-key, managed-token and machine principals are refused.",
+        code="DELIVERY_LEASE_REVOKER_REQUIRED",
+    )
+
+
+def _handle_delivery_lease_revoke(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /api/v1/coordination/delivery-leases/revoke -- io ends a lease. Human allow-listed principal only."""
+    denied = _require_lease_revoker(claims)
+    if denied:
+        return denied
+    try:
+        body = _json_body(event)
+    except ValueError as exc:
+        return _error(400, str(exc))
+    repo = str(body.get("repo") or "").strip()
+    project_id, err = _lease_home_project(repo)
+    if err:
+        return err
+    try:
+        lease = _delivery_lease.revoke(
+            _get_ddb(), TRACKER_TABLE, project_id=project_id, repo=repo, revoked_by=_code_repos_actor(claims),
+            write_source={"channel": "mutation_api", "provider": "delivery_lease_revoke"},
+        )
+    except _delivery_lease.LeaseError as exc:
+        status = 404 if exc.code == "NO_LEASE" else 409 if exc.code == "LEASE_CONFLICT" else 400
+        return _error(status, str(exc), code=exc.code)
+    except Exception as exc:
+        logger.exception("delivery lease revoke failed")
+        return _error(500, f"Failed to revoke the delivery lease: {type(exc).__name__}")
+    logger.info("[SUCCESS] delivery lease revoked repo=%s actor=%s", repo, _code_repos_actor(claims))
+    return _response(200, {"repo": repo, "lease": _delivery_lease._public_view(lease)})
+
+
+def _handle_code_repos_seed(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /api/v1/coordination/code-repos/seed -- the one W1 seed of the registry (D-27).
+
+    Body {"seed": [{"project_id", "entry"}], "dry_run": bool}. The route seals itself: it refuses
+    once any project record holds an entry, so the seed runs once per plane. Every row is checked
+    before any write (unknown project, bad entry, repeated repo, D-25), and a write only creates
+    a list where none exists. The run id of a clean scan is the only way a flagged entry is readable.
+    """
+    if not (_has_managed_permission(claims, "admin") or _is_cognito_session(claims)):
+        return _error(403, "Seeding the repo registry needs an authenticated admin principal.")
+    try:
+        body = _json_body(event)
+    except ValueError as exc:
+        return _error(400, str(exc))
+    ddb = _get_ddb()
+    try:
+        registry = _code_repos.load_registry(ddb, PROJECTS_TABLE)
+        ids: List[str] = []
+        scan_kwargs: Dict[str, Any] = {"TableName": PROJECTS_TABLE, "ProjectionExpression": "project_id"}
+        while True:
+            page = ddb.scan(**scan_kwargs)
+            ids.extend(_deserialize(i)["project_id"] for i in page.get("Items", []))
+            if not page.get("LastEvaluatedKey"):
+                break
+            scan_kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+        plan, problems = _code_repos.plan_seed(body.get("seed"), ids, registry)
+        if problems:
+            sealed = problems[0].get("code") == "ALREADY_SEEDED"
+            return _code_repos_problem_response(409 if sealed else 422, "registry seed refused; nothing written", problems)
+        if body.get("dry_run") is True:
+            return _response(200, {"dry_run": True, "projects": sorted(plan), "entries": sum(len(v) for v in plan.values())})
+        written: List[str] = []
+        for pid in sorted(plan):
+            try:
+                _write_project_code_repos(pid, plan[pid], claims, create_only=True)
+                written.append(pid)
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                    return _error(409, f"Project '{pid}' already holds code_repos; written before this stop: {written}",
+                                  code="ALREADY_SEEDED")
+                raise
+    except Exception as exc:
+        logger.exception("Failed to seed the repo registry")
+        return _error(500, f"Failed to seed repo registry: {exc}")
+    logger.info("[SUCCESS] code_repos seeded projects=%d actor=%s", len(written), _code_repos_actor(claims))
+    return _response(200, {"seeded": True, "projects": written, "entries": sum(len(v) for v in plan.values())})
+
+
 def _normalize_permissions(raw_value: Any) -> List[str]:
     raw_list: List[str] = []
     if isinstance(raw_value, list):
@@ -17806,7 +18200,7 @@ def _handle_agent_session_register(event: Dict[str, Any], claims: Dict[str, Any]
     except _agent_id_alloc.IdAllocationError as exc:
         logger.exception("[ERROR] mint_session_id failed: %s", exc)
         return _error(500, "Failed to allocate session id — see Lambda logs")
-    return _response(201, {"session": item})
+    return _response(201, {"session": _agent_id_alloc.public_session(item)})
 
 
 def _handle_agent_session_claim(event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
@@ -17845,11 +18239,13 @@ def _handle_agent_session_claim(event: Dict[str, Any], claims: Dict[str, Any]) -
             "Session claimed but SCI mint failed — retire this session (agent.retire) "
             "and register a new one",
         )
+    # ENC-ISS-953: the caller gets its SCI once, at the top-level "sci" field below, and nowhere
+    # else: the session item in the answer is the public form (has_sci, never the token).
     item["sci_token_id"] = sci["token_id"]
     return _response(
         200,
         {
-            "session": item,
+            "session": _agent_id_alloc.public_session(item),
             "sci": sci["token_id"],
             "sci_issued_at": sci["issued_at"],
             "sci_ttl_seconds": _agent_id_alloc.SCI_TTL_SECONDS,
@@ -17869,6 +18265,8 @@ def _handle_agent_session_list(event: Dict[str, Any]) -> Dict[str, Any]:
     except (BotoCoreError, ClientError) as exc:
         logger.exception("[ERROR] list_sessions failed: %s", exc)
         return _error(500, "Failed to list sessions")
+    # ENC-ISS-953: list_sessions scans whole items; the answer carries the public form only.
+    sessions = [_agent_id_alloc.public_session(s) for s in sessions]
     return _response(200, {"sessions": sessions, "count": len(sessions)})
 
 
@@ -17876,9 +18274,9 @@ def _handle_agent_session_get(session_id: str) -> Dict[str, Any]:
     """GET /api/v1/coordination/agents/sessions/{id} — single session detail
     (ENC-TSK-L35: B67 PWA2.0 session detail + worklog mirroring).
 
-    Returns the full session item exactly as persisted (SESSION_NODE_PROPERTIES
-    plus post-mint attributes: last_activity_at, updated_at, sci_token_id,
-    credential_id, and — as of ENC-TSK-L35 — the mirrored ``history`` list
+    Returns the session item in its public form (ENC-ISS-953: SESSION_NODE_PROPERTIES
+    plus post-mint attributes: last_activity_at, updated_at, has_sci in place of the
+    stored token, credential_id, and — as of ENC-TSK-L35 — the mirrored ``history`` list
     populated by tracker_mutation._mirror_worklog_to_session whenever this
     session appends a worklog entry to any record).
     """
@@ -17891,7 +18289,7 @@ def _handle_agent_session_get(session_id: str) -> Dict[str, Any]:
         return _error(500, "Failed to fetch session")
     if session is None:
         return _error(404, f"Session not found: {session_id}", retryable=False)
-    return _response(200, {"session": session})
+    return _response(200, {"session": _agent_id_alloc.public_session(session)})
 
 
 def _handle_agent_session_retire(
@@ -17910,13 +18308,11 @@ def _handle_agent_session_retire(
         logger.exception("[ERROR] retire_session failed: %s", exc)
         return _error(500, "DynamoDB error during session retire")
     payload: Dict[str, Any] = {
-        "session": result["session"],
+        "session": _agent_id_alloc.public_session(result["session"]),
         "sci_revoked": bool(result.get("sci_revoked")),
         "released_task_count": int(result.get("released_task_count") or 0),
         "released_tasks": result.get("released_tasks", []),
     }
-    if result.get("sci_token_id"):
-        payload["sci_token_id"] = result["sci_token_id"]
     return _response(200, payload)
 
 
@@ -19499,7 +19895,7 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     if method == "GET" and path == "/api/v1/coordination/escalations":
         return _handle_escalations_feed(event, claims or {})
 
-    # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness — paused v3-prod
+    # ENC-TSK-M27 (ENC-FTR-130): io-queue completeness — paused prod
     # Environment approvals + stale-checkout locks. Read-only, Cognito-gated.
     if method == "GET" and path == "/api/v1/coordination/queue/paused-approvals":
         return _handle_queue_paused_approvals(event, claims or {})
@@ -19509,6 +19905,12 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         r"/api/v1/coordination/escalations/([a-z0-9_\-]+)/([A-Za-z0-9\-]+)/(approve|deny)", path
     )
     if method == "POST" and match_escalation_decision:
+        # ENC-TSK-U13 / ENC-ISS-961: request shape and origin, before the card is read.
+        refusal = _decision_request_guard(event)
+        if refusal is not None:
+            _log_escalation_refusal(match_escalation_decision.group(1), match_escalation_decision.group(2),
+                                    match_escalation_decision.group(3), event, refusal)
+            return refusal
         return _handle_escalation_decision(
             match_escalation_decision.group(1),
             match_escalation_decision.group(2),
@@ -19567,6 +19969,22 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     match_project = re.fullmatch(r"/api/v1/coordination/projects/([a-z0-9_-]+)", path)
     if method == "GET" and match_project:
         return _handle_projects_get(match_project.group(1))
+
+    # ENC-TSK-T64-0A: the repo registry (BRD DOC-DAA271DB76AF 5.2)
+    if method == "GET" and path == "/api/v1/coordination/code-repos":
+        return _handle_code_repos_registry(event)
+    if method == "POST" and path == "/api/v1/coordination/code-repos/seed":
+        return _handle_code_repos_seed(event, claims or {})
+    # ENC-TSK-T66-0A: the delivery lease (read, check, io's revoke). No route here can create one.
+    if method == "GET" and path == "/api/v1/coordination/delivery-leases":
+        return _handle_delivery_lease_get(event)
+    if method == "POST" and path == "/api/v1/coordination/delivery-leases/revoke":
+        return _handle_delivery_lease_revoke(event, claims or {})
+    match_project_repos = re.fullmatch(r"/api/v1/coordination/projects/([a-z0-9_-]+)/code-repos", path)
+    if match_project_repos and method == "GET":
+        return _handle_project_code_repos_get(match_project_repos.group(1))
+    if match_project_repos and method == "PUT":
+        return _handle_project_code_repos_put(match_project_repos.group(1), event, claims or {})
 
     # --- Unified auth token management (auth required) ---
 

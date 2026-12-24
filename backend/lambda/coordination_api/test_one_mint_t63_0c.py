@@ -62,7 +62,7 @@ class ScopedQueueReadTests(unittest.TestCase):
 
     def test_the_paused_approvals_read_still_returns_runs_with_the_scoped_token(self):
         runs = {"workflow_runs": [{"id": 7, "html_url": "https://example.invalid/run/7", "name": "promote"}]}
-        pending = [{"environment": {"name": "v3-prod"}}]
+        pending = [{"environment": {"name": "prod"}}]
         responses = [_Resp(runs), _Resp(pending)]
         seen_auth = []
 

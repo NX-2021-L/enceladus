@@ -713,7 +713,7 @@ def inspect_deployed_package(
         f"verified) match {expected_arch!r} -- no contrary evidence; {provenance_caveat}")
 
 
-def resolve_artifact_basename(function_name: str, env: str = "v4-gamma") -> Optional[str]:
+def resolve_artifact_basename(function_name: str, env: str = "gamma") -> Optional[str]:
     """DEPLOYED function name -> the basename _build.yml actually writes.
 
     ENC-TSK-P06. Point 1 built its S3 key from the DEPLOYED function name, but
@@ -806,7 +806,7 @@ def check_artifact_identity(
     lambda_client, s3_client, function_name: str, expected_arch: str, py_version: str,
     commit_sha: Optional[str], bucket: str = ARTIFACT_BUCKET_DEFAULT,
     key_prefix: str = ARTIFACT_KEY_PREFIX_DEFAULT, *,
-    env: str = "v4-gamma",
+    env: str = "gamma",
     artifact_basename: Optional[str] = None,
     downloader: Callable[[str], bytes] = _default_downloader,
     classify_so: Optional[Callable[[Path], Optional[str]]] = None,
@@ -2288,7 +2288,7 @@ def evaluate_function(
     expected_arch: str = "arm64", py_version: str = "3.12",
     commit_sha: Optional[str] = None, bucket: str = ARTIFACT_BUCKET_DEFAULT,
     key_prefix: str = ARTIFACT_KEY_PREFIX_DEFAULT, invoke_payload: str = "{}",
-    env: str = "v4-gamma",
+    env: str = "gamma",
     repo: str = DEFAULT_REPO, ci_workflow: str = DEFAULT_CI_WORKFLOW,
     ci_step: str = DEFAULT_CI_STEP, negative_control_test: str = DEFAULT_NEGATIVE_CONTROL_TEST,
     ci_lookback: int = 50,
@@ -2339,7 +2339,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Expected deployed commit sha (40-hex) for point 1. Without it, point 1 is unknown.")
     p.add_argument("--bucket", default=ARTIFACT_BUCKET_DEFAULT)
     p.add_argument("--key-prefix", default=ARTIFACT_KEY_PREFIX_DEFAULT)
-    p.add_argument("--env", default="v4-gamma",
+    p.add_argument("--env", default="gamma",
                    help="Environment manifest under envs/ whose function_name_map maps the "
                         "deployed function name back to the artifact's source-directory "
                         "basename (ENC-TSK-P06).")

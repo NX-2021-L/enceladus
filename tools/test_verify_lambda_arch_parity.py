@@ -1448,7 +1448,7 @@ class TestDeclarationConsistency(unittest.TestCase):
                 "prod": {"arch": "x86_64", "runtime": "python3.11", "runner": "ubuntu-24.04-arm"},
                 "gamma": {"arch": "arm64", "runtime": "python3.12", "runner": "ubuntu-24.04-arm"},
             },
-            env_plane={"v3-prod": "prod", "v4-prod": "prod", "v4-gamma": "gamma"},
+            env_plane={"prod": "prod", "prod": "prod", "gamma": "gamma"},
         )
         with mock.patch.object(vlap.arch_declaration, "load_declaration", return_value=bogus):
             errors = vlap._validate_declaration()

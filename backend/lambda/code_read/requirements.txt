@@ -1,0 +1,2 @@
+# TOMBSTONE: see .github/workflows/_deploy.yml matrix build
+# ENC-TSK-T64-0D code_read: no third-party deps. boto3 is provided by the Lambda runtime; stdlib covers the rest.

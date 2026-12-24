@@ -66,7 +66,7 @@ export function SessionPrimitive({ record }: { record: Session }) {
             { label: 'Claimed At', value: record.claimed_at || '—', mono: true },
             { label: 'Updated At', value: record.updated_at || '—', mono: true },
             { label: 'Last Activity At', value: record.last_activity_at || '—', mono: true },
-            { label: 'SCI Token', value: record.sci_token_id || '—', mono: true },
+            { label: 'Claim token', value: record.has_sci ? 'held' : 'none' },
           ]}
         />
       </div>

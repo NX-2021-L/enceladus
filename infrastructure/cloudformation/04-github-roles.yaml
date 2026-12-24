@@ -61,14 +61,19 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
                   # ENC-TSK-J61 / ENC-FTR-120: a job that declares a GitHub
                   # Environment emits sub=repo:...:environment:<name> instead of
                   # the ref-based sub, so the gated CFN deploy lanes (plan/apply
                   # split, apply job runs inside the environment) need these.
                   # Additive: ref-based subs stay for ungated/legacy callers.
+                  # ENC-TSK-T84 (environment rename to prod / gamma): the live trust accepts the new environment names AND
+                  # the old ones (the two subjects below the new ones) so a run on either name can still assume the role until the old
+                  # environments are retired. Mirrors the live role as read back 2026-12-23.
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v3-prod"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:prod"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v4-gamma"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:gamma"
       Policies:
         - PolicyName: CloudFormationDeployPolicy
           PolicyDocument:
@@ -1272,12 +1277,17 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
                   # ENC-TSK-J64 / ENC-FTR-120: environment-scoped jobs (gated UI
                   # prod lane + iam-* patch workflows assuming this role) emit
                   # environment-form subs. Additive; ref subs retained.
+                  # ENC-TSK-T84 (environment rename to prod / gamma): the live trust accepts the new environment names AND
+                  # the old ones (the two subjects below the new ones) so a run on either name can still assume the role until the old
+                  # environments are retired. Mirrors the live role as read back 2026-12-23.
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v3-prod"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:prod"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v4-gamma"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:gamma"
       Policies:
         # Split into original named policies to stay under IAM 10KB
         # per-policy limit (ENC-TSK-E32). Source: iam:GetRolePolicy dump
@@ -1631,7 +1641,7 @@ Resources:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main:*"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/*"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
       Policies:
         - PolicyName: BuildArtifactsPolicy
           PolicyDocument:
@@ -1664,13 +1674,13 @@ Resources:
                 Resource: "*"
 
   # ---------------------------------------------------------------------------
-  # Gen2 v4-gamma Deploy Role (ENC-FTR-090 / ENC-TSK-B76 AC-4)
+  # Gen2 gamma Deploy Role (ENC-FTR-090 / ENC-TSK-B76 AC-4)
   # Used by:
-  #   - .github/workflows/_deploy.yml  deploy job (environment: v4-gamma)
+  #   - .github/workflows/_deploy.yml  deploy job (environment: gamma)
   # Role name: GitHubActions-V4Gamma-DeployRole
-  # OIDC sub claim: repo:{org}/{repo}:environment:v4-gamma
-  # This role is the sole IAM assumer for v4-gamma Lambda deploys (AC-1 of
-  # ENC-FTR-090). The GitHub Environment "v4-gamma" required_reviewers gate
+  # OIDC sub claim: repo:{org}/{repo}:environment:gamma
+  # This role is the sole IAM assumer for gamma Lambda deploys (AC-1 of
+  # ENC-FTR-090). The GitHub Environment "gamma" required_reviewers gate
   # provides the human approval checkpoint before this role is assumed.
   # ---------------------------------------------------------------------------
   Gen2V4GammaDeployRole:
@@ -1683,8 +1693,8 @@ Resources:
       # newline the live description doesn't have; strip (>-) to match exactly.
       Description: >-
         GitHub Actions OIDC role assumed exclusively by _deploy.yml when
-        deploying to the v4-gamma environment (ENC-FTR-090 AC-1).
-        Scoped to Lambda code updates for v4-gamma stack functions only.
+        deploying to the gamma environment (ENC-FTR-090 AC-1).
+        Scoped to Lambda code updates for gamma stack functions only.
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -1697,16 +1707,19 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # GitHub Environment claim — only fires when the job's
-                # `environment:` field is set to "v4-gamma".
+                # `environment:` field is set to "gamma".
                 token.actions.githubusercontent.com:sub:
-                  !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v4-gamma"
+                  # ENC-TSK-T84: the new name and the old one (live trust, read back 2026-12-23); the old one goes when
+                  # the old environment is retired.
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:gamma"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:v4-gamma"
       Policies:
         - PolicyName: V4GammaLambdaDeployPolicy
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              # Lambda code update + wait for the v4-gamma stack.
-              # v4-gamma function names mirror backend/lambda/ directory names
+              # Lambda code update + wait for the gamma stack.
+              # gamma function names mirror backend/lambda/ directory names
               # (no devops- prefix, no environment suffix) — the gen2 pipeline
               # is a clean-slate naming convention for the v4 generation.
               # Resource is broadly scoped here; tighten to explicit ARNs once
@@ -1720,7 +1733,7 @@ Resources:
                   - lambda:GetFunctionConfiguration
                   - lambda:ListVersionsByFunction
                   # ENC-ISS-418: alias perms so _deploy.yml can advance/create the :live
-                  # alias on every v4-gamma deploy. Without these the direct-alias path
+                  # alias on every gamma deploy. Without these the direct-alias path
                   # AccessDenied'd and gamma :live froze at v81 (published-but-not-served).
                   - lambda:GetAlias
                   - lambda:CreateAlias
@@ -1861,8 +1874,8 @@ Outputs:
       Name: !Sub "${AWS::StackName}-Gen2BuildRoleArn"
   Gen2V4GammaDeployRoleArn:
     Description: >
-      ARN to set as deploy_role_arn in envs/v4-gamma.yaml (ENC-FTR-090).
-      Sole IAM assumer for v4-gamma Lambda deploys via _deploy.yml.
+      ARN to set as deploy_role_arn in envs/gamma.yaml (ENC-FTR-090).
+      Sole IAM assumer for gamma Lambda deploys via _deploy.yml.
     Value: !GetAtt Gen2V4GammaDeployRole.Arn
     Export:
       Name: !Sub "${AWS::StackName}-Gen2V4GammaDeployRoleArn"

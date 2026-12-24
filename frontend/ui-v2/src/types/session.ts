@@ -34,7 +34,8 @@ export interface Session {
   updated_at?: string
   /** J83/L35 heartbeat — refreshed alongside updated_at. */
   last_activity_at?: string
-  sci_token_id?: string
+  /** True when the session holds a claim token. The token itself is never served (ENC-ISS-953). */
+  has_sci?: boolean
   credential_id?: string
   /** Mirrored worklog entries (ENC-TSK-L35). Absent (not empty) on sessions
    * that predate the mirroring feature and have never had one mirrored. */

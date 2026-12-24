@@ -50,7 +50,7 @@ requirements this backstops):
     no-op for that function, not a failure and not counted as a pass.
   - PROBE_TABLE has no entry for the deployed name, but the name is that
     KNOWN incident-surface function under a different environment suffix
-    (e.g. a main-lane workflow_dispatch to v4-gamma deploying
+    (e.g. a main-lane workflow_dispatch to gamma deploying
     "enceladus-mcp-code-gamma", which PROBE_TABLE does not key) ->
     "no_probe_env_variant": still a clean, non-failing no-op (there is no
     known health URL for that environment to probe), but reported and
@@ -105,7 +105,7 @@ class ProbeSpec:
 # `aws lambda get-function-url-config` call needs lambda:GetFunctionUrlConfig,
 # a permission NOT granted to GitHubActions-V4Gamma-DeployRole (the role
 # _deploy.yml actually assumes to run `post_deploy_smoke.py check` for
-# v4-gamma) and, as far as this repo codifies IAM, not to the v3-prod/v4-prod
+# gamma) and, as far as this repo codifies IAM, not to the prod/prod
 # deploy roles either (those roles are not codified in this repo at all --
 # see infrastructure/cloudformation/04-github-roles.yaml). A dynamic call
 # that categorically blocks rollback whenever it cannot get an answer would
@@ -154,7 +154,7 @@ PROBE_TABLE: Dict[str, ProbeTarget] = {
     #
     # ENC-TSK-Q05 review finding (major): this table is keyed by the
     # PRODUCTION Lambda name only. main's own _deploy.yml workflow_dispatch
-    # input schema also allows target_environment=v4-gamma, whose deployed
+    # input schema also allows target_environment=gamma, whose deployed
     # function name is "enceladus-mcp-code-gamma" (infrastructure/
     # cloudformation/02-compute.yaml) -- a name this table does not key, and
     # there is no known reachable health URL for gamma to add a real entry

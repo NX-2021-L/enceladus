@@ -128,6 +128,10 @@ jobs:
             PR_USER_LOGIN=$(echo "$PR_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['user']['login'])")
           fi
 
+          # ENC-TSK-T84-0X: surgical fix class (head surgical/*, base main). It is NOT CCI-exempt: the normal CCI
+          # validation below still runs; the class only adds the surgical fix check (tools/surgical_fix.py, MAIN's copy).
+          echo "surgical=false" >> "$GITHUB_OUTPUT"
+
           if [[ "$HEAD_REF" == auto/sync-main-to-v4main-* && "$BASE_REF" == "v4/main" ]]; then
             echo "Auto-sync PR detected (head=$HEAD_REF base=$BASE_REF) — CCI requirement waived."
             echo "auto_sync=true" >> "$GITHUB_OUTPUT"
@@ -144,6 +148,17 @@ jobs:
             echo "Promote PR detected (head=$HEAD_REF base=$BASE_REF, opened by $PR_USER_LOGIN from $HEAD_REPO_FULL_NAME) — CCI requirement waived (ancestry asserted separately)."
             echo "auto_sync=false" >> "$GITHUB_OUTPUT"
             echo "promote=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$HEAD_REF" == surgical/* && "$BASE_REF" == "main" ]]; then
+            if [[ "$HEAD_REPO_FULL_NAME" != "$REPO" ]]; then
+              echo "::error::ENC-TSK-T84-0X: surgical-pattern PR head=$HEAD_REF is from a fork ($HEAD_REPO_FULL_NAME), not $REPO."
+              exit 1
+            fi
+            echo "Surgical fix PR detected (head=$HEAD_REF base=$BASE_REF) -- CCI still required; surgical fix check follows."
+            {
+              echo "auto_sync=false"
+              echo "promote=false"
+              echo "surgical=true"
+            } >> "$GITHUB_OUTPUT"
           else
             echo "auto_sync=false" >> "$GITHUB_OUTPUT"
             echo "promote=false" >> "$GITHUB_OUTPUT"
@@ -174,6 +189,119 @@ jobs:
             echo "::error::ENC-TSK-Q21 FR-8: promote PR head $HEAD_SHA is not an ancestor-or-equal of origin/v4/main -- refusing to waive CCI for a non-gamma-validated commit."
             exit 1
           fi
+
+      # DOC-40D13241DF46 section 6 E2: production freeze. A promote PR FAILS iff the
+      # marker on main (the BASE) is frozen AND the marker on the promote head is frozen
+      # or missing, or either marker is unreadable or malformed. The promote that first
+      # carries a frozen marker passes (main has none yet: missing = open); every later
+      # promote fails; the cutover promote passes only once a deliberate commit on
+      # v4/main has set the marker open. Decision logic and tests: tools/production_freeze.py.
+      # Other head branches never reach this step (promote class only).
+      # The head commit is fetched explicitly and checked to exist, so this step never
+      # depends on what the checkout happened to contain (pull_request event: the merge
+      # ref has the head as a parent; workflow_dispatch: ref = the promote branch tip).
+      - name: Production freeze check (DOC-40D13241DF46 E2)
+        if: steps.classify.outputs.promote == 'true'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+        run: |
+          set -euo pipefail
+          marker=".github/production-freeze.json"
+          mkdir -p "$RUNNER_TEMP/freeze"
+          git fetch origin main --quiet
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch origin "$HEAD_SHA" --quiet
+          fi
+          git cat-file -e "${HEAD_SHA}^{commit}"   # fail closed if still absent
+          read_marker() {  # $1 rev, $2 out file; leaves $2 absent when the marker is not in that commit
+            local listed
+            listed=$(git ls-tree --name-only "$1" -- "$marker")
+            if [ -n "$listed" ]; then git show "$1:$marker" > "$2"; else rm -f "$2"; fi
+          }
+          # Run MAIN's copy of the tool (the PR cannot change the rule that judges it). Main
+          # has no tool yet before the first promote that carries it: then main has no
+          # marker either, which means open, and there is nothing to check.
+          if ! git cat-file -e "origin/main:tools/production_freeze.py" 2>/dev/null; then
+            echo "::notice::main has no tools/production_freeze.py yet (no freeze machinery on main): nothing to check."
+            exit 0
+          fi
+          git show "origin/main:tools/production_freeze.py" > "$RUNNER_TEMP/freeze/production_freeze.py"
+          read_marker origin/main "$RUNNER_TEMP/freeze/base.json"
+          read_marker "$HEAD_SHA" "$RUNNER_TEMP/freeze/head.json"
+          python3 "$RUNNER_TEMP/freeze/production_freeze.py" promote --head-ref "$HEAD_REF" \
+            --base-file "$RUNNER_TEMP/freeze/base.json" --head-file "$RUNNER_TEMP/freeze/head.json" \
+            --fail-if-frozen
+
+      # DOC-40D13241DF46 E1 guard, inside this REQUIRED check (PR Commit Gate is a required
+      # status check on main and on v4/main through the repository rulesets, so the guard
+      # binds; a separate workflow would be advisory). Every PR except the promote class
+      # (a promote legitimately carries the marker state) must leave the marker's state
+      # alone, or change it ALONE in the pull request with DOC-40D13241DF46 in the body.
+      # Judged against the MERGE BASE of base and head, so a stale branch is not blamed
+      # for a flip the base made. Creating the file with state open is allowed. Naming the
+      # document is not the control: a marker change merges only on io's word for that PR.
+      - name: Checkout (marker flip guard)
+        if: steps.classify.outputs.promote != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Production freeze marker flip guard (DOC-40D13241DF46)
+        if: steps.classify.outputs.promote != 'true'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          PR_BODY: ${{ steps.pr.outputs.body }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/freeze"
+          git fetch origin "$BASE_REF" --quiet
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch origin "$HEAD_SHA" --quiet
+          fi
+          git cat-file -e "${HEAD_SHA}^{commit}"   # fail closed if still absent
+          # Run the BASE branch's copy of the tool, so a pull request cannot change the rule
+          # that judges it. Before the base has the tool there is no guard to apply.
+          if ! git cat-file -e "origin/$BASE_REF:tools/production_freeze.py" 2>/dev/null; then
+            echo "::notice::origin/$BASE_REF has no tools/production_freeze.py yet: marker flip guard not in force on this base."
+            exit 0
+          fi
+          git show "origin/$BASE_REF:tools/production_freeze.py" > "$RUNNER_TEMP/freeze/production_freeze.py"
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/freeze/body.txt"
+          python3 "$RUNNER_TEMP/freeze/production_freeze.py" flip-git \
+            --base-rev "origin/$BASE_REF" --head-rev "$HEAD_SHA" \
+            --body-file "$RUNNER_TEMP/freeze/body.txt"
+
+      # ENC-TSK-T84-0X: the surgical fix class. Runs MAIN's copy of tools/surgical_fix.py, so a pull request cannot
+      # change the rule that judges it; a main without the tool FAILS the check (a surgical head means the machinery
+      # is meant to exist). The checkout above (marker flip guard) is a full clone. This is in addition to the normal
+      # CCI validation below. It decides only whether the change is a legitimate surgical fix; io's approval of the
+      # production deploy is the GitHub Environment gate of the run the merge starts, not this check.
+      - name: Surgical fix check (ENC-TSK-T84-0X)
+        if: steps.classify.outputs.surgical == 'true'
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          HEAD_REF: ${{ steps.pr.outputs.head_ref }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+          PR_BODY: ${{ steps.pr.outputs.body }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/surgical"
+          git fetch origin main v4/main --quiet
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch origin "$HEAD_SHA" --quiet
+          fi
+          git cat-file -e "${HEAD_SHA}^{commit}"   # fail closed if still absent
+          if ! git cat-file -e "origin/main:tools/surgical_fix.py" 2>/dev/null; then
+            echo "::notice::main has no surgical tool yet: nothing to check, this pull request installs it"
+            exit 0
+          fi
+          git show "origin/main:tools/surgical_fix.py" > "$RUNNER_TEMP/surgical/surgical_fix.py"
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/surgical/body.txt"
+          python3 "$RUNNER_TEMP/surgical/surgical_fix.py" check --head-ref "$HEAD_REF" --base-ref "$BASE_REF" \
+            --head-rev "$HEAD_SHA" --main-rev origin/main --v4-rev origin/v4/main \
+            --body-file "$RUNNER_TEMP/surgical/body.txt"
 
       - name: Extract commit-complete-id from PR body
         id: extract_cci

@@ -28,7 +28,7 @@ permissions:
 jobs:
   patch-role:
     name: Patch V4Gamma deploy role with lambda lifecycle verbs
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

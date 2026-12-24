@@ -22,7 +22,7 @@ on:
     branches: [main]
 jobs:
   deploy:
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     steps:
       - run: echo deploy
@@ -44,7 +44,7 @@ on:
   push:
 jobs:
   apply:
-    environment: ${{ startsWith(github.ref, 'refs/heads/v4/') && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ startsWith(github.ref, 'refs/heads/v4/') && 'gamma' || 'prod' }}
     runs-on: ubuntu-latest
     steps:
       - run: echo apply
@@ -85,7 +85,7 @@ class NegativeFixtures(unittest.TestCase):
         violations = fx.check()
         self.assertEqual(len(violations), 1)
         self.assertIn("bad-deploy.yml", violations[0])
-        self.assertIn("environment: v3-prod", violations[0])
+        self.assertIn("environment: prod", violations[0])
 
     def test_unclassified_workflow_fails_closed(self):
         fx = _Fixture()
@@ -125,17 +125,17 @@ class NegativeFixtures(unittest.TestCase):
         self.assertEqual(len(violations), 1)
         self.assertIn("promote its baseline entry", violations[0])
 
-    def test_conditional_without_v3_prod_in_expression_fails(self):
+    def test_conditional_without_prod_in_expression_fails(self):
         fx = _Fixture()
-        fx.add_workflow("cond.yml", CONDITIONAL_WF.replace("v3-prod", "production"))
+        fx.add_workflow("cond.yml", CONDITIONAL_WF.replace("prod", "production"))
         fx.write_baseline({
             "cond.yml": {"class": "conditional", "gated_jobs": ["apply"], "notes": ""},
         })
         violations = fx.check()
         self.assertEqual(len(violations), 1)
-        self.assertIn("containing 'v3-prod'", violations[0])
+        self.assertIn("containing 'prod'", violations[0])
 
-    def test_conditional_with_v3_prod_passes(self):
+    def test_conditional_with_prod_passes(self):
         fx = _Fixture()
         fx.add_workflow("cond.yml", CONDITIONAL_WF)
         fx.write_baseline({

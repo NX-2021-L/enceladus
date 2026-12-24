@@ -222,6 +222,10 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "deploy.trigger": _entry("deploy_trigger", "Trigger deploy pipeline", OVERWRITE),
         "checkout.task": _entry("checkout_task", "Check out task", TRANSITION, gov=True),
         "checkout.release": _entry("release_task", "Release task checkout", TRANSITION, gov=True),
+        # ENC-TSK-T66-0P (lane D, G5): the governed stale-holder recovery route of ENC-TSK-O37, unchanged.
+        "checkout.recover": _entry("checkout_recover", "Recover a dead session's task checkout", TRANSITION, gov=True),
+        # ENC-TSK-T66-0S (lane D, G2): web_deploy_evidence for a task that deploys a site, made by the checkout service.
+        "web.verify": _entry("web_verify", "Verify a deployed site answers (web_deploy_evidence)", TRANSITION, gov=True),
         "checkout.advance": _entry(
             "advance_task_status", "Advance task status", TRANSITION, gov=True,
             output=_minted(
@@ -230,6 +234,26 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
             ),
         ),
         "checkout.append_worklog": _entry("append_worklog", "Append task worklog", APPEND, gov=True),
+        # ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5): the pull request desk writes. Each is a thin client of a
+        # checkout-service route that checks the caller, the registry, the delivery lease and the checks; a merge is
+        # never retried by the server, so none of the three is idempotent.
+        "github.pr.open": _entry("github_pr_open", "Open the task's pull request", TRANSITION, gov=True),
+        "github.pr.merge": _entry("github_pr_merge", "Merge a pull request", TRANSITION, gov=True),
+        "github.pr.update_branch": _entry("github_pr_update_branch", "Update a pull request's branch", TRANSITION, gov=True),
+        # ENC-TSK-T66-0O: a commit through the MCP (BRD 3.2, io's ask): blobs, tree, commit and a fast-forward-only ref on an agent/* branch.
+        "github.commit.create": _entry("github_commit_create", "Commit files to an agent branch", TRANSITION, gov=True),
+        # ENC-TSK-T66-0R: the Actions run desk writes. Same caller checks as the pull request verbs, one actions:write token,
+        # one audit line on the task first, never retried; none of the three can approve an Environment gate.
+        "github.run.rerun": _entry("github_run_rerun", "Re-run a finished Actions run", TRANSITION, gov=True),
+        "github.run.start": _entry("github_run_start", "Start a run held as action_required", TRANSITION, gov=True),
+        "github.run.dispatch": _entry("github_run_dispatch", "Dispatch a workflow", TRANSITION, gov=True),
+        # ENC-TSK-T66-0Q: the text of the task's own pull request, and closing and reopening it.
+        "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),
+        "github.pr.close": _entry("github_pr_close", "Close the task's pull request", TRANSITION, gov=True),
+        "github.pr.reopen": _entry("github_pr_reopen", "Reopen the task's pull request", TRANSITION, gov=True),
+        # ENC-TSK-U07 (DOC-0084FDA399CA G1, G2): out of draft, and the two cost labels.
+        "github.pr.ready": _entry("github_pr_ready", "Take a draft pull request out of draft", TRANSITION, gov=True),
+        "github.pr.label": _entry("github_pr_label", "Add or remove a cost label on a pull request", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
@@ -359,6 +383,26 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "ping_cancel", "Cancel a ping", TRANSITION, gov=True,
     )
     search_actions["ping.list"] = _entry("ping_list", "List pings", READ)
+
+    # ENC-FTR-155 / ENC-TSK-T64-0E (BRD DOC-DAA271DB76AF 5.3): the code read surface. Read-only, named
+    # code.* so the provider can change without renaming them (D-15). Unflagged: the actions read a
+    # snapshot of a repo the registry marks readable and refuse everything else.
+    search_actions["code.repos"] = _entry("code_repos", "List code repos", READ)
+    search_actions["code.tree"] = _entry("code_tree", "List a code directory", READ)
+    search_actions["code.get"] = _entry("code_get", "Read a code file", READ)
+    search_actions["code.search"] = _entry("code_search", "Search code", READ)
+
+    # ENC-FTR-156 / ENC-TSK-T65-0B (BRD DOC-DAA271DB76AF 5.4): the pull request desk reads. Read-only; the
+    # github_integration function mints one token narrowed to pull_requests read and actions read on the one repo.
+    search_actions["github.pr.status"] = _entry("github_pr_status", "Pull request status", READ)
+    search_actions["github.pr.list"] = _entry("github_pr_list", "List open pull requests", READ)
+    search_actions["github.ci.failure"] = _entry("github_ci_failure", "CI failure digest", READ)
+    search_actions["github.deploy.status"] = _entry("github_deploy_status", "Deploy runs for a ref", READ)
+    # ENC-TSK-T66-0R: the Actions run reads. Jobs carry exactly the fields deploy-success validates, no log text.
+    search_actions["github.run.jobs"] = _entry("github_run_jobs", "Jobs of an Actions run", READ)
+    search_actions["github.run.list"] = _entry("github_run_list", "Actions runs of a ref or commit", READ)
+    # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log (no AWS call, no grant).
+    search_actions["github.deploy.lambda"] = _entry("github_deploy_lambda", "Lambda deploy evidence of a deploy job", READ)
 
     # ENC-FTR-076 / ENC-TSK-E08, ENC-TSK-S82: component actions register unconditionally; the
     # coordination_api decides (ENABLE_COMPONENT_PROPOSAL, human decider guard).
