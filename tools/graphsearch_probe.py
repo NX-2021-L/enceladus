@@ -74,6 +74,9 @@ def aggregate(audits: List[Dict[str, Any]], top_n: int) -> Dict[str, Any]:
     return out
 
 
+ELR_PROFILE = {"gamma": "v4-gamma", "prod": "prod"}  # the ELR names its environments prod and v4-gamma and refuses "gamma"
+
+
 def run_elr(args: List[str], timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run([ELR] + args, capture_output=True, text=True, timeout=timeout)
 
@@ -81,7 +84,7 @@ def run_elr(args: List[str], timeout: int = 120) -> subprocess.CompletedProcess:
 def sample_ids(profile: str, n: int) -> List[str]:
     with tempfile.TemporaryDirectory() as d:
         run_elr(["list", "--project", "enceladus", "--type", "task", "--status", "closed", "--page-size",
-                 str(min(max(n, 1), 200)), "--page", "", "--lists-dir", d, "--profile", profile])
+                 str(min(max(n, 1), 200)), "--page", "", "--lists-dir", d, "--profile", ELR_PROFILE.get(profile, profile)])
         ids: List[str] = []
         for fn in os.listdir(d):
             if fn.endswith(".ids"):
@@ -125,7 +128,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for rid in anchors:
         t0 = time.perf_counter()
         try:
-            cp = run_elr(["compact_context", "--mode", "record", "--record-id", rid, "--profile", a.profile,
+            cp = run_elr(["compact_context", "--mode", "record", "--record-id", rid, "--profile", ELR_PROFILE.get(a.profile, a.profile),
                           "--top-n", str(a.top_n), "--json"])
             ok = cp.returncode == 0
         except subprocess.TimeoutExpired:
