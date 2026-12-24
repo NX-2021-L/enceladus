@@ -8,6 +8,37 @@ import types
 import unittest
 from unittest import mock
 
+
+def load_template_refusing_duplicate_keys(text):
+    """Parse a CloudFormation template; a mapping that repeats a key is an error (PyYAML keeps the last one silently, and so does CloudFormation's
+    reading of a hand-merged file: that is how a second GraphFunction block would have made the deploy keep the OLD function)."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+    Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: (
+        loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+        else loader.construct_sequence(node, deep=True) if isinstance(node, yaml.SequenceNode)
+        else loader.construct_mapping(node, deep=True)))
+    return yaml.load(text, Loader=Loader)
+
+
+def graph_function_code(root):
+    """The graph function's inline code, taken from the PARSED resource (not by splitting the text)."""
+    template = load_template_refusing_duplicate_keys((root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text())
+    return template["Resources"]["GraphFunction"]["Properties"]["Code"]["ZipFile"]
+
 _spec = importlib.util.spec_from_file_location("gpd", pathlib.Path(__file__).with_name("graph_plane_deploy.py"))
 gpd = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gpd)
@@ -160,20 +191,32 @@ class OpsWorkflowTests(unittest.TestCase):
         self.assertIn("_MAX_EVIDENCE", fn)
         self.assertIn("bad evidence chunk", fn)
 
+    def test_the_template_has_one_graph_function_and_no_repeated_key(self):
+        text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        template = load_template_refusing_duplicate_keys(text)  # raises on any repeated key at any level
+        self.assertEqual(text.count("\n  GraphFunction:\n"), 1)
+        self.assertEqual(text.count("ZipFile:"), 1)
+        self.assertIn("GraphFunction", template["Resources"])
+
+    def test_the_loader_refuses_a_repeated_key(self):
+        with self.assertRaises(ValueError):
+            load_template_refusing_duplicate_keys("Resources:\n  A:\n    Type: X\n  A:\n    Type: Y\n")
+
+    def test_the_parsed_function_is_the_new_one(self):
+        code = graph_function_code(self.root)
+        self.assertIn("GRAPH-COLD", code)
+        for command in ("ensure-vector-indexes", "empty-graph"):
+            self.assertIn(command, code)
+
     def test_the_inline_function_code_fits_the_lambda_limit(self):
-        import textwrap
-        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
-        self.assertLess(len(textwrap.dedent(code)), 4096)
+        self.assertLess(len(graph_function_code(self.root)), 4096)
 
     def _ns(self, falkordb=None):
         """The function's inline code, executed with stand-ins for boto3 and falkordb (it imports both at module level now)."""
         import sys
-        import textwrap
         import types
 
-        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0])
+        code = graph_function_code(self.root)
         calls = []
         fake_boto3 = types.ModuleType("boto3")
         fake_boto3.client = lambda name, **kw: calls.append(("client", name)) or types.SimpleNamespace(
@@ -204,7 +247,10 @@ class OpsWorkflowTests(unittest.TestCase):
         import pathlib
         import yaml
         script = pathlib.Path(__file__).with_name("graph_plane_ops.py")
-        import graph_plane_ops as ops
+        # loaded by path: CI runs this file with `python -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py` from the repo root
+        spec = importlib.util.spec_from_file_location("graph_plane_ops_for_deploy_test", script)
+        ops = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ops)
         wf = yaml.safe_load((self.root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
         inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
         function_list = tuple(self._ns()["_COMMANDS"])
