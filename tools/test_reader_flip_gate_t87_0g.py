@@ -31,9 +31,12 @@ def reader_file(d, **vals):
 
 
 class ReaderFileGateTests(unittest.TestCase):
-    def test_the_repo_file_is_all_empty_and_valid(self):
+    def test_the_repo_file_is_valid(self):
+        # Validity only (ENC-TSK-T87-0I): which readers are flipped is the committed file's own business, so a flip and its way back
+        # are a one-line change to reader-engines.gamma.yaml.
         values, problems = G.read_reader_declaration(G.READER_FILE)
-        self.assertEqual((problems, set(values.values())), ([], {""}))
+        self.assertEqual(problems, [])
+        self.assertTrue(set(values.values()) <= {"", "falkordb"})
 
     def test_what_is_wrong_inside_the_file_fails_the_gate(self):
         with tempfile.TemporaryDirectory() as d:

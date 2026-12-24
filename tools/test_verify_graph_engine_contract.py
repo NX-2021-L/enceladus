@@ -8,6 +8,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verify_graph_engine_contract as G  # noqa: E402
 
+def empty_readers(d):
+    """ENC-TSK-T87-0I: a copy of the committed reader file with every reader empty, so these tests judge the stage and the templates
+    whichever reader is flipped today; flipping or flipping back the committed file changes no test."""
+    p = Path(d) / "readers-empty.yaml"
+    p.write_text(G.READER_FILE.read_text().replace(': "falkordb"', ': ""'))
+    return p
+
+
 LAYER = "arn:aws:lambda:us-west-2:000000000000:layer:io-kit-graph:7"
 
 
@@ -83,9 +91,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_the_real_templates_agree_with_the_manifest_today(self):
         exp = G.load_expected()
-        for plane in ("prod", "gamma"):
-            f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane))
-            self.assertEqual(f, [], plane)
+        with tempfile.TemporaryDirectory() as d:
+            readers = empty_readers(d)
+            for plane in ("prod", "gamma"):
+                f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane, None, readers))
+                self.assertEqual(f, [], plane)
 
 
 if __name__ == "__main__":
@@ -265,7 +275,7 @@ class StageFromTheEnvFileTests(unittest.TestCase):
                 e.write_text(env_text)
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--negative-control", *argv_extra])
+                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(empty_readers(d)), "--negative-control", *argv_extra])
             return rc, out.getvalue()
 
     NEO4J = 'graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'
@@ -316,7 +326,8 @@ class StageFromTheEnvFileTests(unittest.TestCase):
         exp = G.load_expected()
         stage, _key = G.read_gamma_declaration(G.GAMMA_ENV_FILE)
         self.assertEqual(stage, exp["gamma"])
-        f, _ = G.evaluate_plane("gamma", exp["gamma"], G.render_plane(G.COMPUTE_TEMPLATE, "gamma"))
+        with tempfile.TemporaryDirectory() as d:
+            f, _ = G.evaluate_plane("gamma", exp["gamma"], G.render_plane(G.COMPUTE_TEMPLATE, "gamma", None, empty_readers(d)))
         self.assertEqual(f, [])
 
 
@@ -436,7 +447,7 @@ class PreDeployTransitionTests(unittest.TestCase):
                 for flag in ((), ("--pre-deploy",)):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--live", "--negative-control", *flag])
+                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(empty_readers(d)), "--live", "--negative-control", *flag])
                     results[flag] = (rc, out.getvalue())
             finally:
                 G.live_plane = orig

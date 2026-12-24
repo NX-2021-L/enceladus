@@ -6,6 +6,6 @@
 # Known blocker for graph_query_api (ENC-TSK-T85-0K): its flow-weight and projection-meta writes use forms FalkorDB refuses.
 # Each key appears exactly once; values are "" or "falkordb" only (tools/verify_graph_engine_contract.py pins this file).
 graph_query_api: ""
-graph_health_metrics: ""
+graph_health_metrics: "falkordb"
 prod_health_monitor: ""
 neo4j_backup: ""
