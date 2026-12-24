@@ -232,7 +232,10 @@ def list_tracked_files(repo: str, ref: Optional[str], transport: Transport) -> D
     quoted = urllib.parse.quote(ref or "HEAD", safe="/")
     head = _get(transport, repo, f"/repos/{repo}/commits/{quoted}")
     commit = str(head.get("sha") or "")
-    tree_sha = str(((head.get("commit") or {}).get("tree") or {}).get("sha") or "")
+    try:
+        tree_sha = str(head["commit"]["tree"]["sha"])
+    except (KeyError, TypeError):
+        tree_sha = ""
     if not _SHA_RE.match(commit) or not _SHA_RE.match(tree_sha):
         raise TreeUnavailable(repo, "the ref did not resolve to a commit and a tree")
 
@@ -242,7 +245,10 @@ def list_tracked_files(repo: str, ref: Optional[str], transport: Transport) -> D
         tree = _get(transport, repo, f"/repos/{repo}/git/trees/{tree_sha}?recursive=1")
         if tree.get("truncated") is not False or not isinstance(tree.get("tree"), list):
             raise TreeUnavailable(repo, "GitHub cut the file list short")
-        files = tuple(sorted(e["path"] for e in tree["tree"] if e.get("type") in ("blob", "commit")))
+        try:
+            files = tuple(sorted(str(e["path"]) for e in tree["tree"] if e["type"] in ("blob", "commit")))
+        except (KeyError, TypeError) as exc:
+            raise TreeUnavailable(repo, "GitHub sent a malformed file list") from exc
         _tree_cache[key] = files
         while len(_tree_cache) > _TREE_CACHE_MAX:
             _tree_cache.popitem(last=False)

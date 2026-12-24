@@ -273,6 +273,9 @@ class TrackedFilesTests(unittest.TestCase):
             "no truncated flag": Transport(tree={"tree": ENTRIES}),
             "not found": Transport(status=404),
             "no sha": lambda path: (200, {}),
+            "commit is not a map": lambda path: (200, {"sha": COMMIT_1, "commit": "x"}),
+            "entry without a path": Transport(tree={"tree": [{"type": "blob"}], "truncated": False}),
+            "entry is not a map": Transport(tree={"tree": ["x"], "truncated": False}),
             "not a map": lambda path: (200, []),
             "transport error": boom,
         }
