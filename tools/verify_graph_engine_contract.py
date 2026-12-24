@@ -98,6 +98,21 @@ GAMMA_GRAPH_CALLERS = (
 )
 
 
+# ENC-TSK-T87-0G on v4/main moves one reader at a time to FalkorDB while the writer stays at dual-write. Same rule here.
+GAMMA_GRAPH_WRITER = "devops-graph-sync-gamma"
+
+
+def _flipped_readers_only(stages: Dict[str, Optional[str]], live: Dict[str, Dict[str, Any]]) -> bool:
+    """True when the writer is at dual-write and every other caller is at dual-write, or at falkordb WITH both reader settings."""
+    if stages.get(GAMMA_GRAPH_WRITER) != "dual-write":
+        return False
+    for name, st in stages.items():
+        env = live[name].get("env") or {}
+        if st != "dual-write" and not (st == "falkordb" and "GRAPH_DUAL_WRITE_GRAPH" in env and "FALKORDB_FUNCTION_NAME" in env):
+            return False
+    return True
+
+
 def live_stage_of(fn: Dict[str, Any]) -> Optional[str]:
     """The stage one LIVE function runs at: GRAPH_ENGINE's value; none of the signals = neo4j (the implicit stage). A layer or a connection
     variable WITHOUT GRAPH_ENGINE, or a value outside the three stages, is None (unknown, never guessed)."""
@@ -110,7 +125,8 @@ def live_stage_of(fn: Dict[str, Any]) -> Optional[str]:
 def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str, Dict[str, Any]], missing: List[str]) -> Tuple[List[str], str]:
     """PRE-DEPLOY, live GAMMA only: the compute plan job runs before the change set that moves the stage, so the live gamma plane may be one
     stage away from the declared stage. Accepted: all graph callers at the declared stage, or all at the stage directly before or after it.
-    Fails: a mix, an unknown value, a jump over a stage, an unreadable caller, a signal on any other function."""
+    Also accepted: the writer at dual-write with readers flipped to falkordb (the writer then gives the stage).
+    Fails: any other mix, an unknown value, a jump over a stage, an unreadable caller, a signal on any other function."""
     failures: List[str] = []
     if declared not in STAGE_ORDER:
         return [f"gamma (live): the declared stage {declared!r} is not one of {', '.join(STAGE_ORDER)}"], f"TRANSITION gamma live=? declared={declared}"
@@ -124,6 +140,9 @@ def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str,
     for n in unknown:
         failures.append(f"gamma (live): {n} carries an engine signal that is not a stage ({json.dumps(signals(live[n].get('env') or {}, live[n].get('layers') or []), sort_keys=True)})")
     known = {st for st in stages.values() if st is not None}
+    flipped = not unknown and len(known) > 1 and _flipped_readers_only(stages, live)
+    if flipped:
+        known = {"dual-write"}
     if not unknown and len(known) > 1:
         failures.append("gamma (live): the graph callers are at different stages: " + ", ".join(f"{n}={stages[n]}" for n in sorted(stages)))
     live_label = next(iter(known)) if len(known) == 1 and not unknown else ("mixed" if known else "unknown")
@@ -132,7 +151,8 @@ def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str,
     for name, fn in sorted(live.items()):
         if name not in callers and has_signal(signals(fn.get("env") or {}, fn.get("layers") or [])):
             failures.append(f"gamma (live): {name} is not a graph caller but carries {json.dumps(signals(fn.get('env') or {}, fn.get('layers') or []), sort_keys=True)}")
-    return failures, f"TRANSITION gamma live={live_label} declared={declared}"
+    moved = sorted(n for n, st in stages.items() if st != live_label) if flipped else []
+    return failures, f"TRANSITION gamma live={live_label} declared={declared}" + (f" readers_at_falkordb={','.join(moved)}" if moved else "")
 
 
 def evaluate_live_plane(plane: str, expected: Dict[str, str], live: Dict[str, Dict[str, Any]], missing: List[str], pre_deploy: bool) -> Tuple[List[str], str]:
