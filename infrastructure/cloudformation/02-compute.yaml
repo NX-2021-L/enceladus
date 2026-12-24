@@ -5796,6 +5796,16 @@ Resources:
                   - dynamodb:GetItem
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+              # ENC-TSK-U27-0B (BRD DOC-1CF837073748 5.10): the tracker checks a task's component ids and reads the
+              # ownership-mode rows. Two item reads on one base table: no write, no Query, no Scan, no index. It goes live
+              # on production only with io's release of this template.
+              - Sid: ComponentRegistryRead
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:
