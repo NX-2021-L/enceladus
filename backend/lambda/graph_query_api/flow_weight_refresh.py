@@ -311,13 +311,9 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
 
 def _apply_reinforcement_triples(driver, flow_by_edge, edge_ids, delta, mu, chunk_size) -> List[str]:
     """Non-neo4j engines: match each relationship on (source id, type, target id)."""
-    cypher = (
-        "UNWIND $rows AS row "
-        "MATCH (a {record_id: row.src})-[r]->(b {record_id: row.dst}) WHERE type(r) = row.rtype "
-        "WITH DISTINCT r, row "
-        "SET r.flow_weight = coalesce(r.flow_weight, $default) "
-        "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
-    )
+    import falkordb_forms as _fforms  # ENC-TSK-T85-0K: the text the plane script proves on the engine
+
+    cypher = _fforms.REINFORCEMENT_TRIPLES_CYPHER
     triples = []
     for eid in edge_ids:
         parts = str(eid).split("|")
@@ -363,12 +359,9 @@ def _apply_decay(driver, touched_edge_ids: List[str], mu: float, edge_types: Lis
             "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
         )
     else:
-        cypher = (
-            f"MATCH (s)-[r:{edge_union}]->(d) "
-            "WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched "
-            "WITH DISTINCT r "
-            "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
-        )
+        import falkordb_forms as _fforms  # ENC-TSK-T85-0K
+
+        cypher = _fforms.decay_cypher(edge_union)
     try:
         with _graph_repo.as_repository(driver).session() as session:
             session.run(

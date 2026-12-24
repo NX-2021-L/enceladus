@@ -114,11 +114,11 @@ class TemplateShapeTests(unittest.TestCase):
     def with_callers(self, t):
         for name in G.GRAPH_CALLERS:
             t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
-        for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G: the dual-write graph key rides two of the five callers
+        for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G: the dual-write graph key rides three callers
             t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         return t
 
-    def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_two_callers(self):
+    def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_three_callers(self):
         t = self.with_callers(self.tpl())
         self.assertEqual(G.check_template_shape(t), [])
         t["Resources"]["GraphSyncFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = "bare"
@@ -127,7 +127,8 @@ class TemplateShapeTests(unittest.TestCase):
         del t["Resources"]["GraphHealthMetricsFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
         t = self.with_callers(self.tpl())
-        t["Resources"]["Neo4jBackupFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        other = sorted(G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)[0]  # a graph caller that is not one of the three
+        t["Resources"][other]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
 
     def test_the_real_template_passes(self):

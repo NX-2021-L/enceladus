@@ -191,6 +191,55 @@ class OpsWorkflowTests(unittest.TestCase):
         self.assertIn("_MAX_EVIDENCE", fn)
         self.assertIn("bad evidence chunk", fn)
 
+    def test_the_backup_function_gets_the_graph_key_only_where_the_other_two_sites_do(self):
+        """ENC-TSK-T85-0J: production and gamma at stage neo4j render the backup function exactly as before (the new key is absent there)."""
+        template = load_template_refusing_duplicate_keys((self.root / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text())
+        res = template["Resources"]
+
+        def site(name):
+            return res[name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
+
+        backup = site("Neo4jBackupFunction")
+        for other in ("GraphSyncFunction", "GraphHealthMetricsFunction"):
+            self.assertEqual(backup, site(other), other)  # the identical !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref AWS::NoValue]
+        self.assertEqual(backup[0], "FalkorDBStageOn")
+        cond = template["Conditions"]["FalkorDBStageOn"]
+        # the tags are dropped by the loader: !And [ !Not [ !Equals [ !Ref A, "" ] ], !Not [ !Equals [ !Ref B, "neo4j" ] ] ] reads as
+        # [ [ ["A", ""] ], [ ["B", "neo4j"] ] ]: true when every referenced parameter differs from its value
+        terms = [(x[0][0], x[0][1]) for x in cond]
+        self.assertEqual(terms, [("EnvironmentSuffix", ""), ("GraphEngineStage", "neo4j")])
+
+        def stage_on(suffix, stage):
+            vals = {"EnvironmentSuffix": suffix, "GraphEngineStage": stage}
+            return all(vals[ref] != value for ref, value in terms)
+
+        self.assertFalse(stage_on("", "neo4j"))            # production now: key absent
+        self.assertFalse(stage_on("", "dual-write"))       # production never carries the stage conditions
+        self.assertFalse(stage_on("-gamma", "neo4j"))      # gamma at stage neo4j: key absent, the function renders as before
+        self.assertTrue(stage_on("-gamma", "dual-write"))  # gamma with dual-write on: key present
+
+    def test_the_second_nightly_rule_and_its_permission_exist_only_while_the_stage_is_not_neo4j(self):
+        """ENC-TSK-T85-0J: production and gamma at stage neo4j render no new resource; at dual-write exactly one rule and one permission more."""
+        template = load_template_refusing_duplicate_keys((self.root / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text())
+        res = template["Resources"]
+        rule, perm = res["Neo4jBackupSecondSchedule"], res["Neo4jBackupSecondPermission"]
+        self.assertEqual((rule["Condition"], perm["Condition"]), ("FalkorDBStageOn", "FalkorDBStageOn"))
+        self.assertEqual(rule["Type"], "AWS::Events::Rule")
+        self.assertEqual(perm["Type"], "AWS::Lambda::Permission")
+        self.assertEqual(perm["Properties"]["Principal"], "events.amazonaws.com")
+        self.assertEqual(perm["Properties"]["SourceArn"], "Neo4jBackupSecondSchedule.Arn")  # exactly this rule, like the existing one
+        self.assertEqual(res["Neo4jBackupPermission"]["Properties"]["SourceArn"], "Neo4jBackupSchedule.Arn")
+        self.assertEqual(rule["Properties"]["ScheduleExpression"], "cron(20 4 * * ? *)")  # an hour after gamma's 03:20 nightly
+        target = rule["Properties"]["Targets"][0]
+        self.assertEqual(target["Input"][1:], ['{"source_engine": "neo4j"}', '{"source_engine": "falkordb"}'])
+        self.assertEqual(target["Input"][0], "FalkorDBStageIsPrimary")
+        self.assertEqual(template["Conditions"]["FalkorDBStageIsPrimary"], ["GraphEngineStage", "falkordb"])
+        # the existing rule is unchanged and unconditional
+        self.assertNotIn("Condition", res["Neo4jBackupSchedule"])
+        self.assertNotIn("Condition", res["Neo4jBackupPermission"])
+        # the rule names stay inside the deploy role's events:PutRule pattern rule/enceladus-*
+        self.assertTrue(str(rule["Properties"]["Name"][0] if isinstance(rule["Properties"]["Name"], list) else rule["Properties"]["Name"]).startswith("enceladus-"))
+
     def test_the_template_has_one_graph_function_and_no_repeated_key(self):
         text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
         template = load_template_refusing_duplicate_keys(text)  # raises on any repeated key at any level
