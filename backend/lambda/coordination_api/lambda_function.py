@@ -14666,8 +14666,14 @@ def _handle_components_update(
     # ENC-TSK-S82 / ENC-ISS-805: governed fields are io-only (human allowlisted
     # decider). The checkout-service-assistant key keeps its server-to-server
     # allowance for the two transition-type fields only.
+    # ENC-TSK-U25-0H / ENC-ISS-979: identity and ownership fields are governed
+    # too -- they decide which files a component owns.
     _decider_denied = None
-    _gov_fields = {"lifecycle_status", "status", "project_id", "component_id"}
+    _gov_fields = {
+        "lifecycle_status", "status", "project_id", "component_id",
+        "ownership_claims", "component_repo_dir", "component_class",
+        "component_address_class", "component_address", "github_repo",
+    }
     if _gov_fields & set(body.keys()):
         _decider_denied = _require_component_decider(claims)
     elif not (_is_assistant_request(event) and set(body.keys()) & {"transition_type", "required_transition_type"}):
