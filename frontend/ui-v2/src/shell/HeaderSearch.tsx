@@ -3,6 +3,7 @@ import type { IndexRow } from '@io-kit/search'
 import type { ProjectSummary } from '../api/projects'
 import { inferRecordNavigation } from '../api/projectRegistry'
 import { matchActionCommands } from '../actions/commands'
+import { RecordId } from '../components/RecordId'
 import { feedRecordHref } from '../routes/feedRecordTypes'
 import { documentHref, recordHrefForType } from '../routes/recordLink'
 import { suggestRows } from '../search/corpusSource'
@@ -12,6 +13,7 @@ import './headerSearch.css'
  * DVP-TSK-995 (design D13): the header "Search…" box is the kit SearchLauncher. A 44px magnifier at every width plus
  * Cmd/Ctrl-K opens a sheet with one input; instant suggestions come from the local corpus index (and a record-id jump
  * and the registry action commands the old palette offered); Enter or "See all results" routes to /feed?q=.
+ * ENC-TSK-U73: the id of a result has its copy button; the launcher styles the id, so RecordId brings no class of its own.
  */
 export function buildHeaderSuggestions(text: string, rows: readonly IndexRow[], projects: ProjectSummary[]): SearchSuggestion[] {
   const out: SearchSuggestion[] = []
@@ -54,6 +56,7 @@ export function HeaderSearch({
       placeholder="Search records"
       suggest={async (text) => buildHeaderSuggestions(text, rows, projects)}
       onNavigate={onNavigate}
+      renderRecordId={(id) => <RecordId id={id} className="" nested />}
     />
   )
 }
