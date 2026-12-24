@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { BubbleMenu, type BubbleMenuProps } from './BubbleMenu'
-import { loadOrFallback, usePhoneShellStore } from './phoneShell'
+import { loadOrFallback, reloadToLatest, usePhoneShellStore } from './phoneShell'
 import { PhoneSearchBar, chosenFor, withChosen } from '../search/PhoneSearchBar'
 import type { Query } from '@io-kit/search'
 import { isDetailPath } from './PhoneBubble'
@@ -190,6 +190,38 @@ describe('when the bubble cannot be downloaded', () => {
     const never = vi.fn().mockRejectedValue(new Error('gone'))
     expect(await loadOrFallback(never, 'stand-in')).toEqual({ default: 'stand-in' })
     expect(never).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('reloading out of an old cached version', () => {
+  const withWorker = (registration: unknown) => {
+    const container = Object.assign(new EventTarget(), { getRegistration: () => Promise.resolve(registration) })
+    Object.defineProperty(navigator, 'serviceWorker', { value: container, configurable: true })
+    return container
+  }
+  afterEach(() => Reflect.deleteProperty(navigator, 'serviceWorker'))
+
+  it('lets the waiting worker take over before it reloads', async () => {
+    const order: string[] = []
+    const waiting = Object.assign(new EventTarget(), {
+      state: 'installed',
+      postMessage: (message: { type: string }) => {
+        order.push(message.type)
+        container.dispatchEvent(new Event('controllerchange'))
+      },
+    })
+    const container = withWorker({ waiting, update: () => Promise.resolve() })
+    await reloadToLatest(() => order.push('reload'))
+    expect(order).toEqual(['SKIP_WAITING', 'reload'])
+  })
+  it('reloads all the same without a worker, offline, or when the worker never answers', async () => {
+    const reload = vi.fn()
+    await reloadToLatest(reload)
+    withWorker({ waiting: null, installing: null, update: () => Promise.reject(new Error('offline')) })
+    await reloadToLatest(reload)
+    withWorker({ waiting: Object.assign(new EventTarget(), { state: 'installed', postMessage: () => {} }), update: () => Promise.resolve() })
+    await reloadToLatest(reload, 5)
+    expect(reload).toHaveBeenCalledTimes(3)
   })
 })
 

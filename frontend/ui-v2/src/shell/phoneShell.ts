@@ -87,6 +87,31 @@ export async function loadOrFallback<T>(load: () => Promise<T>, fallback: T): Pr
   }
 }
 
+/**
+ * Reload onto the newest release. A plain reload is answered by the old service worker with the old page, which asks for
+ * the same missing file again, so a waiting worker takes over first. Offline changes are not touched.
+ */
+export async function reloadToLatest(reload: () => void = () => window.location.reload(), patience = 5000): Promise<void> {
+  const workers = navigator.serviceWorker as ServiceWorkerContainer | undefined
+  const takeOver = async () => {
+    const registration = await workers?.getRegistration()
+    if (!registration) return
+    await registration.update().catch(() => undefined)
+    const next = registration.waiting ?? registration.installing
+    if (!next) return
+    await new Promise<void>((done) => {
+      workers?.addEventListener('controllerchange', () => done(), { once: true })
+      const activate = () => {
+        if (next.state === 'installed') next.postMessage({ type: 'SKIP_WAITING' })
+      }
+      next.addEventListener('statechange', activate)
+      activate()
+    })
+  }
+  await Promise.race([takeOver().catch(() => undefined), new Promise((done) => setTimeout(done, patience))])
+  reload()
+}
+
 interface PasteBridge {
   webkit?: { messageHandlers?: { shellPaste?: { postMessage: (body: null) => Promise<unknown> } } }
 }
