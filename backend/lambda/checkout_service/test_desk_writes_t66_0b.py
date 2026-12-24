@@ -4,6 +4,7 @@ Nothing here touches the network or AWS: the tracker, the registry, the lease ro
 advance are all fakes, and every value is synthetic. The strict claim check is tested against the real
 gate in lambda_function.py with a fake DynamoDB.
 """
+import dataclasses
 import importlib.util
 import json
 import os
@@ -355,6 +356,85 @@ def test_a_project_with_no_repo_of_its_own_inherits_nothing():
         {"repo": "NX-2021-L/a", "read_class": "readable", "write": True}, {"repo": "NX-2021-L/b", "read_class": "readable", "write": True}]}]))
     st, out = dw.run("pr_open", two.deps(lease_repos=NO_LEASE), PROJECT, TASK, body())
     assert st == 422 and out["code"] == "REPO_AMBIGUOUS"
+
+
+# ENC-TSK-U43: a second writable repo on a project must not stop the desk for tasks that name no repo.
+
+
+def _entry(repo, write=True):
+    return {"repo": repo, "read_class": "readable", "write": write, "merge_mark": "io_word"}
+
+
+def _resolved(main, *entries, project="acme", **task_over):
+    """(status, code, the repo the desk called GitHub for, the projects whose record was read) for one pr_open."""
+    env = Env(task=task(**task_over), registry=code_repos.build_registry([
+        {"project_id": project, "code_repos": list(entries)}, {"project_id": "other", "code_repos": [_entry("org/other")]}]))
+    asked = []
+
+    def main_repo(project_id):
+        asked.append(project_id)
+        if isinstance(main, Exception):
+            raise main
+        return main
+
+    deps = dataclasses.replace(env.deps(lease_repos=NO_LEASE), main_repo=main_repo)
+    st, out = dw.run("pr_open", deps, project, TASK, body())
+    repos = {"/".join(c[1].split("/")[2:4]) for c in env.calls}
+    assert len(repos) <= 1
+    return st, out.get("code"), (repos.pop() if repos else None), asked
+
+
+@pytest.mark.parametrize("main", ["https://github.com/org/app", "org/app", "https://github.com/Org/App.git"])
+def test_several_writable_repos_use_the_one_the_project_record_names(main):
+    st, _, repo, asked = _resolved(main, _entry("org/zeta"), _entry("org/app"))
+    assert st in (200, 201) and repo == "org/app" and asked == ["acme"]
+
+
+@pytest.mark.parametrize("main", ["", None, "not a repo", "org/unlisted", "org/other"])
+def test_several_writable_repos_stay_ambiguous_without_a_clear_main_one(main):
+    """No repo field, one that is no owner/name, one no project lists, one another project owns."""
+    st, code_, repo, _ = _resolved(main, _entry("org/zeta"), _entry("org/app"))
+    assert (st, code_, repo) == (422, "REPO_AMBIGUOUS", None)
+
+
+def test_a_main_repo_that_is_not_writable_is_never_used():
+    st, code_, repo, _ = _resolved("org/main", _entry("org/main", write=False), _entry("org/a"), _entry("org/b"))
+    assert (st, code_, repo) == (422, "REPO_AMBIGUOUS", None)
+
+
+def test_the_tasks_own_repo_still_wins_and_one_writable_repo_needs_no_main_one():
+    st, _, repo, asked = _resolved("org/app", _entry("org/app"), _entry("org/zeta"), github_repo="org/zeta")
+    assert st in (200, 201) and repo == "org/zeta" and asked == []
+    st, _, repo, asked = _resolved("org/app", _entry("org/app", write=False), _entry("org/zeta"))
+    assert st in (200, 201) and repo == "org/zeta" and asked == []
+
+
+def test_an_unread_project_record_is_said_so_and_nothing_is_guessed():
+    st, code_, repo, _ = _resolved(RuntimeError("AccessDenied"), _entry("org/app"), _entry("org/zeta"))
+    assert (st, code_, repo) == (503, "REGISTRY_UNAVAILABLE", None)
+
+
+def test_the_route_reads_the_repo_field_of_the_one_project_record():
+    spec = importlib.util.spec_from_file_location("checkout_lf_u43_wiring", os.path.join(HERE, "lambda_function.py"))
+    lf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lf)
+    reads = []
+
+    class Table:
+        item = {"repo": {"S": "https://github.com/org/app"}}
+
+        def get_item(self, **kw):
+            reads.append(kw)
+            return {"Item": self.item} if self.item is not None else {}
+
+    lf._ddb = Table()
+    main_repo = lf._desk_deps().main_repo
+    assert main_repo("acme") == "https://github.com/org/app"
+    assert [r["Key"] for r in reads] == [{"project_id": {"S": "acme"}}] and reads[0]["TableName"] == lf.PROJECTS_TABLE
+    Table.item = {}  # a record with no repo field, and no record: neither asks a parent or a child
+    assert main_repo("acme") == ""
+    Table.item = None
+    assert main_repo("acme") == "" and len(reads) == 3
 
 
 def test_the_lease_is_asked_for_only_on_the_repos_that_need_it():
