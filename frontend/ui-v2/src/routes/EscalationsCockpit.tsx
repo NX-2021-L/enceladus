@@ -6,7 +6,7 @@
  * State ownership: records live in TanStack Query; useState holds only view state (the open
  * row key, bucket, draft note, chosen candidate).
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, Copy } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -27,16 +27,24 @@ import {
 } from './escalationCockpit'
 import { EscalationTarget } from './EscalationTarget'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
-import { DeliveryLeasePanel } from './DeliveryLeasePanel'
+import type { DeliveryLeasePanel as LeasePanelType } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
 import { notifyApi } from '../notifications/notifyApi'
-import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { loadOrFallback, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import { PhoneSheet } from '../shell/PhoneSheet'
 import { copyText } from '../utils/copyText'
 import './escalations.css'
 import { CopyIdButton } from '../components/CopyIdButton'
 import { RecordId } from '../components/RecordId'
 import { TextWithIds } from '../components/TextWithIds'
+
+// Only a delivery_lease card needs it, so the first load does not carry it (ENC-TSK-U79).
+const DeliveryLeasePanel = lazy(() =>
+  loadOrFallback<typeof LeasePanelType>(() => import('./DeliveryLeasePanel').then((m) => m.DeliveryLeasePanel), LeasePanelMissing))
+
+function LeasePanelMissing() {
+  return <p className="ev2-esc__prose">The delivery permission did not load. Reload the page to see it.</p>
+}
 
 const POLL_INTERVAL_MS = 30_000
 /** An id in a table cell never breaks at its hyphens; the table scrolls sideways instead. */
@@ -310,7 +318,9 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
             <div className="ev2-esc__actions ev2-esc__actions--closed">This escalation is {focusRow.status}: decisions are only available while it is pending. <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button></div>
           )}
           {/* ENC-TSK-T66-0G: an approved delivery_lease card shows its lease and io's one way to end it. */}
-          <DeliveryLeasePanel card={focusRow.card} />
+          {focusRow.card.mutation_type === 'delivery_lease' && (
+            <Suspense fallback={null}><DeliveryLeasePanel card={focusRow.card} /></Suspense>
+          )}
         </div>
       )}
       {phoneSlots && focusRow && (
