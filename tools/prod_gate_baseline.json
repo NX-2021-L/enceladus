@@ -8,7 +8,19 @@
   "workflows": {
     "_build.yml": {
       "class": "inert",
-      "notes": "reusable build; artifact staging only, no runtime mutation"
+      "notes": "reusable build; artifact staging only, no runtime mutation",
+      "ungated_write_steps": [
+        {
+          "job": "build",
+          "step": "Build + upload artifacts",
+          "reason": "uploads the built Lambda zips to the artifacts bucket; nothing runs from them until a gated deploy job promotes them"
+        },
+        {
+          "job": "build-mcp-code",
+          "step": "Package enceladus-mcp-code",
+          "reason": "uploads the packaged zip to the artifacts bucket; nothing runs from it until a gated deploy job promotes it"
+        }
+      ]
     },
     "_deploy.yml": {
       "class": "already-gated",
@@ -26,7 +38,14 @@
     },
     "build-lambda-artifacts.yml": {
       "class": "inert",
-      "notes": "S3 artifact staging bucket writes only; no live function/stack mutation"
+      "notes": "S3 artifact staging bucket writes only; no live function/stack mutation",
+      "ungated_write_steps": [
+        {
+          "job": "upload-artifacts",
+          "step": "Upload artifacts to S3",
+          "reason": "uploads build artifacts only; the deploy workflows that use them are gated"
+        }
+      ]
     },
     "cfn-drift-audit.yml": {
       "class": "inert",
@@ -62,14 +81,28 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-L82; mirrors cloudformation-monitoring-stack-deploy.yml plan/apply split; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed"
+      "notes": "ENC-TSK-L82; mirrors cloudformation-monitoring-stack-deploy.yml plan/apply split; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed",
+      "ungated_write_steps": [
+        {
+          "job": "plan",
+          "step": "Clean up ROLLBACK_COMPLETE stack if present (gamma self-heal, prod fail-closed)",
+          "reason": "deletes only a ROLLBACK_COMPLETE stack, and only when ENVIRONMENT_SUFFIX is -gamma; a prod stack in that state exits 1 (fail-closed)"
+        }
+      ]
     },
     "cloudformation-appsync-events-stack-deploy.yml": {
       "class": "conditional",
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-M56 + DVP-TSK-928 (io ruling E41-R2): plan/apply split mirroring cloudformation-monitoring-stack-deploy.yml; apply environment by resolved plane (v4/** or schedule or target_environment=gamma -> gamma, else prod with io as required reviewer). The production plane (stack enceladus-appsync-events) is Cognito-only with no ApiKey resource; the monthly schedule and the API-key renewal are pinned gamma via github.event_name == 'schedule' in ENVIRONMENT_SUFFIX; ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed."
+      "notes": "ENC-TSK-M56 + DVP-TSK-928 (io ruling E41-R2): plan/apply split mirroring cloudformation-monitoring-stack-deploy.yml; apply environment by resolved plane (v4/** or schedule or target_environment=gamma -> gamma, else prod with io as required reviewer). The production plane (stack enceladus-appsync-events) is Cognito-only with no ApiKey resource; the monthly schedule and the API-key renewal are pinned gamma via github.event_name == 'schedule' in ENVIRONMENT_SUFFIX; ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed.",
+      "ungated_write_steps": [
+        {
+          "job": "plan",
+          "step": "Clean up ROLLBACK_COMPLETE stack if present (gamma self-heal)",
+          "reason": "the step runs only when env.ENVIRONMENT_SUFFIX == -gamma (step if), so it never runs on the prod plane"
+        }
+      ]
     },
     "cloudformation-codedeploy-stack-deploy.yml": {
       "class": "prod-mutating",
@@ -97,7 +130,14 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-J63 plan/apply split; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed"
+      "notes": "ENC-TSK-J63 plan/apply split; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed",
+      "ungated_write_steps": [
+        {
+          "job": "plan",
+          "step": "Clean up ROLLBACK_COMPLETE stack if present (gamma self-heal, prod fail-closed)",
+          "reason": "deletes only a ROLLBACK_COMPLETE stack, and only when ENVIRONMENT_SUFFIX is -gamma; a prod stack in that state exits 1 (fail-closed)"
+        }
+      ]
     },
     "cloudformation-opensearch-node-stack-deploy.yml": {
       "class": "already-gated",
@@ -111,14 +151,28 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-N18; mirrors cloudformation-appconfig-governance-stack-deploy.yml plan/apply split for the new 11-appconfig-rhythm-tenants.yaml stack; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed"
+      "notes": "ENC-TSK-N18; mirrors cloudformation-appconfig-governance-stack-deploy.yml plan/apply split for the new 11-appconfig-rhythm-tenants.yaml stack; apply environment by ref (v4/* -> gamma, else prod); ROLLBACK_COMPLETE cleanup is gamma-self-heal / prod-fail-closed",
+      "ungated_write_steps": [
+        {
+          "job": "plan",
+          "step": "Clean up ROLLBACK_COMPLETE stack if present (gamma self-heal, prod fail-closed)",
+          "reason": "deletes only a ROLLBACK_COMPLETE stack, and only when ENVIRONMENT_SUFFIX is -gamma; a prod stack in that state exits 1 (fail-closed)"
+        }
+      ]
     },
     "cloudformation-ui-cdn-stack-deploy.yml": {
       "class": "conditional",
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-K52 / T1 (v4 UI Deploy Pipeline, DOC-3EE4F709EC98) plan/apply split; apply environment by ref (v4/* -> gamma, else prod). Deploys the 07-ui-cdn S3+CloudFront stack for frontend/ui-v2; gamma stands up on merge to v4/main, prod is a gated flip later"
+      "notes": "ENC-TSK-K52 / T1 (v4 UI Deploy Pipeline, DOC-3EE4F709EC98) plan/apply split; apply environment by ref (v4/* -> gamma, else prod). Deploys the 07-ui-cdn S3+CloudFront stack for frontend/ui-v2; gamma stands up on merge to v4/main, prod is a gated flip later",
+      "ungated_write_steps": [
+        {
+          "job": "plan",
+          "step": "Recover a failed/rolled-back stack before the change-set (gamma self-heal, prod fail-closed)",
+          "reason": "deletes a failed stack only when ENVIRONMENT_SUFFIX is -gamma; on prod it exits 1 before any delete (ENC-ISS-816)"
+        }
+      ]
     },
     "component-registry-guard.yml": {
       "class": "inert",

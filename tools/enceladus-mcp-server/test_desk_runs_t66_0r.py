@@ -226,7 +226,8 @@ def test_the_environment_gate_refusal_says_in_plain_words_that_it_is_io_s():
 def test_a_production_refusal_for_a_run_is_worded_for_runs_not_for_pull_requests():
     post = Post(answer=(403, {"success": False, "verb": "run_dispatch", "code": "PRODUCTION_IS_IOS", "message": "main is production"}))
     err = post.client().write("github.run.dispatch", args_for("github.run.dispatch", ref="main"))["error"]
-    assert "never re-runs, starts or dispatches one" in err["message"] and "pull request into the production branch" not in err["message"]
+    # ENC-TSK-U07: the words now say how io's word applies to a run of the production branch
+    assert "head_sha you read" in err["message"] and "run_mark io_word" in err["message"] and "pull request into the production branch" not in err["message"]
 
 
 def test_a_lease_refusal_keeps_the_lease_reason_in_its_details():
@@ -267,7 +268,7 @@ def test_no_answer_carries_a_token_a_title_or_a_body():
 
 def test_the_extra_refusal_rows_do_not_change_the_pull_request_verbs_own_wording():
     assert dw._REFUSALS["PRODUCTION_IS_IOS"][2].startswith("Do not open, update or merge a pull request into the production branch")
-    assert dru.RUN_WRITE_ACTIONS == ("github.run.rerun", "github.run.start", "github.run.dispatch")
+    assert dru.RUN_WRITE_ACTIONS == ("github.run.rerun", "github.run.start", "github.run.dispatch", "github.run.cancel")
     assert not (set(dru.VERBS.values()) & set(dw.VERBS.values()))
 
 
@@ -329,8 +330,8 @@ def test_workflow_is_ios_says_io_runs_those_workflows_himself():
     assert "IAM" in text and "io runs them himself" in text and "dry_run true" in text
 
 
-def test_io_word_is_sent_as_true_only_and_only_on_start_and_rerun():
-    for action in ("github.run.rerun", "github.run.start"):
+def test_io_word_is_sent_as_true_only_on_start_rerun_cancel_and_dispatch():
+    for action in ("github.run.rerun", "github.run.start", "github.run.cancel"):
         post = Post()
         post.client().write(action, args_for(action, io_word=True))
         assert post.calls[0][1]["io_word"] is True
@@ -340,27 +341,33 @@ def test_io_word_is_sent_as_true_only_and_only_on_start_and_rerun():
         post = Post()
         post.client().write(action, args_for(action))
         assert "io_word" not in post.calls[0][1]
+    # ENC-TSK-U07: a dispatch on the production branch takes io_word with head_sha; the route judges the rest
     post = Post()
-    out = post.client().write("github.run.dispatch", args_for("github.run.dispatch", io_word=True))
-    assert out["error"]["code"] == "UNKNOWN_ARGUMENT" and not post.calls  # a dispatch never takes io's word
+    post.client().write("github.run.dispatch", args_for("github.run.dispatch", ref="main", io_word=True, head_sha="A" * 40))
+    assert post.calls[0][1]["io_word"] is True and post.calls[0][1]["head_sha"] == "a" * 40
+    post = Post()
+    out = post.client().write("github.run.dispatch", args_for("github.run.dispatch", io_word="yes"))
+    assert out["error"]["code"] == "INVALID_INPUT" and not post.calls
+    post = Post()
+    out = post.client().write("github.run.cancel", args_for("github.run.cancel", head_sha="short"))
+    assert out["error"]["code"] == "INVALID_INPUT" and not post.calls
 
 
-def test_a_production_refusal_on_start_and_rerun_tells_how_io_word_applies_and_on_dispatch_it_does_not():
+def test_a_production_refusal_tells_how_io_word_applies_on_every_run_verb():
     answer = (403, {"success": False, "verb": "run_start", "code": "PRODUCTION_IS_IOS", "message": "main is production"})
-    for action in ("github.run.rerun", "github.run.start"):
+    for action in ("github.run.rerun", "github.run.start", "github.run.dispatch", "github.run.cancel"):
         text = Post(answer=answer).client().write(action, args_for(action))["error"]["message"]
-        assert "io_word true" in text and "pull_request runs only" in text
-    text = Post(answer=answer).client().write("github.run.dispatch", args_for("github.run.dispatch", ref="main"))["error"]["message"]
-    assert "io_word" not in text
+        assert "io_word true" in text and "head_sha" in text and "never touched" in text
 
 
-def test_the_schema_offers_io_word_on_start_and_rerun_only():
+def test_the_schema_offers_io_word_on_every_run_write_and_head_sha_where_the_production_branch_is_in_play():
     from mcp_server.action_schemas import ACTION_INPUT_SCHEMAS
 
-    for tool in ("github_run_rerun", "github_run_start"):
+    for tool in ("github_run_rerun", "github_run_start", "github_run_dispatch", "github_run_cancel"):
         props = ACTION_INPUT_SCHEMAS[tool]["properties"]
         assert props["io_word"]["type"] == "boolean" and "io_word" not in ACTION_INPUT_SCHEMAS[tool]["required"]
-    assert "io_word" not in ACTION_INPUT_SCHEMAS["github_run_dispatch"]["properties"]
+    for tool in ("github_run_rerun", "github_run_dispatch", "github_run_cancel"):
+        assert ACTION_INPUT_SCHEMAS[tool]["properties"]["head_sha"]["type"] == "string"
 
 
 # ------------------------------------------------------------------------------------------ include_body and log_tail

@@ -1645,7 +1645,7 @@ WRITE_AUDIT_TOOLS = frozenset({
     "checkout_recover",  # ENC-TSK-T66-0P
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",  # ENC-TSK-T66-0C
     "github_commit_create",  # ENC-TSK-T66-0O
-    "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_run_rerun", "github_run_start", "github_run_dispatch", "github_run_cancel",  # ENC-TSK-T66-0R, U07
     "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
     "github_pr_ready", "github_pr_label",  # ENC-TSK-U07
 })
@@ -11872,6 +11872,11 @@ async def _run_write(action: str, args: dict) -> list[TextContent]:
     return _result_text(await asyncio.to_thread(lambda: _run_write_client().write(action, passed)))
 
 
+async def _github_run_cancel(args: dict) -> list[TextContent]:
+    """github.run.cancel: cancel a queued or running run; never retried automatically (ENC-TSK-U07)."""
+    return await _run_write("github.run.cancel", args)
+
+
 async def _github_run_rerun(args: dict) -> list[TextContent]:
     """github.run.rerun: re-run a finished run (its failed jobs by default); never retried automatically."""
     return await _run_write("github.run.rerun", args)
@@ -12349,6 +12354,7 @@ _TOOL_HANDLERS = {
     "github_run_list": _github_run_list,
     "github_deploy_lambda": _github_deploy_lambda,
     "github_run_rerun": _github_run_rerun,
+    "github_run_cancel": _github_run_cancel,
     "github_run_start": _github_run_start,
     "github_run_dispatch": _github_run_dispatch,
     "github_pr_update": _github_pr_update,

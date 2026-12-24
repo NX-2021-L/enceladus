@@ -15,6 +15,10 @@ Entry fields::
                           read_class, D-28)
     merge_mark            "io_word" | "when_green" (optional; absent == io_word,
                           D-23 and section 5.2: a repo with no mark needs io's word)
+    run_mark              "off" | "io_word" (optional; absent == off). ENC-TSK-U07: io's switch that lets the desk start,
+                          re-start or cancel a deploy workflow on the production branch on io's word alone, honoured only
+                          on a repo with NO separate working branch (default_ref absent or equal to the default branch).
+                          Only io sets it, by the path that sets merge_mark; the desk never writes it.
     default_ref           optional default read ref (a branch or tag name)
     tied_to_other_people  bool (optional, default false); io sets it
     scan_run_id           optional id of a clean scan of the repo (D-25)
@@ -60,6 +64,7 @@ __all__ = [
     "readable_repos",
     "writable_repos",
     "effective_merge_mark",
+    "effective_run_mark",
     "excluded_refusal",
     "unclassified_refusal",
     "load_project_entries",
@@ -69,11 +74,13 @@ __all__ = [
 
 READ_CLASSES = ("readable", "excluded")
 MERGE_MARKS = ("io_word", "when_green")
+RUN_MARKS = ("off", "io_word")
 ENTRY_FIELDS = (
     "repo",
     "read_class",
     "write",
     "merge_mark",
+    "run_mark",
     "default_ref",
     "tied_to_other_people",
     "scan_run_id",
@@ -153,6 +160,12 @@ def validate_entry(raw: Any, index: int = 0) -> Tuple[Optional[Dict[str, Any]], 
             _problem(f"{base}/merge_mark", "INVALID_INPUT", f"merge_mark must be one of {list(MERGE_MARKS)} or absent")
         )
 
+    run_mark = raw.get("run_mark")
+    if run_mark is not None and run_mark not in RUN_MARKS:
+        problems.append(
+            _problem(f"{base}/run_mark", "INVALID_INPUT", f"run_mark must be one of {list(RUN_MARKS)} or absent")
+        )
+
     default_ref = raw.get("default_ref")
     if default_ref is not None and not (isinstance(default_ref, str) and _REF_RE.match(default_ref)):
         problems.append(_problem(f"{base}/default_ref", "INVALID_INPUT", "default_ref must be a ref name"))
@@ -193,6 +206,8 @@ def validate_entry(raw: Any, index: int = 0) -> Tuple[Optional[Dict[str, Any]], 
     }
     if merge_mark is not None:
         entry["merge_mark"] = merge_mark
+    if run_mark is not None:
+        entry["run_mark"] = run_mark
     if default_ref is not None:
         entry["default_ref"] = default_ref
     if scan_run_id is not None:
@@ -298,6 +313,20 @@ def effective_merge_mark(entry: Optional[Mapping[str, Any]]) -> str:
     """A repo with no merge mark is treated as io's word (section 5.2)."""
     mark = (entry or {}).get("merge_mark")
     return mark if mark in MERGE_MARKS else "io_word"
+
+
+def effective_run_mark(entry: Optional[Mapping[str, Any]], default_branch: str = "") -> str:
+    """"io_word" only when the entry says so AND the repo has no separate working branch (ENC-TSK-U07). A repo whose
+    registry entry names a working branch different from its default branch (enceladus) never gets it: there only the
+    gated rule applies. ``default_branch`` is the repo's default branch when the caller knows it; without it a
+    default_ref is taken as a separate working branch (fail closed)."""
+    entry = entry or {}
+    if entry.get("run_mark") != "io_word":
+        return "off"
+    working = str(entry.get("default_ref") or "")
+    if working and working != default_branch:
+        return "off"
+    return "io_word"
 
 
 def excluded_refusal(repo: str) -> str:
