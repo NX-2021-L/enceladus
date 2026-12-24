@@ -14,6 +14,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 import tenant_invoker  # noqa: E402
+import pytest
 
 
 TENANT_CONFIG = {
@@ -139,6 +140,7 @@ class InvokeTenantsTests(unittest.TestCase):
         self.assertEqual(invoked_names, ["good"])
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class SilentTenantDetectionTests(unittest.TestCase):
     @mock.patch.object(tenant_invoker, "_list_stanza_tenants", return_value=["alpha"])
     def test_reporting_tenant_resets_streak(self, _list):

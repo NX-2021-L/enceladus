@@ -239,3 +239,10 @@
     color: var(--enc-frost);
   }
 }
+
+/* ENC-ISS-992: the feed's reading pane links to the page where the card is decided. */
+.ev2-esc__panelink {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+}

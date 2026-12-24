@@ -36,6 +36,12 @@ class Routes(Base):
         p = mock.patch.object(lf, "_get_tracker_record", return_value=None)
         p.start()
         self.addCleanup(p.stop)
+        # ENC-TSK-U46: lambda_handler resolves its own module through sys.modules; another test file
+        # may have registered a different copy of lambda_function there (and its real DynamoDB
+        # client). Pin the module under test.
+        pm = mock.patch.dict(sys.modules, {lf.__name__: lf})
+        pm.start()
+        self.addCleanup(pm.stop)
 
     def call(self, method, rest="", body=None, claims=SERVICE, query=None):
         path = pings.PATH_PREFIX + rest

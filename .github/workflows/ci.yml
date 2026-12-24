@@ -333,6 +333,9 @@ jobs:
             echo "== $d"
             (cd "backend/lambda/$d" && python3 -m pytest -q -p no:cacheprovider)
           done
+          # ENC-TSK-T85-0L: the plane scripts' own tests (statement-run, export-load, the FalkorDB form checks) ran in no job.
+          echo "== infrastructure/graph-plane (plane scripts)"
+          python3 -m pytest -q -p no:cacheprovider infrastructure/graph-plane/test_graph_plane_ops.py
 
       - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
         run: |
@@ -468,6 +471,16 @@ jobs:
           python3 -m pip install --quiet boto3 moto pyjwt cryptography pytest
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_sci_never_leaves_t66_0z.py test_agent_id_alloc.py -q -p no:cacheprovider
+
+      # ENC-TSK-T75-0O: the template-render tests of the gamma cost work ran nowhere in CI (like ENC-ISS-972 for the sci
+      # tests): the search-network switch (T73-0J), the 02-compute bundle (T75-0N), the monitoring notification
+      # (T75-0O) and the topic resolver. Render-only: no AWS, no network.
+      - name: Template render tests of the cost work (ENC-TSK-T73-0J, T75-0N, T75-0O)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml pytest
+          python3 -m pytest tests/infrastructure/test_search_network_switch_t73_0j.py tests/infrastructure/test_compute_bundle_t75_0n.py tests/infrastructure/test_monitoring_notify_t75_0o.py -q -p no:cacheprovider
+          (cd tools && python3 -m pytest test_resolve_monitoring_alarm_topic.py -q -p no:cacheprovider)
 
       # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. The module, the
       # delivery_lease card in the ENC-FTR-121 queue (request writes a card, only io's approved card
