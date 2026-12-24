@@ -18,7 +18,6 @@ import { Table } from '../components/StackedTable'
 import { Tabs } from '../components/StripTabs'
 import { Tag, UrgencyBadge } from '../components/Pill'
 import { StatusPill } from '../components/StatusPill'
-import { RecordLink } from '../components/RecordLink'
 import { useCanExecute } from '../auth/useCan'
 import { useEscalationRealtimeNonce } from './GateInboxPanel'
 import {
@@ -26,6 +25,7 @@ import {
   ESCALATION_FEED_KEY, fetchCockpitFeed, hubVerdict, normalizeCard, replaceCard, reviewOrder,
   type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
+import { EscalationTarget } from './EscalationTarget'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
 import { DeliveryLeasePanel } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
@@ -191,7 +191,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       id: 'target', header: 'Target record',
       cell: (row: EscalationRow) => (
         <span className="ev2-esc__mono">
-          <span style={ONE_LINE}><RecordLink id={row.targetRecordId} /></span>
+          <span style={ONE_LINE}><EscalationTarget row={row} /></span>
           {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
         </span>
       ),
@@ -558,7 +558,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
       <div className="ev2-esc__mono">
-        <RecordLink id={row.targetRecordId} /> {row.title}
+        <EscalationTarget row={row} /> {row.title}
         {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
       </div>
       <button type="button" className="ev2-esc__idlink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -604,7 +604,7 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
           { label: 'Kind', value: row.kind, mono: true },
           { label: 'Risk', value: <UrgencyBadge value={row.risk} title="Gate risk" /> },
           { label: 'Project', value: row.projectId, mono: true },
-          { label: 'Target record', value: <RecordLink id={row.targetRecordId} />, mono: true },
+          { label: 'Target record', value: <EscalationTarget row={row} />, mono: true },
           { label: 'Requested by', value: <TextWithIds text={row.requestedBy} />, mono: true },
           { label: 'Expires', value: card.expiresAt ? `${card.expiresAt} (${card.onExpire})` : '—', mono: true },
           { label: 'Created', value: row.createdAt ?? '—', mono: true },

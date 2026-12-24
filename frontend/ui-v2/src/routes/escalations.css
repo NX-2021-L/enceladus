@@ -54,6 +54,11 @@
   border-radius: 3px;
 }
 
+.ev2-esc__runlink {
+  display: inline-flex;
+  align-items: center;
+}
+
 /* Drift marker — the target record moved after the escalation was filed. */
 .ev2-esc__drift {
   margin-left: 8px;
@@ -207,6 +212,9 @@
 
 /* ENC-TSK-U41: phones. The note sheet behind Deny in the bubble: Cancel is its close button, both are half its width. */
 @media (max-width: 48rem) {
+  .ev2-esc__runlink {
+    min-height: 44px;
+  }
   .ev2-esc__bulkbar {
     display: flex;
     flex-wrap: wrap;
