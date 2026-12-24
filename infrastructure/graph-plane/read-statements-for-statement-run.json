@@ -155,7 +155,7 @@
   },
   {
    "id": "R12",
-   "class": "RUN",
+   "class": "DIALECT",
    "callers": [
     "gqa._query_sheaf_cohomology",
     "gqa._query_sheaf_cohomology[explicit ids]"
@@ -165,7 +165,12 @@
     "project_id"
    ],
    "statement": "MATCH (n) WHERE n.project_id = $project_id AND NOT 'Project' IN labels(n) AND n.record_id IS NOT NULL RETURN n.record_id AS record_id, n.status AS status, CASE WHEN n.embedding IS NULL THEN 0 ELSE size(n.embedding) END AS embedding_dim LIMIT $limit",
-   "rule": "ids"
+   "falkordb_form": "MATCH (n) WHERE n.project_id = $project_id AND NOT 'Project' IN labels(n) AND n.record_id IS NOT NULL RETURN n.record_id AS record_id, n.status AS status, CASE WHEN n.embedding IS NULL THEN 0 ELSE $embedding_dim END AS embedding_dim LIMIT $limit",
+   "falkordb_params_added": {
+    "embedding_dim": 256
+   },
+   "falkordb_reason": "size() refuses a vecf32 value (Type mismatch: expected List, String, or Null but was VecF32); the dimension is the length the pipeline enforces (graph_repo.EMBEDDING_DIMENSIONS)",
+   "rule_for_the_form": "the same column values on both engines (256 or 0 per node)"
   },
   {
    "id": "R13",
