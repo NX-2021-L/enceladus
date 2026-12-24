@@ -133,6 +133,7 @@ class StatementRunTests(unittest.TestCase):
     GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
                  {"etype": "RELATES_TO", "s": "A", "e": "D"}]
     left = 0
+    readback_rows = {}
 
     def _fn(self, path_rows, walk_rows, probe=None, fail_probe=False):
         fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
@@ -147,6 +148,9 @@ class StatementRunTests(unittest.TestCase):
                 return walk_rows
             if "queryNodes" in cypher:
                 return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
+            for rb in ops.READBACKS:
+                if cypher == rb["cypher"]:
+                    return outer.readback_rows.get(rb["name"], rb["good"])
             if cypher == "MATCH (n) RETURN count(n) AS c" or cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
                 return [{"c": outer.left}]
             if cypher == ops.ID_PROBE:
@@ -462,9 +466,11 @@ class DualWriteFormTests(unittest.TestCase):
         r = ops.run_shapes(fn, [self.EMB, self.UPS, self.READ], rewrite=self._rw())
         dw = r["dual_write_form"]
         self.assertEqual((dw["write_shapes"], dw["changed_by_rewrite"], dw["accepted"]), (2, 1, 2))
-        self.assertIn("vecf32($embedding)", [c for c, _ in fn.sent if "embedding" in c][-1])
-        self.assertTrue(any("RETURN n LIMIT" in c for c, _ in fn.sent))
-        self.assertEqual(sum(1 for c, _ in fn.sent if "RETURN n LIMIT" in c), 1)  # the read ran once, in the raw list
+        # each shape is sent ONCE; the embedding write only in the rewritten form (to_secondary_dialect changes nothing else)
+        emb = [c for c, _ in fn.sent if "embedding" in c and "MATCH (n:Task {record_id: $rid})" in c]
+        self.assertEqual(len(emb), 1)
+        self.assertIn("vecf32($embedding)", emb[0])
+        self.assertEqual(sum(1 for c, _ in fn.sent if "RETURN n LIMIT" in c), 1)
         self.assertEqual(dw["gating_rejected"], [])
 
     def test_a_write_the_replay_form_gets_rejected_for_is_gating(self):
@@ -497,6 +503,46 @@ class DualWriteFormTests(unittest.TestCase):
         ev = ops.statement_run(fn, "abcdef123456")
         self.assertFalse(ev["dual_write_writes_ok"])
         self.assertFalse(ev["passed"])
+        self.assertTrue(ev["statement_shapes"]["dual_write_form"]["gating_rejected"])
+
+    def test_accepted_without_a_matching_read_back_fails_the_run(self):
+        t = StatementRunTests()
+        for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
+                          ("batched_edges_present", [{"belongs": 0, "child_of": 1}]),
+                          ("relationship_upsert", [{"c": 0, "title": None}]), ("recipe_run", [])):
+            t.readback_rows = {name: bad}
+            fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+            ev = ops.statement_run(fn, "abcdef123456")
+            self.assertFalse(ev["readbacks_ok"], name)
+            self.assertFalse(ev["passed"], name)
+
+    def test_seeds_exist_before_the_shapes_and_deletes_run_last(self):
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        shapes = ops.load_shapes(golden)
+        seeds = ops.seed_statements(shapes)
+        for label in ("Task", "Issue", "Feature", "Recipe", "RecipeRun", "AgentSession", "Generation"):
+            self.assertTrue(any(f"(n:{label} " in x for x in seeds), label)
+        self.assertFalse(any("Project" in x for x in seeds))
+        fn = self._fn()
+        r = ops.run_shapes(fn, shapes, rewrite=self._rw(), between=lambda: fn.sent.append(("<<readbacks>>", None)))
+        order = [c for c, _ in fn.sent]
+        mark = order.index("<<readbacks>>")
+        self.assertTrue(all("DELETE" not in c.upper().split("SET")[0] or c.startswith("<<") for c in order[:mark]))
+        self.assertTrue(any("DETACH DELETE" in c for c in order[mark:]))
+        self.assertEqual(r["dual_write_form"]["batched_executed"], 12)
+
+    def test_a_batched_shape_gets_one_real_row_with_the_keys_it_reads(self):
+        sh = {"text": ("UNWIND $__rows AS __row CALL { WITH __row MERGE (n:Task {record_id: __row.record_id}) "
+                       "SET n += __row.props SET n.status = __row.status_val } RETURN count(*) AS __n"),
+              "params": ["__rows"], "callers": ["gs.batched_repository_flush"]}
+        fn = self._fn()
+        ops.run_shapes(fn, [sh], rewrite=self._rw())
+        rows = fn.sent[0][1]["__rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["record_id"], rows[0]["status_val"]), ("y", "x"))
+        self.assertIsInstance(rows[0]["props"], dict)
+        self.assertEqual(rows[0]["props"]["title"], "batched")
 
     def test_nested_map_probe_reports_rejected_and_accepted_apart(self):
         rej = ops.run_shapes(self._fn(lambda c, p: isinstance((p.get("props") or {}).get("meta"), dict)),

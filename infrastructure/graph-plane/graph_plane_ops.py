@@ -191,7 +191,7 @@ NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT"
               "CREATE VECTOR INDEX", "DROP INDEX", "db.labels", "db.relationshipTypes", "db.propertyKeys",
               "db.schema", "db.index.vector.queryNodes", "apoc.")
 LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch",
-              "touched")
+              "touched", "owned")
 MAP_NAMES = ("props", "properties")
 # The property kinds graph_sync really writes: string, integer, float, boolean, list of strings, and a missing value (None).
 PROPS_REAL = {"title": "t", "status": "open", "priority": 2, "score": 0.5, "is_placeholder": False,
@@ -243,68 +243,177 @@ def _is_write(text: str) -> bool:
     return bool(WRITE_RE.search(text))
 
 
+def _is_delete(text: str) -> bool:
+    return bool(re.search(r"\bDELETE\b", text, re.I))
+
+
 def _has_sink(callers: List[str]) -> bool:
     return any(str(c).split(".")[0] in SINK_CALLERS for c in callers)
 
 
-def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
-               rewrite: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
-    """Two lists. RAW: every shape as the pre-seam tree sent it. DUAL_WRITE_FORM: every WRITE shape as the seam's replay
-    sends it (``rewrite`` is graph_repo.to_secondary_dialect). A write rejected in the second list, from a caller that has
-    a sink, fails the run (``gating_rejected``); reads stay evidence only."""
-    out = _run_raw(fn, shapes)
-    if rewrite is None:
-        return out
-    writes = [sh for sh in shapes if _is_write(sh["text"]) and not any(tok in sh["text"] for tok in NEO4J_ONLY)]
-    dw: Dict[str, Any] = {"write_shapes": len(writes), "changed_by_rewrite": 0, "accepted": 0, "rejected": [],
-                          "gating_rejected": [], "not_replayed_by_configuration_rejected": []}
-    for sh in writes:
-        sent = rewrite(sh["text"])
-        if sent != sh["text"]:
-            dw["changed_by_rewrite"] += 1
-        params = {name: _fixture_value(name) for name in sh["params"]}
-        try:
-            fn.query(sent, params)
-            dw["accepted"] += 1
-        except Exception as exc:  # noqa: BLE001
-            rec = {"text": sent[:600], "callers": sh["callers"], "error": str(exc)[:300]}
-            dw["rejected"].append(rec)
-            (dw["gating_rejected"] if _has_sink(sh["callers"]) else dw["not_replayed_by_configuration_rejected"]).append(rec)
-    out["dual_write_form"] = dw
-    # a nested map in a property map: rejected is the expected answer; accepted means a real record can carry one
-    probe: List[Dict[str, Any]] = []
-    for sh in writes:
-        if "props" not in sh["params"]:
+ROW_KEY_RE = re.compile(r"__row\.(\w+)")
+PROPS_BATCHED = dict(PROPS_REAL, title="batched")
+
+
+def _row_value(key: str) -> Any:
+    """A batched row carries the keys the statement reads from __row. Node ids are 'y' here (the per-record shapes use
+    'x'), so a read-back can tell which of the two wrote a value."""
+    if key == "__i":
+        return 0
+    if key in ("record_id", "rid"):
+        return "y"
+    if key in MAP_NAMES:
+        return dict(PROPS_BATCHED)
+    return _fixture_value(key)
+
+
+def _batched_rows(text: str, props: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    keys = sorted(set(ROW_KEY_RE.findall(text)) | ({"__i"} if "__row.__i" in text else set()))
+    if "UNWIND $__rows" not in text:
+        return None
+    row = {k: _row_value(k) for k in keys}
+    if props is not None and "props" in row:
+        row["props"] = props
+    return [row]
+
+
+def _params_for(sh: Dict[str, Any], props: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    rows = _batched_rows(sh["text"], props)
+    if rows is not None:
+        return {"__rows": rows}
+    params = {name: _fixture_value(name) for name in sh["params"]}
+    if props is not None and "props" in params:
+        params["props"] = props
+    return params
+
+
+LABEL_RE = re.compile(r"\(\s*\w*\s*:\s*`?([A-Za-z_]\w*)`?")
+
+
+def seed_statements(shapes: List[Dict[str, Any]]) -> List[str]:
+    """For every label a write shape names, two nodes (record_id x and y, project x), so the shapes' MATCH ... SET and MATCH
+    ... MERGE bodies really run: with nothing to match they only parse (ENC-TSK-T85-0H)."""
+    labels = set()
+    for sh in shapes:
+        if _is_write(sh["text"]) and not any(tok in sh["text"] for tok in NEO4J_ONLY):
+            labels.update(LABEL_RE.findall(sh["text"]))
+    labels -= {"Project", "GdsProjectionMeta"}
+    out = []
+    for lab in sorted(labels):
+        if not IDENT_RE.match(lab):
             continue
-        params = {name: _fixture_value(name) for name in sh["params"]}
-        params["props"] = dict(PROPS_NESTED)
-        try:
-            fn.query(rewrite(sh["text"]), params)
-            probe.append({"callers": sh["callers"], "rejected": False})
-        except Exception as exc:  # noqa: BLE001
-            probe.append({"callers": sh["callers"], "rejected": True, "error": str(exc)[:200]})
-    out["nested_map_probe"] = {"statements": probe, "all_rejected": bool(probe) and all(x["rejected"] for x in probe)}
+        out.append(f"UNWIND ['x', 'y'] AS i MERGE (n:{lab} {{record_id: i}}) "
+                   "SET n.project_id = 'x', n.is_placeholder = false")
     return out
 
 
-def _run_raw(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
+               rewrite: Optional[Callable[[str], str]] = None,
+               between: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+    """Each shape once. A WRITE shape is sent in the form the dual-write replay sends (``rewrite`` is
+    graph_repo.to_secondary_dialect; it changes only the embedding SET, so every other write is identical to the pre-seam
+    text). A write rejected from a caller that has a sink (gs, backfill, ghm) is ``gating_rejected`` and fails the run; writes
+    from callers without a sink, and every read, stay evidence. Batched shapes (UNWIND $__rows ... CALL {...}) get one real
+    row with the keys the statement reads. DELETE shapes run last, after ``between`` (the read-backs), so the nodes the
+    writes created are still there to read."""
     ok: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     neo4j_only: List[Dict[str, Any]] = []
-    for sh in shapes:
+    dw: Dict[str, Any] = {"write_shapes": 0, "changed_by_rewrite": 0, "accepted": 0, "batched_executed": 0,
+                          "gating_rejected": [], "not_replayed_by_configuration_rejected": []}
+    probe: List[Dict[str, Any]] = []
+    rw = rewrite or (lambda q: q)
+
+    def one(sh: Dict[str, Any]) -> None:
         text = sh["text"]
-        if any(tok in text for tok in NEO4J_ONLY):
-            neo4j_only.append({"text": text[:300], "callers": sh["callers"]})
-            continue
-        params = {name: _fixture_value(name) for name in sh["params"]}
+        write = _is_write(text)
+        sent = rw(text) if write else text
+        params = _params_for(sh)
+        if write:
+            dw["write_shapes"] += 1
+            dw["changed_by_rewrite"] += int(sent != text)
+            dw["batched_executed"] += int("__rows" in params)
         try:
-            fn.query(text, params)
-            ok.append({"text": text[:120], "callers": sh["callers"]})
+            fn.query(sent, params)
+            ok.append({"text": sent[:120], "callers": sh["callers"]})
+            dw["accepted"] += int(write)
         except Exception as exc:  # noqa: BLE001 - a rejection is the finding, not a crash
-            rejected.append({"text": text[:600], "callers": sh["callers"], "error": str(exc)[:300]})
+            rec = {"text": sent[:600], "callers": sh["callers"], "error": str(exc)[:300], "write": write}
+            rejected.append(rec)
+            if write:
+                (dw["gating_rejected"] if _has_sink(sh["callers"])
+                 else dw["not_replayed_by_configuration_rejected"]).append(rec)
+
+    live: List[Dict[str, Any]] = []
+    for sh in shapes:
+        if any(tok in sh["text"] for tok in NEO4J_ONLY):
+            neo4j_only.append({"text": sh["text"][:300], "callers": sh["callers"]})
+        else:
+            live.append(sh)
+    first = [sh for sh in live if not _is_delete(sh["text"])]
+    last = sorted((sh for sh in live if _is_delete(sh["text"])), key=lambda sh: sh["text"].startswith("MATCH (n) DETACH"))
+    for sh in first:
+        one(sh)
+    if between is not None:
+        between()
+    # a nested map inside props: what FalkorDB refuses; rejected is the expected answer, accepted means a real record
+    # that carries one would be written
+    for sh in first:
+        if _is_write(sh["text"]) and ("props" in sh["params"] or "__row.props" in sh["text"]):
+            try:
+                fn.query(rw(sh["text"]), _params_for(sh, dict(PROPS_NESTED)))
+                probe.append({"callers": sh["callers"], "rejected": False})
+            except Exception as exc:  # noqa: BLE001
+                probe.append({"callers": sh["callers"], "rejected": True, "error": str(exc)[:200]})
+    for sh in last:
+        one(sh)
     return {"distinct_statements": len(shapes), "accepted": len(ok), "rejected": len(rejected),
-            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected,
-            "neo4j_only": neo4j_only}
+            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected, "neo4j_only": neo4j_only,
+            "dual_write_form": dw,
+            "nested_map_probe": {"statements": probe, "all_rejected": bool(probe) and all(x["rejected"] for x in probe)}}
+
+
+# Read-backs: "accepted" is not proof. After the writes, read what they should have left. Each entry: name, statement,
+# the rows that count as right (``good`` is also what the unit tests' fake answers).
+READBACKS: List[Dict[str, Any]] = [
+    {"name": "node_upsert", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.title AS title, n.priority AS priority, "
+     "n.score AS score, n.is_placeholder AS ph, n.tags AS tags, n.status AS status, n.description AS description",
+     "good": [{"title": "t", "priority": 2, "score": 0.5, "ph": False, "tags": ["a", "b"], "status": "x",
+               "description": None}]},
+    {"name": "relationship_upsert", "cypher": "MATCH ()-[r:ADVANCES_GENERATION {source_id: 'x', target_id: 'y'}]->() "
+     "RETURN count(r) AS c, max(r.title) AS title", "good": None},
+    {"name": "agent_node", "cypher": "MATCH (n:AgentSession {record_id: 'x'}) RETURN n.title AS title, "
+     "n.is_placeholder AS ph", "good": [{"title": "t", "ph": False}]},
+    {"name": "recipe_run", "cypher": "MATCH (n:RecipeRun {record_id: 'x'}) RETURN n.title AS title, "
+     "n.gate_escalation_id AS gesc, n.gate_step_id AS gstep", "good": [{"title": "t", "gesc": "x", "gstep": "x"}]},
+    {"name": "batched_upsert_property", "cypher": "MATCH (n:Task {record_id: 'y'}) RETURN n.title AS title, "
+     "n.status AS status", "good": [{"title": "batched", "status": "x"}]},
+    {"name": "batched_edges_present", "cypher": "MATCH (n:Task {record_id: 'y'})-[:BELONGS_TO]->(:Project {project_id: 'x'}) "
+     "WITH count(*) AS belongs MATCH (:Task {record_id: 'x'})-[:CHILD_OF]->(:Task {record_id: 'y'}) "
+     "RETURN belongs AS belongs, count(*) AS child_of", "good": None},
+]
+READBACKS[1]["good"] = [{"c": 144, "title": "t"}]
+READBACKS[5]["good"] = [{"belongs": 1, "child_of": 1}]
+
+
+def _readback_ok(name: str, rows: List[Dict[str, Any]]) -> bool:
+    if name == "relationship_upsert":
+        return len(rows) == 1 and rows[0].get("c", 0) >= 1 and rows[0].get("title") == "t"
+    if name == "batched_edges_present":
+        return len(rows) == 1 and rows[0].get("belongs", 0) >= 1 and rows[0].get("child_of", 0) >= 1
+    good = [r for r in READBACKS if r["name"] == name][0]["good"]
+    return rows == good
+
+
+def run_readbacks(fn: GraphFunction) -> List[Dict[str, Any]]:
+    out = []
+    for rb in READBACKS:
+        try:
+            rows = fn.query(rb["cypher"])
+            out.append({"name": rb["name"], "ok": _readback_ok(rb["name"], rows), "rows": rows})
+        except Exception as exc:  # noqa: BLE001
+            out.append({"name": rb["name"], "ok": False, "error": str(exc)[:200]})
+    return out
 
 
 VEC_LABEL = "VecProbe"
@@ -383,8 +492,13 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
-            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden),
-                                                      rewrite=_seam_modules()[0].to_secondary_dialect)
+            shapes = load_shapes(golden)
+            for stmt in seed_statements(shapes):
+                fn.query(stmt)
+            evidence["seeded_labels"] = len(seed_statements(shapes))
+            evidence["statement_shapes"] = run_shapes(
+                fn, shapes, rewrite=_seam_modules()[0].to_secondary_dialect,
+                between=lambda: evidence.__setitem__("readbacks", run_readbacks(fn)))
         except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
     finally:
@@ -406,7 +520,9 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     dw = shapes.get("dual_write_form")
     # a write shape the seam would replay (a caller with a sink) and the engine rejects fails the run; a run whose shape
     # step could not run at all (no dual_write_form) fails too, since the writes are then unproven
-    evidence["dual_write_writes_ok"] = dw is not None and not dw["gating_rejected"]
+    readbacks = evidence.get("readbacks") or []
+    evidence["readbacks_ok"] = bool(readbacks) and all(r["ok"] for r in readbacks)
+    evidence["dual_write_writes_ok"] = dw is not None and not dw["gating_rejected"] and evidence["readbacks_ok"]
     evidence["passed"] = (all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
                           and evidence["scratch_empty"] and "cleanup_error" not in evidence
                           and evidence["dual_write_writes_ok"])
