@@ -22,7 +22,9 @@ batch_tx_fallback = True.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -591,6 +593,128 @@ def _run_waves(tx: Any, waves: List[List[_Group]]) -> None:
 
 
 # ---------------------------------------------------------------------------------------
+# Dual-write (ENC-TSK-T85-0C, BRD V5-FR-2). The primary engine stays authoritative: its flush runs
+# exactly as before, and only AFTER it returns are the committed records' statements replayed on
+# a secondary engine, inside a bounded wait. A secondary failure, timeout or missing setting is
+# recorded in an outcome and never raised, never delays the primary beyond the wait, and never
+# changes a record's primary result. Off unless GRAPH_DUAL_WRITE=on.
+# ---------------------------------------------------------------------------------------
+Statements = List[Tuple[str, Dict[str, Any]]]
+
+
+class SecondaryOutcome:
+    """What happened to one record on the secondary: ``ok`` True, or False with ``error``."""
+
+    __slots__ = ("record", "ok", "error", "ms")
+
+    def __init__(self, record: StagedRecord, ok: bool, error: Optional[str], ms: float) -> None:
+        self.record = record
+        self.ok = ok
+        self.error = error
+        self.ms = ms
+
+
+def dual_write_enabled() -> bool:
+    return (os.environ.get("GRAPH_DUAL_WRITE") or "off").strip().lower() in ("on", "true", "1")
+
+
+def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) -> Callable[[Statements], None]:
+    """Sink that replays statements on the in-network graph function (``op=query``) by direct
+    invoke. The function holds the FalkorDB connection; callers never see its credentials."""
+    holder: Dict[str, Any] = {}
+
+    def _sink(statements: Statements) -> None:
+        if "c" not in holder:
+            if client is not None:
+                holder["c"] = client
+            else:
+                import boto3
+                from botocore.config import Config
+
+                holder["c"] = boto3.client("lambda", config=Config(retries={"max_attempts": 1},
+                                                                    read_timeout=5, connect_timeout=2))
+        for query, params in statements:
+            payload = json.dumps({"op": "query", "graph": graph, "cypher": query, "params": params},
+                                 default=str).encode()
+            resp = holder["c"].invoke(FunctionName=function_name, InvocationType="RequestResponse",
+                                      Payload=payload)
+            if resp.get("FunctionError"):
+                raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
+                raise RuntimeError(f"secondary function error: {str(raw)[:300]}")
+
+    return _sink
+
+
+def sink_from_env() -> Optional[Callable[[Statements], None]]:
+    fn = os.environ.get("GRAPH_DUAL_WRITE_FUNCTION", "").strip()
+    graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
+    if not fn or not graph:
+        return None
+    return lambda_invoke_sink(fn, graph)
+
+
+class DualWriteNeo4jRepository(Neo4jRepository):
+    """Neo4j primary plus a best-effort secondary. Everything except ``flush`` is inherited."""
+
+    def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[[Statements], None]] = None,
+                 on_secondary: Callable[[List[SecondaryOutcome]], None] = lambda outs: None,
+                 wait_s: float = 2.0, **kwargs: Any) -> None:
+        super().__init__(driver, **kwargs)
+        self._sink = secondary_sink
+        self._on_secondary = on_secondary
+        self._wait_s = float(wait_s)
+        self.secondary_outcomes: List[SecondaryOutcome] = []
+
+    def flush(self) -> None:
+        records = list(self._pending)
+        super().flush()
+        if not records or self._sink is None:
+            return
+        try:
+            self._replay([r for r in records if r.error is None])
+        except Exception:  # noqa: BLE001 - nothing on the secondary may reach the primary outcome
+            logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
+
+    def _replay(self, records: List[StagedRecord]) -> None:
+        deadline = time.perf_counter() + self._wait_s
+        outcomes: List[SecondaryOutcome] = []
+        for rec in records:
+            t0 = time.perf_counter()
+            if t0 >= deadline:
+                outcomes.append(SecondaryOutcome(rec, False, "secondary wait exceeded", 0.0))
+                continue
+            try:
+                self._sink([(st.query, st.params) for st in rec.statements])  # type: ignore[misc]
+                outcomes.append(SecondaryOutcome(rec, True, None, (time.perf_counter() - t0) * 1000.0))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[WARNING] dual-write secondary failed for %s: %s", rec.key, exc)
+                outcomes.append(SecondaryOutcome(rec, False, str(exc)[:300],
+                                                 (time.perf_counter() - t0) * 1000.0))
+        self.secondary_outcomes = outcomes
+        try:
+            self._on_secondary(outcomes)
+        except Exception:  # noqa: BLE001
+            logger.exception("[ERROR] dual-write secondary marker callback failed")
+
+
+def _neo4j_repo(handle: Any, repo_options: Dict[str, Any]) -> Neo4jRepository:
+    """Neo4j repository, dual-writing when GRAPH_DUAL_WRITE=on and a sink is configured."""
+    on_secondary = repo_options.pop("on_secondary", None)
+    sink = repo_options.pop("secondary_sink", None)
+    if dual_write_enabled():
+        sink = sink or sink_from_env()
+        if sink is not None:
+            extra: Dict[str, Any] = {}
+            if on_secondary is not None:
+                extra["on_secondary"] = on_secondary
+            return DualWriteNeo4jRepository(handle, secondary_sink=sink,
+                                            wait_s=float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0")),
+                                            **extra, **repo_options)
+        logger.warning("[WARNING] GRAPH_DUAL_WRITE is on but no secondary function is configured; off")
+    return Neo4jRepository(handle, **repo_options)
+
+
+# ---------------------------------------------------------------------------------------
 # Adapter factory (ENC-TSK-T83-0A). Every Lambda and tool opens its graph handle here; no
 # other module imports a graph driver. GRAPH_ENGINE selects the adapter (default neo4j).
 # ---------------------------------------------------------------------------------------
@@ -632,8 +756,9 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
 
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
     if which == "neo4j":
-        return Neo4jRepository(handle, **repo_options)
+        return _neo4j_repo(handle, repo_options)
     if which == "falkordb":
+        repo_options.pop("on_secondary", None)
         return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
@@ -667,8 +792,9 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
             auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
             **(driver_options or {}),
         )
-        return Neo4jRepository(driver, **repo_options)
+        return _neo4j_repo(driver, repo_options)
     if which == "falkordb":
+        repo_options.pop("on_secondary", None)
         return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
                                                  **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

@@ -242,6 +242,9 @@ class _WaTimedSession:
 PROJECTION_ONLY_ATTRS = frozenset({
     "projection_status", "projected_version_seq", "t_projected", "feed_published_version_seq",
     "write_kind",  # ENC-TSK-S47-0B: marker writers flip it to "marker"; governed writes set "governed"
+    # ENC-TSK-T85-0C: the secondary engine's own marker (dual-write); consumer-owned like the primary's
+    "secondary_projection_status", "secondary_projected_version_seq", "t_secondary_projected",
+    "secondary_projection_error",
 })
 TRACKER_TABLE = os.environ.get("TRACKER_TABLE", "devops-project-tracker")
 DOCUMENTS_TABLE = os.environ.get("DOCUMENTS_TABLE", "documents")
@@ -302,6 +305,44 @@ def _mark_source_projected(new_image: Dict[str, Any], vseq: int, ddb: Any = None
         code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
         if code != "ConditionalCheckFailedException":
             logger.warning("[WARN] projection_status update failed (non-fatal): %s", exc)
+        return False
+
+
+def _mark_source_secondary(new_image: Dict[str, Any], vseq: int, ok: bool, error: Optional[str] = None,
+                           ddb: Any = None) -> bool:
+    """ENC-TSK-T85-0C: the secondary engine's own marker on the source item. Never raises and never
+    touches the primary marker (projection_status / projected_version_seq)."""
+    try:
+        if "document_id" in new_image and "record_id" not in new_image:
+            table, key, pk = DOCUMENTS_TABLE, {"document_id": new_image["document_id"]}, "document_id"
+        elif "project_id" in new_image and "record_id" in new_image:
+            table, key, pk = TRACKER_TABLE, {"project_id": new_image["project_id"], "record_id": new_image["record_id"]}, "record_id"
+        else:
+            return False
+        values: Dict[str, Any] = {":v": {"N": str(int(vseq))}, ":t": {"N": str(_wa_now_ms())},
+                                  ":wk": {"S": "marker"}}
+        if ok:
+            expr = ("SET secondary_projection_status = :p, secondary_projected_version_seq = :v, "
+                    "t_secondary_projected = :t, write_kind = :wk REMOVE secondary_projection_error")
+            cond = (f"attribute_exists({pk}) AND version_seq = :v AND "
+                    "(attribute_not_exists(secondary_projected_version_seq) OR secondary_projected_version_seq < :v)")
+            values[":p"] = {"S": "projected"}
+        else:
+            expr = ("SET secondary_projection_status = :p, t_secondary_projected = :t, write_kind = :wk, "
+                    "secondary_projection_error = :e")
+            cond = (f"attribute_exists({pk}) AND version_seq = :v AND "
+                    "(attribute_not_exists(secondary_projected_version_seq) OR secondary_projected_version_seq < :v)")
+            values[":p"] = {"S": "failed"}
+            values[":e"] = {"S": (error or "unknown")[:300]}
+        (ddb or _get_s28_ddb()).update_item(
+            TableName=table, Key=key, UpdateExpression=expr, ConditionExpression=cond,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - a stale marker or a DDB hiccup never fails the primary
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+        if code != "ConditionalCheckFailedException":
+            logger.warning("[WARN] secondary projection marker update failed (non-fatal): %s", exc)
         return False
 
 
@@ -2577,7 +2618,20 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # ENC-TSK-S47-0C: one repository per invocation over the module-level driver (built once per
     # container); entity upserts of the batch commit in one UNWIND transaction.
+    def _on_secondary(outcomes: List[Any]) -> None:
+        """ENC-TSK-T85-0C: record each record's secondary outcome as its own marker."""
+        for o in outcomes:
+            try:
+                srec = o.record.meta[2]
+                new_image = (srec.get("dynamodb") or {}).get("NewImage") or {}
+                vseq = _image_version_seq(new_image)
+                if vseq is not None:
+                    _mark_source_secondary(new_image, vseq, o.ok, o.error)
+            except Exception:  # noqa: BLE001
+                logger.exception("[ERROR] secondary marker for one record failed (primary unaffected)")
+
     repo = _graph_repo.bind_repository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
+                                       on_secondary=_on_secondary,
                                        batching=_GRAPH_BATCH_TX, state_property_hash=EMBEDDING_HASH_PROPERTY)
     if repo.batching:
         repo.prefetch_node_state(_wa_prefetch_keys(records))
