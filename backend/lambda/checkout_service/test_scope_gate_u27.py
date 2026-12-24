@@ -223,6 +223,7 @@ class World:
         p.setattr(lf, "_tracker_request", self.tracker)
         p.setattr(lf, "_shared_github_request", self.github)
         p.setattr(lf, "_generate_token", self.token)
+        p.setattr(lf, "_desk_lease", lambda repo, session: {"allowed": True, "reason": "ok", "lease": {"repo": repo, "session_id": session}})
 
     # -- the fakes the service calls --------------------------------------------
 
@@ -458,7 +459,7 @@ def test_observe_stands_and_time_is_bounded_when_a_dependency_hangs(world, monke
     monkeypatch.setattr(sg, "MODE_SECONDS", sg.MODE_SECONDS / scale)
     w = world()
     never = threading.Event()
-    break_dependency(monkeypatch, name, lambda *_a, **_k: never.wait(60))
+    break_dependency(monkeypatch, name, lambda *_a, **_k: never.wait(2))  # eight times the budget
     took = []
     real = lf._scope_call
 
@@ -483,7 +484,7 @@ def test_the_real_budget_of_one_verdict_is_five_seconds(world, monkeypatch, capl
     assert sg.TOTAL_SECONDS["observe"] == 5.0 and sg.READ_SECONDS["observe"] < 5.0
     w = world().ready()
     never = threading.Event()
-    break_dependency(monkeypatch, "github", lambda *_a: never.wait(60))
+    break_dependency(monkeypatch, "github", lambda *_a: never.wait(12))
     caplog.set_level(logging.INFO)
     started = time.monotonic()
     status, body = w.committed(w.push({"a/new.py": "n"}))
