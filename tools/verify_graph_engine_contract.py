@@ -89,6 +89,60 @@ def evaluate_plane(plane: str, expected: str, functions: Dict[str, Dict[str, Any
     return failures, notes
 
 
+STAGE_ORDER = ("neo4j", "dual-write", "falkordb")
+# ENC-TSK-U61 (the same change as v4/main ENC-TSK-U60, tools only): main's template has no stage parameter, so the five graph callers of the
+# gamma plane are pinned by name here (the v4/main gate derives them from the template and fails if the set is not exactly five).
+GAMMA_GRAPH_CALLERS = (
+    "devops-graph-query-api-gamma", "devops-graph-sync-gamma", "enceladus-graph-health-metrics-gamma",
+    "enceladus-neo4j-backup-gamma", "enceladus-prod-health-monitor-gamma",
+)
+
+
+def live_stage_of(fn: Dict[str, Any]) -> Optional[str]:
+    """The stage one LIVE function runs at: GRAPH_ENGINE's value; none of the signals = neo4j (the implicit stage). A layer or a connection
+    variable WITHOUT GRAPH_ENGINE, or a value outside the three stages, is None (unknown, never guessed)."""
+    sig = signals(fn.get("env") or {}, fn.get("layers") or [])
+    if sig["engine"] in (None, ""):
+        return IMPLICIT_ENGINE if not (sig["graph_layer"] or sig["connection_vars"]) else None
+    return sig["engine"] if sig["engine"] in STAGE_ORDER else None
+
+
+def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str, Dict[str, Any]], missing: List[str]) -> Tuple[List[str], str]:
+    """PRE-DEPLOY, live GAMMA only: the compute plan job runs before the change set that moves the stage, so the live gamma plane may be one
+    stage away from the declared stage. Accepted: all graph callers at the declared stage, or all at the stage directly before or after it.
+    Fails: a mix, an unknown value, a jump over a stage, an unreadable caller, a signal on any other function."""
+    failures: List[str] = []
+    if declared not in STAGE_ORDER:
+        return [f"gamma (live): the declared stage {declared!r} is not one of {', '.join(STAGE_ORDER)}"], f"TRANSITION gamma live=? declared={declared}"
+    stages = {}
+    for name in callers:
+        if name in missing or name not in live:
+            failures.append(f"gamma (live): graph caller {name} cannot be read (not deployed), so the transition cannot be proven")
+            continue
+        stages[name] = live_stage_of(live[name])
+    unknown = sorted(n for n, st in stages.items() if st is None)
+    for n in unknown:
+        failures.append(f"gamma (live): {n} carries an engine signal that is not a stage ({json.dumps(signals(live[n].get('env') or {}, live[n].get('layers') or []), sort_keys=True)})")
+    known = {st for st in stages.values() if st is not None}
+    if not unknown and len(known) > 1:
+        failures.append("gamma (live): the graph callers are at different stages: " + ", ".join(f"{n}={stages[n]}" for n in sorted(stages)))
+    live_label = next(iter(known)) if len(known) == 1 and not unknown else ("mixed" if known else "unknown")
+    if len(known) == 1 and not unknown and abs(STAGE_ORDER.index(live_label) - STAGE_ORDER.index(declared)) > 1:
+        failures.append(f"gamma (live): the callers are at {live_label!r} and the declared stage is {declared!r}: a jump over a stage is never a transition")
+    for name, fn in sorted(live.items()):
+        if name not in callers and has_signal(signals(fn.get("env") or {}, fn.get("layers") or [])):
+            failures.append(f"gamma (live): {name} is not a graph caller but carries {json.dumps(signals(fn.get('env') or {}, fn.get('layers') or []), sort_keys=True)}")
+    return failures, f"TRANSITION gamma live={live_label} declared={declared}"
+
+
+def evaluate_live_plane(plane: str, expected: Dict[str, str], live: Dict[str, Dict[str, Any]], missing: List[str], pre_deploy: bool) -> Tuple[List[str], str]:
+    """The ONE place that judges a live plane. Production is judged by evaluate_plane in EVERY mode; gamma too unless --pre-deploy."""
+    if pre_deploy and plane == "gamma":
+        return evaluate_gamma_transition(expected["gamma"], list(GAMMA_GRAPH_CALLERS), live, missing)
+    f, notes = evaluate_plane(plane, expected[plane], live)
+    return [x.replace(f"{plane}:", f"{plane} (live):", 1) for x in f], f"live   {notes[0]} not_deployed={len(missing)}"
+
+
 def load_expected(manifest_path: Path = MANIFEST_PATH) -> Dict[str, str]:
     manifest = json.loads(manifest_path.read_text())
     exp = manifest.get("expected_graph_engine")
@@ -173,6 +227,29 @@ def negative_control(expected: Dict[str, str], rendered_prod: Dict[str, Dict[str
     return problems
 
 
+def negative_control_live(expected: Dict[str, str], rendered_prod: Dict[str, Dict[str, Any]]) -> List[str]:
+    """The same poisons on a LIVE production plane judged the way main() judges it under --pre-deploy: production must still fail every one."""
+    if expected.get("prod") != IMPLICIT_ENGINE:
+        return []
+    problems: List[str] = []
+    victims = sorted(rendered_prod)
+    if not victims:
+        return ["live negative control: the production render has no functions to poison"]
+    for label, mutate in (
+        ("GRAPH_ENGINE=dual-write", lambda f: f["env"].__setitem__(ENGINE_VAR, "dual-write")),
+        ("io-kit-graph layer", lambda f: f["layers"].append("arn:aws:lambda:us-west-2:000000000000:layer:io-kit-graph:7")),
+        ("FALKORDB_HOST", lambda f: f["env"].__setitem__("FALKORDB_HOST", "x.internal")),
+    ):
+        import copy as _copy
+
+        poisoned = _copy.deepcopy(rendered_prod)
+        mutate(poisoned[victims[0]])
+        failures, _ = evaluate_live_plane("prod", expected, poisoned, [], True)
+        if not failures:
+            problems.append(f"live negative control: --pre-deploy did NOT fail a LIVE production function carrying {label}")
+    return problems
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--plane", action="append", choices=sorted(PLANES), help="plane(s) to check (default: both)")
@@ -180,6 +257,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--manifest", default=str(MANIFEST_PATH))
     ap.add_argument("--live", action="store_true", help="also read the live functions (needs AWS credentials)")
     ap.add_argument("--negative-control", action="store_true", help="prove the gate fails on a poisoned production render")
+    ap.add_argument("--pre-deploy", action="store_true",
+                    help="PRE-DEPLOY mode (the compute plan job's health gate): live GAMMA may be one stage from the declared stage; production "
+                         "stays strict in every mode; without this flag both planes are strict (the proof after an apply)")
     args = ap.parse_args(argv)
     planes = args.plane or sorted(PLANES)
     try:
@@ -195,16 +275,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"[INFO] render {notes[0]}")
             if args.live:
                 live, missing = live_plane(rendered)
-                f2, notes2 = evaluate_plane(plane, expected[plane], live)
-                failures += [x.replace(f"{plane}:", f"{plane} (live):", 1) for x in f2]
-                print(f"[INFO] live   {notes2[0]} not_deployed={len(missing)}")
+                f2, line = evaluate_live_plane(plane, expected, live, missing, args.pre_deploy)
+                failures += f2
+                print(f"[INFO] {line}")
         if args.negative_control:
             if rendered_prod is None:
                 rendered_prod = render_plane(Path(args.template), "prod")
-            problems = negative_control(expected, rendered_prod)
+            problems = negative_control(expected, rendered_prod) + negative_control_live(expected, rendered_prod)
             failures += problems
             if not problems:
-                print("[INFO] negative control: the gate fails a poisoned production render (3 of 3)")
+                print("[INFO] negative control: the gate fails a poisoned production render (3 of 3) and a poisoned live production plane under --pre-deploy (3 of 3)")
     except Exception as exc:  # noqa: BLE001
         print(f"[ERROR] graph engine contract gate could not run: {exc}", file=sys.stderr)
         return 2
