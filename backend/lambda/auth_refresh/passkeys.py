@@ -24,6 +24,7 @@ d: Any = None  # hosting module, bound by handle()
 # (_refresh_tokens). NOTE: these Cognito APIs require the app-client scope
 # `aws.cognito.signin.user.admin` (applied separately, not in this change).
 # Same CSRF/origin gate as logout (io-kit header + allow-listed Origin).
+# A GET may omit Origin, as browsers do on a same-origin read (_origin_ok).
 #
 # Fresh-auth proof = "<issued_at>.<hex HMAC-SHA256>" over sub|auth_time|issued_at,
 # keyed with sha256("passkey-fresh-auth:" + refresh_token). The lambda holds no
@@ -60,10 +61,16 @@ def _fresh_auth_valid(proof: str, refresh_token: str, sub: str, auth_time: int, 
     return hmac.compare_digest(proof, _fresh_auth_proof(refresh_token, sub, auth_time, issued_at))
 
 
-def _passkey_session(event: Dict):
+def _origin_ok(origin: str, method: str) -> bool:
+    """A browser sends no Origin on a same-origin GET, so a read may omit it: the io-kit header,
+    still required, cannot be sent cross-site without a preflight. A write always names its Origin."""
+    return origin in d.ALLOWED_ORIGINS or (method == "GET" and not origin)
+
+
+def _passkey_session(event: Dict, method: str):
     """Returns (ctx, None) or (None, error response). ctx: refresh_token, access_token, sub, auth_time."""
     origin = d._header(event, "origin")
-    if origin not in d.ALLOWED_ORIGINS or not d._is_kit_request(event):
+    if not _origin_ok(origin, method) or not d._is_kit_request(event):
         return None, d._kit_error(403, "AUTH_FORBIDDEN", "origin or request header not allowed")
     refresh_token = d._extract_refresh_token(event)
     if not refresh_token:
@@ -84,7 +91,8 @@ def _passkey_session(event: Dict):
 
 
 def _passkey_json(ctx: Dict, status: int, body: Any) -> Dict:
-    return d._response(status, body, {"Cache-Control": "no-store", "Access-Control-Allow-Origin": ctx["origin"]})
+    cors = {"Access-Control-Allow-Origin": ctx["origin"]} if ctx["origin"] else {}
+    return d._response(status, body, {"Cache-Control": "no-store", **cors})
 
 
 def _list_passkeys(access_token: str) -> list:
@@ -105,7 +113,7 @@ def _iso(value: Any) -> Optional[str]:
 
 
 def _handle_passkeys(event: Dict, method: str, path: str) -> Dict:
-    ctx, err = _passkey_session(event)
+    ctx, err = _passkey_session(event, method)
     if err:
         return err
     tail = path.rstrip("/").split("/auth/passkeys", 1)[1].strip("/")

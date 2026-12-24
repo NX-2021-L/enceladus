@@ -85,6 +85,21 @@ def test_gate_and_missing_session(env):
     assert _call("GET", "/api/v1/auth/passkeys", cookie=False)[0] == 401
 
 
+def test_same_origin_read_without_origin_header(env):
+    """What a browser sends for the settings page: a same-origin GET carries no Origin."""
+    code, body = _call("GET", "/api/v1/auth/passkeys", origin=None)
+    assert (code, len(body["passkeys"])) == (200, 2)
+    assert _call("GET", "/api/v1/auth/passkeys/fresh-auth", origin=None)[0] == 200
+    assert _call("GET", "/api/v1/auth/passkeys", origin=None, kit=False)[0] == 403
+    assert _call("GET", "/api/v1/auth/passkeys", origin="null")[0] == 403
+
+
+def test_delete_without_origin_is_refused(env):
+    proof = _proof(env)
+    assert _call("DELETE", "/api/v1/auth/passkeys/cred-1", origin=None, headers={"x-fresh-auth": proof})[0] == 403
+    assert env["cog"].deleted == []
+
+
 def test_fresh_auth_fresh_and_stale(env):
     code, body = _call("GET", "/api/v1/auth/passkeys/fresh-auth")
     assert (code, body["fresh"], body["auth_time"]) == (200, True, env["auth_time"])
