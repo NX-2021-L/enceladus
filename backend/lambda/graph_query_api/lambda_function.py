@@ -3777,6 +3777,15 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         "CASE WHEN n.embedding IS NULL THEN 0 ELSE size(n.embedding) END AS embedding_dim "
         "LIMIT $limit"
     )
+    _on_neo4j = getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") == "neo4j"
+    if not _on_neo4j:
+        # ENC-TSK-T87-0F (found by the read comparison): FalkorDB refuses size() on a vecf32 value; every stored embedding has the one
+        # length the pipeline enforces, so the dimension is a parameter. The Neo4j text above is untouched.
+        node_projection = (
+            "RETURN n.record_id AS record_id, n.status AS status, "
+            "CASE WHEN n.embedding IS NULL THEN 0 ELSE $embedding_dim END AS embedding_dim "
+            "LIMIT $limit"
+        )
     if vertex_set_query:
         node_cypher = (
             "MATCH (start) WHERE start.project_id = $project_id "
@@ -3799,6 +3808,8 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
             + node_projection
         )
         node_params = {"project_id": project_id, "limit": MAX_RESULTS}
+    if not _on_neo4j:
+        node_params["embedding_dim"] = _graph_repo.EMBEDDING_DIMENSIONS
 
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
