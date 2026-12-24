@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.35",
+  "version": "2026-12-24.36",
   "updated_at": "2026-12-24T22:00:00Z",
-  "last_change_summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs.",
+  "last_change_summary": "ENC-TSK-T84-0B (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. Read-only merge; nothing new is written and no version is assigned.",
   "owners": [
     "enceladus-platform"
   ],
@@ -1761,7 +1761,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B)."
         }
       }
     },
