@@ -152,6 +152,7 @@ class ProposalContractTests(unittest.TestCase):
     def test_approve_meta_rewrites_sentinels_with_and_without_override(self):
         for body, want in (({}, "comp-thing"), ({"component_id": "comp-chosen"}, "comp-chosen")):
             d = _ddb(_proposal_item(
+                requested_minimum_transition_type="documentation",
                 component_address_class="meta", component_class="meta",
                 component_address="meta:comp-thing", component_repo_dir="meta:comp-thing"))
             resp = self._approve(d, body)
@@ -161,8 +162,13 @@ class ProposalContractTests(unittest.TestCase):
             self.assertEqual(item["component_repo_dir"]["S"], f"meta:{want}")
 
     def test_approve_defaults_to_suggestion_and_requested_type(self):
-        d = _ddb(_proposal_item())
-        resp = self._approve(d, {})
+        d = _ddb(_proposal_item(ownership_claims=["o/r:a/**"]))
+        row = d.get_item.return_value
+        d.get_item.side_effect = lambda **kw: row if kw["Key"]["component_id"]["S"] == REF else {}
+        registry = {"o/r": {"project_id": "enceladus", "entry": {"repo": "o/r", "read_class": "readable"}}}
+        with mock.patch.object(L._ownership_api, "known_repos", return_value=registry), \
+             mock.patch.object(L._ownership_api, "_files_of", return_value={"commit": "c", "files": ["a/x.py"]}):
+            resp = self._approve(d, {})
         self.assertEqual(resp["statusCode"], 200)
         item = d.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]["Item"]
         self.assertEqual(item["component_id"]["S"], "comp-thing")
@@ -175,7 +181,8 @@ class ProposalContractTests(unittest.TestCase):
     def test_approve_taken_id_409(self):
         err = _TCE()
         err.response = {"CancellationReasons": [{"Code": "ConditionalCheckFailed"}, {"Code": "None"}]}
-        d = _ddb(_proposal_item(), transact_write_items=mock.MagicMock(side_effect=err))
+        d = _ddb(_proposal_item(requested_minimum_transition_type="external_deploy"),
+                 transact_write_items=mock.MagicMock(side_effect=err))
         resp = self._approve(d, {})
         self.assertEqual(resp["statusCode"], 409)
 
@@ -189,7 +196,8 @@ class ProposalContractTests(unittest.TestCase):
     def test_approve_race_lost_412(self):
         err = _TCE()
         err.response = {"CancellationReasons": [{"Code": "None"}, {"Code": "ConditionalCheckFailed"}]}
-        d = _ddb(_proposal_item(), transact_write_items=mock.MagicMock(side_effect=err))
+        d = _ddb(_proposal_item(requested_minimum_transition_type="external_deploy"),
+                 transact_write_items=mock.MagicMock(side_effect=err))
         self.assertEqual(self._approve(d, {})["statusCode"], 412)
 
     def test_approve_non_pending_412(self):
@@ -197,7 +205,7 @@ class ProposalContractTests(unittest.TestCase):
         self.assertEqual(self._approve(d, {})["statusCode"], 412)
 
     def test_approve_without_version_428_and_body_version_accepted(self):
-        d = _ddb(_proposal_item())
+        d = _ddb(_proposal_item(requested_minimum_transition_type="external_deploy"))
         self.assertEqual(self._approve(d, {}, if_match=None)["statusCode"], 428)
         self.assertEqual(self._approve(d, {"expected_version": 1}, if_match=None)["statusCode"], 200)
 

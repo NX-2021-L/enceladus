@@ -76,6 +76,15 @@ surfaces:
     "component.get":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "component.list":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "component.manifest":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "component.owner":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "component.propose":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
@@ -201,6 +210,9 @@ surfaces:
     "github.pr.close":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.pr.label":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.list":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
@@ -208,6 +220,9 @@ surfaces:
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.open":
+      handler: "POST /api/v1/coordination/mcp"
+      note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
+    "github.pr.ready":
       handler: "POST /api/v1/coordination/mcp"
       note: "generated form over actions.schemas (DVP-TSK-895); bespoke route, if any, keeps precedence"
     "github.pr.reopen":

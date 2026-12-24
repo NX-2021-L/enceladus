@@ -1,0 +1,766 @@
+"""ENC-TSK-T83-0D / ENC-TSK-T85-0A: the plane scripts, against fakes (no AWS, no engine)."""
+import gzip
+import io
+import json
+import unittest
+from unittest.mock import MagicMock
+
+import re
+
+import graph_plane_ops as ops
+
+_gr, _emb = ops._seam_modules()
+if not hasattr(_gr, "to_secondary_dialect"):  # this tree may predate ENC-TSK-T85-0C; the real one is tested there
+    _gr.to_secondary_dialect = lambda q: re.sub(r"(\.embedding\s*=\s*)\$(\w+)", r"\1vecf32($\2)", q)
+
+
+def _gz(rows):
+    return gzip.compress("\n".join(json.dumps(r) for r in rows).encode())
+
+
+class _S3:
+    def __init__(self, files):
+        self.files = files
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.files[Key])}
+
+
+def _export(extra_rel=None):
+    nodes = [{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1"}},
+             {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
+             {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}]
+    rels = [{"type": "BELONGS_TO", "start": "1", "end": "3", "properties": {}},
+            {"type": "RELATES_TO", "start": "1", "end": "2", "properties": {"w": 1}}]
+    if extra_rel:
+        rels.append(extra_rel)
+    pre = "neo4j-backups/gamma/"
+    run = pre + "2026/12/24/r1/"
+    manifest = {"node_count": 3, "rel_count": len(rels), "per_label_counts": {"Task": 2, "Project": 1},
+                "per_type_counts": {"BELONGS_TO": 1, "RELATES_TO": 1}}
+    if extra_rel:
+        manifest["per_type_counts"]["RELATES_TO"] = 2
+    return _S3({pre + "latest.json": json.dumps({"prefix": run}).encode(),
+                run + "manifest.json": json.dumps(manifest).encode(),
+                run + "nodes.ndjson.gz": _gz(nodes), run + "relationships.ndjson.gz": _gz(rels)})
+
+
+class _Fn(ops.GraphFunction):
+    """Answers the count queries from what was 'loaded' (statement text is recorded)."""
+
+    def __init__(self, counts):
+        super().__init__("gamma", "scratch", invoke=lambda p: {})
+        self.log = []
+        self.counts = counts
+
+    def query(self, cypher, params=None, graph=None):
+        self.log.append((cypher, params))
+        if cypher.startswith("UNWIND $rows"):
+            self.loaded = True
+        if "UNWIND labels(n)" in cypher:
+            return [{"label": k, "c": v} for k, v in self.counts["labels"].items()]
+        if "type(r) AS t" in cypher:
+            return [{"t": k, "c": v} for k, v in self.counts["types"].items()]
+        if "RETURN count(n) AS c" in cypher:
+            if not getattr(self, "loaded", False):
+                return [{"c": self.counts.get("existing", 0)}]
+            return [{"c": self.counts["nodes"]}]
+        if "RETURN count(r) AS c" in cypher:
+            return [{"c": self.counts["rels"]}]
+        return []
+
+
+GOOD = {"labels": {"Task": 2, "Project": 1}, "types": {"BELONGS_TO": 1, "RELATES_TO": 1}, "nodes": 3, "rels": 2}
+
+
+class ExportLoadTests(unittest.TestCase):
+    def test_load_and_count_check_pass(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["not_loaded"], [])
+        writes = [c for c, _ in fn.log if c.startswith("UNWIND")]
+        self.assertEqual(len(writes), 4)  # two label sets, two relationship groups
+        self.assertTrue(any("REMOVE n.__eid" in c for c, _ in fn.log))
+        self.assertTrue(any(c.startswith("CREATE INDEX") for c, _ in fn.log))
+
+    def test_relationship_with_missing_start_is_listed_with_reason(self):
+        extra = {"type": "RELATES_TO", "start": "999", "end": "2", "properties": {}}
+        fn = _Fn(GOOD)  # graph has 2 relationships; the export has 3, one unloadable
+        ev = ops.export_load(fn, _export(extra), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["not_loaded_count"], 1)
+        self.assertEqual(ev["not_loaded"][0]["reason"], "start node missing from export")
+        self.assertEqual(ev["relationships_unexplained"], 0)
+        self.assertTrue(ev["passed"])
+
+    def test_a_short_load_fails_loudly(self):
+        bad = dict(GOOD, rels=1, types={"BELONGS_TO": 1})
+        ev = ops.export_load(_Fn(bad), _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["relationships_unexplained"], 1)
+        self.assertIn("RELATES_TO", ev["type_differences"])
+
+    def test_dry_run_writes_nothing(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual([c for c, _ in fn.log], ["MATCH (n) RETURN count(n) AS c"])  # one read, no write
+        self.assertEqual(ev["export_rows"], {"nodes": 3, "relationships": 2})
+        # the dry run states what the target holds BEFORE anything is written (ENC-TSK-T85-0H)
+        self.assertEqual(ev["existing_nodes_in_target"], 0)
+        self.assertIs(ev["target_is_empty"], True)
+
+    def test_dry_run_says_when_the_target_is_not_empty(self):
+        fn = _Fn(dict(GOOD, existing=5))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["existing_nodes_in_target"], 5)
+        self.assertIs(ev["target_is_empty"], False)
+
+    def test_unsafe_label_is_refused(self):
+        s3 = _export()
+        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+        s3.files[key] = _gz([{"id": "1", "labels": ["Task`) DETACH DELETE (n"], "properties": {}}])
+        with self.assertRaises(ValueError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
+
+    def test_row_without_id_is_refused(self):
+        s3 = _export()
+        s3.files["neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"] = _gz([{"labels": ["Task"], "properties": {}}])
+        with self.assertRaises(ValueError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
+
+
+class StatementRunTests(unittest.TestCase):
+    GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
+                 {"etype": "RELATES_TO", "s": "A", "e": "D"}]
+    left = 0
+    readback_rows = {}
+
+    def _fn(self, path_rows, walk_rows, probe=None, fail_probe=False):
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        outer = self
+        seen = []
+
+        def q(cypher, params=None, graph=None):
+            seen.append(cypher)
+            if cypher == ops.PATH_STATEMENT:
+                return path_rows
+            if cypher == ops.WALK_STATEMENT:
+                return walk_rows
+            if "queryNodes" in cypher:
+                return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
+            for rb in ops.READBACKS + [ops.DELETE_READBACK]:
+                if cypher == rb["cypher"]:
+                    return outer.readback_rows.get(rb["name"], rb["good"])
+            if cypher == "MATCH (n) RETURN count(n) AS c" or cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
+                return [{"c": outer.left}]
+            if cypher == ops.ID_PROBE:
+                if fail_probe:
+                    raise RuntimeError("no id()")
+                return probe if probe is not None else [{"rid": 7}]
+            return []
+
+        fn.query = q
+        fn.seen = seen
+        return fn
+
+    def test_passes_and_cleans_up(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertIn("MATCH (n) DETACH DELETE n", fn.seen)
+        self.assertEqual(ev["scratch_after_cleanup"], {"nodes": 0, "relationships": 0})
+        self.assertTrue(ev["scratch_empty"])
+        self.assertIn("t83-0d", ev["graph"])
+
+    def test_path_through_the_project_hub_fails(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "P", "C"]}], [])
+        self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"])
+
+    def test_the_walk_must_return_exactly_the_one_valid_answer(self):
+        # the old answer (the second of two tied paths) is now wrong, a missing edge is wrong, an extra edge is wrong
+        old = [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}]
+        for rows in (old, self.GOOD_WALK[:2], self.GOOD_WALK + [{"etype": "RELATES_TO", "s": "D", "e": "E"}], []):
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], rows)
+            ev = ops.statement_run(fn, "abcdef123456")
+            self.assertFalse(ev["passed"], rows)
+            self.assertFalse([c for c in ev["checks"] if c["name"] == "pathway_walk_edge_triples"][0]["ok"])
+
+    def test_a_wrong_edge_or_a_wrong_direction_fails_the_walk(self):
+        good = self.GOOD_WALK
+        wrong_dir = [good[0], {"etype": "PARENT_OF", "s": "C", "e": "B"}, good[2]]   # B-C reversed
+        wrong_type = [good[0], {"etype": "RELATES_TO", "s": "B", "e": "C"}, good[2]]  # type swapped
+        wrong_edge = [good[0], good[1], {"etype": "RELATES_TO", "s": "A", "e": "E"}]  # right type, wrong end
+        for rows in (wrong_dir, wrong_type, wrong_edge):
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], rows)
+            self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"], rows)
+
+    def test_the_fixture_has_one_shortest_path_to_each_walk_target(self):
+        import re
+        edges = re.findall(r"\((\w)\)-\[:(RELATES_TO|PARENT_OF)\]->\((\w)\)", ops.FIXTURE)
+        adj = {}
+        for a, _t, b in edges:
+            a, b = a.upper(), b.upper()
+            adj.setdefault(a, set()).add(b)
+            adj.setdefault(b, set()).add(a)
+
+        def count(src, dst):
+            dist, ways, frontier = {src: 0}, {src: 1}, [src]
+            while frontier:
+                nxt = []
+                for u in frontier:
+                    for v in adj.get(u, ()):
+                        if v not in dist:
+                            dist[v] = dist[u] + 1
+                            ways[v] = 0
+                            nxt.append(v)
+                        if dist[v] == dist[u] + 1:
+                            ways[v] += ways[u]
+                frontier = nxt
+            return dist[dst], ways[dst]
+
+        self.assertEqual(count("A", "C"), (2, 1))
+        self.assertEqual(count("A", "D"), (1, 1))
+
+    def test_a_scratch_graph_left_non_empty_fails_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        self.left = 4
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertFalse(ev["scratch_empty"])
+
+    def test_optional_probe_failure_does_not_fail_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                      self.GOOD_WALK, fail_probe=True)
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertFalse([c for c in ev["checks"] if c["name"] == "id_of_relationship_probe"][0]["ok"])
+
+
+VEC = [0.5] * 40
+
+
+def _export_with_vectors():
+    s3 = _export()
+    key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+    s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1", "embedding": VEC}},
+                         {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
+                         {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}])
+    return s3
+
+
+class LoadSafetyTests(unittest.TestCase):
+    def test_a_non_empty_target_is_refused_and_nothing_is_written(self):
+        fn = _Fn(dict(GOOD, existing=7))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertIn("not empty", ev["refused"])
+        self.assertEqual(ev["existing_nodes_in_target"], 7)
+        self.assertFalse(any(c.startswith(("UNWIND", "CREATE")) for c, _ in fn.log))
+
+    def test_the_dry_run_reports_the_count_and_writes_nothing(self):
+        fn = _Fn(dict(GOOD, existing=3))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["existing_nodes_in_target"], 3)
+        self.assertTrue(all(c.startswith("MATCH (n) RETURN count") for c, _ in fn.log))
+
+    def test_an_unreadable_target_is_refused_not_assumed_empty(self):
+        class _Broken(_Fn):
+            def query(self, cypher, params=None, graph=None):
+                if "RETURN count(n) AS c" in cypher:
+                    raise RuntimeError("down")
+                return super().query(cypher, params, graph)
+
+        ev = ops.export_load(_Broken(GOOD), _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertTrue(str(ev["existing_nodes_in_target"]).startswith("unknown"))
+
+    def test_a_node_without_labels_is_listed_and_the_count_accounts_for_it(self):
+        s3 = _export()
+        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+        s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {}}, {"id": "2", "labels": ["Task"], "properties": {}},
+                             {"id": "3", "labels": ["Project"], "properties": {}}, {"id": "4", "labels": [], "properties": {"x": 1}}])
+        man = json.loads(s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"])
+        man["node_count"] = 4
+        s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"] = json.dumps(man).encode()
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, s3, "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["nodes_not_loaded"], [{"id": "4", "reason": "node has no label"}])
+        self.assertFalse(any("CREATE (n:)" in c for c, _ in fn.log))
+        self.assertTrue(ev["passed"])
+
+    def test_batches_are_bounded_by_bytes_as_well_as_rows(self):
+        rows = [{"v": "x" * 1000} for _ in range(10)]
+        out = list(ops._batches(rows, n=500, max_bytes=3500))
+        self.assertGreater(len(out), 1)
+        self.assertTrue(all(len(json.dumps(b)) < 4300 for b in out))
+        self.assertEqual(sum(len(b) for b in out), 10)
+        self.assertEqual(list(ops._batches([{"v": "y" * 5000}], max_bytes=100)), [[{"v": "y" * 5000}]])  # an oversize row goes alone
+        self.assertEqual([len(b) for b in ops._batches(list(range(1200)), n=500)], [500, 500, 200])
+
+    def test_the_invoke_client_never_retries(self):
+        seen = {}
+
+        def fake_client(service, config=None, **kw):
+            seen["config"] = config
+            return MagicMock(invoke=MagicMock(return_value={"Payload": io.BytesIO(b"{}")}))
+
+        from unittest.mock import patch
+        with patch("boto3.client", fake_client):
+            ops.GraphFunction("gamma", "g")._boto_invoke({"op": "health"})
+        self.assertEqual(seen["config"].retries, {"total_max_attempts": 1})
+
+
+class VectorTests(unittest.TestCase):
+    def test_dry_run_reports_vector_fields(self):
+        ev = ops.export_load(_Fn(GOOD), _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["vector_fields"], {"Task.embedding": {"nodes": 1, "dimensions": [40]}})
+
+    def test_load_refuses_until_a_mode_is_chosen(self):
+        fn = _Fn(GOOD)
+        with self.assertRaises(ValueError):
+            ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual([c for c, _ in fn.log], ["MATCH (n) RETURN count(n) AS c"])  # one read, no write
+
+    def test_vecf32_mode_converts_only_the_rows_that_have_one(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="vecf32")
+        stmts = [(c, p) for c, p in fn.log if c.startswith("UNWIND $rows AS r CREATE")]
+        with_vec = [c for c, _ in stmts if "vecf32(r.vecs.`embedding`)" in c]
+        self.assertEqual(len(with_vec), 1)
+        self.assertEqual(len(stmts), 3)  # Task with vector, Task without, Project
+        self.assertTrue(ev["passed"])
+
+    def test_plain_and_skip_modes(self):
+        fn = _Fn(GOOD)
+        ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="plain")
+        self.assertFalse(any("vecf32" in c for c, _ in fn.log))
+        sent = [p for c, p in fn.log if c.startswith("UNWIND $rows AS r CREATE")]
+        self.assertTrue(any(r["props"].get("embedding") == VEC for p in sent for r in p["rows"]))
+        fn2 = _Fn(GOOD)
+        ops.export_load(fn2, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="skip")
+        sent2 = [p for c, p in fn2.log if c.startswith("UNWIND $rows AS r CREATE")]
+        self.assertFalse(any("embedding" in r["props"] for p in sent2 for r in p["rows"]))
+
+
+class ProbeTests(unittest.TestCase):
+    def _fn(self, health_ok=True, rows=None, raises=False):
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("down"))
+                               if (p["op"] == "health" and not health_ok) else {
+                                   "header": [[1, "one"]], "rows": rows if rows is not None else [[1]]})
+        return fn
+
+    def test_probe_passes(self):
+        ev = ops.probe(self._fn(), "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1"])
+
+    def test_probe_reports_a_dead_function_with_evidence_not_a_crash(self):
+        ev = ops.probe(self._fn(health_ok=False), "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertIn("down", ev["checks"][0]["error"])
+
+    def test_probe_wrong_answer_fails(self):
+        self.assertFalse(ops.probe(self._fn(rows=[[2]]), "abcdef123456")["passed"])
+
+
+class ShapesTests(unittest.TestCase):
+    def test_golden_file_loads_distinct_statements(self):
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        shapes = ops.load_shapes(golden)
+        self.assertGreater(len(shapes), 40)
+        self.assertEqual(len({s["text"] for s in shapes}), len(shapes))
+
+    def test_run_shapes_separates_accepted_rejected_and_neo4j_only(self):
+        shapes = [{"text": "MATCH (n) RETURN n", "params": [], "callers": ["a"]},
+                  {"text": "MATCH (n) WHERE n.k = $k RETURN elementId(n)", "params": ["k"], "callers": ["b"]},
+                  {"text": "CALL gds.graph.list()", "params": [], "callers": ["c"]}]
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("unknown function"))
+                               if "elementId" in p["cypher"] else {"header": [], "rows": []})
+        r = ops.run_shapes(fn, shapes)
+        self.assertEqual((r["accepted"], r["rejected"], r["neo4j_only_refused_by_design"]), (1, 1, 1))
+        self.assertIn("unknown function", r["rejections"][0]["error"])
+
+    def test_fixture_values_by_name(self):
+        self.assertEqual(ops._fixture_value("rids"), [])
+        self.assertEqual(ops._fixture_value("k"), 3)
+        self.assertEqual(ops._fixture_value("project_id"), "x")
+        # typed, so the write statements are really tried (the first run sent the string "x" for every one of these)
+        self.assertIsInstance(ops._fixture_value("props"), dict)
+        for v in ops._fixture_value("props").values():
+            self.assertTrue(v is None or isinstance(v, (str, int, float, bool))
+                            or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
+        self.assertIn(None, ops._fixture_value("props").values())  # a missing value is one of the kinds graph_sync writes
+        self.assertTrue(any(isinstance(v, dict) for v in ops.PROPS_NESTED.values()))
+        self.assertFalse(any(isinstance(v, dict) for v in ops.PROPS_REAL.values()))
+        self.assertEqual(ops._fixture_value("tokens"), ["x"])
+        self.assertIsInstance(ops._fixture_value("offset"), int)
+        self.assertIsInstance(ops._fixture_value("page"), int)
+        self.assertIsInstance(ops._fixture_value("mu"), float)
+        self.assertEqual(len(ops._fixture_value("embedding")), 8)
+
+    def test_roundtrip_writes_with_the_replays_rewritten_statement(self):
+        seen = []
+
+        def invoke(p):
+            seen.append(p["cypher"])
+            if "queryNodes" in p["cypher"]:
+                return {"header": [[1, "vid"], [1, "score"]], "rows": [[1, 1.0], [3, 0.99]]}
+            return {"header": [], "rows": []}
+
+        r = ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=invoke))
+        self.assertTrue(r["ok"])
+        sets = [c for c in seen if "SET n.embedding" in c]
+        self.assertEqual(len(sets), 3)
+        self.assertTrue(all("vecf32($embedding)" in c for c in sets))
+        self.assertLess(seen.index([c for c in seen if "VECTOR INDEX" in c][0]), seen.index(sets[0]))
+
+    def test_vector_roundtrip_passes_and_fails_loudly(self):
+        def invoke(p):
+            if "queryNodes" in p["cypher"]:
+                return {"header": [[1, "vid"], [1, "score"]], "rows": [[1, 1.0], [3, 0.99]]}
+            return {"header": [], "rows": []}
+
+        self.assertTrue(ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=invoke))["ok"])
+
+        def broken(p):
+            if "VECTOR INDEX" in p["cypher"]:
+                raise RuntimeError("syntax error")
+            return invoke(p)
+
+        r = ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=broken))
+        self.assertFalse(r["ok"])
+        self.assertIn("syntax error", json.dumps(r))
+
+
+class DualWriteFormTests(unittest.TestCase):
+    """ENC-TSK-T85-0H: the writes are also run as the seam's replay sends them, and a rejected one fails the run."""
+
+    EMB = {"text": "MATCH (n:Task {record_id: $rid}) SET n.embedding = $embedding", "params": ["rid", "embedding"],
+           "callers": ["gs._write_embedding"]}
+    UPS = {"text": "MERGE (n:Task {record_id: $record_id}) SET n += $props", "params": ["record_id", "props"],
+           "callers": ["gs._upsert_node"]}
+    READ = {"text": "MATCH (n) RETURN n LIMIT $limit", "params": ["limit"], "callers": ["gqa._q"]}
+    FWR = {"text": "MATCH ()-[r]-() WHERE elementId(r) = $rid SET r.w = 1", "params": ["rid"],
+           "callers": ["fwr._apply_decay"]}
+
+    def _fn(self, reject=lambda cypher, params: False):
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: {})
+        fn.sent = []
+
+        def q(cypher, params=None, graph=None):
+            fn.sent.append((cypher, params))
+            if reject(cypher, params or {}):
+                raise RuntimeError("rejected: " + cypher[:40])
+            return []
+
+        fn.query = q
+        return fn
+
+    def _rw(self):
+        gr, _ = ops._seam_modules()
+        return gr.to_secondary_dialect
+
+    def test_the_replay_form_is_what_gets_sent_and_reads_are_not_run_twice(self):
+        fn = self._fn()
+        r = ops.run_shapes(fn, [self.EMB, self.UPS, self.READ], rewrite=self._rw())
+        dw = r["dual_write_form"]
+        self.assertEqual((dw["write_shapes"], dw["changed_by_rewrite"], dw["accepted"]), (2, 1, 2))
+        # each shape is sent ONCE; the embedding write only in the rewritten form (to_secondary_dialect changes nothing else)
+        emb = [c for c, _ in fn.sent if "embedding" in c and "MATCH (n:Task {record_id: $rid})" in c]
+        self.assertEqual(len(emb), 1)
+        self.assertIn("vecf32($embedding)", emb[0])
+        self.assertEqual(sum(1 for c, _ in fn.sent if "RETURN n LIMIT" in c), 1)
+        self.assertEqual(dw["gating_rejected"], [])
+
+    def test_a_write_the_replay_form_gets_rejected_for_is_gating(self):
+        fn = self._fn(lambda c, p: "vecf32" in c)  # the engine refuses the rewritten embedding write
+        dw = ops.run_shapes(fn, [self.EMB, self.UPS], rewrite=self._rw())["dual_write_form"]
+        self.assertEqual(len(dw["gating_rejected"]), 1)
+        self.assertEqual(dw["gating_rejected"][0]["callers"], ["gs._write_embedding"])
+
+    def test_a_write_from_a_caller_without_a_sink_is_listed_but_does_not_gate(self):
+        fn = self._fn(lambda c, p: "elementId" in c)
+        dw = ops.run_shapes(fn, [self.FWR, self.UPS], rewrite=self._rw())["dual_write_form"]
+        self.assertEqual(dw["gating_rejected"], [])
+        self.assertEqual(len(dw["not_replayed_by_configuration_rejected"]), 1)
+
+    def test_the_run_fails_on_a_gating_write_and_passes_without_one(self):
+        class F(StatementRunTests):
+            pass
+
+        t = StatementRunTests()
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        self.assertTrue(ops.statement_run(fn, "abcdef123456")["passed"])
+        base = fn.query
+
+        def q(cypher, params=None, graph=None):
+            if cypher.startswith("MERGE (n:Task {record_id: $record_id}) SET n += $props SET n.is_placeholder = false SET n.status"):
+                raise RuntimeError("Property values can only be of primitive types")
+            return base(cypher, params, graph)
+
+        fn.query = q
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertFalse(ev["dual_write_writes_ok"])
+        self.assertFalse(ev["passed"])
+        self.assertTrue(ev["statement_shapes"]["dual_write_form"]["gating_rejected"])
+
+    def test_accepted_without_a_matching_read_back_fails_the_run(self):
+        t = StatementRunTests()
+        for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
+                          ("embedding_set", [{"has": False, "hash": None}]),
+                          ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
+                          ("child_of_batched", [{"c": 0}]), ("belongs_to_per_record", []),
+                          ("child_of_per_record", [{"c": 0}]), ("backfill_node_upsert", [{"title": "t"}]),
+                          ("project_exists", [{"c": 0}]),
+                          # the rows of the first real run (51559562702): the backfill had overwritten the status
+                          ("node_upsert", [{"description": None, "ph": False, "priority": 2, "score": 0.5,
+                                            "status": "open", "tags": ["a", "b"], "title": "t"}]),
+                          ("relationship_upsert", [{"c": 0, "title": None}]), ("recipe_run", [])):
+            t.readback_rows = {name: bad}
+            fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+            ev = ops.statement_run(fn, "abcdef123456")
+            self.assertFalse(ev["readbacks_ok"], name)
+            self.assertFalse(ev["passed"], name)
+
+    def _sent(self):
+        """Every statement run_shapes sends, with the parameters really sent (batched rows included)."""
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        fn = self._fn()
+        ops.run_shapes(fn, ops.load_shapes(golden), rewrite=self._rw())
+        return fn.sent
+
+    @staticmethod
+    def _pairs(sent, text_marker):
+        """(subject, object) pairs the statements containing text_marker were sent with, per record and batched."""
+        out = set()
+        for cypher, params in sent:
+            if text_marker not in cypher or not params:
+                continue
+            rows = params["__rows"] if "__rows" in params else [params]
+            for row in rows:
+                subj = [row[k] for k in ops.SUBJECT_KEYS if k in row]
+                obj = [row[k] for k in ops.OBJECT_KEYS if k in row]
+                if subj and obj:
+                    out.add((subj[0], obj[0]))
+        return out
+
+    def test_every_statement_with_two_ends_is_sent_with_two_different_nodes(self):
+        sent = self._sent()
+        for marker in ("[:CHILD_OF", "[:RELATED_TO", "[:ADDRESSES", "[:IMPLEMENTS", "ADVANCES_GENERATION"):
+            pairs = self._pairs(sent, marker)
+            self.assertTrue(pairs, marker)
+            for a, b in pairs:
+                self.assertNotEqual(a, b, f"{marker} would be a self-loop: {a} to {b}")
+            # per record and batched use different nodes, so one cannot stand in for the other
+            self.assertEqual(pairs & {("x", "y")}, {("x", "y")}, marker)
+
+    def test_the_edge_read_backs_look_for_the_ids_the_statements_were_sent(self):
+        import re
+        sent = self._sent()
+        marker = {"CHILD_OF": "[:CHILD_OF", "RELATED_TO": "[:RELATED_TO", "ADDRESSES": "[:ADDRESSES",
+                  "IMPLEMENTS": "[:IMPLEMENTS"}
+        for rb in ops.READBACKS:
+            if rb.get("kind") != "count" or "type" not in rb or rb["type"] not in marker:
+                continue
+            pairs = self._pairs(sent, marker[rb["type"]])
+            ids = re.findall(r"record_id: '(\w+)'", rb["cypher"])
+            self.assertIn((ids[0], ids[1]), pairs, f"{rb['name']} reads {ids} but the statements were sent {pairs}")
+
+    def test_the_two_node_writers_write_different_nodes_and_the_read_backs_read_them(self):
+        sent = self._sent()
+        ids = {}
+        for cypher, params in sent:
+            if "SET n += $props" in cypher and cypher.startswith("MERGE (n:Task {record_id: $record_id})"):
+                # the first send of each writer (the nested-map probe sends the same statements again later)
+                ids.setdefault("backfill" if "status_val" not in params else "gs",
+                               (params["record_id"], params["props"]["title"]))
+        self.assertEqual(ids["gs"][0], ops.SUBJECT)
+        self.assertEqual(ids["backfill"][0], ops.BACKFILL_ID)
+        self.assertNotEqual(ids["gs"], ids["backfill"])
+        by_name = {rb["name"]: rb for rb in ops.READBACKS}
+        self.assertIn(f"record_id: '{ids['gs'][0]}'", by_name["node_upsert"]["cypher"])
+        self.assertIn(f"record_id: '{ids['backfill'][0]}'", by_name["backfill_node_upsert"]["cypher"])
+        self.assertEqual(by_name["backfill_node_upsert"]["good"][0]["title"], ids["backfill"][1])
+
+    def test_every_node_the_statements_name_is_seeded(self):
+        sent = self._sent()
+        seeded = set(ops.SEED_IDS)
+        for _, params in sent:
+            for row in (params["__rows"] if params and "__rows" in params else [params or {}]):
+                for k in ops.SUBJECT_KEYS + ops.OBJECT_KEYS:
+                    if isinstance(row.get(k), str) and k != "record_id":
+                        self.assertIn(row[k], seeded, k)
+
+    def test_an_engine_that_accepts_everything_and_stores_nothing_fails(self):
+        class Amnesiac(ops.GraphFunction):
+            """Answers the checks it can compute from the statement, accepts every write, remembers nothing."""
+
+            def __init__(self):
+                super().__init__("gamma", "s", invoke=lambda p: {})
+
+            def query(self, cypher, params=None, graph=None):
+                if cypher == ops.PATH_STATEMENT:
+                    return [{"hops": 2, "ids": ["A", "B", "C"]}]
+                if cypher == ops.WALK_STATEMENT:
+                    return [{"etype": t, "s": a, "e": b} for t, a, b in sorted(ops.WALK_EXPECTED)]
+                if "queryNodes" in cypher:
+                    return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
+                if cypher == ops.ID_PROBE:
+                    return [{"rid": 7}]
+                if "count(n) AS c" in cypher or "count(r) AS c" in cypher:
+                    return [{"c": 0}]
+                return []  # every write accepted, every read-back empty: nothing was stored
+
+        ev = ops.statement_run(Amnesiac(), "abcdef123456")
+        self.assertFalse(ev["readbacks_ok"])
+        self.assertFalse(ev["dual_write_writes_ok"])
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["statement_shapes"]["dual_write_form"]["gating_rejected"], [])  # no write was rejected
+        self.assertFalse(all(r["ok"] for r in ev["readbacks"]))
+
+    def test_seeds_exist_before_the_shapes_and_deletes_run_last(self):
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        shapes = ops.load_shapes(golden)
+        seeds = ops.seed_statements(shapes)
+        for label in ("Task", "Issue", "Feature", "Recipe", "RecipeRun", "AgentSession", "Generation"):
+            self.assertTrue(any(f"(n:{label} " in x for x in seeds), label)
+        self.assertFalse(any("Project" in x for x in seeds))
+        fn = self._fn()
+        r = ops.run_shapes(fn, shapes, rewrite=self._rw(), between=lambda: fn.sent.append(("<<readbacks>>", None)))
+        order = [c for c, _ in fn.sent]
+        mark = order.index("<<readbacks>>")
+        self.assertTrue(all("DELETE" not in c.upper().split("SET")[0] or c.startswith("<<") for c in order[:mark]))
+        self.assertTrue(any("DETACH DELETE" in c for c in order[mark:]))
+        self.assertEqual(r["dual_write_form"]["batched_executed"], 12)
+
+    def test_a_batched_shape_gets_one_real_row_with_the_keys_it_reads(self):
+        sh = {"text": ("UNWIND $__rows AS __row CALL { WITH __row MERGE (n:Task {record_id: __row.record_id}) "
+                       "SET n += __row.props SET n.status = __row.status_val } RETURN count(*) AS __n"),
+              "params": ["__rows"], "callers": ["gs.batched_repository_flush"]}
+        fn = self._fn()
+        ops.run_shapes(fn, [sh], rewrite=self._rw())
+        rows = fn.sent[0][1]["__rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["record_id"], rows[0]["status_val"]), ("y", "x"))
+        self.assertIsInstance(rows[0]["props"], dict)
+        self.assertEqual(rows[0]["props"]["title"], "batched")
+
+    def test_nested_map_probe_reports_rejected_and_accepted_apart(self):
+        rej = ops.run_shapes(self._fn(lambda c, p: isinstance((p.get("props") or {}).get("meta"), dict)),
+                             [self.UPS], rewrite=self._rw())
+        self.assertTrue(rej["nested_map_probe"]["all_rejected"])
+        self.assertEqual(rej["dual_write_form"]["gating_rejected"], [])  # the real property kinds pass
+        acc = ops.run_shapes(self._fn(), [self.UPS], rewrite=self._rw())
+        self.assertFalse(acc["nested_map_probe"]["all_rejected"])  # accepted means a real record can carry one
+
+    def test_real_property_kinds_are_what_the_writes_are_tried_with(self):
+        fn = self._fn()
+        ops.run_shapes(fn, [self.UPS], rewrite=self._rw())
+        props = [p["props"] for c, p in fn.sent if p and "props" in p][0]
+        self.assertEqual({type(v).__name__ for v in props.values()}, {"str", "int", "float", "bool", "list", "NoneType"})
+
+
+class FunctionSinkTests(unittest.TestCase):
+    def test_small_document_is_one_chunk_with_run_and_index(self):
+        sent = []
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: sent.append(p) or {"ok": True})
+        ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="function", fn=fn)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["op"], sent[0]["seq"], sent[0]["total"], sent[0]["run_id"], sent[0]["command"]),
+                         ("evidence", 0, 1, "rid", "probe"))
+        self.assertEqual(json.loads(sent[0]["doc"]), {"a": 1})
+
+    def test_large_document_is_chunked_under_the_limit_and_reassembles(self):
+        sent = []
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: sent.append(p) or {"ok": True})
+        doc = {"rows": ["x" * 1000] * 400}
+        ops.emit("export-load", "rid", doc, None, out=io.StringIO(), sink="function", fn=fn)
+        self.assertGreater(len(sent), 2)
+        self.assertTrue(all(len(p["doc"]) <= 200_000 for p in sent))
+        self.assertEqual([p["seq"] for p in sent], list(range(len(sent))))
+        self.assertEqual(json.loads("".join(p["doc"] for p in sent)), doc)
+
+    def test_a_refused_chunk_raises(self):
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: {"ok": False})
+        with self.assertRaises(RuntimeError):
+            ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="function", fn=fn)
+
+    def test_log_group_sink_needs_a_group(self):
+        with self.assertRaises(ValueError):
+            ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
+
+
+class EnsureIndexesTests(unittest.TestCase):
+    def test_spec_is_derived_from_the_code_that_writes_embeddings(self):
+        spec = ops.derived_index_spec()
+        self.assertEqual({s[0] for s in spec}, {"Task", "Issue", "Feature", "Plan", "Lesson", "Document"})
+        self.assertEqual({s[1] for s in spec}, {_emb.EMBEDDING_PROPERTY})
+        self.assertEqual({s[2] for s in spec}, {_emb.EMBEDDING_DIMENSIONS})
+        self.assertEqual(_emb.EMBEDDING_DIMENSIONS, 256)
+
+    def test_created_existing_and_error_are_reported_separately(self):
+        calls = []
+
+        def q(cypher, params=None, graph=None):
+            calls.append(cypher)
+            if "`Issue`" in cypher:
+                raise RuntimeError("Index already exists for Issue")
+            if "`Plan`" in cypher:
+                raise RuntimeError("syntax error")
+            return []
+
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = q
+        ev = ops.ensure_vector_indexes(fn)
+        out = {r["label"]: r["outcome"] for r in ev["indexes"]}
+        self.assertEqual(out["Task"], "created")
+        self.assertEqual(out["Issue"], "already_existed")
+        self.assertEqual(out["Plan"], "error")
+        self.assertFalse(ev["passed"])
+        self.assertTrue(all("dimension: 256, similarityFunction: 'cosine'" in c
+                            for c in calls if c.startswith("CREATE VECTOR INDEX")))
+
+    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("Index already exists")) \
+            if c.startswith("CREATE VECTOR") else []
+        ev = ops.ensure_vector_indexes(fn)
+        self.assertTrue(ev["passed"])
+        self.assertEqual({r["outcome"] for r in ev["indexes"]}, {"already_existed"})
+
+    def test_cli_accepts_only_gamma(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
+
+
+class EmitTests(unittest.TestCase):
+    def test_log_events_written_to_stream(self):
+        logs = MagicMock()
+        out = io.StringIO()
+        ops.emit("export-load", "rid", {"passed": True}, "/g/evidence", logs_client=logs, out=out)
+        self.assertIn('"passed": true', out.getvalue())
+        self.assertEqual(logs.create_log_stream.call_args.kwargs["logStreamName"], "export-load/rid")
+        events = logs.put_log_events.call_args.kwargs["logEvents"]
+        self.assertEqual(json.loads(events[0]["message"]), {"passed": True})
+
+    def test_explicit_stream_name_and_one_event_for_a_small_document(self):
+        logs = MagicMock()
+        ops.emit("probe", "rid", {"a": 1}, "/g", logs_client=logs, out=io.StringIO(), stream="probe/custom")
+        self.assertEqual(logs.create_log_stream.call_args.kwargs["logStreamName"], "probe/custom")
+        self.assertEqual(len(logs.put_log_events.call_args.kwargs["logEvents"]), 1)
+
+    def test_no_log_group_means_stdout_only(self):
+        logs = MagicMock()
+        ops.emit("x", "r", {"a": 1}, None, logs_client=logs, out=io.StringIO())
+        logs.put_log_events.assert_not_called()
+
+    def test_plane_is_gamma_only(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["statement-run", "--plane", "prod", "--graph", "g"])
+
+
+if __name__ == "__main__":
+    unittest.main()

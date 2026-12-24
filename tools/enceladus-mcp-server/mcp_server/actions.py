@@ -251,6 +251,9 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),
         "github.pr.close": _entry("github_pr_close", "Close the task's pull request", TRANSITION, gov=True),
         "github.pr.reopen": _entry("github_pr_reopen", "Reopen the task's pull request", TRANSITION, gov=True),
+        # ENC-TSK-U07 (DOC-0084FDA399CA G1, G2): out of draft, and the two cost labels.
+        "github.pr.ready": _entry("github_pr_ready", "Take a draft pull request out of draft", TRANSITION, gov=True),
+        "github.pr.label": _entry("github_pr_label", "Add or remove a cost label on a pull request", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
@@ -431,6 +434,10 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     )
     # ENC-TSK-S82 AC7: proposal/component read (a cprop- ref returns proposal status).
     search_actions["component.get"] = _entry("component_get", "Get component or proposal", READ)
+    # ENC-TSK-U25-0E (R2.5): who owns what.
+    search_actions["component.list"] = _entry("component_list", "List a project's components and claims", READ)
+    search_actions["component.owner"] = _entry("component_owner", "Find the component that owns a path", READ)
+    search_actions["component.manifest"] = _entry("component_manifest", "Get a repository's ownership manifest", READ)
 
     # ENC-FTR-058 / ENC-TSK-A97 / ENC-TSK-C09: Plan action aliases in code-mode surface
     search_actions["plan.objectives_status"] = _entry("plan_objectives_status", "Get plan objectives status", READ)

@@ -24,6 +24,7 @@ import { EscalationsRoute } from './EscalationsRoute'
 import { EscalationsCockpit } from './EscalationsCockpit'
 import { gateFetch } from './GateInboxPanel'
 import { useFeedBufferStore } from '../store/feedBufferStore'
+import { usePhoneShellStore } from '../shell/phoneShell'
 
 const FX = JSON.parse(readFileSync('node_modules/@io-kit/gates/fixtures/list-star.json', 'utf8')) as Record<string, unknown>
 // The kit fixture wraps the hub body: { note, provenance, response: { escalations: [...], ... } }
@@ -355,6 +356,34 @@ describe('push deep link (DVP-TSK-A24)', () => {
     expect(container.querySelector('[data-testid="escalation-focus"]')!.compareDocumentPosition(container.querySelector('table, [role="tablist"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     await click(byText('[data-testid="escalation-focus"] button', 'Approve'))
     expect(posts().length).toBe(1)
+  })
+  it('on phones the decision is in the bubble, and Deny asks for its note in a sheet (ENC-TSK-U41)', async () => {
+    const bar = document.createElement('div')
+    document.body.appendChild(bar)
+    usePhoneShellStore.setState({ actionsInBubble: true, detailSlots: { bar, panel: document.createElement('div') } })
+    try {
+      await mount(<EscalationsRoute escalationId="DVP-ESC-100" />)
+      const inBar = (text: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === text)
+      expect(inBar('Approve')).toBeTruthy()
+      // never two of the same decision, and no note box, on the page itself
+      expect(byText('[data-testid="escalation-focus"] button', 'Approve')).toBeUndefined()
+      expect(byText('[data-testid="escalation-focus"] button', 'Deny')).toBeUndefined()
+      expect(document.body.querySelector('textarea[aria-label="Guidance note"]')).toBeNull()
+      await click(inBar('Deny'))
+      expect(posts().length).toBe(0)
+      const send = () => byText('[role="dialog"] button', 'Deny') as HTMLButtonElement
+      expect(send().disabled).toBe(true)
+      await typeNote('Wait for the new page')
+      expect(send().disabled).toBe(false)
+      await click(send())
+      expect(posts().length).toBe(1)
+      expect(String(posts()[0]![0])).toMatch(/DVP-ESC-100\/deny$/)
+      expect(String(posts()[0]![1]!.body)).toContain('Wait for the new page')
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    } finally {
+      usePhoneShellStore.setState({ actionsInBubble: false, detailSlots: null })
+      bar.remove()
+    }
   })
   it('an unknown id says so', async () => {
     await mount(<EscalationsRoute escalationId="NOPE-1" />)

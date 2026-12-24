@@ -1,4 +1,4 @@
-"""ENC-TSK-U07-0N (G7 of DOC-0084FDA399CA): github.pr.open and github.pr.update need no delivery lease (pr_ready is not on main) when the pull request is the
+"""ENC-TSK-U07-0N (G7 of DOC-0084FDA399CA): github.pr.open and github.pr.update need no delivery lease when the pull request is the
 calling task's own and its base is the repo's working branch. The lease stays required for update_branch, close, reopen, ready, label,
 a merge without io's word and everything else. Every other check of the caller (claim, checkout, write flag, CCI, production base)
 is unchanged."""
@@ -71,3 +71,14 @@ def test_the_lease_stays_required_for_the_other_verbs():
         st, out = run(verb, env, **extra)
         assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED" and out["lease_reason"] == "no_lease", verb
         assert not env.patches and not [c for c in env.calls if c[0] in ("PUT", "PATCH", "POST")], verb
+
+
+def test_ready_of_the_tasks_own_pull_request_needs_no_lease_but_not_on_a_production_base():
+    env = penv(lease_body=NO)
+    env.pr = dict(env.pr, draft=True, node_id="PR_node")
+    st, out = run("pr_ready", env)
+    assert out.get("code") != "WRITE_VERB_NOT_ALLOWED"  # reaches the GraphQL call, which this fake does not serve
+    env = penv(lease_body=NO)
+    env.pr = dict(env.pr, draft=True, node_id="PR_node", base={"ref": "main", "repo": {"full_name": "NX-2021-L/enceladus", "default_branch": "main"}})
+    st, out = run("pr_ready", env)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS"
