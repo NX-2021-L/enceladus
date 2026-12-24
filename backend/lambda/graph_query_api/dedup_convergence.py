@@ -41,6 +41,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+import graph_repo as _graph_repo  # ENC-TSK-T83-0F: repository seam
+
 # --- Convergence constants (DOC-DF651F07D5C2 §2/§10) -----------------------
 
 #: Self-retrieval precision@1 measured on the gamma near-duplicate eval before
@@ -312,7 +314,7 @@ def compute_graph_signals(
         # Node set for this label.
         node_cypher = _NODES_CYPHER.format(label=label)
         label_nodes: Set[str] = set()
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             for row in session.run(node_cypher, project_id=project_id):
                 rid = row.get("rid") if hasattr(row, "get") else row["rid"]
                 if rid:
@@ -324,26 +326,20 @@ def compute_graph_signals(
             continue
 
         # Near-duplicate pairs for this label.
-        pair_cypher = _PAIRS_CYPHER.format(label=label)
-        with driver.session() as session:
-            rows = session.run(
-                pair_cypher,
-                project_id=project_id,
-                index_name=index_name,
-                k=int(vector_top_k),
-                threshold=float(cosine_threshold),
-            )
-            for row in rows:
-                get = row.get if hasattr(row, "get") else row.__getitem__
-                a, b = get("a"), get("b")
-                if not a or not b:
-                    continue
-                key = normalize_pair(a, b)
-                score = float(get("score") or 0.0)
-                if key not in pair_score or score > pair_score[key]:
-                    pair_score[key] = score
-                    pair_newest[key] = _newest_ts(get("a_ts"), get("b_ts"))
-                    pair_label[key] = label
+        # ENC-TSK-T83 amendment A3: the repository owns the vector index (label + property).
+        for row in _graph_repo.as_repository(driver).vector_neighbors(
+            label, "embedding", int(vector_top_k), float(cosine_threshold), project_id=project_id,
+        ):
+            get = row.get if hasattr(row, "get") else row.__getitem__
+            a, b = get("a"), get("b")
+            if not a or not b:
+                continue
+            key = normalize_pair(a, b)
+            score = float(get("score") or 0.0)
+            if key not in pair_score or score > pair_score[key]:
+                pair_score[key] = score
+                pair_newest[key] = _newest_ts(get("a_ts"), get("b_ts"))
+                pair_label[key] = label
 
     pairs = list(pair_score.keys())
     duplicate_nodes: Set[str] = set()

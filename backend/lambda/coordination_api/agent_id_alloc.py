@@ -51,6 +51,7 @@ from config import (
     AGENT_SESSIONS_UNCLAIM_TTL_MINUTES,
     AGENT_TYPES_TABLE,
     CHECKOUT_TOKENS_TABLE,
+    PROJECTS_TABLE,
     TRACKER_TABLE,
     logger,
 )
@@ -538,37 +539,62 @@ def _task_display_id(task: Mapping[str, Any]) -> str:
     return record_id.split("#", 1)[-1] if "#" in record_id else record_id
 
 
+def _tracker_project_ids() -> List[str]:
+    """Project partition keys, read from the (tiny) projects table."""
+    ddb = _get_ddb()
+    ids: List[str] = []
+    kwargs: Dict[str, Any] = {"TableName": PROJECTS_TABLE, "ProjectionExpression": "project_id"}
+    while True:
+        resp = ddb.scan(**kwargs)
+        ids.extend(
+            str(item.get("project_id", {}).get("S") or "").strip() for item in resp.get("Items", [])
+        )
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            break
+        kwargs["ExclusiveStartKey"] = last_key
+    return sorted({pid for pid in ids if pid})
+
+
 def _checked_out_tasks_for_session(session_id: str) -> List[Dict[str, Any]]:
-    """Return task records whose checkout is currently held by ``session_id``."""
+    """Return task records whose checkout is currently held by ``session_id``.
+
+    ENC-TSK-T76 (ENC-PLN-110 E-B3): no tracker-table Scan. The tracker table's primary key is
+    (project_id HASH, record_id RANGE = "task#<id>"), and no index is keyed by session, so the
+    narrowest key-based read is one Query per project over the ``task#`` sort-key prefix, with the
+    session predicate as a filter on those rows only.
+    """
     if not session_id:
         return []
     ddb = _get_ddb()
-    scan_kwargs: Dict[str, Any] = {
-        "TableName": TRACKER_TABLE,
-        "FilterExpression": (
-            "active_agent_session_id = :sid AND begins_with(#rid, :task_pfx) "
-            "AND (#active = :true OR checkout_state = :checked_out)"
-        ),
-        "ExpressionAttributeNames": {
-            "#rid": "record_id",
-            "#active": "active_agent_session",
-        },
-        "ExpressionAttributeValues": {
-            ":sid": _serialize(session_id),
-            ":task_pfx": _serialize("task#"),
-            ":true": _serialize(True),
-            ":checked_out": _serialize("checked_out"),
-        },
-    }
-
     tasks: List[Dict[str, Any]] = []
-    scan = ddb.scan(**scan_kwargs)
-    while True:
-        tasks.extend(_deserialize(raw) for raw in scan.get("Items", []))
-        last_key = scan.get("LastEvaluatedKey")
-        if not last_key:
-            break
-        scan = ddb.scan(ExclusiveStartKey=last_key, **scan_kwargs)
+    for project_id in _tracker_project_ids():
+        query_kwargs: Dict[str, Any] = {
+            "TableName": TRACKER_TABLE,
+            "KeyConditionExpression": "project_id = :pid AND begins_with(#rid, :task_pfx)",
+            "FilterExpression": (
+                "active_agent_session_id = :sid "
+                "AND (#active = :true OR checkout_state = :checked_out)"
+            ),
+            "ExpressionAttributeNames": {
+                "#rid": "record_id",
+                "#active": "active_agent_session",
+            },
+            "ExpressionAttributeValues": {
+                ":pid": _serialize(project_id),
+                ":sid": _serialize(session_id),
+                ":task_pfx": _serialize("task#"),
+                ":true": _serialize(True),
+                ":checked_out": _serialize("checked_out"),
+            },
+        }
+        while True:
+            resp = ddb.query(**query_kwargs)
+            tasks.extend(_deserialize(raw) for raw in resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
     return tasks
 
 

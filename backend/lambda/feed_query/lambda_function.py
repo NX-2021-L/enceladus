@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -51,6 +52,12 @@ import urllib.request
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 import corpus as feed_corpus
 import delta as feed_delta
@@ -2526,6 +2533,25 @@ def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: Dict[str, Any]) -> Optional[Dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None."""
+    method = (
+        (event.get("requestContext") or {}).get("http", {}).get("method") or event.get("httpMethod", ""))
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, reason=reason, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED")
+
+
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     method = (
         (event.get("requestContext") or {}).get("http", {}).get("method")
@@ -2555,6 +2581,12 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             claims = _verify_token(token)
         except ValueError as exc:
             return _error(401, str(exc))
+
+    # ENC-TSK-U19: without a valid internal key the request got in on the cookie.
+    if not internal_ok:
+        refused = _cookie_write_refusal(event)
+        if refused:
+            return refused
 
     if method == "POST" and re.search(r"/api/v1/feed/refresh/?$", path):
         return _handle_feed_refresh()

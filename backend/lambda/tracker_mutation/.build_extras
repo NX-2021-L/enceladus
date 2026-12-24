@@ -8,3 +8,7 @@ backend/lambda/shared_layer/python/enceladus_shared/record_extensions.py
 # and `code_repos`, with a fallback to enceladus_shared for the source tree and a layer that carries them.
 backend/lambda/shared_layer/python/enceladus_shared/delivery_lease.py
 backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
+
+# ENC-TSK-U19: the cookie-authenticated write rule, vendored to the function root by
+# .github/workflows/_build.yml from its one source beside coordination_api.
+backend/lambda/coordination_api/cookie_write_guard.py
