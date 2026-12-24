@@ -131,6 +131,32 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("HostEndpoint=h.internal", out)
 
 
+class OpsWorkflowTests(unittest.TestCase):
+    """ENC-TSK-T84-1F: the ops workflow is gamma only, gated by the gamma Environment, and writes to a log group the network stack owns."""
+
+    @classmethod
+    def setUpClass(cls):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cls.wf = (root / ".github" / "workflows" / "graph-plane-ops.yml").read_text()
+        cls.net = (root / "infrastructure" / "graph-plane" / "graph-network.yaml").read_text()
+
+    def test_gamma_only_and_v4_main_only(self):
+        self.assertIn("environment: gamma", self.wf)
+        self.assertNotIn("environment: prod", self.wf)
+        self.assertIn('refs/heads/v4/main', self.wf)
+        self.assertIn("--plane gamma", self.wf)
+        self.assertNotIn("inputs.plane", self.wf)
+
+    def test_evidence_goes_to_the_network_stacks_log_group(self):
+        self.assertIn("/enceladus/graph-plane/evidence-gamma", self.wf)
+        self.assertIn('LogGroupName: !Sub "/enceladus/graph-plane/evidence-${Plane}"', self.net)
+        self.assertIn("RetentionInDays: 14", self.net)
+
+    def test_a_real_load_needs_a_vector_mode(self):
+        self.assertIn("a real export-load needs vectors", self.wf)
+
+
 class WorkflowConditionTests(unittest.TestCase):
     """A job whose needs chain contains a job that can be skipped (it has an `if`) is itself skipped by the implicit
     success() unless its own `if` carries an explicit status function. That made the apply job skip on every gamma run,

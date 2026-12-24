@@ -1,0 +1,96 @@
+name: Graph Plane Ops
+
+# ENC-TSK-T84-1F / ENC-PLN-111. The only way to probe the engine on the graph plane and to run the seam's statement run and the export load: no session
+# identity may invoke the graph function (verified), so the run does it under the CloudFormation deploy role. GAMMA ONLY: the script refuses any other plane and
+# this workflow refuses any ref but v4/main. The evidence is written to the log group /enceladus/graph-plane/evidence-gamma (14 days), which sessions can read;
+# the run summary and the log of a green run are not readable by sessions.
+#
+#   probe          health through the function, then RETURN 1 on a scratch key (cleaned)
+#   statement-run  the staged statement shapes on a scratch graph (cleaned)
+#   export-load    the neo4j export into the named graph, with the count check against the manifest; dry_run only reports
+#
+# The invoke right comes from the function stack's resource policy (the sixth caller slot names the deploy role); the export read and the evidence write are the
+# deploy role's own grants (io). Nothing here creates a billed resource.
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "Which script command: probe, statement-run or export-load"
+        type: choice
+        required: true
+        options: [probe, statement-run, export-load]
+      graph:
+        description: "Graph key. probe and statement-run append their own scratch suffix and clean it; export-load writes exactly this key (use a fresh scratch key)"
+        type: string
+        required: true
+        default: "ops-scratch"
+      dry_run:
+        description: "export-load only: report what would load, load nothing"
+        type: boolean
+        required: false
+        default: true
+      vectors:
+        description: "export-load with embeddings: vecf32, plain or skip (empty for the dry run)"
+        type: choice
+        required: false
+        default: ""
+        options: ["", vecf32, plain, skip]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graph-plane-ops-gamma
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  EVIDENCE_LOG_GROUP: /enceladus/graph-plane/evidence-gamma
+
+jobs:
+  ops:
+    name: Run the graph plane ops script (gamma)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: gamma
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMMAND: ${{ github.event.inputs.command }}
+      GRAPH: ${{ github.event.inputs.graph }}
+      DRY_RUN: ${{ github.event.inputs.dry_run }}
+      VECTORS: ${{ github.event.inputs.vectors }}
+    steps:
+      - name: Refuse refs other than v4/main
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_REF}" = "refs/heads/v4/main" ] || { echo "::error::the graph plane ops part runs on v4/main only (got ${GITHUB_REF})"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
+          if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
+            echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
+          fi
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the script
+        run: |
+          set -euo pipefail
+          args=("${COMMAND}" --plane gamma --graph "${GRAPH}" --evidence-log-group "${EVIDENCE_LOG_GROUP}" --evidence-stream "${COMMAND}/${GITHUB_RUN_ID}")
+          if [ "${COMMAND}" = "export-load" ]; then
+            [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
+            [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          python3 infrastructure/graph-plane/graph_plane_ops.py "${args[@]}"
