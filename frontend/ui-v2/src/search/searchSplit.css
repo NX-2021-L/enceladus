@@ -47,3 +47,61 @@
     max-inline-size: calc(var(--space-16) * 56);
   }
 }
+
+/* ENC-TSK-U41 (io): on phones the control block is the bottom bubble, grown to hold Filter / Sort / Clear above the
+ * field. Fixed, so the sticky rules above never apply here; same edges, fill and stacking as .ev2-dock (bubble.css). */
+@media (max-width: 48rem) {
+  .ev2-fill .io-search__controls {
+    position: fixed;
+    inset-block-start: auto;
+    left: max(var(--ev2-bubble-inset), var(--io-safe-left));
+    right: max(var(--ev2-bubble-inset), var(--io-safe-right));
+    bottom: max(var(--ev2-bubble-inset), var(--io-safe-bottom));
+    z-index: var(--z-sticky);
+    margin: var(--space-0);
+    padding: var(--space-2);
+    border: 1px solid var(--ev2-glass-border);
+    border-radius: calc(var(--ev2-bubble-h) / 2);
+    background: var(--ev2-glass-fill);
+    box-shadow: var(--ev2-glass-shadow);
+    -webkit-backdrop-filter: var(--ev2-glass-filter);
+    backdrop-filter: var(--ev2-glass-filter);
+    --io-search-control-h: var(--control-h-lg);
+    --io-search-touch-h: var(--control-h-lg);
+    --io-search-input-font-size: var(--text-base);
+  }
+  .ev2-shell[data-io-keyboard='open'] .ev2-fill .io-search__controls {
+    bottom: var(--space-2);
+  }
+  .ev2-fill .io-search__row1 {
+    order: 1;
+  }
+  .ev2-fill .io-search__rowbtn,
+  .ev2-fill .io-search__cell--sort .io-search__native {
+    border-radius: var(--radius-pill);
+    background: transparent;
+  }
+  .ev2-phone-search {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    border-radius: var(--radius-pill);
+    background: var(--tint-teal-08);
+  }
+  .ev2-phone-search .io-search__pf {
+    flex: 1;
+    min-width: 0;
+  }
+  /* The cursor shows where typing goes; the kit's focus box would cut a rectangle into the bubble. */
+  .ev2-phone-search .io-search__textinput,
+  .ev2-phone-search .io-search__textinput:focus-visible {
+    padding-inline: var(--space-1);
+    border: 0;
+    outline: none;
+    background: transparent;
+  }
+  /* The last row clears the taller block while it is open. */
+  .ev2-fill[data-phone-search='open'] {
+    padding-block-end: var(--space-16);
+  }
+}
