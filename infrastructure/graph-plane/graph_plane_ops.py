@@ -1546,13 +1546,19 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
         ex = item["ex"]
         plain, vecs = _split_vectors(ex["props"])
         groups[(tuple(ex["labels"]), ex["kp"], tuple(sorted(vecs)))].append({"k": ex["props"].get(ex["kp"]), "props": plain, "vecs": vecs})
-    written_nodes = 0
+    written_nodes = held_nodes = held_rels = 0
+    start19 = plan["start"].strftime("%Y-%m-%dT%H:%M:%S")  # seconds, UTC: graph_sync stamps updated_at in UTC
     for (labels, kp, vec_keys), rows in groups.items():
         label_expr = ":".join(_ident(x) for x in labels)
         vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
         for chunk in _batches(rows, REPAIR_BATCH):
-            fn.query(f"UNWIND $rows AS r MERGE (n:{label_expr} {{{_ident(kp)}: r.k}}) SET n = r.props{vec_sets}", {"rows": chunk})
-            written_nodes += len(chunk)
+            # the time condition is IN the write: a node that dual-write made newer between the read and now keeps its values
+            res = fn.query(f"UNWIND $rows AS r MERGE (n:{label_expr} {{{_ident(kp)}: r.k}}) "
+                           f"WITH n, r WHERE n.updated_at IS NULL OR substring(n.updated_at, 0, 19) < $start "
+                           f"SET n = r.props{vec_sets} RETURN count(n) AS w", {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            written_nodes += w
+            held_nodes += len(chunk) - w
     rgroups: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     for item in plan["rel_creates"]:
         rtype, sl, sk, el, ek = item["rk"]
@@ -1560,11 +1566,16 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     written_rels = 0
     for (rtype, sl, skp, el, ekp, _x), rows in rgroups.items():
         for chunk in _batches(rows, REPAIR_BATCH):
-            fn.query(f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
-                     f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
-                     f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props", {"rows": chunk})
-            written_rels += len(chunk)
+            res = fn.query(f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
+                           f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+                           f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
+                           f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) "
+                           f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w", {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            written_rels += w
+            held_rels += len(chunk) - w
     ev["written"] = {"nodes": written_nodes, "relationships": written_rels}
+    ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
     after = _plan_repair(fn, s3, bucket, prefix, node_page, page)
     ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),
                                                                            "relationships": len(after["rel_creates"])}}
@@ -1905,7 +1916,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
     sr.add_argument("--graph", required=True)
     sr.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
-    sr.add_argument("--apply", action="store_true", help="write what is missing or different from the export; without it the command only reports")
+    sr.add_argument("--apply", action="store_true",
+                    help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
+                         "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
+                         "two unchanged nodes would come back). The write itself holds back any node or end node newer than the export start")
     sr.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sr.add_argument("--prefix", default="neo4j-backups/gamma/")
     sr.add_argument("--evidence-log-group", default="")

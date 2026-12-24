@@ -108,7 +108,7 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. repair-from-export with this true only reports; with false it WRITES what is missing or different from the last verified export (confirm_graph must repeat the graph key); it never deletes. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
+        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. repair-from-export with this true only reports; with false it WRITES what is missing or different from the last verified export (confirm_graph must repeat the graph key); it never deletes. RULE: a write needs a dry run directly before it and the lead's word on its numbers. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
         type: boolean
         required: false
         default: true

@@ -1487,6 +1487,7 @@ class RepairFromExportTests(unittest.TestCase):
             self.nodes = [(list(l), dict(p)) for l, p in nodes]
             self.rels = [(t, a, b, dict(p)) for t, a, b, p in rels]  # a, b: node index
             self.writes = []
+            self.before_write = None
 
         def query(self, cypher, params=None, graph=None):
             if cypher.startswith("MATCH (n) RETURN labels(n)"):
@@ -1499,22 +1500,35 @@ class RepairFromExportTests(unittest.TestCase):
                 return rows[params["skip"]:params["skip"] + params["n"]]
             if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
                 self.writes.append(cypher)
+                if self.before_write:
+                    self.before_write(self)
+                    self.before_write = None
+                done = 0
                 for r in params["rows"]:
                     for l, p in self.nodes:
                         if p.get("record_id") == r["k"] or p.get("project_id") == r["k"]:
-                            p.clear(); p.update(r["props"]); break
+                            if p.get("updated_at") is not None and str(p["updated_at"])[:19] >= params["start"]:
+                                break  # the condition in the statement holds this row back
+                            p.clear(); p.update(r["props"]); done += 1
+                            break
                     else:
                         labels = cypher.split("MERGE (n:", 1)[1].split(" {", 1)[0].replace("`", "").split(":")
                         self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
-                return []
+                        done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
                 self.writes.append(cypher)
+                done = 0
                 for r in params["rows"]:
                     ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
                     ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
+                           for i in (ia, ib)):
+                        continue
                     t = cypher.split("CREATE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
                     self.rels.append((t, ia, ib, dict(r["props"])))
-                return []
+                    done += 1
+                return [{"w": done}]
             raise AssertionError(cypher)
 
     OLD, NEW = "2026-12-24T01:00:00Z", "2026-12-24T09:00:00Z"
@@ -1603,6 +1617,45 @@ class RepairFromExportTests(unittest.TestCase):
         ev = self._run(eng, s3)
         self.assertEqual(ev["would_write"]["relationships"], 0)
         self.assertGreaterEqual(ev["totals"]["relationships"].get("changed_since_export", 0), 1)
+
+    def test_a_node_that_becomes_newer_between_the_read_and_the_write_keeps_its_new_values(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"  # different and old at read time
+            eng.new_time = new
+        eng, s3 = self._build(drift)
+        def dual_write_arrives(e):  # after the plan was read, before the write: dual-write brings a newer version
+            e.nodes[1][1].update(title="NEWER VERSION FROM DUAL WRITE", updated_at=e.new_time)
+        eng.before_write = dual_write_arrives
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(eng.nodes[1][1]["title"], "NEWER VERSION FROM DUAL WRITE")
+        self.assertEqual(ev["changed_while_repairing"]["nodes"], 1)
+        self.assertEqual(ev["written"]["nodes"], 0)
+        self.assertIn("substring(n.updated_at, 0, 19) < $start", eng.writes[0])  # the condition is in the statement
+
+    def test_a_relationship_whose_end_node_became_newer_before_the_write_is_held_back(self):
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]  # the (0 -> 1) edge is missing at read time
+            eng.new_time = new
+        eng, s3 = self._build(drift)
+        eng.before_write = lambda e: None  # no node write happens (nothing different); set the clock on the relationship statement:
+        orig = eng.query
+        def query(cypher, params=None, graph=None):
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                eng.nodes[1][1].update(updated_at=eng.new_time)  # an end node got a newer version after the read
+            return orig(cypher, params, graph)
+        eng.query = query
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["changed_while_repairing"]["relationships"], 1)
+        self.assertEqual(ev["written"]["relationships"], 0)
+        self.assertIn("a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start", eng.writes[0])
+
+    def test_the_help_text_carries_the_dry_run_rule(self):
+        import io as _io
+        import contextlib as _cl
+        buf = _io.StringIO()
+        with _cl.redirect_stdout(buf), self.assertRaises(SystemExit):
+            ops.main(["repair-from-export", "--help"])
+        self.assertIn("dry run directly before it", buf.getvalue().replace("\n", " ").replace("  ", " "))
 
     def test_a_node_in_the_graph_but_not_in_the_export_is_counted_never_deleted(self):
         def drift(eng, old, new):
