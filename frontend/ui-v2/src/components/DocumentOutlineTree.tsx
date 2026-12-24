@@ -1,3 +1,5 @@
+import { TextWithIds } from './TextWithIds'
+import { splitHeadingAnchor } from '../utils/documentSections'
 import type { DocumentSection } from '../utils/documentSections'
 import './documentSections.css'
 
@@ -29,7 +31,7 @@ export function DocumentOutlineTree({ sections, changedKeys }: DocumentOutlineTr
               {changedKeys.has(section.key) && (
                 <span className="ev2-docsec__outline-dot" role="status" aria-label="Section updated" />
               )}
-              <span className="ev2-docsec__outline-text">{section.headingText || '(untitled section)'}</span>
+              <span className="ev2-docsec__outline-text"><TextWithIds text={splitHeadingAnchor(section.headingText).title || '(untitled section)'} nested /></span>
             </a>
           </li>
         ))}
