@@ -135,10 +135,14 @@ FIXTURE = (
     "CREATE (p:Project {record_id: 'P', project_id: 'x'}), "
     "(a:Task {record_id: 'A', project_id: 'x'}), (b:Task {record_id: 'B', project_id: 'x'}), "
     "(c:Task {record_id: 'C', project_id: 'x'}), (d:Task {record_id: 'D', project_id: 'x'}), "
-    "(a)-[:RELATES_TO]->(b), (b)-[:RELATES_TO]->(c), (a)-[:RELATES_TO]->(d), (d)-[:PARENT_OF]->(c), "
-    "(a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
+    "(e:Task {record_id: 'E', project_id: 'x'}), "
+    "(a)-[:RELATES_TO]->(b), (b)-[:PARENT_OF]->(c), (a)-[:RELATES_TO]->(d), (d)-[:RELATES_TO]->(e), "
+    "(e)-[:PARENT_OF]->(c), (a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
 )
 ALLOWED = "RELATES_TO|PARENT_OF"
+# ENC-TSK-T85-0H. The fixture has ONE shortest path from A to C (A-B-C, 2 hops; A-D-E-C is 3 hops) and one to D (A-D), so
+# the engine has no tie to break and the walk's edge set is exactly this, in either engine.
+WALK_EXPECTED = {("RELATES_TO", "A", "B"), ("PARENT_OF", "B", "C"), ("RELATES_TO", "A", "D")}
 
 # graph_query_api/lambda_function.py, the non-Neo4j branch of the path search (about line 996)
 PATH_STATEMENT = (
@@ -186,15 +190,31 @@ GOLDEN_REL = "../../backend/lambda/graph_sync/golden_neo4j_statements_pre_seam_8
 NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT", "DROP CONSTRAINT", "CREATE INDEX",
               "CREATE VECTOR INDEX", "DROP INDEX", "db.labels", "db.relationshipTypes", "db.propertyKeys",
               "db.schema", "db.index.vector.queryNodes", "apoc.")
-LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch")
+LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch",
+              "touched", "owned")
+MAP_NAMES = ("props", "properties")
+# The property kinds graph_sync really writes: string, integer, float, boolean, list of strings, and a missing value (None).
+PROPS_REAL = {"title": "t", "status": "open", "priority": 2, "score": 0.5, "is_placeholder": False,
+              "tags": ["a", "b"], "description": None}
+# One property FalkorDB does NOT accept (a nested map). It must be reported as rejected: it tells whether a real record
+# that carries one can break an upsert on the second engine.
+PROPS_NESTED = dict(PROPS_REAL, meta={"a": 1})
+WRITE_RE = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE)\b", re.I)
+# Callers whose Lambda has a dual-write sink (GRAPH_DUAL_WRITE_GRAPH is set on GraphSync and GraphHealthMetrics only,
+# 02-compute.yaml); every other caller's writes are NOT replayed (the sink is None, graph_repo logs a warning).
+SINK_CALLERS = ("gs", "backfill", "ghm")
 
 
 def _fixture_value(name: str) -> Any:
     n = name.lower().lstrip("_")
-    if n in ("k", "top_k", "limit", "max_depth", "depth", "n"):
+    if n in ("k", "top_k", "limit", "max_depth", "depth", "n", "offset", "page", "skip", "maxiter"):
         return 3
-    if n in ("threshold", "weight", "score", "alpha", "decay"):
+    if n in ("threshold", "weight", "score", "alpha", "decay", "default", "delta", "mu", "damping"):
         return 0.5
+    if n == "tokens":
+        return ["x"]
+    if n in MAP_NAMES:  # SET n += $props needs a map of primitives, not a string (ENC-TSK-T85-0H)
+        return dict(PROPS_REAL)
     if n in ("embedding", "query_embedding", "vec"):
         return [0.1] * 8
     if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
@@ -219,24 +239,193 @@ def load_shapes(golden_path: str) -> List[Dict[str, Any]]:
     return list(seen.values())
 
 
-def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _is_write(text: str) -> bool:
+    return bool(WRITE_RE.search(text))
+
+
+def _is_delete(text: str) -> bool:
+    return bool(re.search(r"\bDELETE\b", text, re.I))
+
+
+def _has_sink(callers: List[str]) -> bool:
+    return any(str(c).split(".")[0] in SINK_CALLERS for c in callers)
+
+
+ROW_KEY_RE = re.compile(r"__row\.(\w+)")
+PROPS_BATCHED = dict(PROPS_REAL, title="batched")
+
+
+def _row_value(key: str) -> Any:
+    """A batched row carries the keys the statement reads from __row. Node ids are 'y' here (the per-record shapes use
+    'x'), so a read-back can tell which of the two wrote a value."""
+    if key == "__i":
+        return 0
+    if key in ("record_id", "rid"):
+        return "y"
+    if key in MAP_NAMES:
+        return dict(PROPS_BATCHED)
+    return _fixture_value(key)
+
+
+def _batched_rows(text: str, props: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    keys = sorted(set(ROW_KEY_RE.findall(text)) | ({"__i"} if "__row.__i" in text else set()))
+    if "UNWIND $__rows" not in text:
+        return None
+    row = {k: _row_value(k) for k in keys}
+    if props is not None and "props" in row:
+        row["props"] = props
+    return [row]
+
+
+def _params_for(sh: Dict[str, Any], props: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    rows = _batched_rows(sh["text"], props)
+    if rows is not None:
+        return {"__rows": rows}
+    params = {name: _fixture_value(name) for name in sh["params"]}
+    if props is not None and "props" in params:
+        params["props"] = props
+    return params
+
+
+LABEL_RE = re.compile(r"\(\s*\w*\s*:\s*`?([A-Za-z_]\w*)`?")
+
+
+def seed_statements(shapes: List[Dict[str, Any]]) -> List[str]:
+    """For every label a write shape names, two nodes (record_id x and y, project x), so the shapes' MATCH ... SET and MATCH
+    ... MERGE bodies really run: with nothing to match they only parse (ENC-TSK-T85-0H)."""
+    labels = set()
+    for sh in shapes:
+        if _is_write(sh["text"]) and not any(tok in sh["text"] for tok in NEO4J_ONLY):
+            labels.update(LABEL_RE.findall(sh["text"]))
+    labels -= {"Project", "GdsProjectionMeta"}
+    out = []
+    for lab in sorted(labels):
+        if not IDENT_RE.match(lab):
+            continue
+        out.append(f"UNWIND ['x', 'y'] AS i MERGE (n:{lab} {{record_id: i}}) "
+                   "SET n.project_id = 'x', n.is_placeholder = false")
+    return out
+
+
+def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
+               rewrite: Optional[Callable[[str], str]] = None,
+               between: Optional[Callable[[], None]] = None,
+               after_delete: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+    """Each shape once. A WRITE shape is sent in the form the dual-write replay sends (``rewrite`` is
+    graph_repo.to_secondary_dialect; it changes only the embedding SET, so every other write is identical to the pre-seam
+    text). A write rejected from a caller that has a sink (gs, backfill, ghm) is ``gating_rejected`` and fails the run; writes
+    from callers without a sink, and every read, stay evidence. Batched shapes (UNWIND $__rows ... CALL {...}) get one real
+    row with the keys the statement reads. DELETE shapes run last, after ``between`` (the read-backs), so the nodes the
+    writes created are still there to read."""
     ok: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     neo4j_only: List[Dict[str, Any]] = []
-    for sh in shapes:
+    dw: Dict[str, Any] = {"write_shapes": 0, "changed_by_rewrite": 0, "accepted": 0, "batched_executed": 0,
+                          "gating_rejected": [], "not_replayed_by_configuration_rejected": []}
+    probe: List[Dict[str, Any]] = []
+    rw = rewrite or (lambda q: q)
+
+    def one(sh: Dict[str, Any]) -> None:
         text = sh["text"]
-        if any(tok in text for tok in NEO4J_ONLY):
-            neo4j_only.append({"text": text[:300], "callers": sh["callers"]})
-            continue
-        params = {name: _fixture_value(name) for name in sh["params"]}
+        write = _is_write(text)
+        sent = rw(text) if write else text
+        params = _params_for(sh)
+        if write:
+            dw["write_shapes"] += 1
+            dw["changed_by_rewrite"] += int(sent != text)
+            dw["batched_executed"] += int("__rows" in params)
         try:
-            fn.query(text, params)
-            ok.append({"text": text[:120], "callers": sh["callers"]})
+            fn.query(sent, params)
+            ok.append({"text": sent[:120], "callers": sh["callers"]})
+            dw["accepted"] += int(write)
         except Exception as exc:  # noqa: BLE001 - a rejection is the finding, not a crash
-            rejected.append({"text": text[:600], "callers": sh["callers"], "error": str(exc)[:300]})
+            rec = {"text": sent[:600], "callers": sh["callers"], "error": str(exc)[:300], "write": write}
+            rejected.append(rec)
+            if write:
+                (dw["gating_rejected"] if _has_sink(sh["callers"])
+                 else dw["not_replayed_by_configuration_rejected"]).append(rec)
+
+    live: List[Dict[str, Any]] = []
+    for sh in shapes:
+        if any(tok in sh["text"] for tok in NEO4J_ONLY):
+            neo4j_only.append({"text": sh["text"][:300], "callers": sh["callers"]})
+        else:
+            live.append(sh)
+    first = [sh for sh in live if not _is_delete(sh["text"])]
+    wipe = [sh for sh in live if _is_delete(sh["text"]) and sh["text"].startswith("MATCH (n) DETACH")]
+    last = [sh for sh in live if _is_delete(sh["text"]) and sh not in wipe]
+    for sh in first:
+        one(sh)
+    if between is not None:
+        between()
+    # a nested map inside props: what FalkorDB refuses; rejected is the expected answer, accepted means a real record
+    # that carries one would be written
+    for sh in first:
+        if _is_write(sh["text"]) and ("props" in sh["params"] or "__row.props" in sh["text"]):
+            try:
+                fn.query(rw(sh["text"]), _params_for(sh, dict(PROPS_NESTED)))
+                probe.append({"callers": sh["callers"], "rejected": False})
+            except Exception as exc:  # noqa: BLE001
+                probe.append({"callers": sh["callers"], "rejected": True, "error": str(exc)[:200]})
+    for sh in last:
+        one(sh)
+    if after_delete is not None:  # before the wipe-everything shape, so "gone" is the effect of the delete shapes
+        after_delete()
+    for sh in wipe:
+        one(sh)
     return {"distinct_statements": len(shapes), "accepted": len(ok), "rejected": len(rejected),
-            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected,
-            "neo4j_only": neo4j_only}
+            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected, "neo4j_only": neo4j_only,
+            "dual_write_form": dw,
+            "nested_map_probe": {"statements": probe, "all_rejected": bool(probe) and all(x["rejected"] for x in probe)}}
+
+
+# Read-backs: "accepted" is not proof. After the writes, read what they should have left. Each entry: name, statement,
+# the rows that count as right (``good`` is also what the unit tests' fake answers).
+READBACKS: List[Dict[str, Any]] = [
+    {"name": "node_upsert", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.title AS title, n.priority AS priority, "
+     "n.score AS score, n.is_placeholder AS ph, n.tags AS tags, n.status AS status, n.description AS description",
+     "good": [{"title": "t", "priority": 2, "score": 0.5, "ph": False, "tags": ["a", "b"], "status": "x",
+               "description": None}]},
+    {"name": "relationship_upsert", "cypher": "MATCH ()-[r:ADVANCES_GENERATION {source_id: 'x', target_id: 'y'}]->() "
+     "RETURN count(r) AS c, max(r.title) AS title", "good": None},
+    {"name": "agent_node", "cypher": "MATCH (n:AgentSession {record_id: 'x'}) RETURN n.title AS title, "
+     "n.is_placeholder AS ph", "good": [{"title": "t", "ph": False}]},
+    {"name": "recipe_run", "cypher": "MATCH (n:RecipeRun {record_id: 'x'}) RETURN n.title AS title, "
+     "n.gate_escalation_id AS gesc, n.gate_step_id AS gstep", "good": [{"title": "t", "gesc": "x", "gstep": "x"}]},
+    {"name": "embedding_set", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.embedding IS NOT NULL AS has, "
+     "n.embedding_text_hash AS hash", "good": [{"has": True, "hash": "x"}]},
+    {"name": "batched_upsert_property", "cypher": "MATCH (n:Task {record_id: 'y'}) RETURN n.title AS title, "
+     "n.status AS status", "good": [{"title": "batched", "status": "x"}]},
+    {"name": "batched_edges_present", "cypher": "MATCH (n:Task {record_id: 'y'})-[:BELONGS_TO]->(:Project {project_id: 'x'}) "
+     "WITH count(*) AS belongs MATCH (:Task {record_id: 'x'})-[:CHILD_OF]->(:Task {record_id: 'y'}) "
+     "RETURN belongs AS belongs, count(*) AS child_of", "good": None},
+]
+READBACKS[1]["good"] = [{"c": 144, "title": "t"}]
+READBACKS[6]["good"] = [{"belongs": 1, "child_of": 1}]
+# after the DELETE shapes: the node the upsert read-back found is gone
+DELETE_READBACK = {"name": "delete_effect", "cypher": "MATCH (n) WHERE n.record_id = 'x' AND (n:Task OR n:Issue OR "
+                   "n:Feature OR n:Plan OR n:Lesson OR n:Document OR n:Generation OR n:Recipe OR n:RecipeRun OR "
+                   "n:AgentIdentity OR n:AgentSession OR n:AgentCredential) RETURN count(n) AS c", "good": [{"c": 0}]}
+
+
+def _readback_ok(name: str, rows: List[Dict[str, Any]]) -> bool:
+    if name == "relationship_upsert":
+        return len(rows) == 1 and rows[0].get("c", 0) >= 1 and rows[0].get("title") == "t"
+    if name == "batched_edges_present":
+        return len(rows) == 1 and rows[0].get("belongs", 0) >= 1 and rows[0].get("child_of", 0) >= 1
+    good = [r for r in READBACKS + [DELETE_READBACK] if r["name"] == name][0]["good"]
+    return rows == good
+
+
+def run_readbacks(fn: GraphFunction, which: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    out = []
+    for rb in (which if which is not None else READBACKS):
+        try:
+            rows = fn.query(rb["cypher"])
+            out.append({"name": rb["name"], "ok": _readback_ok(rb["name"], rows), "rows": rows})
+        except Exception as exc:  # noqa: BLE001
+            out.append({"name": rb["name"], "ok": False, "error": str(exc)[:200]})
+    return out
 
 
 VEC_LABEL = "VecProbe"
@@ -306,9 +495,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(_check(
             "pathway_walk_edge_triples", WALK_STATEMENT,
             lambda: fn.query(WALK_STATEMENT, {"rid": "A", "pid": "x", "rids": ["C", "D"]}),
-            lambda rows: {(r["etype"], r["s"], r["e"]) for r in rows} >= {
-                ("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C")}
-            and all(r["etype"] in ALLOWED.split("|") for r in rows)))
+            lambda rows: len(rows) == len(WALK_EXPECTED) and {(r["etype"], r["s"], r["e"]) for r in rows} == WALK_EXPECTED))
         checks.append(_check(
             "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
@@ -317,7 +504,14 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
-            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden))
+            shapes = load_shapes(golden)
+            for stmt in seed_statements(shapes):
+                fn.query(stmt)
+            evidence["seeded_labels"] = len(seed_statements(shapes))
+            evidence["statement_shapes"] = run_shapes(
+                fn, shapes, rewrite=_seam_modules()[0].to_secondary_dialect,
+                between=lambda: evidence.__setitem__("readbacks", run_readbacks(fn)),
+                after_delete=lambda: evidence.__setitem__("delete_readback", run_readbacks(fn, [DELETE_READBACK])))
         except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
     finally:
@@ -325,7 +519,28 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             fn.query("MATCH (n) DETACH DELETE n")
         except Exception as exc:  # noqa: BLE001
             evidence["cleanup_error"] = str(exc)[:200]
-    evidence["passed"] = all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+        # proof the scratch graph is empty (the key itself may remain: the function has no drop operation)
+        try:
+            n_nodes = fn.query("MATCH (n) RETURN count(n) AS c")
+            n_rels = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")
+            evidence["scratch_after_cleanup"] = {"nodes": n_nodes[0]["c"] if n_nodes else None,
+                                                 "relationships": n_rels[0]["c"] if n_rels else None}
+        except Exception as exc:  # noqa: BLE001
+            evidence["scratch_after_cleanup"] = {"error": str(exc)[:200]}
+    empty = evidence.get("scratch_after_cleanup", {})
+    evidence["scratch_empty"] = empty.get("nodes") == 0 and empty.get("relationships") == 0
+    shapes = evidence.get("statement_shapes") or {}
+    dw = shapes.get("dual_write_form")
+    # a write shape the seam would replay (a caller with a sink) and the engine rejects fails the run; a run whose shape
+    # step could not run at all (no dual_write_form) fails too, since the writes are then unproven
+    readbacks = evidence.get("readbacks") or []
+    deleted = evidence.get("delete_readback") or []
+    evidence["readbacks_ok"] = (bool(readbacks) and all(r["ok"] for r in readbacks)
+                                and bool(deleted) and all(r["ok"] for r in deleted))
+    evidence["dual_write_writes_ok"] = dw is not None and not dw["gating_rejected"] and evidence["readbacks_ok"]
+    evidence["passed"] = (all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+                          and evidence["scratch_empty"] and "cleanup_error" not in evidence
+                          and evidence["dual_write_writes_ok"])
     return evidence
 
 
@@ -541,9 +756,11 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     try:  # the target must be empty: a second run or a wrong key would add a second copy to a graph in use
         existing = int(fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"])
         evidence["existing_nodes_in_target"] = existing
+        evidence["target_is_empty"] = existing == 0
     except Exception as exc:  # noqa: BLE001
         existing = None
         evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
+        evidence["target_is_empty"] = None
     if vector_fields and not vectors and not dry_run:
         raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
                          + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
