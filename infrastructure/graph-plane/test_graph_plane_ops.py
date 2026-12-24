@@ -1525,6 +1525,12 @@ class RepairFromExportTests(unittest.TestCase):
                     if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
                            for i in (ia, ib)):
                         continue
+                    if "MERGE (a)-[x:" in cypher:
+                        t = cypher.split("MERGE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                        if not any(q[0] == t and q[1] == ia and q[2] == ib for q in self.rels):
+                            self.rels.append((t, ia, ib, dict(r["props"])))
+                        done += 1
+                        continue
                     t = cypher.split("CREATE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
                     self.rels.append((t, ia, ib, dict(r["props"])))
                     done += 1
@@ -1648,6 +1654,30 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(ev["changed_while_repairing"]["relationships"], 1)
         self.assertEqual(ev["written"]["relationships"], 0)
         self.assertIn("a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start", eng.writes[0])
+
+    def test_a_single_missing_edge_is_created_only_if_there_is_still_none_at_the_write(self):
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]  # no (0 -> 1) edge at the read
+        eng, s3 = self._build(drift)
+        orig = eng.query
+        def query(cypher, params=None, graph=None):
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                eng.rels.append(("RELATED_TO", 0, 1, {"w": 1}))  # dual-write created it between the read and the write
+            return orig(cypher, params, graph)
+        eng.query = query
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(len([r for r in eng.rels if r[0] == "RELATED_TO" and r[1] == 0 and r[2] == 1]), 1)  # not twice
+        self.assertIn("MERGE (a)-[x:`RELATED_TO`]->(b) ON CREATE SET x = r.props", eng.writes[0])
+
+    def test_pairs_with_several_edges_of_a_type_stay_on_create(self):
+        def exp(nodes, rels, old, new):
+            rels.append(("RELATED_TO", 0, 1, {"w": 5}))  # two RELATED_TO edges 0 -> 1 in the export
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]
+        eng, s3 = self._build(drift, exp)
+        self._run(eng, s3, apply=True)
+        self.assertTrue(eng.writes and "CREATE (a)-[x:`RELATED_TO`]->(b) SET x = r.props" in eng.writes[0])
+        self.assertEqual(len([r for r in eng.rels if r[1] == 0 and r[2] == 1]), 2)
 
     def test_the_help_text_carries_the_dry_run_rule(self):
         import io as _io

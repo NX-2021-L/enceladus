@@ -1503,7 +1503,7 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             for x in e:
                 d = property_digest(x["props"])
                 if missing_digests.get(d, 0) > 0:
-                    rel_creates.append({"rk": rk, "props": x["props"], "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
+                    rel_creates.append({"rk": rk, "props": x["props"], "single": len(e) == 1 and len(f) == 0, "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
                                         "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
                     missing_digests[d] -= 1
                     c["missing"] += 1
@@ -1562,15 +1562,17 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     rgroups: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     for item in plan["rel_creates"]:
         rtype, sl, sk, el, ek = item["rk"]
-        rgroups[(rtype, sl, item["skp"], el, item["ekp"], "")].append({"s": sk, "e": ek, "props": item["props"]})
+        rgroups[(rtype, sl, item["skp"], el, item["ekp"], "merge" if item["single"] else "create")].append(
+            {"s": sk, "e": ek, "props": item["props"]})
     written_rels = 0
-    for (rtype, sl, skp, el, ekp, _x), rows in rgroups.items():
+    for (rtype, sl, skp, el, ekp, how), rows in rgroups.items():
         for chunk in _batches(rows, REPAIR_BATCH):
             res = fn.query(f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
                            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
                            f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
                            f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) "
-                           f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w", {"rows": chunk, "start": start19})
+                           + (f"MERGE (a)-[x:{_ident(rtype)}]->(b) ON CREATE SET x = r.props RETURN count(x) AS w" if how == "merge" else
+                              f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"), {"rows": chunk, "start": start19})
             w = int(res[0]["w"]) if res else 0
             written_rels += w
             held_rels += len(chunk) - w
