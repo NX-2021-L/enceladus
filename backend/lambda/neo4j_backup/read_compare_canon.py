@@ -7,7 +7,7 @@ turn each statement's rows into the same digests with this file and nothing else
 The rules (DOC-6EAED2FA31D8), as built here:
   * engine ids are left out (they differ between the engines); a node is named by its stable key (record_id, doc_id, id, item_id,
     project_id: the first one present, the exporter's order) and its labels, a relationship by type and the two stable keys of its ends;
-  * floats are rounded to 1e-6, so two values inside the list's tolerance read the same (a value exactly on a rounding edge can still split);
+  * floats are rounded to 1e-6 (NaN and infinity read "NaN", "Infinity", "-Infinity"), so two values inside the list's tolerance read the same (a value exactly on a rounding edge can still split);
   * rows are sorted unless the rule says ranked (then equal scores are put in record order, the same on both sides);
   * the document holds hashes only: per run a count and a digest, and per row its stable key and a hash of the row and of each field, so a
     difference can name the record and the field names it differs in, never a value.
@@ -34,6 +34,11 @@ RESULT_ORDERED = ("ranked",)
 
 
 def _round(x):
+    """A float to 1e-6; NaN and the infinities (which no rounding takes) get fixed text forms, the same on both engines."""
+    if x != x:
+        return "NaN"
+    if x in (float("inf"), float("-inf")):
+        return "Infinity" if x > 0 else "-Infinity"
     return round(round(x / FLOAT_STEP) * FLOAT_STEP, 6)
 
 

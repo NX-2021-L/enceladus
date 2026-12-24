@@ -273,8 +273,11 @@ def test_the_mode_runs_listed_statements_in_read_transactions_and_writes_digests
 class FakeFunction:
     """The in-network function as ops.GraphFunction._invoke sees it: op health and op query."""
 
-    def __init__(self, tamper=None, cap=None, too_large=None):
+    ENGINE_REFUSAL = "graph function error: {'errorMessage': \"Unknown function elementId\", 'errorType': \"ResponseError\"}"
+
+    def __init__(self, tamper=None, cap=None, too_large=None, dialect_error=None):
         self.tamper, self.cap, self.too_large, self.calls = tamper, cap, too_large, 0
+        self.dialect_error = dialect_error or self.ENGINE_REFUSAL
 
     def __call__(self, payload):
         if payload["op"] == "health":
@@ -282,6 +285,8 @@ class FakeFunction:
         self.calls += 1
         assert payload.get("read_only") is True
         sid = next(i for i, s in LISTED.items() if s["statement"] == payload["cypher"])
+        if LISTED[sid]["class"] == "DIALECT":
+            raise RuntimeError(self.dialect_error)
         if self.too_large == sid:
             return {"error": "reply_too_large", "bytes": 7_000_000}
         cols, rows = rows_for(sid, payload["params"])
@@ -303,9 +308,9 @@ class FakeLambda:
         return {"Payload": io.BytesIO(body)}
 
 
-def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=None):
+def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=None, dialect_error=None):
     s3 = s3 or FakeS3()
-    fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(fal_tamper, cap, too_large))
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(fal_tamper, cap, too_large, dialect_error))
     lam = FakeLambda(FakeNeo4j(neo_tamper), s3)
     return ops.read_compare(fn, lam, s3, "c" * 32), lam
 
@@ -366,3 +371,42 @@ def test_the_digest_read_back_must_match_the_checksum_the_function_reported():
     lam = FakeLambda(FakeNeo4j(), s3)
     ev = ops.read_compare(fn, lam, Tampering(), "c" * 32)
     assert ev["detail_unavailable"] and "sha256" in ev["detail_unavailable"] and ev["passed"] is False
+
+
+# ---- the review points ----------------------------------------------------------------------------------------------------------
+
+def test_only_an_engine_refusal_of_the_text_counts_as_a_rejection_anything_else_fails_the_run():
+    ok, _ = run_command()
+    assert {d["result"] for d in ok["dialect"]} == {"rejected_as_expected"} and ok["passed"] is True
+    assert all(d["error"] and len(d["error"]) <= 200 for d in ok["dialect"])
+    for text in ('graph function error: b\'{"errorMessage": "Task timed out after 30.00 seconds"}\'',
+                 'graph function error: b\'{"errorMessage": "Query timed out", "errorType": "ResponseError"}\'',
+                 "TooManyRequestsException: Rate exceeded", "OSError: host unreachable"):
+        ev, _ = run_command(dialect_error=text)
+        assert {d["result"] for d in ev["dialect"]} == {"not_an_engine_refusal"} and ev["passed"] is False, text
+    assert ops.is_engine_refusal('ResponseError Invalid input "x": expected a') and not ops.is_engine_refusal("Type mismatch")  # no engine error class, no refusal
+
+
+def test_the_backup_function_client_never_retries_and_waits_longer_than_the_function_runs():
+    client = ops.backup_lambda_client()
+    cfg = client.meta.config
+    assert cfg.read_timeout == 910 and cfg.connect_timeout == 5 and cfg.retries["total_max_attempts"] == 1
+
+
+def test_the_ops_job_timeout_covers_two_runs_of_the_backup_function():
+    import yaml
+    wf = yaml.safe_load((_HERE.parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+    assert wf["jobs"]["ops"]["timeout-minutes"] >= 2 * 15 + 10          # two 15-minute runs of the function plus the FalkorDB side
+
+
+def test_nan_and_infinity_have_fixed_forms_the_same_on_both_engines():
+    assert canon.canon(float("nan")) == "NaN" and canon.canon(float("inf")) == "Infinity" and canon.canon(float("-inf")) == "-Infinity"
+    assert canon.digest_run("rows", ["x"], [{"x": float("nan")}])["d"] == canon.digest_run("rows", ["x"], [{"x": float("nan")}])["d"]
+
+
+def test_the_shipped_list_and_the_seam_list_are_one_file_once_both_are_on_the_tree():
+    shipped = _HERE / "read_statements.json"
+    seam = _HERE.parents[2] / "infrastructure" / "graph-plane" / "read-statements-for-statement-run.json"
+    if not seam.exists():
+        pytest.skip("the seam lane's copy is not on this tree yet")
+    assert shipped.read_bytes() == seam.read_bytes(), "the list exists twice and the two copies differ: change both in the same commit"

@@ -2693,6 +2693,18 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
     return out
 
 
+BACKUP_READ_TIMEOUT_S = 910  # the backup function may run up to 900 s; a shorter client timeout would start the run again (and again)
+
+
+def backup_lambda_client() -> Any:
+    """The Lambda client for the backup function: one attempt, never a retry (a retried slow run would start a second one), and a read
+    timeout longer than the function's own 900 s."""
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client("lambda", config=Config(read_timeout=BACKUP_READ_TIMEOUT_S, connect_timeout=5, retries={"total_max_attempts": 1}))
+
+
 def _invoke_backup(lambda_client: Any, run_id: str, ids: Optional[List[str]]) -> Dict[str, Any]:
     event: Dict[str, Any] = {"mode": "read_compare", "run_id": run_id}
     if ids is not None:
@@ -2789,15 +2801,31 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
     return evidence
 
 
+ENGINE_REFUSAL_MARKERS = ("Invalid input", "Unknown function", "Unknown procedure", "Type mismatch", "not defined", "Unknown", "not supported",
+                          "Unsupported", "expected")
+NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOADING", "Connection", "connect", "throttl", "Throttl", "Rate exceeded",
+                         "Task timed out", "ECONN", "Broken pipe")
+
+
+def is_engine_refusal(text: str) -> bool:
+    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): a function error that
+    carries the engine's ResponseError and one of those messages. A timeout, a throttle or an engine that is down is not a refusal."""
+    return ("ResponseError" in text and any(m in text for m in ENGINE_REFUSAL_MARKERS) and not any(m in text for m in NOT_A_REFUSAL_MARKERS))
+
+
 def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any) -> Dict[str, Any]:
-    """A DIALECT statement's Neo4j text is rejected by FalkorDB: that rejection is the right answer (the form comparison is a later step)."""
+    """A DIALECT statement's Neo4j text is rejected by FalkorDB: that rejection is the right answer (the form comparison is a later step).
+    Only an engine refusal of the text counts; any other failure leaves the statement unproven and fails the run."""
     runs = canon.bind_runs(dict(s, rule=None), None)
     label, params = runs[0]
     try:
         fn._invoke({"op": "query", "graph": fn.graph, "cypher": s["statement"], "params": dict(params, after="", page=1), "read_only": True})
         return {"id": i, "result": "accepted_unexpectedly"}
     except Exception as exc:  # noqa: BLE001
-        return {"id": i, "result": "rejected_as_expected", "error_type": type(exc).__name__}
+        text = f"{type(exc).__name__}: {exc}"
+        if is_engine_refusal(text):
+            return {"id": i, "result": "rejected_as_expected", "error": text[:200]}
+        return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -2936,7 +2964,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = read_compare(fn, boto3.client("lambda"), boto3.client("s3"), run_id)
+            evidence = read_compare(fn, backup_lambda_client(), boto3.client("s3"), run_id)
         else:
             fn.health()
             import boto3
