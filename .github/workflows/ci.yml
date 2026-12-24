@@ -361,6 +361,11 @@ jobs:
           python3 -m pip install --quiet pyyaml
           python3 -m unittest tools.test_surgical_fix tools.test_surgical_workflows -v
 
+      - name: ui-v2 pull request build matches the deploy build (ENC-ISS-A20)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_ui_pr_build -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
@@ -628,3 +633,41 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # ENC-ISS-A20: the start file's size limit is part of `npm run build`, which used to run first in
+      # _ui_deploy.yml, after the merge. Build here with the settings of the plane the change is headed for
+      # (into main: production; anything else: gamma), because those values are baked into the bundle and
+      # count towards its size. Nothing is published. Keep in step with _ui_deploy.yml's build job;
+      # tools/test_ui_pr_build.py fails when they differ.
+      - name: Build with the target plane's settings and size limit
+        env:
+          BASE_REF: ${{ github.base_ref || github.ref_name }}
+          VITE_API_BASE: /api/v1
+          VITE_FEED_BASE_URL: /api/v1/feed
+          VITE_APPSYNC_REGION: us-west-2
+          GAMMA_HTTP_HOST: ${{ vars.VITE_APPSYNC_HTTP_HOST }}
+          GAMMA_REALTIME_HOST: ${{ vars.VITE_APPSYNC_REALTIME_HOST }}
+          GAMMA_API_KEY: ${{ vars.VITE_APPSYNC_API_KEY }}
+          GAMMA_AUTHED_NAMESPACE: ${{ vars.VITE_APPSYNC_AUTHED_NAMESPACE }}
+          PROD_HTTP_HOST: ${{ vars.VITE_APPSYNC_HTTP_HOST_PROD }}
+          PROD_REALTIME_HOST: ${{ vars.VITE_APPSYNC_REALTIME_HOST_PROD }}
+          PROD_AUTHED_NAMESPACE: ${{ vars.VITE_APPSYNC_AUTHED_NAMESPACE_PROD }}
+        run: |
+          set -euo pipefail
+          if [ "${BASE_REF}" = "main" ]; then
+            plane=production
+            export VITE_APPSYNC_HTTP_HOST="${PROD_HTTP_HOST}"
+            export VITE_APPSYNC_REALTIME_HOST="${PROD_REALTIME_HOST}"
+            export VITE_APPSYNC_API_KEY=""
+            export VITE_APPSYNC_AUTHED_NAMESPACE="${PROD_AUTHED_NAMESPACE}"
+            export VITE_OAUTH_REDIRECT_URI="https://enceladus.jreese.net/api/v1/auth/callback"
+          else
+            plane=gamma
+            export VITE_APPSYNC_HTTP_HOST="${GAMMA_HTTP_HOST}"
+            export VITE_APPSYNC_REALTIME_HOST="${GAMMA_REALTIME_HOST}"
+            export VITE_APPSYNC_API_KEY="${GAMMA_API_KEY}"
+            export VITE_APPSYNC_AUTHED_NAMESPACE="${GAMMA_AUTHED_NAMESPACE}"
+            export VITE_OAUTH_REDIRECT_URI=""
+          fi
+          echo "Building with the ${plane} settings"
+          npm run build
