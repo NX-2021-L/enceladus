@@ -15,3 +15,7 @@ backend/lambda/shared_layer/python/enceladus_shared/github_app_auth.py => encela
 # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): the repo registry's one resolver, vendored to the function root
 # from its one source in the shared layer. This function has no layer; code_repos.py imports nothing from AWS.
 backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
+
+# ENC-TSK-U19: the cookie-authenticated write rule, vendored to the function root by
+# .github/workflows/_build.yml from its one source beside coordination_api.
+backend/lambda/coordination_api/cookie_write_guard.py

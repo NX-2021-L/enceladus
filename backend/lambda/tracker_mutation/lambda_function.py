@@ -42,6 +42,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 
@@ -101,6 +102,12 @@ except ImportError:
         sequenced_governed_write_clause = None
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -2545,6 +2552,25 @@ def _extract_token(event: Dict) -> Optional[str]:
     return None
 
 
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: Dict) -> Optional[Dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None."""
+    method = (
+        (event.get("requestContext") or {}).get("http", {}).get("method") or event.get("httpMethod", ""))
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, reason=reason, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED")
+
+
 @_wa_timed("t_auth_ms")
 def _authenticate(event: Dict, required_scopes: Optional[List[str]] = None) -> Tuple[Optional[Dict], Optional[Dict]]:
     """Authenticate via internal API key or Cognito JWT.
@@ -2570,7 +2596,9 @@ def _authenticate(event: Dict, required_scopes: Optional[List[str]] = None) -> T
         return None, _error(401, "Authentication required. Please sign in or provide API key.")
     try:
         claims = _verify_token(token)
-        return claims, None
+        # ENC-TSK-U19: this branch is the session cookie; the internal key returned above.
+        refused = _cookie_write_refusal(event)
+        return (None, refused) if refused else (claims, None)
     except ValueError as exc:
         logger.warning("auth failed: %s", exc)
         return None, _error(401, str(exc))

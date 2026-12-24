@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-24.09",
+  "version": "2026-12-24.11",
   "updated_at": "2026-12-24T05:10:00Z",
   "last_change_summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged.",
   "owners": [
@@ -8,7 +8,7 @@
   "backward_compatibility_policy": "Additive changes are preferred. Removing enum values or required fields requires explicit migration notes and coordinated rollout.",
   "entities": {
     "auth.cookie_write_guard": {
-      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake and auth_refresh by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
+      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake, auth_refresh, tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api by .build_extras; graph_query_api, reference_search, changelog_api and coordination_monitor_api accept no cookie-authenticated write and are not guarded). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
       "fields": {
         "reason": {
           "type": "string",
@@ -20,7 +20,7 @@
         },
         "allowed_origins": {
           "type": "array",
-          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration only (no address is written in code); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
+          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration (the guard names no address; a function's own CORS_ORIGIN value, default included, counts); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
         }
       }
     },
@@ -2147,6 +2147,14 @@
         "uri": {
           "type": "string",
           "usage_guidance": "Resolved as governance://{file_name}. Registered file_names are pre-validated; arbitrary 'agents/' paths are accepted by the API and resolve if the S3 object exists."
+        },
+        "content_hash": {
+          "type": "string",
+          "definition": "ENC-ISS-976: SHA256 hex digest of the file's live bytes. Returned by GET /api/v1/governance/{file_name} (governance.get) and by a successful update."
+        },
+        "if_match": {
+          "type": "string",
+          "definition": "ENC-ISS-976: update argument. The content_hash of the live version the writer edited, because an update replaces the whole file. Required when the file exists: missing is refused 428 PRECONDITION_REQUIRED, any other value than the live one 412 PRECONDITION_FAILED; both name live_content_hash and nothing is archived or written. Not needed for a file that does not exist yet. There is no wildcard."
         }
       }
     },
@@ -11498,7 +11506,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
+  "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13016,10 +13024,15 @@
     {
       "version": "2026-12-24.08",
       "date": "2026-12-24",
+      "summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.10",
+      "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. Off, nothing changes."
     },
     {
-      "version": "2026-12-24.09",
+      "version": "2026-12-24.11",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
     }
