@@ -7,8 +7,8 @@ import sys
 import pytest
 
 HERE = os.path.dirname(__file__)
-sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "graph_sync"))
+sys.path.insert(0, HERE)   # last inserted = first searched: this directory's lambda_function, not graph_sync's
 import graph_repo  # noqa: E402
 import inproc_ppr  # noqa: E402
 
