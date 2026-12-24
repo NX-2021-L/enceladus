@@ -55,7 +55,7 @@ class NegativeControlTests(unittest.TestCase):
         orig = G.evaluate_plane
         try:
             G.evaluate_plane = lambda *a, **k: ([], [])
-            self.assertEqual(len(G.negative_control({"prod": "neo4j"}, fns(a={}))), 3)
+            self.assertEqual(len(G.negative_control({"prod": "neo4j"}, fns(a={}))), 5)   # 3 poisons, a flipped reader on production, a flip at stage neo4j
         finally:
             G.evaluate_plane = orig
 
@@ -98,9 +98,12 @@ class TemplateShapeTests(unittest.TestCase):
     PLANE = {"Fn::Not": [{"Fn::Equals": [{"Ref": "EnvironmentSuffix"}, ""]}]}
 
     def tpl(self, **over):
+        stage = {"Fn::Not": [{"Fn::Equals": [{"Ref": "GraphEngineStage"}, "neo4j"]}]}
         t = {
-            "Parameters": {"GraphEngineStage": {"Type": "String"}},
-            "Conditions": {"IsFalkorDB": self.PLANE, "FalkorDBStageOn": {"Fn::And": [self.PLANE, {"Fn::Not": []}]}},
+            "Parameters": {"GraphEngineStage": {"Type": "String"},
+                           **{v[1]: {"Type": "String", "Default": "", "AllowedValues": ["", "falkordb"]} for v in G.READERS.values()}},
+            "Conditions": {"IsFalkorDB": self.PLANE, "FalkorDBStageOn": {"Fn::And": [self.PLANE, {"Fn::Not": []}]},
+                           **{v[2]: {"Fn::And": [self.PLANE, stage, {"Fn::Equals": [{"Ref": v[1]}, "falkordb"]}]} for v in G.READERS.values()}},
             "Resources": {
                 "F": {"Type": "AWS::Lambda::Function", "Properties": {"Environment": {"Variables": {
                     "GRAPH_ENGINE": {"Fn::If": ["FalkorDBStageOn", {"Ref": "GraphEngineStage"}, {"Ref": "AWS::NoValue"}]}}}}},
@@ -116,6 +119,13 @@ class TemplateShapeTests(unittest.TestCase):
             t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
         for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G: the dual-write graph key rides three callers
             t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        for key, (res, _param, cond, _base) in G.READERS.items():  # ENC-TSK-T87-0G: each reader's engine sits under its own flip
+            v = t["Resources"][res]["Properties"]["Environment"]["Variables"]
+            v["GRAPH_ENGINE"] = {"Fn::If": [cond, "falkordb", copy_of(v["GRAPH_ENGINE"])]}
+        for name in G.DUAL_WRITE_FLIP_CALLERS:  # the key only under the flip, on the two readers that have no key at the stage
+            cond = next(c for r, _p, c, _b in G.READERS.values() if r == name)
+            t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = {
+                "Fn::If": [cond, {"Ref": "GraphDualWriteGraph"}, {"Ref": "AWS::NoValue"}]}
         return t
 
     def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_three_callers(self):
@@ -125,11 +135,13 @@ class TemplateShapeTests(unittest.TestCase):
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH is set outside a plane-keyed condition" in x for x in G.check_template_shape(t)))
         t = self.with_callers(self.tpl())
         del t["Resources"]["GraphHealthMetricsFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
-        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
+        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites under the stage are on" in x for x in G.check_template_shape(t)))
         t = self.with_callers(self.tpl())
-        other = sorted(G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)[0]  # a graph caller that is not one of the three
-        t["Resources"][other]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
-        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
+        other = sorted(G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS - G.DUAL_WRITE_FLIP_CALLERS)
+        self.assertEqual(other, [])        # the five callers are exactly the three with the key and the two with it under the flip
+        t = self.with_callers(self.tpl())
+        t["Resources"]["GraphQueryApiFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        self.assertTrue(any("under a reader's own flip" in x for x in G.check_template_shape(t)))   # the key at the stage on a reader
 
     def test_the_functions_with_the_stage_and_no_sink_are_two_pinned_sets(self):
         self.assertEqual(G.NO_SINK_CALLERS, G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)
@@ -336,18 +348,18 @@ class PreDeployTransitionTests(unittest.TestCase):
     def test_forward_declared_dual_write_live_still_neo4j_is_a_transition(self):
         f, line = self.judge("dual-write", self.live("neo4j"))
         self.assertEqual(f, [])
-        self.assertEqual(line, "TRANSITION gamma live=neo4j declared=dual-write")
+        self.assertEqual(line, "TRANSITION gamma live=neo4j declared=dual-write move: stage neo4j->dual-write")
 
     def test_backward_declared_neo4j_live_still_dual_write_is_a_transition(self):
         f, line = self.judge("neo4j", self.live("dual-write"))
         self.assertEqual(f, [])
-        self.assertEqual(line, "TRANSITION gamma live=dual-write declared=neo4j")
+        self.assertEqual(line, "TRANSITION gamma live=dual-write declared=neo4j move: stage dual-write->neo4j")
 
     def test_declared_equals_live_passes_at_every_stage(self):
         for st in G.STAGE_ORDER:
             f, line = self.judge(st, self.live(st))
             self.assertEqual(f, [], st)
-            self.assertEqual(line, f"TRANSITION gamma live={st} declared={st}")
+            self.assertEqual(line, f"TRANSITION gamma live={st} declared={st} move: no move")
 
     def test_the_next_step_from_dual_write_to_falkordb_is_a_transition_both_ways(self):
         self.assertEqual(self.judge("falkordb", self.live("dual-write"))[0], [])
@@ -359,8 +371,7 @@ class PreDeployTransitionTests(unittest.TestCase):
         for declared in ("neo4j", "dual-write"):
             f, line = self.judge(declared, live)
             self.assertTrue(f, declared)
-            self.assertIn("different stages", " ".join(f))
-            self.assertIn("live=mixed", line)
+            self.assertIn("while graph_sync is at 'neo4j'", " ".join(f))   # a reader that is not at the plane's live stage
 
     def test_a_jump_over_a_stage_fails_both_ways(self):
         self.assertTrue(self.judge("falkordb", self.live("neo4j"))[0])

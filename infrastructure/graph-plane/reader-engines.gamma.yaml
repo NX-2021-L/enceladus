@@ -1,0 +1,11 @@
+# ENC-TSK-T87-0G: which graph READER runs on FalkorDB (through the in-network graph function) on GAMMA. Gamma's values only; production
+# never reads this file (the compute workflow passes "" for all four there). Empty = the reader follows the plane stage
+# (envs/gamma.yaml graph_engine_stage), as before. falkordb = only that reader goes to FalkorDB. graph_sync (the writer) has no entry.
+# A flip is NOT a push path of the compute workflow: merge this file, run a plan-only dispatch, read the change set, then the apply
+# dispatch. A flip back is the same with the value set back to "". A flip is refused while the stage is neo4j.
+# Known blocker for graph_query_api (ENC-TSK-T85-0K): its flow-weight and projection-meta writes use forms FalkorDB refuses.
+# Each key appears exactly once; values are "" or "falkordb" only (tools/verify_graph_engine_contract.py pins this file).
+graph_query_api: ""
+graph_health_metrics: ""
+prod_health_monitor: ""
+neo4j_backup: ""
