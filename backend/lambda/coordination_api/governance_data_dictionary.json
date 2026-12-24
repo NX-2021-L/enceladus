@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.36",
+  "version": "2026-12-24.39",
   "updated_at": "2026-12-24T22:00:00Z",
-  "last_change_summary": "ENC-TSK-T84-0B (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. Read-only merge; nothing new is written and no version is assigned.",
+  "last_change_summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13425,6 +13425,11 @@
       "version": "2026-12-24.35",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs."
+    },
+    {
+      "version": "2026-12-24.39",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe and reaches the second engine. Wherever a second engine is involved (a non-Neo4j engine, or Neo4j at dual-write with a replay sink) every refresh cycle has a deterministic id (c<epoch-ms of its last telemetry object>); reinforcement and decay stamp each edge they change with the edge property flow_cycle and only touch an edge stamped with another cycle, so a retry, a timeout of unknown effect or a replay changes nothing a second time. Edges are matched by the triple (source id, type, target id) on both engines; a Neo4j elementId in telemetry is resolved to its triple on Neo4j (at dual-write) and skipped on other engines. Decay runs one statement per edge type; the watermark write uses the FalkorDB form (no datetime()) wherever the stamped path runs. A cycle in flight is recorded on the GdsProjectionMeta marker node (pending_cycle_epoch_ms) before the first write and cleared after the watermark moved; an unfinished cycle is replayed with the same telemetry objects and the same id, and a failed reinforcement or decay leaves the watermark where it was and runs no further step. At dual-write each write goes through execute_write so the repository replays it on the second engine. With the engine at neo4j and no sink the pre-seam statements are unchanged byte for byte. The GDS projection stamp stays skipped on an engine without graph data science. Environment: none new in code; the graph_query_api function needs GRAPH_DUAL_WRITE_GRAPH (and a GRAPH_DUAL_WRITE_WAIT_S \"15\") to replay at dual-write."
     }
   ]
 }

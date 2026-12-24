@@ -59,6 +59,43 @@ def decay_cypher(edge_union: str) -> str:
     )
 
 
+# ENC-TSK-T85-0K: repeat-safe flow-weight writes. Every refresh cycle has a deterministic id ($cycle); a write stamps each edge it
+# changes with r.flow_cycle = $cycle and only touches an edge whose stamp is another cycle. Running the same statement again
+# (a retry, a timeout whose effect is unknown, the dual-write replay) therefore changes nothing: reinforcement cannot add twice,
+# decay cannot multiply twice. The same text runs on both engines (parameters only, no elementId, no datetime()).
+REINFORCEMENT_STAMPED_CYPHER = (
+    "UNWIND $rows AS row "
+    "MATCH (a {record_id: row.src})-[r]->(b {record_id: row.dst}) "
+    "WHERE type(r) = row.rtype AND coalesce(r.flow_cycle, '') <> $cycle "
+    "WITH DISTINCT r, row "
+    "SET r.flow_weight = coalesce(r.flow_weight, $default) "
+    "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
+    "r.flow_cycle = $cycle"
+)
+
+
+def decay_stamped_cypher(edge_type: str) -> str:
+    """Decay every edge of ONE type not stamped with this cycle (the reinforced ones are stamped, so no touched list)."""
+    return (
+        f"MATCH (s)-[r:{edge_type}]->(d) "
+        "WHERE coalesce(r.flow_cycle, '') <> $cycle "
+        "WITH DISTINCT r "
+        "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu), r.flow_cycle = $cycle"
+    )
+
+
+# The cycle in flight, written before the first flow-weight write and cleared (0) after the watermark moved. A cycle that did not
+# finish is replayed with the SAME telemetry objects and the SAME id, never with a larger set (which would count hits twice).
+PENDING_CYCLE_SET = "SET m.pending_cycle_epoch_ms = $pending_ms"
+PENDING_CYCLE_READ = "RETURN m.pending_cycle_epoch_ms AS pending"
+
+# Neo4j only (dual-write): the telemetry edge id of a Neo4j-engine reader is an elementId; resolve it to the triple before the write.
+ELEMENT_ID_TO_TRIPLE_CYPHER = (
+    "MATCH (a)-[r]->(b) WHERE elementId(r) IN $ids "
+    "RETURN elementId(r) AS id, a.record_id AS src, type(r) AS rtype, b.record_id AS dst"
+)
+
+
 Edge = Tuple[str, str, str]  # (type, start record_id, end record_id)
 
 

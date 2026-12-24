@@ -2727,7 +2727,10 @@ Resources:
           # gamma only; production always passes ""). Default: the plane stage as before.
           GRAPH_ENGINE: !If [ReadFlipGraphQueryApi, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
-          GRAPH_DUAL_WRITE_GRAPH: !If [ReadFlipGraphQueryApi, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
+          # ENC-TSK-T85-0K: the flow-weight refresh writes are repeat-safe and replayed, so the graph key now arrives with the stage (dual-write replay);
+          # the wait covers the refresh's statements (one per edge type, reinforcement chunks, watermark) inside one invocation.
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_WAIT_S: !If [FalkorDBStageOn, "15", !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
           COGNITO_CLIENT_ID: !Ref CognitoClientId
