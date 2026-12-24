@@ -38,7 +38,9 @@ export function DocumentSectionsView({ record }: { record: Document }) {
       </Suspense>
     )
   }
-  return <LegacyDocumentSectionsView record={record} />
+  // Keyed by document: the route keeps this component when it goes from one
+  // document to the next, and an open editor must not come along.
+  return <LegacyDocumentSectionsView key={record.document_id} record={record} />
 }
 
 function LegacyDocumentSectionsView({ record }: { record: Document }) {
@@ -61,10 +63,11 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
   const sections = allSections.filter((s, i) => !(i === 0 && s.readOnly && !s.body))
   const { lead, showAll } = textOutsideSections(record.content ?? '', allSections)
 
-  const [editingKey, setEditingKey] = useState<string | null>(null)
+  // The section as it was opened, not looked up by key: the first write to a
+  // section gives it a block id and so a new key, and the open editor with the
+  // user's draft would vanish.
+  const [editingSection, setEditingSection] = useState<DocumentSectionModel | null>(null)
   const [editIfMatch, setEditIfMatch] = useState('')
-
-  const editingSection: DocumentSectionModel | undefined = sections.find((s) => s.key === editingKey)
 
   const hasSections = sections.length > 0
 
@@ -82,11 +85,11 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
     // AC-2: if_match captured at load: the hash of the body this section was
     // cut from. The manifest can already be newer than that body.
     setEditIfMatch(record.content_hash ?? manifest?.content_hash ?? '')
-    setEditingKey(section.key)
+    setEditingSection(section)
   }
 
   function closeEditor() {
-    setEditingKey(null)
+    setEditingSection(null)
   }
 
   if (!hasSections && !isManifestLoading) {
