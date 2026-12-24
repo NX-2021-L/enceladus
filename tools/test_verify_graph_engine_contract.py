@@ -233,3 +233,205 @@ class StageDeclarationTests(unittest.TestCase):
 
     def test_the_real_file_agrees_with_the_manifest(self):
         self.assertEqual(G.check_stage_declaration(G.GAMMA_ENV_FILE, G.load_expected()), [])
+
+
+class StageFromTheEnvFileTests(unittest.TestCase):
+    """ENC-TSK-U60: gamma is rendered with the stage and key the compute workflow really passes (envs/gamma.yaml), and the whole gate is
+    run on COPIES of the manifest and the env file, so every combination is tested whatever the repo says today."""
+
+    def run_gate(self, manifest_stage, env_text, argv_extra=()):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "manifest.json"
+            manifest = json.loads(G.MANIFEST_PATH.read_text())
+            manifest["expected_graph_engine"] = {"prod": "neo4j", "gamma": manifest_stage}
+            m.write_text(json.dumps(manifest))
+            e = Path(d) / "gamma.yaml"
+            if env_text is not None:
+                e.write_text(env_text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--negative-control", *argv_extra])
+            return rc, out.getvalue()
+
+    NEO4J = 'graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'
+    DUAL = 'graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "enceladus"\n'
+
+    def test_both_at_neo4j_passes_as_today(self):
+        rc, out = self.run_gate("neo4j", self.NEO4J)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("render gamma: expected=neo4j", out)
+        self.assertIn("carrying_signal=0", out)
+
+    def test_both_at_dual_write_passes_with_exactly_the_five_callers_and_production_zero(self):
+        rc, out = self.run_gate("dual-write", self.DUAL)
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"render gamma: expected=dual-write functions=\d+ carrying_signal=5")
+        self.assertRegex(out, r"render prod: expected=neo4j functions=\d+ carrying_signal=0")
+        self.assertIn("negative control: the gate fails a poisoned production render (3 of 3)", out)
+
+    def test_the_env_file_at_dual_write_with_the_manifest_at_neo4j_fails(self):
+        rc, out = self.run_gate("neo4j", self.DUAL)
+        self.assertEqual(rc, 1, out)
+
+    def test_the_manifest_at_dual_write_with_the_env_file_at_neo4j_fails(self):
+        rc, out = self.run_gate("dual-write", self.NEO4J)
+        self.assertEqual(rc, 1, out)
+
+    def test_dual_write_with_an_empty_key_fails(self):
+        rc, out = self.run_gate("dual-write", 'graph_engine_stage: "dual-write"\ngraph_dual_write_graph: ""\n')
+        self.assertEqual(rc, 1, out)
+
+    def test_an_unreadable_or_missing_value_is_a_failure_never_a_default(self):
+        for label, text in (("no stage", 'graph_dual_write_graph: ""\n'), ("no key", 'graph_engine_stage: "dual-write"\n'),
+                            ("bad stage", 'graph_engine_stage: "bogus"\ngraph_dual_write_graph: "g"\n'), ("empty file", ""),
+                            ("no file", None)):
+            for manifest in ("neo4j", "dual-write"):
+                rc, out = self.run_gate(manifest, text)
+                self.assertNotEqual(rc, 0, (label, manifest, out))
+
+    def test_the_render_parameters_come_from_the_file_for_gamma_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            e = Path(d) / "gamma.yaml"
+            e.write_text(self.DUAL)
+            p = G.plane_parameters("gamma", e)
+            self.assertEqual((p["GraphEngineStage"], p["GraphDualWriteGraph"]), ("dual-write", "enceladus"))
+            self.assertNotIn("GraphEngineStage", G.plane_parameters("prod", e))
+
+    def test_the_real_repo_renders_with_the_stage_its_files_state(self):
+        exp = G.load_expected()
+        stage, _key = G.read_gamma_declaration(G.GAMMA_ENV_FILE)
+        self.assertEqual(stage, exp["gamma"])
+        f, _ = G.evaluate_plane("gamma", exp["gamma"], G.render_plane(G.COMPUTE_TEMPLATE, "gamma"))
+        self.assertEqual(f, [])
+
+
+class PreDeployTransitionTests(unittest.TestCase):
+    """ENC-TSK-U60: the compute plan job's health gate reads the LIVE planes BEFORE the change set that moves the stage exists. The live
+    gamma plane may be one stage away from the declared stage; nothing else is accepted, and production is never relaxed."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.callers = G.caller_function_names(G.COMPUTE_TEMPLATE)
+        cls.others = ["devops-tracker-mutation-gamma", "devops-coordination-api-gamma"]
+
+    def live(self, stage=None, **override):
+        """Live gamma at one stage: stage None or neo4j = no signal; dual-write/falkordb = GRAPH_ENGINE + layer + FALKORDB_ var."""
+        def cfg(st):
+            if st in (None, "neo4j"):
+                return {"env": {}, "layers": []}
+            return {"env": {"GRAPH_ENGINE": st, "FALKORDB_HOST": "h.internal"}, "layers": [LAYER]}
+        out = {n: cfg(stage) for n in self.callers}
+        out.update({n: cfg(None) for n in self.others})
+        for n, c in override.items():
+            out[n.replace("_", "-")] = c
+        return out
+
+    def judge(self, declared, live, missing=(), pre=True):
+        exp = {"gamma": declared, "prod": "neo4j"}
+        return G.evaluate_live_plane("gamma", exp, live, list(missing), pre)
+
+    def test_forward_declared_dual_write_live_still_neo4j_is_a_transition(self):
+        f, line = self.judge("dual-write", self.live("neo4j"))
+        self.assertEqual(f, [])
+        self.assertEqual(line, "TRANSITION gamma live=neo4j declared=dual-write")
+
+    def test_backward_declared_neo4j_live_still_dual_write_is_a_transition(self):
+        f, line = self.judge("neo4j", self.live("dual-write"))
+        self.assertEqual(f, [])
+        self.assertEqual(line, "TRANSITION gamma live=dual-write declared=neo4j")
+
+    def test_declared_equals_live_passes_at_every_stage(self):
+        for st in G.STAGE_ORDER:
+            f, line = self.judge(st, self.live(st))
+            self.assertEqual(f, [], st)
+            self.assertEqual(line, f"TRANSITION gamma live={st} declared={st}")
+
+    def test_the_next_step_from_dual_write_to_falkordb_is_a_transition_both_ways(self):
+        self.assertEqual(self.judge("falkordb", self.live("dual-write"))[0], [])
+        self.assertEqual(self.judge("dual-write", self.live("falkordb"))[0], [])
+
+    def test_a_mix_of_stages_fails(self):
+        live = self.live("neo4j")
+        live[self.callers[0]] = {"env": {"GRAPH_ENGINE": "dual-write"}, "layers": [LAYER]}
+        for declared in ("neo4j", "dual-write"):
+            f, line = self.judge(declared, live)
+            self.assertTrue(f, declared)
+            self.assertIn("different stages", " ".join(f))
+            self.assertIn("live=mixed", line)
+
+    def test_a_jump_over_a_stage_fails_both_ways(self):
+        self.assertTrue(self.judge("falkordb", self.live("neo4j"))[0])
+        self.assertTrue(self.judge("neo4j", self.live("falkordb"))[0])
+
+    def test_an_unknown_value_fails(self):
+        live = self.live("neo4j")
+        live[self.callers[0]] = {"env": {"GRAPH_ENGINE": "banana"}, "layers": []}
+        self.assertTrue(self.judge("neo4j", live)[0])
+        live[self.callers[0]] = {"env": {}, "layers": [LAYER]}  # a layer with no stage
+        self.assertTrue(self.judge("dual-write", live)[0])
+
+    def test_a_signal_on_a_sixth_function_fails(self):
+        for stage in ("neo4j", "dual-write"):
+            live = self.live(stage)
+            live[self.others[0]] = {"env": {"GRAPH_ENGINE": stage if stage != "neo4j" else "dual-write"}, "layers": []}
+            f, _ = self.judge("dual-write", live)
+            self.assertTrue(any("not a graph caller" in x for x in f), stage)
+
+    def test_a_caller_that_cannot_be_read_fails(self):
+        live = self.live("neo4j")
+        gone = self.callers[0]
+        del live[gone]
+        self.assertTrue(self.judge("dual-write", live, missing=[gone])[0])
+
+    def test_production_is_as_strict_as_ever_in_every_mode(self):
+        exp = {"gamma": "dual-write", "prod": "neo4j"}
+        clean = {"p-fn": {"env": {}, "layers": []}}
+        for pre in (True, False):
+            self.assertEqual(G.evaluate_live_plane("prod", exp, clean, [], pre)[0], [], pre)
+            for poison in ({"GRAPH_ENGINE": "dual-write"}, {"GRAPH_ENGINE": "falkordb"}, {"FALKORDB_HOST": "x"}):
+                bad = {"p-fn": {"env": poison, "layers": []}}
+                self.assertTrue(G.evaluate_live_plane("prod", exp, bad, [], pre)[0], (pre, poison))
+            self.assertTrue(G.evaluate_live_plane("prod", exp, {"p-fn": {"env": {}, "layers": [LAYER]}}, [], pre)[0], pre)
+
+    def test_without_the_flag_gamma_is_strict_so_the_proof_after_the_apply_means_something(self):
+        # declared dual-write, live neo4j: tolerated only before the apply (--pre-deploy); strict mode must fail it
+        self.assertTrue(self.judge("dual-write", self.live("neo4j"), pre=False)[0])
+        self.assertTrue(self.judge("neo4j", self.live("dual-write"), pre=False)[0])
+        # declared == live passes strict mode only once every caller really carries the stage
+        self.assertEqual(self.judge("neo4j", self.live("neo4j"), pre=False)[0], [])
+
+    def test_the_gate_end_to_end_with_a_fake_live_plane(self):
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "manifest.json"
+            manifest = json.loads(G.MANIFEST_PATH.read_text())
+            manifest["expected_graph_engine"] = {"prod": "neo4j", "gamma": "dual-write"}
+            m.write_text(json.dumps(manifest))
+            e = Path(d) / "gamma.yaml"
+            e.write_text('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "enceladus"\n')
+            orig = G.live_plane
+            try:
+                def fake(rendered, fetch=None):
+                    if any("-gamma" in n for n in rendered):
+                        return self.live("neo4j"), []
+                    return {n: {"env": {}, "layers": []} for n in rendered}, []
+                G.live_plane = fake
+                results = {}
+                for flag in ((), ("--pre-deploy",)):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--live", "--negative-control", *flag])
+                    results[flag] = (rc, out.getvalue())
+            finally:
+                G.live_plane = orig
+        self.assertEqual(results[()][0], 1, results[()][1])  # strict: live neo4j vs declared dual-write
+        rc, out = results[("--pre-deploy",)]
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TRANSITION gamma live=neo4j declared=dual-write", out)
+        self.assertIn("a poisoned live production plane under --pre-deploy (3 of 3)", out)
+
