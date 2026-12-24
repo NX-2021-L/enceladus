@@ -751,30 +751,39 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME", "UPDATES_DIGEST"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME", "UPDATES_DIGEST", "RUN_TS"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest="", run_ts=""):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
                                                      "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode,
-                                                     "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "PATH": "/usr/bin:/bin"},
+                                                     "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "RUN_TS": run_ts, "PATH": "/usr/bin:/bin"},
                            capture_output=True, text=True)
         return r.returncode
 
-    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest="", run_ts=""):
         """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
         run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
-                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "GITHUB_RUN_ID": "1",
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "RUN_TS": run_ts, "GITHUB_RUN_ID": "1",
                                                      "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
         return r.stdout.split()
+
+    def test_run_ts_is_for_export_load_and_compare_graphs_only_and_is_passed_on(self):
+        ts = "20261223T032049Z"
+        self.assertEqual(self._validate("export-load", "rehearsal-20261223", "true", "none", run_ts=ts), 0)
+        self.assertEqual(self._validate("compare-graphs", "rehearsal-20261223", "true", "none", run_ts=ts), 0)
+        self.assertNotEqual(self._validate("probe", "g", "true", "none", run_ts=ts), 0)
+        self.assertNotEqual(self._validate("export-load", "rehearsal-x", "true", "none", run_ts="2026-12-23"), 0)
+        self.assertEqual(self._args("export-load", "rehearsal-20261223", "true", run_ts=ts)[-2:], ["--run-ts", ts])
+        self.assertNotIn("--run-ts", self._args("export-load", "rehearsal-20261223", "true"))
 
     def test_updates_digest_is_a_writing_repair_input_checked_and_passed_on(self):
         self.assertEqual(self.inputs["updates_digest"]["default"], "")
