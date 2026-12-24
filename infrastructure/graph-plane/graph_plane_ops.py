@@ -5,11 +5,20 @@ Run by a dispatch part of .github/workflows/graph-plane-deploy.yml under the dep
 network, so every statement goes through the plane's in-network graph function (enceladus-graph-<plane>-fn, op=query);
 nothing here opens a connection to the engine, reads Secrets Manager or touches production.
 
+  probe           the engine answers from outside its host: op health, then RETURN 1 on a scratch graph
   statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
                   an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
+
+Embeddings (ENC-TSK-T85-0A). Aura stores an embedding as a plain list of floats. FalkorDB, per its documentation (NOT yet
+run against 6.0.3 on gamma; the first dry run and a one-node trial are the proof), keeps a vector as its own property
+type, written with vecf32([...]) and queried through a vector index created per label and property with a dimension and a
+similarity function; a plain list property is an ordinary array that no vector index will see. So export-load takes
+--vectors: vecf32 (convert each list of 32 or more numbers on load), plain (keep lists; no vector search) or skip. A dry run
+lists every such field with its node count and dimensions; a real load refuses to start until a mode is chosen. Creating
+the vector indexes is not done here; it belongs to the adapter's ensure step so index parameters live in one place.
 
 Evidence is ONE JSON document. It is printed to stdout and, with --evidence-log-group, written as CloudWatch Logs events
 (stream <command>/<run_id>) so a session can read it; a workflow run summary is not readable by sessions.
@@ -178,6 +187,32 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     return evidence
 
 
+def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    """The first proof the plane owes: the engine answers a caller that is not on its host."""
+    scratch = f"{fn.graph}-probe-{run_id[:8]}"
+    fn.graph = scratch
+    ev: Dict[str, Any] = {"command": "probe", "run_id": run_id, "graph": scratch, "function": fn.name, "checks": []}
+    t0 = time.perf_counter()
+    try:
+        fn.health()
+        ev["checks"].append({"name": "health", "ok": True, "ms": round((time.perf_counter() - t0) * 1000.0, 1)})
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "health", "ok": False, "error": str(exc)[:300]})
+    t1 = time.perf_counter()
+    try:
+        rows = fn.query("RETURN 1 AS one")
+        ev["checks"].append({"name": "return_1", "ok": rows == [{"one": 1}], "rows": rows,
+                             "ms": round((time.perf_counter() - t1) * 1000.0, 1)})
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "return_1", "ok": False, "error": str(exc)[:300]})
+    try:
+        fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
+    except Exception as exc:  # noqa: BLE001
+        ev["cleanup_error"] = str(exc)[:200]
+    ev["passed"] = all(c["ok"] for c in ev["checks"])
+    return ev
+
+
 # ------------------------------------------------------------------------------------------------
 # export-load
 # ------------------------------------------------------------------------------------------------
@@ -211,13 +246,32 @@ def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
     return str(row.get("type")), str(start), str(end), dict(row.get("properties") or row.get("props") or {})
 
 
+VECTOR_MIN_DIM = 32  # a list of at least this many numbers is treated as an embedding
+
+
+def _is_vector(value: Any) -> bool:
+    return (isinstance(value, list) and len(value) >= VECTOR_MIN_DIM
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value))
+
+
+def _split_vectors(props: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
+    plain = {k: v for k, v in props.items() if not _is_vector(v)}
+    vecs = {k: v for k, v in props.items() if _is_vector(v)}
+    return plain, vecs
+
+
 def _batches(rows: List[Any], n: int = BATCH) -> Iterable[List[Any]]:
     for i in range(0, len(rows), n):
         yield rows[i:i + n]
 
 
-def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False
-                ) -> Dict[str, Any]:
+def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False,
+                vectors: str = "") -> Dict[str, Any]:
+    """``vectors`` says what to do with embedding-like properties (lists of 32 or more numbers): ``vecf32`` stores
+    them as the engine's vector type, ``plain`` as ordinary lists, ``skip`` leaves them out. Left empty, a load
+    that sees any refuses to start (a dry run reports them)."""
+    if vectors not in ("", "vecf32", "plain", "skip"):
+        raise ValueError(f"unknown --vectors mode {vectors!r}")
     prefix = prefix.rstrip("/") + "/"
     latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
     run_prefix = (latest.get("prefix") or latest.get("run_prefix") or latest.get("key") or "").rstrip("/") + "/"
@@ -232,13 +286,23 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     nodes_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "nodes.ndjson.gz")["Body"].read()
     rels_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "relationships.ndjson.gz")["Body"].read()
 
-    by_labels: Dict[Tuple[str, ...], List[Dict[str, Any]]] = collections.defaultdict(list)
+    by_labels: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
     first_label: Dict[str, str] = {}
+    vector_fields: Dict[str, Dict[str, Any]] = {}
     n_total = 0
     for row in _read_ndjson_gz(nodes_raw):
         nid, labels, props = _node_fields(row)
         key = tuple(sorted(labels))
-        by_labels[key].append({"id": nid, "props": props})
+        plain, vecs = _split_vectors(props)
+        for vk, vv in vecs.items():
+            f = vector_fields.setdefault(f"{':'.join(key)}.{vk}", {"nodes": 0, "dimensions": set()})
+            f["nodes"] += 1
+            f["dimensions"].add(len(vv))
+        if vectors == "plain":
+            plain, vecs = props, {}
+        elif vectors == "skip":
+            vecs = {}
+        by_labels[(key, tuple(sorted(vecs)))].append({"id": nid, "props": plain, "vecs": vecs})
         first_label[nid] = key[0] if key else ""
         n_total += 1
 
@@ -257,18 +321,26 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         else:
             by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
     evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
+                                 for k, v in sorted(vector_fields.items())}
+    evidence["vectors_mode"] = vectors or "(not chosen)"
+    if vector_fields and not vectors and not dry_run:
+        raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
+                         + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
     if dry_run:
         evidence["not_loaded"] = not_loaded
         evidence["passed"] = None
         return evidence
 
-    labels_used = sorted({k[0] for k in by_labels if k})
+    labels_used = sorted({k[0][0] for k in by_labels if k[0]})
     for label in labels_used:
         fn.query(f"CREATE INDEX FOR (n:{_ident(label)}) ON (n.{EID})")
-    for labels, rows in by_labels.items():
+    for (labels, vec_keys), rows in by_labels.items():
         label_expr = ":".join(_ident(x) for x in labels)
+        vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
         for chunk in _batches(rows):
-            fn.query(f"UNWIND $rows AS r CREATE (n:{label_expr}) SET n = r.props, n.{EID} = r.id", {"rows": chunk})
+            fn.query(f"UNWIND $rows AS r CREATE (n:{label_expr}) SET n = r.props, n.{EID} = r.id{vec_sets}",
+                     {"rows": chunk})
     for (l1, rtype, l2), rows in by_rel.items():
         for chunk in _batches(rows):
             fn.query(
@@ -310,7 +382,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("statement-run", "export-load"):
+    for name in ("probe", "statement-run", "export-load"):
         s = sub.add_parser(name)
         s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
@@ -318,6 +390,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
+    sub.choices["export-load"].add_argument("--vectors", default="", choices=["", "vecf32", "plain", "skip"],
+                                            help="what to do with embedding-like properties; required when present")
     a = p.parse_args(argv)
     if not PLANE_RE.match(a.plane) or not GRAPH_RE.match(a.graph):
         print("refused: plane or graph name is not valid", file=sys.stderr)
@@ -325,13 +399,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     run_id = uuid.uuid4().hex
     fn = GraphFunction(a.plane, a.graph)
     try:
-        fn.health()
-        if a.cmd == "statement-run":
+        if a.cmd == "probe":
+            evidence = probe(fn, run_id)
+        elif a.cmd == "statement-run":
+            fn.health()
             evidence = statement_run(fn, run_id)
         else:
+            fn.health()
             import boto3
 
-            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run)
+            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors)
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
         return 2

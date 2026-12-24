@@ -152,6 +152,71 @@ class StatementRunTests(unittest.TestCase):
         self.assertFalse(ev["checks"][-1]["ok"])
 
 
+VEC = [0.5] * 40
+
+
+def _export_with_vectors():
+    s3 = _export()
+    key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+    s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1", "embedding": VEC}},
+                         {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
+                         {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}])
+    return s3
+
+
+class VectorTests(unittest.TestCase):
+    def test_dry_run_reports_vector_fields(self):
+        ev = ops.export_load(_Fn(GOOD), _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["vector_fields"], {"Task.embedding": {"nodes": 1, "dimensions": [40]}})
+
+    def test_load_refuses_until_a_mode_is_chosen(self):
+        fn = _Fn(GOOD)
+        with self.assertRaises(ValueError):
+            ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(fn.log, [])
+
+    def test_vecf32_mode_converts_only_the_rows_that_have_one(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="vecf32")
+        stmts = [(c, p) for c, p in fn.log if c.startswith("UNWIND $rows AS r CREATE")]
+        with_vec = [c for c, _ in stmts if "vecf32(r.vecs.`embedding`)" in c]
+        self.assertEqual(len(with_vec), 1)
+        self.assertEqual(len(stmts), 3)  # Task with vector, Task without, Project
+        self.assertTrue(ev["passed"])
+
+    def test_plain_and_skip_modes(self):
+        fn = _Fn(GOOD)
+        ops.export_load(fn, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="plain")
+        self.assertFalse(any("vecf32" in c for c, _ in fn.log))
+        sent = [p for c, p in fn.log if c.startswith("UNWIND $rows AS r CREATE")]
+        self.assertTrue(any(r["props"].get("embedding") == VEC for p in sent for r in p["rows"]))
+        fn2 = _Fn(GOOD)
+        ops.export_load(fn2, _export_with_vectors(), "b", "neo4j-backups/gamma/", "r", vectors="skip")
+        sent2 = [p for c, p in fn2.log if c.startswith("UNWIND $rows AS r CREATE")]
+        self.assertFalse(any("embedding" in r["props"] for p in sent2 for r in p["rows"]))
+
+
+class ProbeTests(unittest.TestCase):
+    def _fn(self, health_ok=True, rows=None, raises=False):
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("down"))
+                               if (p["op"] == "health" and not health_ok) else {
+                                   "header": [[1, "one"]], "rows": rows if rows is not None else [[1]]})
+        return fn
+
+    def test_probe_passes(self):
+        ev = ops.probe(self._fn(), "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1"])
+
+    def test_probe_reports_a_dead_function_with_evidence_not_a_crash(self):
+        ev = ops.probe(self._fn(health_ok=False), "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertIn("down", ev["checks"][0]["error"])
+
+    def test_probe_wrong_answer_fails(self):
+        self.assertFalse(ops.probe(self._fn(rows=[[2]]), "abcdef123456")["passed"])
+
+
 class EmitTests(unittest.TestCase):
     def test_log_events_written_to_stream(self):
         logs = MagicMock()
