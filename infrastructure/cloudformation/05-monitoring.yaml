@@ -55,6 +55,7 @@ Resources:
   # ~35-minute fleet-wide windows observed on 2026-08-17.
   GitHubValidationFailAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-github-validation-fail${EnvironmentSuffix}"
       AlarmDescription: >
@@ -382,30 +383,13 @@ Resources:
   # ---------------------------------------------------------------------------
 
   # CodeSize stomp sentinel — any Lambda < 1024 bytes
-  CodeSizeMinimumAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "enceladus-prod-codesize-minimum${EnvironmentSuffix}"
-      AlarmDescription: >
-        Triggers when any monitored Lambda has CodeSize < 1024 bytes,
-        indicating a likely CFN ZipFile stub overwrite. Zero false positives —
-        production Lambdas are always > 1024 bytes.
-      Namespace: Enceladus/Prod
-      MetricName: LambdaCodeSize
-      Statistic: Minimum
-      Period: 900
-      EvaluationPeriods: 1
-      Threshold: 1024
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: !If
-        - HasSnsTopic
-        - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+  # ENC-TSK-T75-0O: CodeSizeMinimumAlarm removed (red since 2026-04-11: the health monitor never publishes LambdaCodeSize because
+  # FUNCTION_NAMES is unset, ENC-ISS-986; the deploy workflow already validates CodeSize after every apply). io decides it by name.
 
   # ENC-TSK-S28-0E: stream-consumer IteratorAge + on-failure queue alarms.
   AppSyncFeedPublisherIteratorAgeAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-devops-appsync-feed-publisher-iteratorage${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-S28-0E: devops-appsync-feed-publisher IteratorAge p95 > 60s over 5 min"
@@ -425,31 +409,12 @@ Resources:
         - [!Ref SnsTopicArn]
         - !Ref "AWS::NoValue"
 
-  GraphSyncIteratorAgeAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-devops-graph-sync-iteratorage${EnvironmentSuffix}"
-      AlarmDescription: "ENC-TSK-S28-0E: devops-graph-sync IteratorAge p95 > 60s over 5 min"
-      Namespace: AWS/Lambda
-      MetricName: IteratorAge
-      Dimensions:
-        - Name: FunctionName
-          Value: !Sub "devops-graph-sync${EnvironmentSuffix}"
-      ExtendedStatistic: p95
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 60000
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: !If
-        - HasSnsTopic
-        - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+  # ENC-TSK-T75-0M: GraphSyncIteratorAgeAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-S28-0E: ONE metric-math alarm over the two tested on-failure destinations (O7 alarm envelope).
   WritePathOnFailureDepthAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-write-path-onfailure-depth${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-S28-0E: the AppSync feed publisher DLQ or (gamma) the graph-sync tracker on-failure queue has visible messages."
@@ -508,6 +473,7 @@ Resources:
   # Lambda error rate alarm — Errors > 5 in 5 minutes across all functions
   LambdaErrorRateAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-lambda-error-rate${EnvironmentSuffix}"
       AlarmDescription: >
@@ -517,7 +483,12 @@ Resources:
       MetricName: Errors
       Statistic: Sum
       Period: 300
-      EvaluationPeriods: 1
+      # ENC-TSK-T75-0O: sustained, not a burst. Three consecutive 5-minute periods above the threshold (it was one:
+      # 69 entries into ALARM in 30 days). Replayed over the 30 days of the metric on aligned 5-minute buckets: 0
+      # entries (2 of 2: 1; 1 of 1: 10; the real alarm logged 69 because it re-evaluates every minute on sliding windows,
+      # so the replay undercounts the old rule).
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
       Threshold: 5
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
@@ -536,6 +507,7 @@ Resources:
   # 15-minute health-probe window pages (dashboard: DynamoDB-throttle panel).
   DynamoDBThrottleAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-dynamodb-throttle${EnvironmentSuffix}"
       AlarmDescription: >
@@ -560,6 +532,7 @@ Resources:
   # graph_sync queue backlog — dashboard: graph_sync-lag panel.
   GraphSyncLagAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-graph-sync-lag${EnvironmentSuffix}"
       AlarmDescription: >
@@ -633,8 +606,37 @@ Resources:
         - [!Ref SnsTopicArn]
         - !Ref "AWS::NoValue"
 
+  # ENC-TSK-T75-0O (ENC-ISS-982): the graph-sync dead-letter queue must tell someone. Replaces the hand-made, action-less
+  # graph-sync-dlq-messages (deleted by io after this one is proven). Production only; the queue name is the one the
+  # production data stack creates. It notifies on a CHANGE into ALARM, so it speaks at the next NEW arrival after the queue is empty.
+  GraphSyncDlqMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IsProd
+    Properties:
+      AlarmName: !Sub "enceladus-prod-graph-sync-dlq-messages${EnvironmentSuffix}"
+      AlarmDescription: >
+        ENC-ISS-982: devops-graph-sync-dlq.fifo holds at least one message (a graph-sync record that failed three
+        times). Messages can carry session claim tokens (ENC-ISS-954): nobody reads them to diagnose; repair is a
+        slow, supervised move.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !Sub "devops-graph-sync-dlq${EnvironmentSuffix}.fifo"
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If
+        - HasSnsTopic
+        - [!Ref SnsTopicArn]
+        - !Ref "AWS::NoValue"
+
   FeedQueueLossAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-feed-queue-loss${EnvironmentSuffix}"
       AlarmDescription: >
@@ -682,6 +684,7 @@ Resources:
   # MCP cold-start baseline — dashboard: MCP-cold-start panel.
   MCPColdStartAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-mcp-cold-start${EnvironmentSuffix}"
       AlarmDescription: >
@@ -880,34 +883,7 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt McpGammaSyntheticSchedule.Arn
 
-  McpGammaHealthAlarm:
-    Condition: IsGamma
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "enceladus-mcp-gamma-health${EnvironmentSuffix}"
-      AlarmDescription: >
-        ENC-TSK-K78 — gamma MCP edge (mcp-gamma.jreese.net) health. Fires when
-        the synthetic canary reports the edge unhealthy (issuer mismatch or
-        broken transport status) across 2 consecutive 5-minute windows, so a
-        silent break of the gamma MCP edge (2026-07-02 outage class) is caught
-        in minutes. Missing data is treated as breaching — the canary going
-        dark is itself a regression.
-      Namespace: Enceladus/Synthetic
-      MetricName: MCPGammaHealth
-      Dimensions:
-        - Name: Endpoint
-          Value: mcp-gamma.jreese.net
-      Statistic: Minimum
-      Period: 300
-      EvaluationPeriods: 2
-      DatapointsToAlarm: 2
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions: !If
-        - HasSnsTopic
-        - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+  # ENC-TSK-T75-0M: McpGammaHealthAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-P84 AC-3 — T-E3 readiness gate. Fires when Enceladus/Docstore
@@ -924,6 +900,7 @@ Resources:
   # ---------------------------------------------------------------------------
   DocstoreLegacyUnguardedWritesAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-docstore-legacy-unguarded-writes${EnvironmentSuffix}"
       AlarmDescription: >
