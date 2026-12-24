@@ -195,6 +195,9 @@ def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
         import graph_repo
+        if graph_repo.function_engine_stage():  # ENC-TSK-T87-0F: FalkorDB through the function: no Neo4j secret
+            _neo4j_driver = graph_repo.open_repository({})
+            return _neo4j_driver
         creds = _get_neo4j_credentials()
         _neo4j_driver = graph_repo.open_repository(creds)
     return _neo4j_driver

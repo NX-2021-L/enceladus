@@ -1055,6 +1055,13 @@ def _result_cap_of(engine: Any) -> Optional[int]:
     return cap if cap and cap > 0 else None
 
 
+def function_engine_stage() -> bool:
+    """True only for GRAPH_ENGINE=falkordb with FALKORDB_FUNCTION_NAME set: the one condition under which a caller takes the
+    function-backed engine (ENC-TSK-T87-0F). neo4j, dual-write and unset are False, so nothing changes for them."""
+    return os.environ.get("GRAPH_ENGINE", "").strip().lower() == "falkordb" and bool(
+        os.environ.get("FALKORDB_FUNCTION_NAME", "").strip())
+
+
 def function_engine_of(repo: Any) -> Optional["FunctionEngine"]:
     """The FunctionEngine a repository runs over, or None (Neo4j family, direct FalkorDB connection, any other)."""
     eng = getattr(repo, "engine", None)

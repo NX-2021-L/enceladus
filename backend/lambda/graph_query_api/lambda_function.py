@@ -443,24 +443,27 @@ def _get_neo4j_credentials() -> Dict[str, str]:
 def _function_engine_stage() -> bool:
     """True only for the stage falkordb with FALKORDB_FUNCTION_NAME set (ENC-TSK-T87-0F). The stages neo4j and dual-write
     (and any unset value) are False, so nothing below changes for them."""
-    return os.environ.get("GRAPH_ENGINE", "").strip().lower() == "falkordb" and bool(
-        os.environ.get("FALKORDB_FUNCTION_NAME", "").strip())
+    return _graph_repo.function_engine_stage()
 
 
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        if _function_engine_stage():
+            # ENC-TSK-T87-0F: stage falkordb with the in-network function named by the settings: the reader runs on
+            # FalkorDB through the function; no neo4j package, no Neo4j secret, no connection pool.
+            try:
+                _neo4j_driver = _graph_repo.open_repository({}).driver
+                return _neo4j_driver
+            except Exception:
+                logger.exception("[ERROR] Failed to initialize the function engine")
+                return None
         try:
             _graph_repo.require_driver()
         except ImportError:
             logger.error("[ERROR] neo4j driver not installed")
             return None
         try:
-            if _function_engine_stage():
-                # ENC-TSK-T87-0F: stage falkordb with the in-network function named by the settings: the reader runs on
-                # FalkorDB through the function; there is no Neo4j secret to read and no connection pool to build.
-                _neo4j_driver = _graph_repo.open_repository({}).driver
-                return _neo4j_driver
             creds = _get_neo4j_credentials()
             uri = creds["NEO4J_URI"]
             user = creds.get("NEO4J_USERNAME", "neo4j")

@@ -158,8 +158,11 @@ def _get_neo4j_creds():
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        import graph_repo
+        if graph_repo.function_engine_stage():  # ENC-TSK-T87-0F: FalkorDB through the function: no neo4j package, no Neo4j secret
+            _neo4j_driver = graph_repo.open_repository({})
+            return _neo4j_driver
         try:
-            import graph_repo
             graph_repo.require_driver()
         except ImportError:
             logger.error("[ERROR] neo4j driver not installed")
