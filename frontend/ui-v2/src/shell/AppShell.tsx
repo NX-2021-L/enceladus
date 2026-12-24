@@ -12,14 +12,24 @@ import { refreshApp } from '../offline/swUpdate'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { useEnceladusCorpus } from '../search/CorpusProvider'
 import { HeaderSearch } from './HeaderSearch'
-import { usePhoneShell, usePhoneShellStore } from './phoneShell'
+import { loadOrFallback, usePhoneShell, usePhoneShellStore } from './phoneShell'
+import type { PhoneBubble as PhoneBubbleType } from './PhoneBubble'
 import { ConflictMergeModal, MutationErrorFlashbar, OfflinePendingFlashbar } from '../components/OfflineLayer'
 import enceladusMarkUrl from '../../../design-system-2/assets/logos/enceladus-mark.svg'
 import './shell.css'
 import './glass.css'
 
 // Phones only, so a desktop never downloads it.
-const PhoneBubble = lazy(() => import('./PhoneBubble').then((m) => ({ default: m.PhoneBubble })))
+const PhoneBubble = lazy(() => loadOrFallback<typeof PhoneBubbleType>(() => import('./PhoneBubble').then((m) => m.PhoneBubble), BubbleMissing))
+
+/** In the bubble's place when it cannot be downloaded: after a release, a reload fetches the current files. */
+function BubbleMissing() {
+  return (
+    <button type="button" className="ev2-shell__reload ev2-glass" onClick={() => window.location.reload()}>
+      The menu did not load. Reload
+    </button>
+  )
+}
 
 const LOGOUT_HREF = '__logout__'
 const REFRESH_APP_HREF = '__refresh_app__'
