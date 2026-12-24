@@ -1468,6 +1468,195 @@ class CompareGraphsTests(unittest.TestCase):
             ops.main(["compare-graphs", "--plane", "prod", "--graph", "g"])
 
 
+class RepairFromExportTests(unittest.TestCase):
+    """ENC-TSK-T85-0R: the last verified export is the truth; only what is missing or different is written, never a delete; what changed
+    after the START of the export is reported, not repaired."""
+
+    START = "20261224T032049Z"  # the fixture export's run_ts is whatever the writer stamps; tests read it back below
+
+    def _export_with(self, nodes, rels):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        rr = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", p, nodes[a][0], nodes[b][0]) for n, (t, a, b, p) in enumerate(rels)]
+        return _export(node_rows=rows, rel_rows=rr)
+
+    class _Engine:
+        """FalkorDB stand-in: holds nodes and relationships, answers the paged reads and APPLIES the repair statements."""
+        graph = "g"
+
+        def __init__(self, nodes, rels):
+            self.nodes = [(list(l), dict(p)) for l, p in nodes]
+            self.rels = [(t, a, b, dict(p)) for t, a, b, p in rels]  # a, b: node index
+            self.writes = []
+
+        def query(self, cypher, params=None, graph=None):
+            if cypher.startswith("MATCH (n) RETURN labels(n)"):
+                rows = [{"l": l, "r": p.get("record_id"), "p": p.get("project_id"), "pr": dict(p)} for l, p in self.nodes]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            if cypher.startswith("MATCH (a)-[r]->(b)"):
+                rows = [{"t": t, "al": self.nodes[a][0], "ar": self.nodes[a][1].get("record_id"), "ap": self.nodes[a][1].get("project_id"),
+                         "bl": self.nodes[b][0], "br": self.nodes[b][1].get("record_id"), "bp": self.nodes[b][1].get("project_id"),
+                         "pr": dict(p)} for t, a, b, p in self.rels]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
+                self.writes.append(cypher)
+                for r in params["rows"]:
+                    for l, p in self.nodes:
+                        if p.get("record_id") == r["k"] or p.get("project_id") == r["k"]:
+                            p.clear(); p.update(r["props"]); break
+                    else:
+                        labels = cypher.split("MERGE (n:", 1)[1].split(" {", 1)[0].replace("`", "").split(":")
+                        self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
+                return []
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                self.writes.append(cypher)
+                for r in params["rows"]:
+                    ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
+                    ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    t = cypher.split("CREATE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                    self.rels.append((t, ia, ib, dict(r["props"])))
+                return []
+            raise AssertionError(cypher)
+
+    OLD, NEW = "2026-12-24T01:00:00Z", "2026-12-24T09:00:00Z"
+    NODES = [(["Task"], {"record_id": "ENC-TSK-A01", "title": "one", "updated_at": OLD}),
+             (["Task"], {"record_id": "ENC-TSK-A02", "title": "two", "updated_at": OLD}),
+             (["Issue"], {"record_id": "ENC-ISS-A01", "title": "iss", "updated_at": OLD})]
+    RELS = [("RELATED_TO", 0, 1, {"w": 1}), ("RELATED_TO", 1, 2, {"w": 2})]
+
+    def _s3(self, nodes=None, rels=None):
+        s3 = self._export_with(nodes or self.NODES, rels or self.RELS)
+        return s3
+
+    def _start(self, s3):
+        return ops._export_start(json.loads(s3.files["neo4j-backups/gamma/latest.json"]))
+
+    def _times(self, s3):
+        """An old and a new time relative to THIS export's start (the writer stamps it from the clock)."""
+        import datetime as dt
+        st = self._start(s3)
+        return (st - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), (st + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _build(self, mutate_engine=None, mutate_export=None):
+        probe = self._s3()
+        old, new = self._times(probe)
+        nodes = [(l, dict(p, updated_at=old)) for l, p in self.NODES]
+        rels = [(t, a, b, dict(p)) for t, a, b, p in self.RELS]
+        ex_nodes, ex_rels = [(l, dict(p)) for l, p in nodes], list(rels)
+        if mutate_export:
+            mutate_export(ex_nodes, ex_rels, old, new)
+        eng = self._Engine(nodes, rels)
+        if mutate_engine:
+            mutate_engine(eng, old, new)
+        return eng, self._export_with(ex_nodes, ex_rels)
+
+    def _run(self, eng, s3, apply=False):
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply)
+
+    def test_an_identical_graph_has_nothing_to_write(self):
+        eng, s3 = self._build()
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["would_write"], {"nodes": 0, "relationships": 0})
+        self.assertEqual(ev["totals"]["nodes"], {"same": 3})
+        self.assertEqual(ev["deletes"], 0)
+
+    def test_a_missing_and_a_different_node_and_a_missing_relationship_are_found_and_a_dry_run_writes_nothing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"       # different, old
+            eng.nodes.pop(0)                                # missing node 0 ... shifts indices: rebuild rels below
+            eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]    # (node1 -> node2) after the pop; the (0 -> 1) edge is missing
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual((ev["totals"]["nodes"].get("missing"), ev["totals"]["nodes"].get("different")), (1, 1))
+        self.assertEqual(ev["would_write"]["nodes"], 2)
+        self.assertEqual(ev["would_write"]["relationships"], 1)
+        self.assertEqual(eng.writes, [])
+        self.assertIsNone(ev["passed"])
+
+    def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"
+            eng.nodes.pop(0)
+            eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["written"], {"nodes": 2, "relationships": 1})
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["after"]["would_write"], {"nodes": 0, "relationships": 0})
+        again = self._run(eng, s3, apply=True)
+        self.assertEqual(again["written"], {"nodes": 0, "relationships": 0})
+        self.assertTrue(all("DELETE" not in w.upper() for w in eng.writes))
+
+    def test_a_node_changed_after_the_export_start_is_reported_and_not_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes[0][1].update(title="NEWER FROM DUAL WRITE", updated_at=new)
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("changed_since_export"), 1)
+        self.assertEqual(ev["written"], {"nodes": 0, "relationships": 0})
+        self.assertEqual(eng.nodes[0][1]["title"], "NEWER FROM DUAL WRITE")  # never overwritten with the older export
+
+    def test_a_relationship_next_to_a_changed_node_is_changed_since_export_not_missing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1].update(updated_at=new, title="newer")
+            eng.rels = [r for r in eng.rels if r[1] != 0]  # the (0 -> 1) edge is gone, and node 1 changed after the start
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["would_write"]["relationships"], 0)
+        self.assertGreaterEqual(ev["totals"]["relationships"].get("changed_since_export", 0), 1)
+
+    def test_a_node_in_the_graph_but_not_in_the_export_is_counted_never_deleted(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Task"], {"record_id": "ENC-TSK-ZZZ", "updated_at": old}))
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("extra_counted_not_deleted"), 1)
+        self.assertTrue(any(p.get("record_id") == "ENC-TSK-ZZZ" for _l, p in eng.nodes))
+        self.assertEqual(ev["deletes"], 0)
+
+    def test_a_node_without_a_time_property_is_never_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
+        eng, s3 = self._build(drift, exp)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertEqual(ev["written"]["nodes"], 0)
+
+    def test_a_duplicate_key_is_ambiguous_and_left_alone(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Task"], dict(eng.nodes[0][1])))
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("ambiguous_duplicate_key"), 1)
+
+    def test_the_guards_for_a_writing_repair(self):
+        import os
+        root = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..")
+        import tempfile
+        d = tempfile.mkdtemp()
+        mf, ef = os.path.join(d, "m.json"), os.path.join(d, "e.yaml")
+        def put(stage_m, stage_e):
+            open(mf, "w").write(json.dumps({"expected_graph_engine": {"gamma": stage_m}}))
+            open(ef, "w").write(f"graph_engine_stage: {stage_e}\n")
+        put("neo4j", "neo4j"); self.assertEqual(ops.repair_guards("g", "g", mf, ef)["env_stage"], "neo4j")
+        put("dual-write", "dual-write"); self.assertEqual(ops.repair_guards("g", "g", mf, ef)["manifest_stage"], "dual-write")
+        put("falkordb", "falkordb")
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "g", mf, ef)
+        put("dual-write", "falkordb")  # the two places must both allow it
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "g", mf, ef)
+        put("neo4j", "neo4j")
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "other", mf, ef)
+
+    def test_the_cli_accepts_only_gamma_and_a_write_needs_the_key_twice(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["repair-from-export", "--plane", "prod", "--graph", "g"])
+        self.assertEqual(ops.main(["repair-from-export", "--plane", "gamma", "--graph", "g", "--apply"]), 2)
+
+
 class CouldNotRunTests(unittest.TestCase):
     """A failure before any evidence used to be visible only in the job log, which no session can read."""
 
