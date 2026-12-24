@@ -14,7 +14,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
 import lambda_function as lf  # noqa: E402
-from test_streamed_export_q61 import FakeCloudWatch, FakeS3  # noqa: E402
+from test_streamed_export_q61 import CREDS, FakeCloudWatch, FakeDriver, FakeGraph, FakeS3  # noqa: E402
 
 
 class FakeReader:
@@ -400,3 +400,49 @@ def test_a_falkordb_export_reports_what_it_used_against_the_limits_and_neo4j_add
 def test_the_resources_headroom_arithmetic():
     r = lf._resources(450.0, 900.0, 1024 * 1024 * 512, 2)
     assert r["time_headroom_pct"] == 50.0 and r["attempts"] == 2 and r["spool_mb_max_attempt"] == 512.0
+
+
+# ---- who sends the freshness metric (the second nightly rule never does) ----
+
+def _neo4j_wired(monkeypatch):
+    monkeypatch.setenv("BACKUP_BUCKET", "test-backup-bucket")
+    monkeypatch.setenv("BACKUP_PREFIX", "neo4j-backups/")
+    monkeypatch.setenv("BACKUP_ENV", "gamma")
+    monkeypatch.setattr(lf, "_neo4j_creds", None)
+    s3, cw = FakeS3(), None
+    cw = FakeCloudWatch(s3)
+    monkeypatch.setattr(lf, "PAGE_SIZE", 4)
+    monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: CREDS)
+    monkeypatch.setattr(lf, "_open_driver", lambda creds: FakeDriver(FakeGraph(6, 4)))
+    monkeypatch.setattr(lf, "_get_s3", lambda: s3)
+    monkeypatch.setattr(lf, "_get_cloudwatch", lambda: cw)
+    return s3, cw
+
+
+def test_the_primary_neo4j_nightly_sends_the_metric_for_an_empty_or_a_scheduled_event(monkeypatch):
+    for event in ({}, {"source": "aws.events", "detail-type": "Scheduled Event", "detail": {}}):
+        s3, cw = _neo4j_wired(monkeypatch)
+        monkeypatch.setenv("GRAPH_ENGINE", "neo4j")
+        assert lf.lambda_handler(event, None)["ok"]
+        assert len(cw.calls) == 1
+
+
+def test_the_second_nightly_never_sends_it_for_either_engine(monkeypatch, wired):
+    # stage dual-write: the second rule asks for FalkorDB; stage falkordb: it asks for Neo4j. Neither sends.
+    monkeypatch.setenv("GRAPH_ENGINE", "dual-write")
+    s3, cw = wired(FakeReader())
+    assert lf.lambda_handler({"source_engine": "falkordb"}, None)["ok"]
+    assert cw.calls == []
+    s3n, cwn = _neo4j_wired(monkeypatch)
+    monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
+    assert lf.lambda_handler({"source_engine": "neo4j"}, None)["ok"]
+    assert cwn.calls == []
+    assert ("test-backup-bucket", "neo4j-backups/gamma/latest.json") in s3n.objects  # the way back stays fresh in its own pointer
+
+
+def test_the_falkordb_primary_nightly_at_stage_falkordb_sends_it(monkeypatch, wired):
+    monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
+    s3, cw = wired(FakeReader())
+    assert lf.lambda_handler({}, None)["ok"]      # no source_engine: the stage's own primary
+    assert len(cw.calls) == 1
+    assert cw.calls[0][0] == "EnceladusBackup"

@@ -718,7 +718,7 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk):
             "consistency": consistency}
 
 
-def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
+def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metric=True):
     s3 = _get_s3()
     started = datetime.now(timezone.utc)
     t0 = time.monotonic()
@@ -819,7 +819,7 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
 
     stage.set("metrics")
     total_bytes = sum(f["bytes"] for f in files.values()) + manifest_info["bytes"]
-    if not fk:  # a FalkorDB export must never satisfy the Neo4j freshness alarm
+    if emit_metric:  # only the stage's own primary nightly (an event without source_engine) reports freshness; the second engine's never does
         _emit_metrics(cfg["env"], total_bytes, node_count, rel_count)
 
     logger.info(
@@ -873,7 +873,10 @@ def lambda_handler(event, context):
         if dry_run:
             return _dry_run(driver, database, stage)
         left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if hasattr(context, "get_remaining_time_in_millis") else None
-        return _run_export(driver, cfg, creds, database, stage, left)
+        # The freshness metric (one name, one dimension, the existing alarm) is sent by the nightly of the stage's own primary engine ALONE:
+        # an invocation that names source_engine (the second nightly rule, a proof run) never sends it, at any stage and for either engine.
+        emit_metric = not (isinstance(event, dict) and event.get("source_engine"))
+        return _run_export(driver, cfg, creds, database, stage, left, emit_metric)
     except Exception as exc:
         logger.exception(
             "[ERROR] stage=%s %s: %s", stage.name, type(exc).__name__, exc

@@ -497,6 +497,8 @@ Conditions:
   FalkorDBStageOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+  # ENC-TSK-T85-0J: the stage is falkordb (FalkorDB is the primary): the second nightly export is then Neo4j's.
+  FalkorDBStageIsPrimary: !Equals [!Ref GraphEngineStage, "falkordb"]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
   SearchIndexingOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
@@ -5118,6 +5120,34 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: events.amazonaws.com
       SourceArn: !GetAtt Neo4jBackupSchedule.Arn
+
+  # ENC-TSK-T85-0J: the SECOND engine's nightly export (only while the stage is not neo4j, so absent on production and on gamma at stage
+  # neo4j). At stage dual-write it exports FalkorDB (Neo4j stays the primary and the primary's own nightly above sends the freshness
+  # metric); at stage falkordb it exports Neo4j, so the way back stays fresh. The fixed input names the engine; an invocation that names
+  # source_engine NEVER sends the freshness metric. One hour after the primary's gamma nightly (03:20), so the two never overlap.
+  Neo4jBackupSecondSchedule:
+    Type: AWS::Events::Rule
+    Condition: FalkorDBStageOn
+    Properties:
+      Name: !Sub "enceladus-neo4j-backup-second${EnvironmentSuffix}"
+      ScheduleExpression: "cron(20 4 * * ? *)"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt Neo4jBackupFunction.Arn
+          Id: neo4j-backup-second
+          Input: !If
+            - FalkorDBStageIsPrimary
+            - '{"source_engine": "neo4j"}'
+            - '{"source_engine": "falkordb"}'
+
+  Neo4jBackupSecondPermission:
+    Type: AWS::Lambda::Permission
+    Condition: FalkorDBStageOn
+    Properties:
+      FunctionName: !Ref Neo4jBackupFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Neo4jBackupSecondSchedule.Arn
 
   # ENC-FTR-096 Ph1 / ENC-TSK-I84: nightly memory consolidation trigger (02:00 UTC)
   MemoryConsolidationSchedule:
