@@ -18,7 +18,7 @@
   "dependencies": {
     "@cloudscape-design/components": "3.0.1396",
     "@io-kit/approvals": "0.1.0",
-    "@io-kit/auth": "2.4.1",
+    "@io-kit/auth": "2.14.0",
     "@io-kit/content": "0.3.2",
     "@io-kit/feed": "1.2.0",
     "@io-kit/gates": "1.1.0",
