@@ -32,8 +32,11 @@ def reader_file(d, **vals):
 
 class ReaderFileGateTests(unittest.TestCase):
     def test_the_repo_file_is_all_empty_and_valid(self):
+        # valid only: which reader is flipped is the point of the file and changes with every flip
         values, problems = G.read_reader_declaration(G.READER_FILE)
-        self.assertEqual((problems, set(values.values())), ([], {""}))
+        self.assertEqual(problems, [])
+        self.assertEqual(set(values), set(G.READERS))
+        self.assertTrue(set(values.values()) <= {"", "falkordb"})
 
     def test_what_is_wrong_inside_the_file_fails_the_gate(self):
         with tempfile.TemporaryDirectory() as d:

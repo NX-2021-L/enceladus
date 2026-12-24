@@ -20,6 +20,17 @@ def fns(**per):
     return {n: {"env": e.get("env", {}), "layers": e.get("layers", [])} for n, e in per.items()}
 
 
+# ENC-TSK-T87-0G: the gate tests below judge the plane STAGE, so they read an all-empty reader file of their own. The committed
+# reader-engines.gamma.yaml changes with every reader flip and must not turn these tests red (a flip is judged in test_reader_flip_gate_t87_0g).
+_EMPTY_READERS = "".join(f'{k}: ""\n' for k in G.READERS)
+
+
+def _empty_reader_file(directory) -> Path:
+    p = Path(directory) / "reader-engines.empty.yaml"
+    p.write_text(_EMPTY_READERS)
+    return p
+
+
 class EvaluatePlaneTests(unittest.TestCase):
     def test_neo4j_plane_with_no_signal_agrees(self):
         f, _ = G.evaluate_plane("prod", "neo4j", fns(a={}, b={"env": {"X": "1"}}))
@@ -83,9 +94,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_the_real_templates_agree_with_the_manifest_today(self):
         exp = G.load_expected()
-        for plane in ("prod", "gamma"):
-            f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane))
-            self.assertEqual(f, [], plane)
+        with tempfile.TemporaryDirectory() as d:
+            readers = _empty_reader_file(d)
+            for plane in ("prod", "gamma"):
+                f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane, reader_file=readers))
+                self.assertEqual(f, [], plane)
 
 
 if __name__ == "__main__":
@@ -265,7 +278,8 @@ class StageFromTheEnvFileTests(unittest.TestCase):
                 e.write_text(env_text)
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--negative-control", *argv_extra])
+                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(_empty_reader_file(d)),
+                             "--negative-control", *argv_extra])
             return rc, out.getvalue()
 
     NEO4J = 'graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'
@@ -316,7 +330,9 @@ class StageFromTheEnvFileTests(unittest.TestCase):
         exp = G.load_expected()
         stage, _key = G.read_gamma_declaration(G.GAMMA_ENV_FILE)
         self.assertEqual(stage, exp["gamma"])
-        f, _ = G.evaluate_plane("gamma", exp["gamma"], G.render_plane(G.COMPUTE_TEMPLATE, "gamma"))
+        with tempfile.TemporaryDirectory() as d:
+            f, _ = G.evaluate_plane("gamma", exp["gamma"],
+                                    G.render_plane(G.COMPUTE_TEMPLATE, "gamma", reader_file=_empty_reader_file(d)))
         self.assertEqual(f, [])
 
 
@@ -436,7 +452,8 @@ class PreDeployTransitionTests(unittest.TestCase):
                 for flag in ((), ("--pre-deploy",)):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--live", "--negative-control", *flag])
+                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(_empty_reader_file(d)),
+                                    "--live", "--negative-control", *flag])
                     results[flag] = (rc, out.getvalue())
             finally:
                 G.live_plane = orig
