@@ -7,6 +7,7 @@ import { NeighborsTab, RecordDetailHub } from '../components/RecordDetailHub'
 import { Tag } from '../components/Pill'
 import { MaturityMeter } from '../components/LevelMeter'
 import { downloadTextFile } from '../utils/downloadTextFile'
+import { TextWithIds } from '../components/TextWithIds'
 
 /** ENC-TSK-P81 — code-split: the History tab (list + rewind + diff) only
  *  ships to the client once the tab is opened, as its own chunk separate
@@ -108,7 +109,7 @@ export function DocumentPrimitive({ record }: { record: Document }) {
           <MetaRow label="Keywords">
             {(record.keywords ?? []).length > 0 ? (record.keywords ?? []).join(', ') : 'None'}
           </MetaRow>
-          <MetaRow label="Created by">{record.created_by}</MetaRow>
+          <MetaRow label="Created by"><TextWithIds text={record.created_by ?? ''} /></MetaRow>
           {createdLabel ? <MetaRow label="Created">{createdLabel}</MetaRow> : null}
           {updatedLabel ? <MetaRow label="Updated">{updatedLabel}</MetaRow> : null}
           {record.compliance_score != null ? (

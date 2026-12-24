@@ -1,12 +1,13 @@
 import { useNavigate } from '@tanstack/react-router'
 import { BreadcrumbGroup } from '../design-system'
+import { CopyIdButton } from './CopyIdButton'
 import { loadFeedReturnSearch } from '../search/feedUrl'
 
 export function RecordDetailBreadcrumbs({ recordId }: { recordId: string }) {
   const navigate = useNavigate()
 
   return (
-    <nav style={{ marginBottom: 'var(--space-5)' }}>
+    <nav style={{ display: 'flex', alignItems: 'center', marginBottom: 'var(--space-5)' }}>
       <BreadcrumbGroup
         items={[
           { text: 'Feed', href: '/feed' },
@@ -17,6 +18,7 @@ export function RecordDetailBreadcrumbs({ recordId }: { recordId: string }) {
           navigate({ to: '/feed', search: loadFeedReturnSearch() })
         }}
       />
+      <CopyIdButton id={recordId} />
     </nav>
   )
 }

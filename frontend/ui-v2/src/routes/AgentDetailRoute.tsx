@@ -12,6 +12,7 @@ import { Table } from '../components/StackedTable'
 import { SkeletonCard } from '../components/SkeletonCard'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import { AGENT_ROUTE_PATH } from './recordLink'
+import { RecordId } from '../components/RecordId'
 
 /**
  * Agent detail page (ENC-TSK-L36). Lists the live, currently-claimed,
@@ -58,7 +59,7 @@ export function createAgentDetailRoute(config: {
 
     return (
       <div className="ev2-agent-detail">
-        <h1>{agentTypeId}</h1>
+        <h1><RecordId id={agentTypeId} className="" /></h1>
         {agentType && (
           <KeyValuePairs
             columns={3}
@@ -86,7 +87,7 @@ export function createAgentDetailRoute(config: {
             {
               id: 'session_id',
               header: 'Session ID',
-              cell: (row: AgentSession) => row.session_id,
+              cell: (row: AgentSession) => <RecordId id={row.session_id} className="" />,
             },
             {
               id: 'runtime',
