@@ -139,8 +139,12 @@ class TemplateShapeTests(unittest.TestCase):
         gone = sorted(G.NO_SINK_CALLERS)[0]
         t["Resources"][gone]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("no-sink set" in f or "sites are on" in f for f in G.check_template_shape(t)))
+        self.assertEqual(G.NO_SINK_NO_WRITES & G.NO_SINK_KNOWN_GAP, frozenset())
         self.assertEqual(G.no_sink_line(G.GRAPH_CALLERS, G.DUAL_WRITE_CALLERS),
-                         "engine stage on, no dual-write sink: " + ", ".join(sorted(G.NO_SINK_CALLERS)))
+                         "engine stage on, no dual-write sink: writes NOT replayed (known gap): GraphQueryApiFunction; no writes: "
+                         "ProdHealthMonitorFunction")
+        # a function with the stage and no sink that is in neither set is named UNPINNED
+        self.assertIn("UNPINNED: ExtraFunction", G.no_sink_line(G.GRAPH_CALLERS | {"ExtraFunction"}, G.DUAL_WRITE_CALLERS))
 
     def test_the_real_template_passes(self):
         import cfn_env_resolver as R

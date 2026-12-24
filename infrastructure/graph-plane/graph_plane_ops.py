@@ -214,7 +214,7 @@ WRITE_RE = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE)\b", re.I)
 SINK_CALLERS = ("gs", "backfill", "ghm")
 
 
-def no_sink_functions() -> List[str]:
+def no_sink_functions() -> Dict[str, Any]:
     """ENC-TSK-T85-0T: the Lambda functions that carry the engine stage and have NO dual-write sink, from the contract gate's pinned set
     (tools/verify_graph_engine_contract.py; its template check keeps the set equal to 02-compute.yaml). One line in the evidence."""
     import importlib.util
@@ -222,7 +222,8 @@ def no_sink_functions() -> List[str]:
     spec = importlib.util.spec_from_file_location("verify_graph_engine_contract_t85_0t", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    return sorted(mod.NO_SINK_CALLERS)
+    return {"writes_not_replayed_known_gap": sorted(mod.NO_SINK_KNOWN_GAP), "no_writes": sorted(mod.NO_SINK_NO_WRITES),
+            "line": mod.no_sink_line(mod.GRAPH_CALLERS, mod.DUAL_WRITE_CALLERS)}
 
 
 def _fixture_value(name: str) -> Any:

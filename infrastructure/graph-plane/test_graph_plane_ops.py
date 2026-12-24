@@ -382,7 +382,10 @@ class ExportLoadTests(unittest.TestCase):
 
 class NoSinkLineTests(unittest.TestCase):
     def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
-        self.assertEqual(ops.no_sink_functions(), ["GraphQueryApiFunction", "ProdHealthMonitorFunction"])
+        got = ops.no_sink_functions()
+        self.assertEqual(got["writes_not_replayed_known_gap"], ["GraphQueryApiFunction"])
+        self.assertEqual(got["no_writes"], ["ProdHealthMonitorFunction"])
+        self.assertIn("known gap", got["line"])
 
 
 class StatementRunTests(unittest.TestCase):

@@ -61,14 +61,24 @@ IMPLICIT_ENGINE = "neo4j"
 GRAPH_CALLERS = frozenset(
     {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"}
 )
-# ENC-TSK-T85-0T: the graph callers that carry the engine stage and NO dual-write sink. Pinned by name: a function that gets the stage and
-# no sink is a failed test or a changed line here, never only a WARNING at graph_repo.py line 926 at run time.
-NO_SINK_CALLERS = frozenset({"GraphQueryApiFunction", "ProdHealthMonitorFunction"})
+# ENC-TSK-T85-0T: the graph callers that carry the engine stage and NO dual-write sink, pinned by name in two sets, so a function that gets
+# the stage and no sink is a failed test or a changed line here, never only a WARNING at graph_repo.py line 926 at run time.
+#   NO_SINK_NO_WRITES: sends no write to the graph (prod_health_monitor/lambda_function.py:217-220 only opens the repository and calls
+#                      verify_connectivity()).
+#   NO_SINK_KNOWN_GAP: DOES write and is NOT replayed to the second engine (graph_query_api/flow_weight_refresh.py:161 the projection meta
+#                      MERGE/SET, :295 the reinforcement SET r.flow_weight, :359 the decay SET). It is the open half of ENC-TSK-T85-0K, pinned
+#                      here as a known gap; it leaves this set only by getting a sink.
+NO_SINK_NO_WRITES = frozenset({"ProdHealthMonitorFunction"})
+NO_SINK_KNOWN_GAP = frozenset({"GraphQueryApiFunction"})
+NO_SINK_CALLERS = NO_SINK_NO_WRITES | NO_SINK_KNOWN_GAP
 
 
 def no_sink_line(carriers: "set[str]", dual: "set[str]") -> str:
-    """The one line the dual-write evidence carries: every function with the engine stage on and no sink."""
-    return "engine stage on, no dual-write sink: " + ", ".join(sorted(set(carriers) - set(dual)))
+    """The one line the dual-write evidence carries: every function with the engine stage on and no sink, split by whether it writes."""
+    rest = set(carriers) - set(dual)
+    return ("engine stage on, no dual-write sink: writes NOT replayed (known gap): " + ", ".join(sorted(rest & NO_SINK_KNOWN_GAP))
+            + "; no writes: " + ", ".join(sorted(rest & NO_SINK_NO_WRITES))
+            + ("; UNPINNED: " + ", ".join(sorted(rest - NO_SINK_CALLERS)) if rest - NO_SINK_CALLERS else ""))
 
 
 def signals(env: Dict[str, str], layers: List[str]) -> Dict[str, Any]:
