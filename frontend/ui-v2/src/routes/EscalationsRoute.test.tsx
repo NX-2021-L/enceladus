@@ -597,6 +597,58 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     expect(postIds()).toEqual(['ENC-ESC-401/approve'])
   })
 
+  describe('a target that is a GitHub run (ENC-TSK-U77)', () => {
+    const RUN = 'https://github.com/NX-2021-L/enceladus/actions/runs/50954482892'
+    const target = (record_id: string, o: Record<string, unknown> = {}) => base({
+      id: 'DRV-PA-1', item_id: 'DRV-PA-1', project_id: 'enceladus', kind: 'tool_call', family: 'decision', risk: 'high', state: 'pending',
+      derived: true, title: 'Paused approval', etag: '"drvpa"', requiredAuth: 'interactive_human',
+      subject: { record_id, project: 'enceladus', version: 'bf5440fe' }, createdAt: iso(NOW - 900_000), expiresAt: iso(NOW + 3600_000), evidence: EV, ...o,
+    })
+    const runLinks = () => [...document.body.querySelectorAll<HTMLAnchorElement>('a.ev2-esc__runlink')]
+
+    it('waiting: opens the run to approve it, in a new tab, with a copy button and without the long address', async () => {
+      hub([target(RUN)])
+      await mount(<EscalationsRoute />)
+      const [link] = runLinks()
+      expect(link?.textContent).toBe('Approve in GitHub')
+      expect([link?.href, link?.target, link?.rel]).toEqual([RUN, '_blank', 'noopener noreferrer'])
+      expect(rowEl('DRV-PA-1')?.querySelector(`[aria-label="Copy ${RUN}"]`)).toBeTruthy()
+      expect(rowEl('DRV-PA-1')?.textContent).not.toContain('https://')
+      await click(byText('button.ev2-esc__idlink', 'DRV-PA-1'))
+      expect(runLinks().map((a) => a.textContent)).toEqual(['Approve in GitHub', 'Approve in GitHub'])
+    })
+
+    it('decided, or another kind of card: only opens the run', async () => {
+      hub([target(RUN, { kind: 'escalation' })])
+      await mount(<EscalationsRoute />)
+      expect(runLinks().map((a) => a.textContent)).toEqual(['Open in GitHub'])
+      act(() => root.unmount()); root = createRoot(container)
+      const decided = target(RUN, { state: 'decided', decision: decision('approve') })
+      authFetch.mockImplementation(async (url: unknown) => json(listBody(String(url).includes('pending') ? [] : [decided])))
+      await mount(<EscalationsRoute />)
+      await click(tab('Approved'))
+      expect(runLinks().map((a) => a.textContent)).toEqual(['Open in GitHub'])
+    })
+
+    it.each([
+      'ENC-TSK-50',
+      RUN.replace('https:', 'http:'),
+      RUN.replace('github.com', 'github.com.example.org'),
+      RUN.replace('https://', 'https://user@'),
+      `${RUN}/job/1`,
+      `${RUN}?pr=1`,
+      `${RUN}\n`,
+      ` ${RUN}`,
+      RUN.replace('/runs/', '/workflows/'),
+    ])('is not made of %j', async (value) => {
+      hub([target(value)])
+      await mount(<EscalationsRoute />)
+      expect(rowEl('DRV-PA-1')).toBeTruthy()
+      expect(runLinks()).toEqual([])
+      expect(rowEl('DRV-PA-1')?.textContent).toContain(value.trim())
+    })
+  })
+
   it('the bulk controls live on the Pending tab only, never in the home slot', async () => {
     hub(BULK)
     await mount(<EscalationsRoute />)
