@@ -510,13 +510,88 @@ class DualWriteFormTests(unittest.TestCase):
         for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
                           ("embedding_set", [{"has": False, "hash": None}]),
                           ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
-                          ("batched_edges_present", [{"belongs": 0, "child_of": 1}]),
+                          ("child_of_batched", [{"c": 0}]), ("belongs_to_per_record", []),
+                          ("child_of_per_record", [{"c": 0}]), ("backfill_node_upsert", [{"title": "t"}]),
+                          ("project_exists", [{"c": 0}]),
+                          # the rows of the first real run (51559562702): the backfill had overwritten the status
+                          ("node_upsert", [{"description": None, "ph": False, "priority": 2, "score": 0.5,
+                                            "status": "open", "tags": ["a", "b"], "title": "t"}]),
                           ("relationship_upsert", [{"c": 0, "title": None}]), ("recipe_run", [])):
             t.readback_rows = {name: bad}
             fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
             ev = ops.statement_run(fn, "abcdef123456")
             self.assertFalse(ev["readbacks_ok"], name)
             self.assertFalse(ev["passed"], name)
+
+    def _sent(self):
+        """Every statement run_shapes sends, with the parameters really sent (batched rows included)."""
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        fn = self._fn()
+        ops.run_shapes(fn, ops.load_shapes(golden), rewrite=self._rw())
+        return fn.sent
+
+    @staticmethod
+    def _pairs(sent, text_marker):
+        """(subject, object) pairs the statements containing text_marker were sent with, per record and batched."""
+        out = set()
+        for cypher, params in sent:
+            if text_marker not in cypher or not params:
+                continue
+            rows = params["__rows"] if "__rows" in params else [params]
+            for row in rows:
+                subj = [row[k] for k in ops.SUBJECT_KEYS if k in row]
+                obj = [row[k] for k in ops.OBJECT_KEYS if k in row]
+                if subj and obj:
+                    out.add((subj[0], obj[0]))
+        return out
+
+    def test_every_statement_with_two_ends_is_sent_with_two_different_nodes(self):
+        sent = self._sent()
+        for marker in ("[:CHILD_OF", "[:RELATED_TO", "[:ADDRESSES", "[:IMPLEMENTS", "ADVANCES_GENERATION"):
+            pairs = self._pairs(sent, marker)
+            self.assertTrue(pairs, marker)
+            for a, b in pairs:
+                self.assertNotEqual(a, b, f"{marker} would be a self-loop: {a} to {b}")
+            # per record and batched use different nodes, so one cannot stand in for the other
+            self.assertEqual(pairs & {("x", "y")}, {("x", "y")}, marker)
+
+    def test_the_edge_read_backs_look_for_the_ids_the_statements_were_sent(self):
+        import re
+        sent = self._sent()
+        marker = {"CHILD_OF": "[:CHILD_OF", "RELATED_TO": "[:RELATED_TO", "ADDRESSES": "[:ADDRESSES",
+                  "IMPLEMENTS": "[:IMPLEMENTS"}
+        for rb in ops.READBACKS:
+            if rb.get("kind") != "count" or "type" not in rb or rb["type"] not in marker:
+                continue
+            pairs = self._pairs(sent, marker[rb["type"]])
+            ids = re.findall(r"record_id: '(\w+)'", rb["cypher"])
+            self.assertIn((ids[0], ids[1]), pairs, f"{rb['name']} reads {ids} but the statements were sent {pairs}")
+
+    def test_the_two_node_writers_write_different_nodes_and_the_read_backs_read_them(self):
+        sent = self._sent()
+        ids = {}
+        for cypher, params in sent:
+            if "SET n += $props" in cypher and cypher.startswith("MERGE (n:Task {record_id: $record_id})"):
+                # the first send of each writer (the nested-map probe sends the same statements again later)
+                ids.setdefault("backfill" if "status_val" not in params else "gs",
+                               (params["record_id"], params["props"]["title"]))
+        self.assertEqual(ids["gs"][0], ops.SUBJECT)
+        self.assertEqual(ids["backfill"][0], ops.BACKFILL_ID)
+        self.assertNotEqual(ids["gs"], ids["backfill"])
+        by_name = {rb["name"]: rb for rb in ops.READBACKS}
+        self.assertIn(f"record_id: '{ids['gs'][0]}'", by_name["node_upsert"]["cypher"])
+        self.assertIn(f"record_id: '{ids['backfill'][0]}'", by_name["backfill_node_upsert"]["cypher"])
+        self.assertEqual(by_name["backfill_node_upsert"]["good"][0]["title"], ids["backfill"][1])
+
+    def test_every_node_the_statements_name_is_seeded(self):
+        sent = self._sent()
+        seeded = set(ops.SEED_IDS)
+        for _, params in sent:
+            for row in (params["__rows"] if params and "__rows" in params else [params or {}]):
+                for k in ops.SUBJECT_KEYS + ops.OBJECT_KEYS:
+                    if isinstance(row.get(k), str) and k != "record_id":
+                        self.assertIn(row[k], seeded, k)
 
     def test_an_engine_that_accepts_everything_and_stores_nothing_fails(self):
         class Amnesiac(ops.GraphFunction):

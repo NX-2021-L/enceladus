@@ -215,6 +215,8 @@ def _fixture_value(name: str) -> Any:
         return ["x"]
     if n in MAP_NAMES:  # SET n += $props needs a map of primitives, not a string (ENC-TSK-T85-0H)
         return dict(PROPS_REAL)
+    if n in OBJECT_KEYS:
+        return OBJECT
     if n in ("embedding", "query_embedding", "vec"):
         return [0.1] * 8
     if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
@@ -253,6 +255,18 @@ def _has_sink(callers: List[str]) -> bool:
 
 ROW_KEY_RE = re.compile(r"__row\.(\w+)")
 PROPS_BATCHED = dict(PROPS_REAL, title="batched")
+PROPS_BACKFILL = dict(PROPS_REAL, title="backfill")
+
+# The ids every write is sent with, ONE plan for the parameters and for the read-backs (ENC-TSK-T85-0M). A statement that
+# takes a subject and an object gets two DIFFERENT seeded nodes (x to y per record; y to z batched; w for the backfill
+# writer), so each statement does something and each writer leaves its own trace. With one id for both ends the first
+# run created x-to-x edges and the read-backs looked for x-to-y.
+SUBJECT, OBJECT = "x", "y"                 # the per-record shapes (graph_sync)
+BATCH_SUBJECT, BATCH_OBJECT = "y", "z"     # the batched flush shapes
+BACKFILL_ID = "w"                          # the backfill node upsert, so it cannot overwrite what graph_sync wrote
+SUBJECT_KEYS = ("record_id", "rid", "aid", "tid", "child_id", "source_id")
+OBJECT_KEYS = ("bid", "iid", "fid", "parent_id", "target_id", "to_id")
+SEED_IDS = (SUBJECT, OBJECT, BATCH_OBJECT, BACKFILL_ID)
 
 
 def _row_value(key: str) -> Any:
@@ -260,8 +274,10 @@ def _row_value(key: str) -> Any:
     'x'), so a read-back can tell which of the two wrote a value."""
     if key == "__i":
         return 0
-    if key in ("record_id", "rid"):
-        return "y"
+    if key in SUBJECT_KEYS:
+        return BATCH_SUBJECT
+    if key in OBJECT_KEYS:
+        return BATCH_OBJECT
     if key in MAP_NAMES:
         return dict(PROPS_BATCHED)
     return _fixture_value(key)
@@ -282,6 +298,9 @@ def _params_for(sh: Dict[str, Any], props: Optional[Dict[str, Any]] = None) -> D
     if rows is not None:
         return {"__rows": rows}
     params = {name: _fixture_value(name) for name in sh["params"]}
+    if str(sh["callers"][0]).startswith("backfill") and "record_id" in params and "props" in params:
+        params["record_id"] = BACKFILL_ID
+        params["props"] = dict(PROPS_BACKFILL)
     if props is not None and "props" in params:
         params["props"] = props
     return params
@@ -302,7 +321,7 @@ def seed_statements(shapes: List[Dict[str, Any]]) -> List[str]:
     for lab in sorted(labels):
         if not IDENT_RE.match(lab):
             continue
-        out.append(f"UNWIND ['x', 'y'] AS i MERGE (n:{lab} {{record_id: i}}) "
+        out.append(f"UNWIND {list(SEED_IDS)!r} AS i MERGE (n:{lab} {{record_id: i}}) "
                    "SET n.project_id = 'x', n.is_placeholder = false")
     return out
 
@@ -381,40 +400,72 @@ def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
 
 # Read-backs: "accepted" is not proof. After the writes, read what they should have left. Each entry: name, statement,
 # the rows that count as right (``good`` is also what the unit tests' fake answers).
+def _edge_readback(name: str, rtype: str, from_label: str, from_id: str, to_label: str, to_id: str) -> Dict[str, Any]:
+    to = (f"(:Project {{project_id: 'x'}})" if to_label == "Project"
+          else f"(:{to_label} {{record_id: '{to_id}'}})")
+    return {"name": name, "kind": "count", "from": from_id, "to": to_id, "type": rtype,
+            "cypher": f"MATCH (:{from_label} {{record_id: '{from_id}'}})-[:{rtype}]->{to} RETURN count(*) AS c",
+            "good": [{"c": 1}]}
+
+
 READBACKS: List[Dict[str, Any]] = [
-    {"name": "node_upsert", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.title AS title, n.priority AS priority, "
-     "n.score AS score, n.is_placeholder AS ph, n.tags AS tags, n.status AS status, n.description AS description",
+    # graph_sync's node upsert on Task x: every property kind, and the status graph_sync sets after the props
+    {"name": "node_upsert", "kind": "exact",
+     "cypher": f"MATCH (n:Task {{record_id: '{SUBJECT}'}}) RETURN n.title AS title, n.priority AS priority, "
+               "n.score AS score, n.is_placeholder AS ph, n.tags AS tags, n.status AS status, n.description AS description",
      "good": [{"title": "t", "priority": 2, "score": 0.5, "ph": False, "tags": ["a", "b"], "status": "x",
                "description": None}]},
-    {"name": "relationship_upsert", "cypher": "MATCH ()-[r:ADVANCES_GENERATION {source_id: 'x', target_id: 'y'}]->() "
-     "RETURN count(r) AS c, max(r.title) AS title", "good": None},
-    {"name": "agent_node", "cypher": "MATCH (n:AgentSession {record_id: 'x'}) RETURN n.title AS title, "
-     "n.is_placeholder AS ph", "good": [{"title": "t", "ph": False}]},
-    {"name": "recipe_run", "cypher": "MATCH (n:RecipeRun {record_id: 'x'}) RETURN n.title AS title, "
-     "n.gate_escalation_id AS gesc, n.gate_step_id AS gstep", "good": [{"title": "t", "gesc": "x", "gstep": "x"}]},
-    {"name": "embedding_set", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.embedding IS NOT NULL AS has, "
-     "n.embedding_text_hash AS hash", "good": [{"has": True, "hash": "x"}]},
-    {"name": "batched_upsert_property", "cypher": "MATCH (n:Task {record_id: 'y'}) RETURN n.title AS title, "
-     "n.status AS status", "good": [{"title": "batched", "status": "x"}]},
-    {"name": "batched_edges_present", "cypher": "MATCH (n:Task {record_id: 'y'})-[:BELONGS_TO]->(:Project {project_id: 'x'}) "
-     "WITH count(*) AS belongs MATCH (:Task {record_id: 'x'})-[:CHILD_OF]->(:Task {record_id: 'y'}) "
-     "RETURN belongs AS belongs, count(*) AS child_of", "good": None},
+    # the backfill's node upsert writes ITS OWN node, so it cannot hide or fake the one above
+    {"name": "backfill_node_upsert", "kind": "exact",
+     "cypher": f"MATCH (n:Task {{record_id: '{BACKFILL_ID}'}}) RETURN n.title AS title, n.status AS status, "
+               "n.is_placeholder AS ph",
+     "good": [{"title": "backfill", "status": "open", "ph": False}]},
+    {"name": "relationship_upsert", "kind": "rel_title",
+     "cypher": f"MATCH ()-[r:ADVANCES_GENERATION {{source_id: '{SUBJECT}', target_id: '{OBJECT}'}}]->() "
+               "RETURN count(r) AS c, max(r.title) AS title", "good": [{"c": 2, "title": "t"}]},
+    {"name": "agent_node", "kind": "exact",
+     "cypher": f"MATCH (n:AgentSession {{record_id: '{SUBJECT}'}}) RETURN n.title AS title, n.is_placeholder AS ph",
+     "good": [{"title": "t", "ph": False}]},
+    {"name": "recipe_run", "kind": "exact",
+     "cypher": f"MATCH (n:RecipeRun {{record_id: '{SUBJECT}'}}) RETURN n.title AS title, "
+               "n.gate_escalation_id AS gesc, n.gate_step_id AS gstep",
+     "good": [{"title": "t", "gesc": "x", "gstep": "x"}]},
+    {"name": "embedding_set", "kind": "exact",
+     "cypher": f"MATCH (n:Task {{record_id: '{SUBJECT}'}}) RETURN n.embedding IS NOT NULL AS has, "
+               "n.embedding_text_hash AS hash", "good": [{"has": True, "hash": "x"}]},
+    {"name": "batched_upsert_property", "kind": "exact",
+     "cypher": f"MATCH (n:Task {{record_id: '{BATCH_SUBJECT}'}}) RETURN n.title AS title, n.status AS status",
+     "good": [{"title": "batched", "status": "x"}]},
+    {"name": "project_exists", "kind": "count",
+     "cypher": "MATCH (p:Project {project_id: 'x'}) RETURN count(p) AS c", "good": [{"c": 1}]},
 ]
-READBACKS[1]["good"] = [{"c": 144, "title": "t"}]
-READBACKS[6]["good"] = [{"belongs": 1, "child_of": 1}]
+# Edges, one read-back each, per-record (x to y) and batched (y to z) apart, so one can never hide the other
+for _scope, _s, _o in (("per_record", SUBJECT, OBJECT), ("batched", BATCH_SUBJECT, BATCH_OBJECT)):
+    READBACKS += [
+        _edge_readback(f"belongs_to_{_scope}", "BELONGS_TO", "Task", _s, "Project", "x"),
+        _edge_readback(f"child_of_{_scope}", "CHILD_OF", "Task", _s, "Task", _o),
+        _edge_readback(f"related_to_{_scope}", "RELATED_TO", "Task", _s, "Task", _o),
+        _edge_readback(f"addresses_{_scope}", "ADDRESSES", "Task", _s, "Issue", _o),
+        _edge_readback(f"implements_{_scope}", "IMPLEMENTS", "Task", _s, "Feature", _o),
+    ]
 # after the DELETE shapes: the node the upsert read-back found is gone
-DELETE_READBACK = {"name": "delete_effect", "cypher": "MATCH (n) WHERE n.record_id = 'x' AND (n:Task OR n:Issue OR "
+DELETE_READBACK = {"name": "delete_effect", "kind": "exact",
+                   "cypher": f"MATCH (n) WHERE n.record_id = '{SUBJECT}' AND (n:Task OR n:Issue OR "
                    "n:Feature OR n:Plan OR n:Lesson OR n:Document OR n:Generation OR n:Recipe OR n:RecipeRun OR "
                    "n:AgentIdentity OR n:AgentSession OR n:AgentCredential) RETURN count(n) AS c", "good": [{"c": 0}]}
 
 
 def _readback_ok(name: str, rows: List[Dict[str, Any]]) -> bool:
-    if name == "relationship_upsert":
-        return len(rows) == 1 and rows[0].get("c", 0) >= 1 and rows[0].get("title") == "t"
-    if name == "batched_edges_present":
-        return len(rows) == 1 and rows[0].get("belongs", 0) >= 1 and rows[0].get("child_of", 0) >= 1
-    good = [r for r in READBACKS + [DELETE_READBACK] if r["name"] == name][0]["good"]
-    return rows == good
+    rb = [r for r in READBACKS + [DELETE_READBACK] if r["name"] == name][0]
+    if rb["kind"] == "count":
+        return len(rows) == 1 and (rows[0].get("c") or 0) >= 1
+    if rb["kind"] == "rel_title":
+        return len(rows) == 1 and (rows[0].get("c") or 0) >= 1 and rows[0].get("title") == "t"
+
+    def drop_nulls(rs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:  # a null property is the same as an absent one
+        return [{k: v for k, v in r.items() if v is not None} for r in rs]
+
+    return drop_nulls(rows) == drop_nulls(rb["good"])
 
 
 def run_readbacks(fn: GraphFunction, which: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
