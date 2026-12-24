@@ -28,6 +28,17 @@ const BLOCKQUOTE_RE = /^ {0,3}>/
 const COMMENT_LINE_RE = /^[ \t]*<!--[^]*-->[ \t]*$/
 const BLOCK_ID_RE = /^[ \t]*<!--[ \t]*enc:block:([0-9A-HJKMNP-TV-Z]{26})[ \t]*-->[ \t]*$/i
 
+/** What Python's str.strip() and str.split() see as blank. JavaScript's trim() differs: it leaves U+0085 and
+ *  U+001C to U+001F in place and takes U+FEFF away. */
+const BLANK = '[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]+'
+const STRIP_RE = new RegExp(`^${BLANK}|${BLANK}$`, 'g')
+const BLANKS_RE = new RegExp(BLANK, 'g')
+
+const strip = (text: string) => text.replace(STRIP_RE, '')
+
+/** The server's _normalize_ws: blanks off both ends, every run of blanks inside one space. */
+export const normalizeBlanks = (text: string) => strip(text).replace(BLANKS_RE, ' ')
+
 interface Candidate {
   level: number
   text: string
@@ -67,14 +78,14 @@ function findCandidates(lines: string[]): Candidate[] {
     if (BLOCKQUOTE_RE.test(line)) continue
     const atx = ATX_RE.exec(line)
     if (atx) {
-      const text = (atx[2] ?? '').trim().replace(ATX_CLOSING_RE, '').trim()
+      const text = strip(strip(atx[2] ?? '').replace(ATX_CLOSING_RE, ''))
       out.push({ level: atx[1].length, text, start: i + 1, end: i + 1 })
       continue
     }
-    if (line.trim() === '' || i + 1 >= lines.length) continue
+    if (strip(line) === '' || i + 1 >= lines.length) continue
     const level = SETEXT_H1_RE.test(lines[i + 1]) ? 1 : SETEXT_H2_RE.test(lines[i + 1]) ? 2 : 0
     if (!level) continue
-    out.push({ level, text: line.trim(), start: i + 1, end: i + 2 })
+    out.push({ level, text: strip(line), start: i + 1, end: i + 2 })
     i += 1
   }
   return out
