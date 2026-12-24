@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.39",
-  "updated_at": "2026-12-24T22:00:00Z",
+  "version": "2026-12-24.42",
+  "updated_at": "2026-12-24T23:30:00Z",
   "last_change_summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours.",
   "owners": [
     "enceladus-platform"
@@ -13264,11 +13264,6 @@
     {
       "version": "2026-12-24.01",
       "date": "2026-12-24",
-      "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
-    },
-    {
-      "version": "2026-12-24.01",
-      "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
     },
     {
@@ -13427,7 +13422,22 @@
       "summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs."
     },
     {
-      "version": "2026-12-24.39",
+      "version": "2026-12-24.38",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true (default off) because it cannot tell tasks of an unstarted plan from others. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.40",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0P (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 1 of 3: the scope mode row of a repository, its route, which only io's sign-in can use, and scope_mode in the ownership read."
+    },
+    {
+      "version": "2026-12-24.41",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0O (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 2 of 3: the tracker side of the component scope check. New: four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no scope mode row nothing is refused except a write of the four new fields."
+    },
+    {
+      "version": "2026-12-24.42",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe and reaches the second engine. Wherever a second engine is involved (a non-Neo4j engine, or Neo4j at dual-write with a replay sink) every refresh cycle has a deterministic id (c<epoch-ms of its last telemetry object>); reinforcement and decay stamp each edge they change with the edge property flow_cycle and only touch an edge stamped with another cycle, so a retry, a timeout of unknown effect or a replay changes nothing a second time. Edges are matched by the triple (source id, type, target id) on both engines; a Neo4j elementId in telemetry is resolved to its triple on Neo4j (at dual-write) and skipped on other engines. Decay runs one statement per edge type; the watermark write uses the FalkorDB form (no datetime()) wherever the stamped path runs. A cycle in flight is recorded on the GdsProjectionMeta marker node (pending_cycle_epoch_ms) before the first write and cleared after the watermark moved; an unfinished cycle is replayed with the same telemetry objects and the same id, and a failed reinforcement or decay leaves the watermark where it was and runs no further step. At dual-write each write goes through execute_write so the repository replays it on the second engine. With the engine at neo4j and no sink the pre-seam statements are unchanged byte for byte. The GDS projection stamp stays skipped on an engine without graph data science. Environment: none new in code; the graph_query_api function needs GRAPH_DUAL_WRITE_GRAPH (and a GRAPH_DUAL_WRITE_WAIT_S \"15\") to replay at dual-write."
     }
