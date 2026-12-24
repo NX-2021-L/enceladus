@@ -30,6 +30,8 @@ import json
 import os
 import sys
 import unittest
+
+import pytest
 from unittest import mock
 
 
@@ -71,6 +73,7 @@ def _ddb_lifecycle_side_effect(component_lifecycle_map):
     return _side
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-ins, no live tracker or AWS
 class CheckoutLifecycleGateAllStatusesTests(unittest.TestCase):
     """Checkout response for each of the 8 lifecycle statuses (ENC-TSK-F46 AC[4])."""
 
