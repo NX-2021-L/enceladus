@@ -12,7 +12,7 @@ import { refreshApp } from '../offline/swUpdate'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { useEnceladusCorpus } from '../search/CorpusProvider'
 import { HeaderSearch } from './HeaderSearch'
-import { loadOrFallback, usePhoneShell, usePhoneShellStore } from './phoneShell'
+import { loadOrFallback, reloadToLatest, usePhoneShell, usePhoneShellStore } from './phoneShell'
 import type { PhoneBubble as PhoneBubbleType } from './PhoneBubble'
 import { ConflictMergeModal, MutationErrorFlashbar, OfflinePendingFlashbar } from '../components/OfflineLayer'
 import enceladusMarkUrl from '../../../design-system-2/assets/logos/enceladus-mark.svg'
@@ -25,7 +25,7 @@ const PhoneBubble = lazy(() => loadOrFallback<typeof PhoneBubbleType>(() => impo
 /** In the bubble's place when it cannot be downloaded: after a release, a reload fetches the current files. */
 function BubbleMissing() {
   return (
-    <button type="button" className="ev2-shell__reload ev2-glass" onClick={() => window.location.reload()}>
+    <button type="button" className="ev2-shell__reload ev2-glass" onClick={() => void reloadToLatest()}>
       The menu did not load. Reload
     </button>
   )
