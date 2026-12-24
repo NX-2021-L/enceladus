@@ -119,17 +119,25 @@ class CreateRequiredTransitionTypeTests(unittest.TestCase):
         """Create happy path stamps both transition_type and required_transition_type."""
         body = dict(self._base_body)
         body["required_transition_type"] = "code"
+        # ENC-TSK-U25-0F: a code component needs a claim, and a claim travels with
+        # its manifest in one transaction.
+        body["ownership_claims"] = ["o/r:backend/lambda/test_component/**"]
         fake = _happy_path_ddb()
-        with mock.patch.object(coordination_lambda, "_get_ddb", return_value=fake):
+        fake.get_item.return_value = {}
+        api = coordination_lambda._ownership_api
+        registry = {"o/r": {"project_id": "enceladus", "entry": {"repo": "o/r", "read_class": "readable"}}}
+        listing = {"commit": "c", "files": ["backend/lambda/test_component/lambda_function.py"]}
+        with mock.patch.object(coordination_lambda, "_get_ddb", return_value=fake), \
+             mock.patch.object(api, "known_repos", return_value=registry), \
+             mock.patch.object(api, "_files_of", return_value=listing):
             resp = coordination_lambda._handle_components_create(
                 _event(body),
                 COGNITO_CLAIMS,
             )
         self.assertEqual(resp["statusCode"], 201)
-        # The item passed to put_item should carry required_transition_type.
-        fake.put_item.assert_called_once()
-        put_kwargs = fake.put_item.call_args.kwargs
-        item_ddb = put_kwargs["Item"]
+        # The component item written should carry required_transition_type.
+        fake.transact_write_items.assert_called_once()
+        item_ddb = fake.transact_write_items.call_args.kwargs["TransactItems"][0]["Put"]["Item"]
         # DynamoDB value is wrapped as {"S": "<value>"}; tolerant extraction.
         required_ddb = item_ddb.get("required_transition_type")
         self.assertIsNotNone(required_ddb, "required_transition_type not persisted")
