@@ -636,12 +636,23 @@ def to_secondary_dialect(query: str) -> str:
     return _EMBEDDING_SET_RE.sub(r"\1vecf32($\2)", query)
 
 
-def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) -> Callable[[Statements], None]:
+class SecondaryBudgetExceeded(RuntimeError):
+    """The sink stopped before the next statement because the time budget was used up."""
+
+
+def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None,
+                       call_timeout_s: float = 2.0) -> Callable[..., None]:
     """Sink that replays statements on the in-network graph function (``op=query``) by direct
-    invoke. The function holds the FalkorDB connection; callers never see its credentials."""
+    invoke. The function holds the FalkorDB connection; callers never see its credentials.
+
+    Bounds: no retry (``total_max_attempts`` 1, so a timed-out statement is never applied twice),
+    the read timeout is ``call_timeout_s`` (set to the repository's wait), and the sink takes an
+    optional ``deadline`` (a ``time.perf_counter()`` value): before each statement it stops, raising
+    SecondaryBudgetExceeded, once the deadline has passed. So the worst case of one sink call is the
+    time left when it starts plus ONE statement call (at most connect timeout plus read timeout)."""
     holder: Dict[str, Any] = {}
 
-    def _sink(statements: Statements) -> None:
+    def _sink(statements: Statements, deadline: Optional[float] = None) -> None:
         if "c" not in holder:
             if client is not None:
                 holder["c"] = client
@@ -649,12 +660,14 @@ def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) ->
                 import boto3
                 from botocore.config import Config
 
-                holder["c"] = boto3.client("lambda", config=Config(retries={"max_attempts": 1},
-                                                                    read_timeout=5, connect_timeout=2))
+                holder["c"] = boto3.client("lambda", config=Config(
+                    retries={"total_max_attempts": 1}, read_timeout=max(float(call_timeout_s), 0.5),
+                    connect_timeout=min(max(float(call_timeout_s), 0.5), 2.0)))
         for query, params in statements:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise SecondaryBudgetExceeded("secondary wait exceeded inside a record")
             payload = json.dumps({"op": "query", "graph": graph, "cypher": to_secondary_dialect(query),
-                                  "params": params},
-                                 default=str).encode()
+                                  "params": params}, default=str).encode()
             resp = holder["c"].invoke(FunctionName=function_name, InvocationType="RequestResponse",
                                       Payload=payload)
             if resp.get("FunctionError"):
@@ -664,12 +677,17 @@ def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) ->
     return _sink
 
 
-def sink_from_env() -> Optional[Callable[[Statements], None]]:
+def sink_from_env(wait_s: Optional[float] = None) -> Optional[Callable[..., None]]:
     fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
     graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
     if not fn or not graph:
         return None
-    return lambda_invoke_sink(fn, graph)
+    if wait_s is None:
+        try:
+            wait_s = float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0"))
+        except ValueError:
+            wait_s = 2.0
+    return lambda_invoke_sink(fn, graph, call_timeout_s=wait_s)
 
 
 class FunctionReadRepository(GraphRepository):
@@ -788,10 +806,15 @@ class _RecordingSession:
 class DualWriteNeo4jRepository(Neo4jRepository):
     """Neo4j primary plus a best-effort secondary. Staged records replay after the batch commit;
     direct-session writes (typed relationship records and their archive deletes, recipe records,
-    agent nodes, the unbatched path) replay after each committed ``execute_write``. One time budget
-    (``wait_s``) covers every secondary call of this repository's invocation."""
+    agent nodes, the unbatched path) replay after each committed ``execute_write``.
 
-    def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[[Statements], None]] = None,
+    Time bound, stated exactly: one time budget (``wait_s``) covers every secondary call of this
+    repository's invocation. The sink gets the remaining budget as a deadline and stops before the
+    next statement once it has passed; a record cut off midway is marked failed. The worst case
+    added to an invocation is therefore ``wait_s`` plus ONE statement call (at most the sink's
+    connect timeout plus its read timeout), not ``wait_s``. The sink never retries."""
+
+    def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[..., None]] = None,
                  on_secondary: Callable[[List[SecondaryOutcome]], None] = lambda outs: None,
                  wait_s: float = 2.0, **kwargs: Any) -> None:
         super().__init__(driver, **kwargs)
@@ -807,7 +830,7 @@ class DualWriteNeo4jRepository(Neo4jRepository):
             return False, "secondary wait exceeded", 0.0
         t0 = time.perf_counter()
         try:
-            self._sink(statements)  # type: ignore[misc]
+            self._sink(statements, t0 + (self._wait_s - self._spent))  # type: ignore[misc]
             ok, err = True, None
         except Exception as exc:  # noqa: BLE001
             ok, err = False, str(exc)[:300]

@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.11",
-  "updated_at": "2026-12-24T05:10:00Z",
+  "version": "2026-12-24.14",
+  "updated_at": "2026-12-24T05:44:42Z",
   "last_change_summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged.",
   "owners": [
     "enceladus-platform"
@@ -13029,10 +13029,20 @@
     {
       "version": "2026-12-24.10",
       "date": "2026-12-24",
-      "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. The compute template's GraphEngineStage is written into GRAPH_ENGINE as is: at the stage dual-write Neo4j stays the primary engine (every read and write unchanged) and the replay turns on, with the function taken from FALKORDB_FUNCTION_NAME and the graph from GRAPH_DUAL_WRITE_GRAPH; GRAPH_DUAL_WRITE=on does the same by hand. Off, nothing changes."
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     },
     {
       "version": "2026-12-24.11",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.13",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. The compute template's GraphEngineStage is written into GRAPH_ENGINE as is: at the stage dual-write Neo4j stays the primary engine (every read and write unchanged) and the replay turns on, with the function taken from FALKORDB_FUNCTION_NAME and the graph from GRAPH_DUAL_WRITE_GRAPH; GRAPH_DUAL_WRITE=on does the same by hand. The secondary wait is bounded: one budget (GRAPH_DUAL_WRITE_WAIT_S, default 2.0) per invocation, the sink never retries, stops before the next statement once the budget is used up, marks a record cut off midway failed, and its read timeout equals the wait, so the worst case added is the wait plus one statement call. The four secondary_* marker names are also listed as projection-only in governance_audit, convergence_telemetry and opensearch_indexer, which have no write_kind event-source filter (graph_sync, feed_publisher and appsync_feed_publisher are shielded by theirs). Off, nothing changes."
+    },
+    {
+      "version": "2026-12-24.14",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
     }

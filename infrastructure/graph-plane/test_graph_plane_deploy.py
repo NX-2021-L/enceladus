@@ -131,6 +131,70 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("HostEndpoint=h.internal", out)
 
 
+class OpsWorkflowTests(unittest.TestCase):
+    """ENC-TSK-T84-1F: the ops workflow is gamma only, gated by the gamma Environment, and writes to a log group the network stack owns."""
+
+    @classmethod
+    def setUpClass(cls):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cls.root = root
+        cls.wf = (root / ".github" / "workflows" / "graph-plane-ops.yml").read_text()
+
+    def test_gamma_only_and_v4_main_only(self):
+        self.assertIn("environment: gamma", self.wf)
+        self.assertNotIn("environment: prod", self.wf)
+        self.assertIn('refs/heads/v4/main', self.wf)
+        self.assertIn("--plane gamma", self.wf)
+        self.assertNotIn("inputs.plane", self.wf)
+
+    def test_evidence_goes_through_the_function_and_the_function_logs_what_it_serves(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        self.assertIn("--evidence-sink function", self.wf)
+        self.assertNotIn("evidence-log-group", self.wf)
+        self.assertIn('GRAPH_EVIDENCE ', fn)
+        self.assertIn('[GRAPH-OP]', fn)
+        self.assertIn("_MAX_EVIDENCE", fn)
+        self.assertIn("bad evidence chunk", fn)
+
+    def test_the_inline_function_code_fits_the_lambda_limit(self):
+        import textwrap
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
+        self.assertLess(len(textwrap.dedent(code)), 4096)
+
+    def _handler(self):
+        import textwrap
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]).replace("import boto3", "boto3 = None")
+        ns = {}
+        exec(code, ns)
+        return ns["handler"]
+
+    def test_the_evidence_op_prints_one_prefixed_line_and_refuses_bad_chunks(self):
+        import contextlib
+        h = self._handler()
+        good = {"op": "evidence", "doc": '{"a":1}', "seq": 0, "total": 1, "run_id": "a" * 32, "command": "probe"}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(h(dict(good), None), {"ok": True})
+        self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"))
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
+        for bad in (dict(good, doc={"a": 1}), dict(good, seq=1), dict(good, doc="x" * 200001), dict(good, run_id="zz"), dict(good, command="query")):
+            with self.assertRaises(ValueError):
+                h(bad, None)
+
+    def test_the_function_never_logs_parameters_or_rows(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        served = fn.split("def _served", 1)[1].split("def handler", 1)[0]
+        served = "\n".join(line for line in served.splitlines() if not line.strip().startswith("#"))
+        for forbidden in ("params", "cypher", "rows", "result_set"):
+            self.assertNotIn(forbidden, served)
+
+    def test_a_real_load_needs_a_vector_mode(self):
+        self.assertIn("a real export-load needs vectors", self.wf)
+
+
 class WorkflowConditionTests(unittest.TestCase):
     """A job whose needs chain contains a job that can be skipped (it has an `if`) is itself skipped by the implicit
     success() unless its own `if` carries an explicit status function. That made the apply job skip on every gamma run,
