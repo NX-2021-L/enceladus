@@ -195,3 +195,23 @@ button.ev2-rc:focus-visible {
     transition: none;
   }
 }
+
+/* ENC-TSK-U41 (design hand-back DOC-3B0EBD88F202): on phones a feed row is read, not worked on. No copy button (the
+ * record's own bubble has it), the title on up to two lines, and small text no smaller than 12px. */
+@media (max-width: 48rem) {
+  .ev2-rc--feed .ev2-copy {
+    display: none;
+  }
+  .ev2-rc--feed .ev2-rc__feed-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: 0.9375rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ev2-rc--feed .ev2-rc__feed-project,
+  .ev2-rc--feed .ev2-rc__feed-time {
+    font-size: var(--text-xs);
+  }
+}

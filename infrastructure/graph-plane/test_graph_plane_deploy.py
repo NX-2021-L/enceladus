@@ -6,6 +6,38 @@ import json
 import pathlib
 import types
 import unittest
+from unittest import mock
+
+
+def load_template_refusing_duplicate_keys(text):
+    """Parse a CloudFormation template; a mapping that repeats a key is an error (PyYAML keeps the last one silently, and so does CloudFormation's
+    reading of a hand-merged file: that is how a second GraphFunction block would have made the deploy keep the OLD function)."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+    Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: (
+        loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+        else loader.construct_sequence(node, deep=True) if isinstance(node, yaml.SequenceNode)
+        else loader.construct_mapping(node, deep=True)))
+    return yaml.load(text, Loader=Loader)
+
+
+def graph_function_code(root):
+    """The graph function's inline code, taken from the PARSED resource (not by splitting the text)."""
+    template = load_template_refusing_duplicate_keys((root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text())
+    return template["Resources"]["GraphFunction"]["Properties"]["Code"]["ZipFile"]
 
 _spec = importlib.util.spec_from_file_location("gpd", pathlib.Path(__file__).with_name("graph_plane_deploy.py"))
 gpd = importlib.util.module_from_spec(_spec)
@@ -159,19 +191,110 @@ class OpsWorkflowTests(unittest.TestCase):
         self.assertIn("_MAX_EVIDENCE", fn)
         self.assertIn("bad evidence chunk", fn)
 
+    def test_the_template_has_one_graph_function_and_no_repeated_key(self):
+        text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        template = load_template_refusing_duplicate_keys(text)  # raises on any repeated key at any level
+        self.assertEqual(text.count("\n  GraphFunction:\n"), 1)
+        self.assertEqual(text.count("ZipFile:"), 1)
+        self.assertIn("GraphFunction", template["Resources"])
+
+    def test_the_loader_refuses_a_repeated_key(self):
+        with self.assertRaises(ValueError):
+            load_template_refusing_duplicate_keys("Resources:\n  A:\n    Type: X\n  A:\n    Type: Y\n")
+
+    def test_the_parsed_function_is_the_new_one(self):
+        code = graph_function_code(self.root)
+        self.assertIn("GRAPH-COLD", code)
+        for command in ("ensure-vector-indexes", "empty-graph"):
+            self.assertIn(command, code)
+
     def test_the_inline_function_code_fits_the_lambda_limit(self):
-        import textwrap
-        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
-        self.assertLess(len(textwrap.dedent(code)), 4096)
+        self.assertLess(len(graph_function_code(self.root)), 4096)
+
+    def _ns(self, falkordb=None):
+        """The function's inline code, executed with stand-ins for boto3 and falkordb (it imports both at module level now)."""
+        import sys
+        import types
+
+        code = graph_function_code(self.root)
+        calls = []
+        fake_boto3 = types.ModuleType("boto3")
+        fake_boto3.client = lambda name, **kw: calls.append(("client", name)) or types.SimpleNamespace(
+            get_object=lambda **k: calls.append(("get_object", k)) or {"Body": io.BytesIO(b"secret\n")})
+        fake_falkor = types.ModuleType("falkordb")
+        fake_falkor.FalkorDB = falkordb or (lambda **kw: calls.append(("FalkorDB", kw)) or types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True)))
+        saved = {k: sys.modules.get(k) for k in ("boto3", "falkordb")}
+        sys.modules["boto3"], sys.modules["falkordb"] = fake_boto3, fake_falkor
+        try:
+            ns = {}
+            exec(code, ns)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        ns["_calls"] = calls
+        return ns
+
+    ENV = {"AUTH_BUCKET": "b", "AUTH_KEY": "k", "GRAPH_HOST": "h", "GRAPH_PORT": "6379"}
 
     def _handler(self):
-        import textwrap
-        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]).replace("import boto3", "boto3 = None")
-        ns = {}
-        exec(code, ns)
-        return ns["handler"]
+        return self._ns()["handler"]
+
+    def test_the_function_command_list_the_script_list_and_the_workflow_list_are_one_list(self):
+        import pathlib
+        import yaml
+        script = pathlib.Path(__file__).with_name("graph_plane_ops.py")
+        # loaded by path: CI runs this file with `python -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py` from the repo root
+        spec = importlib.util.spec_from_file_location("graph_plane_ops_for_deploy_test", script)
+        ops = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ops)
+        wf = yaml.safe_load((self.root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+        inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
+        function_list = tuple(self._ns()["_COMMANDS"])
+        self.assertEqual(function_list, tuple(ops.EVIDENCE_COMMANDS))
+        self.assertEqual(set(function_list), set(inputs["command"]["options"]))
+        # and the function really accepts each of them (an evidence chunk for each is printed, not refused)
+        import contextlib
+        h = self._handler()
+        for command in ops.EVIDENCE_COMMANDS:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                h({"op": "evidence", "doc": "{}", "seq": 0, "total": 1, "run_id": "a" * 32, "command": command}, None)
+            self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
+        self.assertTrue(script.exists())
+
+    def test_the_imports_and_the_s3_client_are_built_at_start_and_the_connection_stays_lazy(self):
+        ns = self._ns()
+        names = [c[0] for c in ns["_calls"]]
+        self.assertEqual(names, ["client"])  # the S3 client exists after the start phase; no secret read, no connection yet
+        self.assertIn("_IMPORT_MS", ns)
+        self.assertIn("_S3_MS", ns)
+
+    def test_an_unreachable_host_breaks_the_call_and_not_the_start(self):
+        def boom(**kw):
+            raise OSError("host unreachable")
+
+        ns = self._ns(falkordb=boom)  # the start phase did not connect
+        with mock.patch.dict("os.environ", self.ENV):
+            with self.assertRaises(OSError):
+                ns["handler"]({"op": "health"}, None)
+
+    def test_the_first_call_logs_one_line_of_numbers_only(self):
+        import contextlib
+        import json as _json
+        ns = self._ns()
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(buf):
+            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True})
+            ns["handler"]({"op": "health"}, None)
+        cold = [line for line in buf.getvalue().splitlines() if line.startswith("[GRAPH-COLD]")]
+        self.assertEqual(len(cold), 1)  # once per container, not once per call
+        doc = _json.loads(cold[0].split(" ", 1)[1])
+        self.assertEqual(sorted(doc), ["connect_ms", "import_ms", "s3_client_ms", "secret_ms"])
+        self.assertTrue(all(isinstance(v, int) for v in doc.values()))
 
     def test_the_evidence_op_prints_one_prefixed_line_and_refuses_bad_chunks(self):
         import contextlib
@@ -216,11 +339,14 @@ class OpsPartRoutingTests(unittest.TestCase):
     def test_the_dispatch_stays_inside_github_limit_of_25_inputs(self):
         # docs.github.com, workflow syntax, on.workflow_dispatch.inputs: at most 25 top-level properties, 65,535 characters of payload
         self.assertLessEqual(len(self.inputs), 25)
-        for name in ("command", "graph", "dry_run", "vectors"):
+        for name in ("command", "graph", "dry_run", "vectors", "confirm_graph", "trial"):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph"])
+        self.assertEqual(self.inputs["confirm_graph"]["default"], "")
+        self.assertIs(self.inputs["trial"]["default"], False)
+        self.assertEqual(self.inputs["trial"]["type"], "boolean")
         self.assertEqual(self.inputs["vectors"]["options"], ["none", "vecf32", "plain", "skip"])
         # GitHub (and actionlint) reject an empty choice option: nothing in the dispatch block may offer one
         for name, spec in self.inputs.items():
@@ -295,17 +421,82 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false"):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
-        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True)
         return r.returncode
+
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false"):
+        """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
+        import subprocess
+        run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
+        run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "GITHUB_RUN_ID": "1",
+                                                     "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.stdout.split()
+
+    def test_empty_graph_inputs(self):
+        # dry run (the default) counts; the key must be typed twice
+        self.assertEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus2"), 0)
+        self.assertEqual(self._validate("empty-graph", "enceladus", "false", "none", "enceladus"), 0)
+        # a trial deletes what it seeds: refused together with dry_run true, allowed with dry_run false
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "true", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        self.assertEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        # confirm_graph and trial belong to empty-graph only, the same way vectors belongs to export-load
+        for command, dry in (("probe", "true"), ("statement-run", "true"), ("export-load", "true"), ("ensure-vector-indexes", "false")):
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "g"), 0, command)
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "", "true"), 0, command)
+        # injection through any new value is not a path to the shell
+        self.assertNotEqual(self._validate("empty-graph", "g", "true", "none", "g;rm -rf /"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "g;rm", "true", "none", "g;rm"), 0)
+
+    def test_empty_graph_arguments(self):
+        g = ["empty-graph", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+             "--evidence-stream", "empty-graph/1", "--confirm-graph", "enceladus"]
+        self.assertEqual(self._args("empty-graph", "enceladus", "true", "none", "enceladus"), g)  # counts only: no --apply
+        self.assertEqual(self._args("empty-graph", "enceladus", "false", "none", "enceladus"), g + ["--apply"])
+        t = self._args("empty-graph", "enceladus", "false", "none", "enceladus", "true")
+        self.assertEqual(t, g + ["--trial"])  # a trial is not an apply
+        self.assertNotIn("--apply", t)
+        # the other commands never get the new flags
+        for command in ("probe", "statement-run"):
+            line = self._args(command, "g", "true")
+            self.assertNotIn("--confirm-graph", line)
+            self.assertNotIn("--trial", line)
+            self.assertNotIn("--apply", line)
+
+    def test_empty_graph_is_refused_in_validate_before_aws_credentials_are_taken(self):
+        names = [st["name"] for st in self.jobs["ops"]["steps"]]
+        self.assertLess(names.index("Validate inputs"), names.index("Configure AWS credentials (CloudFormation deploy role)"))
+        # a real empty (dry_run false) without the key typed twice dies in that step, and so does a trial without it
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", "other"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "", "true"), 0)
+
+    def test_the_input_descriptions_name_empty_graph(self):
+        for name in ("graph", "dry_run", "command", "confirm_graph", "trial"):
+            self.assertIn("empty-graph", self.inputs[name]["description"], name)
+
+    def test_the_new_values_reach_the_shell_only_through_env(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        ops_block = text.split("\n  ops:\n", 1)[1]
+        for expr in ("github.event.inputs.confirm_graph", "github.event.inputs.trial"):
+            self.assertEqual(ops_block.count(expr), 1, expr)  # once, in the env block
+        for step in self.jobs["ops"]["steps"]:
+            self.assertNotIn("github.event.inputs", step.get("run", ""), step["name"])
+            self.assertNotIn("inputs.confirm_graph", step.get("run", ""), step["name"])
 
     def test_the_input_checks_behave(self):
         self.assertEqual(self._validate("probe", "ops-scratch", "true", ""), 0)

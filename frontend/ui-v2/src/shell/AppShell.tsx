@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
@@ -12,9 +12,24 @@ import { refreshApp } from '../offline/swUpdate'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { useEnceladusCorpus } from '../search/CorpusProvider'
 import { HeaderSearch } from './HeaderSearch'
+import { loadOrFallback, usePhoneShell, usePhoneShellStore } from './phoneShell'
+import type { PhoneBubble as PhoneBubbleType } from './PhoneBubble'
 import { ConflictMergeModal, MutationErrorFlashbar, OfflinePendingFlashbar } from '../components/OfflineLayer'
 import enceladusMarkUrl from '../../../design-system-2/assets/logos/enceladus-mark.svg'
 import './shell.css'
+import './glass.css'
+
+// Phones only, so a desktop never downloads it.
+const PhoneBubble = lazy(() => loadOrFallback<typeof PhoneBubbleType>(() => import('./PhoneBubble').then((m) => m.PhoneBubble), BubbleMissing))
+
+/** In the bubble's place when it cannot be downloaded: after a release, a reload fetches the current files. */
+function BubbleMissing() {
+  return (
+    <button type="button" className="ev2-shell__reload ev2-glass" onClick={() => window.location.reload()}>
+      The menu did not load. Reload
+    </button>
+  )
+}
 
 const LOGOUT_HREF = '__logout__'
 const REFRESH_APP_HREF = '__refresh_app__'
@@ -54,6 +69,18 @@ const SIDEBAR_ITEMS = [
   { type: 'link' as const, text: 'Log out', href: LOGOUT_HREF },
 ]
 
+// ENC-TSK-U41: on phones the wordmark (the link home) is gone with the top bar, so the menu carries Home. The places in
+// the bubble are not repeated, and what concerns the app itself sits below the line.
+const BUBBLE_PLACES = ['/feed', '/plans', '/escalations']
+const APP_ITEMS = ['/settings', REFRESH_APP_HREF, LOGOUT_HREF]
+const isPlaceless = (item: (typeof SIDEBAR_ITEMS)[number]) => item.type === 'link' && !BUBBLE_PLACES.includes(item.href)
+const PHONE_ITEMS = [
+  { type: 'link' as const, text: 'Home', href: '/' },
+  ...SIDEBAR_ITEMS.filter((item) => isPlaceless(item) && !APP_ITEMS.includes(item.href ?? '')),
+  { type: 'divider' as const },
+  ...SIDEBAR_ITEMS.filter((item) => isPlaceless(item) && APP_ITEMS.includes(item.href ?? '')),
+]
+
 function resolveActiveHref(pathname: string): string {
   if (pathname === '/') return '/'
   const match = SIDEBAR_ITEMS.find(
@@ -82,11 +109,17 @@ function resolveActiveHref(pathname: string): string {
  * is now just Menu, rightmost; a thin search box sits before it and opens
  * CommandPalette -- full-screen on mobile (tap-to-expand), anchored under
  * the box on desktop (widen-in-place), per viewport at focus time.
+ *
+ * ENC-TSK-U41 (io, 2026-12-24): on phones the top bar is replaced by one glass
+ * bubble at the bottom (PhoneBubble) that opens the same drawer, and only the
+ * status-bar strip stays on top. From 48.0625rem nothing changes.
  */
 export function AppShell({ children }: { children: ReactNode }) {
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const activeHref = resolveActiveHref(pathname)
+  const phone = usePhoneShell()
+  const menuIcons = usePhoneShellStore((s) => s.menuIcons)
 
   // DVP-TSK-956: the ds2 frame scrolls ONE inner element (.ev2-al__content,
   // owned by AppLayout), not the window. Find it once, mark it as the kit's
@@ -164,6 +197,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }
 
+  // The launcher and the bubble hand over a URL (/feed?q=...); the router wants path + search object.
+  const openUrl = (href: string) => {
+    const url = new URL(href, window.location.origin)
+    void navigate({ to: url.pathname, search: Object.fromEntries(url.searchParams) as never })
+  }
+  const openFromBubble = (href: string) => {
+    setSidebarOpen(false)
+    // Tapping the place that is already open goes to its top, as the drawer does.
+    if (href === pathname) scrollToTop()
+    openUrl(href)
+  }
+  // A page opened from a link or a notification has no page of ours behind it: back then goes home.
+  const goBack = () => {
+    const index: unknown = window.history.state?.__TSR_index
+    if (typeof index === 'number' && index > 0) window.history.back()
+    else openUrl('/')
+  }
+
   const shellClass = navigationOpen ? 'ev2-shell ev2-shell--nav-open' : 'ev2-shell'
 
   return (
@@ -179,20 +230,16 @@ export function AppShell({ children }: { children: ReactNode }) {
       <AppLayout
         topNavigation={
           <ScrollTopZone scrollerRef={scrollerRef} className="io-safe-top ev2-shell__bar">
-            <TopNavigation
+            {phone ? null : <TopNavigation
               identity={{ title: 'ENCELADUS', href: '/', iconSrc: enceladusMarkUrl, version: __APP_VERSION__ }}
               utilities={[
                 {
                   type: 'node',
-                  node: <HeaderSearch rows={corpus.rows} projects={projects} onNavigate={(href) => {
-                    // The launcher hands over a URL (/feed?q=...); the router wants path + search object.
-                    const url = new URL(href, window.location.origin)
-                    void navigate({ to: url.pathname, search: Object.fromEntries(url.searchParams) as never })
-                  }} />,
+                  node: <HeaderSearch rows={corpus.rows} projects={projects} onNavigate={openUrl} />,
                 },
                 { text: 'Menu', onClick: toggleSidebar },
               ]}
-            />
+            />}
           </ScrollTopZone>
         }
         navigation={
@@ -201,10 +248,15 @@ export function AppShell({ children }: { children: ReactNode }) {
           // the drawer was pure duplication.
           <ScrollRegion className="ev2-shell__nav">
             <SideNavigation
-              items={SIDEBAR_ITEMS}
+              items={
+                phone
+                  ? PHONE_ITEMS.map((item) => ('icon' in item || !('href' in item) ? item : { ...item, icon: menuIcons[item.href ?? ''] }))
+                  : SIDEBAR_ITEMS
+              }
               activeHref={activeHref}
               onFollow={followNav}
             />
+            {phone ? <p className="ev2-shell__version">{__APP_VERSION__}</p> : null}
           </ScrollRegion>
         }
         navigationOpen={navigationOpen}
@@ -214,6 +266,18 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         }
       />
+      {phone ? (
+        <Suspense fallback={null}>
+        <PhoneBubble
+          pathname={pathname}
+          activeHref={activeHref}
+          rows={corpus.rows}
+          projects={projects}
+          onNavigate={openFromBubble}
+          onBack={goBack}
+        />
+        </Suspense>
+      ) : null}
       <PasskeyResultNotice />
       <OfflinePendingFlashbar />
       <MutationErrorFlashbar />
