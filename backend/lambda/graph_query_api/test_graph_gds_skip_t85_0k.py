@@ -48,5 +48,31 @@ class GdsSkipTests(unittest.TestCase):
         repo.session.assert_not_called()
 
 
+class DualWriteKeepsGdsTests(unittest.TestCase):
+    """Dual-write reads stay on Neo4j: the repository the read code gets in dual-write IS the Neo4j side, so GDS is allowed and the
+    answers carry no 'gds=skipped'."""
+
+    def test_the_dual_write_repository_runs_gds_and_has_no_skip_reason(self):
+        repo = _gr.DualWriteNeo4jRepository(object(), secondary_sink=lambda statements, deadline=None: None, wait_s=5.0)
+        self.assertEqual(repo.engine_name, "neo4j")
+        self.assertTrue(repo.supports_gds)
+        self.assertIs(lf._gds_repo(repo), repo)
+        self.assertIsNone(lf._gds_skipped_on_engine(repo))
+
+    def test_bind_repository_at_the_dual_write_stage_gives_that_repository(self):
+        env = {"GRAPH_ENGINE": "dual-write", "FALKORDB_FUNCTION_NAME": "fn", "GRAPH_DUAL_WRITE_GRAPH": "g"}
+        with patch.dict("os.environ", env):
+            repo = _gr.bind_repository(object())
+        self.assertIsInstance(repo, _gr.DualWriteNeo4jRepository)
+        self.assertIsNone(lf._gds_skipped_on_engine(repo))
+        mode = {"mode": "cypher_fallback", "reason": "gds_plugin_absent", "gds_plugin_present": False}
+        self.assertEqual(lf._graph_operating_mode_for_engine(repo, mode), mode)  # health text unchanged in dual-write
+
+    def test_the_falkordb_read_repository_is_the_one_that_skips(self):
+        repo = _gr.FunctionReadRepository("fn", "g")
+        self.assertEqual(repo.engine_name, "falkordb")
+        self.assertEqual(lf._gds_skipped_on_engine(repo), "skipped: gds_unsupported_on_engine")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -564,6 +564,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
                                       "neighbors_falkordb_outgoing_typed"))
         checks.append(watermark_check(fn, forms))
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
+        checks.append(lookup_cost_check(fn, forms))  # informative, not required
         checks.append(_check(
             "path_search_depth_9", PATH_STATEMENT_DEPTH_9,
             lambda: fn.query(PATH_STATEMENT_DEPTH_9, {"from_id": "A", "to_id": "C", "project_id": "x"}),
@@ -910,6 +911,57 @@ def flow_weight_check(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
            _check("flow_weight_decay_untouched_only_readback", decay_q, decay, expect_decay)]
     try:
         fn.query("MATCH (n:FlowT) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+LOOKUP_NODES = 3000
+LOOKUP_ROWS = 200
+
+
+def lookup_cost_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    """INFORMATIVE (required false), ENC-TSK-T85-0K: what an unlabelled node lookup costs on this engine. The graph function has no EXPLAIN
+    operation and gets none, so the plan is not read; the cost is MEASURED instead: the reinforcement statement as written
+    (a {record_id: ...} with no label) against the same statement with the label named, on a scratch graph of LOOKUP_NODES nodes with an
+    ordinary index on the label's record_id, for LOOKUP_ROWS rows; then the same neighbours form. Wall clock including the invoke; the
+    numbers say whether the unlabelled form scans (its time grows with the graph) and what the labelled form gains."""
+    label = "LookupT"
+
+    def timed(cypher: str, params: Dict[str, Any], n: int = 3) -> float:
+        best = None
+        for _ in range(n):
+            t0 = time.perf_counter()
+            fn.query(cypher, params)
+            ms = (time.perf_counter() - t0) * 1000.0
+            best = ms if best is None or ms < best else best
+        return round(best or 0.0, 1)
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query(f"MATCH (n:{label}) DETACH DELETE n")
+        fn.query(f"UNWIND range(1, {LOOKUP_NODES}) AS i CREATE (:{label} {{record_id: 'L' + toString(i)}})")
+        try:
+            fn.query(f"CREATE INDEX FOR (n:{label}) ON (n.record_id)")
+        except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
+            index = f"not created: {str(exc)[:120]}"
+        else:
+            index = "created"
+        fn.query(f"UNWIND range(1, {LOOKUP_ROWS}) AS i MATCH (a:{label} {{record_id: 'L' + toString(i)}}), "
+                 f"(b:{label} {{record_id: 'L' + toString(i + 1)}}) CREATE (a)-[:RELATED_TO]->(b)")
+        rows = [{"src": f"L{i}", "rtype": "RELATED_TO", "dst": f"L{i + 1}", "flow": 1.0} for i in range(1, LOOKUP_ROWS + 1)]
+        params = {"rows": rows, "delta": 0.5, "mu": 0.1, "default": 1.0}
+        unlabelled = timed(forms.REINFORCEMENT_TRIPLES_CYPHER, params)
+        labelled_q = forms.REINFORCEMENT_TRIPLES_CYPHER.replace("(a {record_id", f"(a:{label} {{record_id").replace("(b {record_id", f"(b:{label} {{record_id")
+        labelled = timed(labelled_q, params)
+        neigh_q = forms.neighbors_cypher("-", "-", None, 2, returns="neighbor.record_id AS nid")
+        neighbours = timed(neigh_q, {"record_id": "L1", "project_id": None, "limit": 100})
+        return [{"nodes": LOOKUP_NODES, "rows": LOOKUP_ROWS, "index": index, "reinforcement_unlabelled_ms": unlabelled,
+                 "reinforcement_labelled_ms": labelled, "neighbours_ms": neighbours,
+                 "per_row_unlabelled_ms": round(unlabelled / LOOKUP_ROWS, 2), "per_row_labelled_ms": round(labelled / LOOKUP_ROWS, 2)}]
+
+    out = _check("flow_weight_lookup_cost_informative", forms.REINFORCEMENT_TRIPLES_CYPHER, run, lambda rows: bool(rows), required=False)
+    try:
+        fn.query(f"MATCH (n:{label}) DETACH DELETE n")
     except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
         pass
     return out

@@ -487,6 +487,38 @@ class StatementRunTests(unittest.TestCase):
             self.assertTrue(names[n]["ok"] and names[n]["required"], n)
         self.assertTrue(ev["passed"])
 
+    def test_the_lookup_cost_check_is_informative_and_reports_both_forms(self):
+        calls = []
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: calls.append(c) or []
+        ev = ops._falkordb_forms()
+        c = ops.lookup_cost_check(fn, ev)
+        self.assertFalse(c["required"])
+        self.assertTrue(c["ok"])
+        r = c["rows"][0]
+        for k in ("reinforcement_unlabelled_ms", "reinforcement_labelled_ms", "neighbours_ms", "index", "per_row_unlabelled_ms"):
+            self.assertIn(k, r)
+        self.assertTrue(any("(a:`LookupT`" in x or "(a:LookupT" in x for x in calls))      # the labelled form was run
+        self.assertTrue(any("(a {record_id: row.src})" in x for x in calls))              # and the one the function sends
+        self.assertTrue(any("CREATE INDEX FOR (n:LookupT)" in x for x in calls))
+        self.assertEqual(calls[-1], "MATCH (n:LookupT) DETACH DELETE n")
+
+    def test_a_lookup_cost_check_that_breaks_never_fails_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        orig = fn.query
+
+        def q(cypher, params=None, graph=None):
+            if "LookupT" in cypher:
+                raise RuntimeError("engine said no")
+            return orig(cypher, params, graph)
+
+        fn.query = q
+        ev = ops.statement_run(fn, "abcdef123456")
+        c = [x for x in ev["checks"] if x["name"] == "flow_weight_lookup_cost_informative"][0]
+        self.assertFalse(c["ok"])
+        self.assertFalse(c["required"])
+        self.assertTrue(ev["passed"])
+
     def test_a_decay_that_hits_the_touched_edge_fails_the_run(self):
         self.flow_decays_touched = True
         try:
