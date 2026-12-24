@@ -69,6 +69,12 @@ class BaselineTest(unittest.TestCase):
             again = b.fetch(["p"], ("task",), Path(d), client)
         self.assertEqual((first, again, client.calls), ({"task": [{"record_type": "task"}]},) * 2 + (1,))
 
+    def test_fetch_sends_the_cursor_as_next_cursor(self):
+        client = Pages([{"records": [], "next_cursor": "c"}, {"records": []}])
+        with tempfile.TemporaryDirectory() as d:
+            b.fetch(["p"], ("task",), Path(d), client)
+        self.assertEqual(client.query["next_cursor"], "c")
+
     def test_fetch_stops_when_the_cursor_does_not_move(self):
         for pages in ([{"records": [], "next_cursor": "c"}] * 3,
                       [{"records": [{"record_type": "task", "record_id": "a"}], "next_cursor": str(i)} for i in range(3)]):
@@ -80,7 +86,8 @@ class Pages:
     def __init__(self, bodies):
         self.bodies, self.calls = list(bodies), 0
 
-    def request(self, *args, **kwargs):
+    def request(self, *args, query=None):
+        self.query = query
         self.calls += 1
         return 200, self.bodies[self.calls - 1]
 

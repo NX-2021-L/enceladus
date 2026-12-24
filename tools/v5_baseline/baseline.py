@@ -156,7 +156,7 @@ def read_pages(client, project, record_type):
     while True:
         query = {"type": record_type, "page_size": 200}
         if cursor:
-            query["cursor"] = cursor
+            query["next_cursor"] = cursor  # the list route reads next_cursor; any other name returns page 1 for ever
         status, body = client.request("GET", "tracker", f"/{project}", query=query)
         if status != 200:
             raise SystemExit(f"GET {project}/{record_type} returned {status}; no partial result")
@@ -165,6 +165,8 @@ def read_pages(client, project, record_type):
         rows += [reduce_record(r) for r in page]
         cursor = body.get("next_cursor")
         if not cursor:
+            if body.get("page_truncated"):
+                raise SystemExit(f"GET {project}/{record_type}: page truncated with no cursor after {len(rows)} records; no partial result")
             return rows
         if cursor in cursors or (ids and ids <= seen):
             raise SystemExit(f"GET {project}/{record_type}: the cursor does not move forward after {len(rows)} records; no partial result")
