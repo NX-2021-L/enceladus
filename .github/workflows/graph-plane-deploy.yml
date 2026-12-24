@@ -469,18 +469,18 @@ jobs:
           PY
           )
           grep -Eq '^sha256:[0-9a-f]{64}$' <<< "${image_id}" || { echo "::error::could not read the image id from the archive"; exit 1; }
-          # The runner's daemon must accept the archive and report the same id, the way the host's `docker load` will.
+          # The id proof does not depend on the runner's image store (ENC-TSK-T84-1D). The config digest named by the pinned manifest, read
+          # from the registry by the pinned manifest digest, must equal the config id computed from the archive just written, and the
+          # image must be arm64; either difference fails. (The pinned digest is a single-platform manifest: an index would have no config.)
+          pinned_cfg=$(skopeo inspect --raw "${src}" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["config"]["digest"] if "config" in m else "")')
+          [ -n "${pinned_cfg}" ] || { echo "::error::the pinned digest ${IMAGE_DIGEST} is not a single-platform manifest (no config); pin the arm64 manifest"; exit 1; }
+          [ "${pinned_cfg}" = "${image_id}" ] || { echo "::error::archive config id ${image_id} differs from the pinned manifest's config ${pinned_cfg}"; exit 1; }
+          # Smoke only: the runner's daemon must accept the archive. Its own id differs under the containerd image store for a
+          # foreign-architecture image (first gamma image run 51491654740), so a mismatch is reported, not failed. The host compares the
+          # config id itself at first boot (graph-host.yaml).
           docker load -i "${tarfile}" > /dev/null
           loaded=$(docker image inspect --format '{{.Id}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
-          if [ "${loaded}" != "${image_id}" ]; then
-            # ENC-TSK-T84-1D: the runner's containerd image store reports the index/manifest id for a foreign-architecture image, not the
-            # config id the archive names (first gamma image run 51491654740: 4237dd8e... against 61ecbd97...). The id the host sees is the
-            # config id, and the host stack compares it itself at first boot (graph-host.yaml), so here the runner only has to accept the
-            # archive as an arm64 image of the pinned tag.
-            larch=$(docker image inspect --format '{{.Architecture}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
-            [ "${larch}" = "arm64" ] || { echo "::error::docker load reports ${loaded} (architecture ${larch}), the archive says ${image_id}"; exit 1; }
-            echo "::notice::runner docker store reports ${loaded}; the archive config id ${image_id} is what the arm64 host will see"
-          fi
+          [ "${loaded}" = "${image_id}" ] || echo "::notice::runner docker store reports ${loaded}; the archive config id ${image_id} is what the arm64 host will see"
           gzip -n "${tarfile}"
           sha=$(python3 "${HELPER}" sha256 "${tarfile}.gz")
           account="$(aws sts get-caller-identity --query Account --output text)"
