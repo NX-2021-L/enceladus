@@ -750,7 +750,7 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # that holds the active checkout on the task: provider is its ENC-SES id and sci its Session Claim ID.
     "github_pr_open": _governed(
         {
-            "record_id": _str("The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit."),
+            "record_id": _str("The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit. Needs no delivery lease: the pull request is the task's own and its base is the working branch."),
             "provider": _PROVIDER,
             "sci": _SCI,
             "draft": _bool("Open the pull request as a draft."),
