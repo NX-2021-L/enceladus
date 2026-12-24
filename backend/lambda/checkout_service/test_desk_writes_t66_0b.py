@@ -767,7 +767,8 @@ def test_an_unexpected_error_after_the_checks_is_a_typed_500_that_says_the_write
         raise RuntimeError(SECRET_TEXT)
 
     env.gh = boom
-    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body())
+    extra = {"label": "cost-approved", "io_word": True, "head_sha": SHA} if verb == "pr_label" else {}  # ENC-TSK-U07: the label verb is always on io's word
+    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body(**extra))
     assert st == 500 and out["code"] == "DESK_INTERNAL" and "may or may not have changed GitHub" in out["message"]
     assert SECRET_TEXT not in json.dumps(out) and out["error_type"] == "RuntimeError"
     env.gh = real

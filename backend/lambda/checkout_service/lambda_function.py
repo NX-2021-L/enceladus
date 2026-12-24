@@ -5324,6 +5324,18 @@ def _desk_lease(repo: str, session_id: str) -> Dict[str, Any]:
 
 def _desk_gh(method: str, path: str, perms: Dict[str, str], body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
     """One GitHub call with a token minted for this one repo and exactly ``perms``."""
+    if path == _desk_writes.GRAPHQL_PATH and isinstance(body, dict):
+        # ENC-TSK-U07: the one GraphQL call (take a pull request out of draft). The repo travels in the body, is removed
+        # before the call, and scopes the token exactly like a REST path would.
+        body = dict(body)
+        repo_full = str(body.pop(_desk_writes.GRAPHQL_REPO_KEY, ""))
+        owner_name = repo_full.split("/", 1)
+        if len(owner_name) != 2 or not all(owner_name):
+            raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, method, path, body=body, timeout=10, extra_headers={"User-Agent": _DESK_UA},
+            repo=repo_full, scope={"repositories": [owner_name[1]], "permissions": dict(perms)},
+        )
     m = _DESK_REPO_PATH_RE.match(path)
     if not m:
         raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
