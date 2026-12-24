@@ -405,6 +405,78 @@ describe('DocumentSectionsView', () => {
     )
   })
 
+  it('saves the shown one of two sections with the same title', async () => {
+    const body = '# Doc Title\n\n## Notes\n\nFirst notes.\n\n## Notes\n\nSecond notes.\n'
+    const notes = (ordinal: number) => outlineEntry({ heading_path: ['Notes'], ordinal })
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest({ outline: [H1_ENTRY, notes(1), notes(2)] }))
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: body, content_hash: 'hash-v1' })
+    vi.mocked(patchSection).mockReturnValue(new Promise(() => {}))
+    await renderView({ ...RECORD, content: body })
+
+    const card = container.querySelector('[data-testid="document-section-notes-2"]')!
+    expect(card.textContent).toContain('Second notes.')
+    act(() => card.querySelector<HTMLButtonElement>('[aria-label="Edit section Notes"]')?.click())
+    expect(container.querySelector('textarea')?.value).toBe('Second notes.')
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).toHaveBeenCalledTimes(1)
+    expect(patchSection).toHaveBeenCalledWith(
+      DOC_ID,
+      expect.objectContaining({ anchor: { heading_path: ['Notes'], ordinal: 2 }, body: 'Second notes.' }),
+    )
+  })
+
+  it('keeps the open editor and its draft when another write gives the section a block id', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    await renderView()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Edit section Second"]')?.click())
+    const area = () => container.querySelector<HTMLTextAreaElement>('textarea')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(), 'My draft.')
+      area()!.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    const body = BODY.replace('## Second\n', '## Second\n<!-- enc:block:B2 -->\n').replace('Second body.', 'Changed elsewhere.')
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(
+      makeManifest({
+        content_hash: 'hash-v2',
+        outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Second'], block_id: 'B2' })],
+      }),
+    )
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: body, content_hash: 'hash-v2' })
+    act(() => liveCallback?.(makeEvent()))
+    await flush()
+    await renderView({ ...RECORD, content: body, content_hash: 'hash-v2' })
+    expect(area()?.value).toBe('My draft.')
+
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('My draft.')
+    expect(container.textContent).toContain('Changed elsewhere.')
+  })
+
+  it('does not carry an open editor and its draft over to another document', async () => {
+    vi.mocked(fetchDocumentManifest).mockImplementation(async (id) => makeManifest({ document_id: id }))
+    await renderView()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Edit section Second"]')?.click())
+    const area = () => container.querySelector<HTMLTextAreaElement>('textarea')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(), 'Draft for the first document.')
+      area()!.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(area()?.value).toBe('Draft for the first document.')
+
+    await renderView({ ...RECORD, document_id: 'DOC-TEST02' })
+    expect(container.querySelector('[aria-label="Edit section Second"]')).not.toBeNull()
+    expect(area()).toBeNull()
+    expect(patchSection).not.toHaveBeenCalled()
+  })
+
   it('has no Edit button for a section without a match, and shows the full text', async () => {
     vi.mocked(fetchDocumentManifest).mockResolvedValue(
       makeManifest({ outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Gone'] }), SECOND_ENTRY] }),
