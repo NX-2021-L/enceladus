@@ -149,11 +149,11 @@ describe('filters and sort on a search page', () => {
   ]
   const onQueryChange = vi.fn()
   const onSortChange = vi.fn()
-  const bar = (query: Query) =>
+  const bar = (query: Query, isOpen = true) =>
     act(() =>
       root.render(
         <PhoneSearchBar
-          search={{ close: vi.fn(), rows, sortOptions: [{ id: 'updated', label: 'Updated' }, { id: 'title', label: 'Title' }], sortId: 'updated', onSortChange }}
+          search={{ isOpen, close: vi.fn(), rows, sortOptions: [{ id: 'updated', label: 'Updated' }, { id: 'title', label: 'Title' }], sortId: 'updated', onSortChange }}
           field={<input />}
           filter={{ properties, query, onQueryChange }}
         />,
@@ -190,10 +190,21 @@ describe('filters and sort on a search page', () => {
     })
     expect(onSortChange).toHaveBeenCalledWith('title')
   })
+  it('shows the last searches only while the field shows and is empty', () => {
+    localStorage.setItem('enceladus-ui-v2:recent-searches', '["tide table"]')
+    const recents = () => document.querySelectorAll('.ev2-dock__recent')
+    bar(none, false)
+    expect(recents()).toHaveLength(0)
+    bar(none)
+    expect(recents()).toHaveLength(1)
+    bar(withChosen(none, 'priority', ['P1']))
+    expect(recents()).toHaveLength(0)
+    localStorage.clear()
+  })
   it('says how many filters are on and how many records are left', () => {
     usePhoneShellStore.setState({ resultCount: 24 })
     bar(withChosen(withChosen(none, 'record_type', ['task', 'issue']), 'priority', ['P1']))
-    expect(host.textContent).toContain('2 filters on')
+    expect(host.textContent).toContain('3 filters on')
     expect(host.textContent).toContain('24 results')
     bar({ operation: 'and', tokens: [{ operator: ':', value: 'tide table' }] })
     expect(host.textContent).toContain('“tide table”')

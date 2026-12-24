@@ -208,7 +208,7 @@ button.ev2-rc:focus-visible {
   .ev2-rc--feed {
     width: calc(100% + 2 * var(--space-1));
     margin: var(--space-0) calc(-1 * var(--space-1));
-    padding-inline: 0.875rem;
+    padding-inline: 0.875rem var(--space-4);
   }
   .ev2-rc--feed .ev2-rc__feed-top {
     align-items: center;
@@ -217,6 +217,9 @@ button.ev2-rc:focus-visible {
   }
   .ev2-rc--feed .ev2-rc__feed-ids {
     flex: 1;
+    align-items: center;
+  }
+  .ev2-rc--feed .enc-record-link-copyable {
     align-items: center;
   }
   .ev2-rc--feed .ev2-rc__feed-kind {

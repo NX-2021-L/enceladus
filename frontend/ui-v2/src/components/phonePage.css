@@ -4,6 +4,7 @@
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
+  line-height: 1.5;
 }
 .ev2-pp__head {
   display: flex;
@@ -28,6 +29,10 @@
   font-size: var(--text-sm);
   font-weight: var(--fw-medium);
   color: var(--text-dim);
+}
+.ev2-pp__idline .enc-record-link-copyable,
+.ev2-pp__facts .enc-record-link-copyable {
+  align-items: center;
 }
 .ev2-pp__idline .enc-record-id {
   font-size: var(--text-sm);

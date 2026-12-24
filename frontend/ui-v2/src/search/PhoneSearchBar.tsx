@@ -21,6 +21,8 @@ import { readClipboard, typeInto, usePhoneShellStore } from '../shell/phoneShell
  * Saved filters, dates and every other property stay in the kit's own sheet, one tap further ("More filters").
  */
 export interface PhoneSearch {
+  /** The field stays mounted while it is out of sight, so the last searches ask here whether it shows. */
+  isOpen: boolean
   close: () => void
   rows: readonly IndexRow[]
   sortOptions: SortOption[]
@@ -238,6 +240,7 @@ export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch;
   const [sheet, setSheet] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const on = query.tokens.length
+  const filters = query.tokens.filter((token) => !isFreeText(token)).reduce((sum, token) => sum + Math.max(1, valuesOf(token).length), 0)
 
   // What was typed is remembered when it is left: by closing, clearing, or opening a result. Not letter by letter.
   const typed = query.tokens.filter(isFreeText).flatMap(valuesOf).join(' ')
@@ -270,9 +273,10 @@ export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch;
     if (text) typeInto(input, text)
     input.focus({ preventScroll: true })
   }
-  const summary = query.tokens.every(isFreeText)
+  // Every chosen value counts, as in the sheet: two types and a status are three filters. Typed text is no filter.
+  const summary = filters === 0
     ? `“${query.tokens.flatMap(valuesOf).join(' ')}”`
-    : `${on} ${on === 1 ? 'filter' : 'filters'} on`
+    : `${filters} ${filters === 1 ? 'filter' : 'filters'} on`
 
   return (
     <div className="ev2-phone-search" ref={rootRef}>
@@ -311,7 +315,7 @@ export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch;
           <X className="ev2-bubble__small" aria-hidden="true" />
         </button>
       </div>
-      {on === 0 && !sheet && shell
+      {search.isOpen && on === 0 && !sheet && shell
         ? createPortal(
             <div className="ev2-dock ev2-dock--over-search">
               <RecentSearches
