@@ -13,6 +13,8 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
   empty-graph     the way back from a wrong load: count a graph key's nodes and relationships (the default) or, with --apply,
                   delete them in bounded batches and read again; refuses unless the key is typed twice and gamma's graph engine
                   stage is neo4j in the manifest and in envs/gamma.yaml; red unless it ends at 0 nodes and 0 relationships
+  read-compare    (ENC-TSK-T87-0H) run the listed read statements on both engines, read only, and compare by digest: the FalkorDB side through
+                  this function, the Neo4j side by the gamma backup function in its read_compare mode (digests in S3, no row contents anywhere)
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -47,7 +49,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -2614,10 +2616,194 @@ def empty_graph(fn: GraphFunction, run_id: str, apply: bool = False, batch: int 
     return ev
 
 
+# ------------------------------------------------------------------------------------------------
+# read-compare (ENC-TSK-T87-0H): the reader statements on both engines, compared by digest. The Neo4j side is the gamma backup function in
+# its read_compare mode (it holds the driver; no Neo4j credential reaches the runner); the one canonical form is read_compare_canon.py,
+# which that function ships and this script loads from the same file.
+# ------------------------------------------------------------------------------------------------
+READ_COMPARE_BACKUP_FUNCTION = "enceladus-neo4j-backup-gamma"
+ONE_REPLY_LIMIT = 5_500_000
+
+
+class ReplyTooLarge(RuntimeError):
+    """The function answered {"error": "reply_too_large"}: the run fails, a result is never cut."""
+
+
+def _canon_module() -> Any:
+    import importlib.util
+    import os as _os
+
+    if "read_compare_canon" in sys.modules:
+        return sys.modules["read_compare_canon"]
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "read_compare_canon.py"))
+    spec = importlib.util.spec_from_file_location("read_compare_canon", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules["read_compare_canon"] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def read_statements() -> Dict[str, Dict[str, Any]]:
+    """The shipped list of read statements by id (the same file the backup function runs from)."""
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "read_statements.json"))
+    with open(path) as fh:
+        return {s["id"]: s for s in json.load(fh)["statements"]}
+
+
+def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]]:
+    def execute(text: str, params: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, Any]]]:
+        body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": text, "params": params, "read_only": True})
+        if not isinstance(body, dict) or "rows" not in body:
+            if isinstance(body, dict) and body.get("error") == "reply_too_large":
+                raise ReplyTooLarge(f"reply_too_large: {body.get('bytes')} bytes")
+            raise RuntimeError("unexpected reply of op query: %s" % str(body)[:200])
+        stats["bytes"] += len(json.dumps(body))
+        cols = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body["header"]]
+        return cols, [dict(zip(cols, row)) for row in body["rows"]]
+
+    return execute
+
+
+def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, Any]], ids: List[str], row_cap: Optional[int]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    stats = {"bytes": 0}
+    execute = _falkordb_execute(fn, stats)
+    titles: Dict[str, Any] = {}
+    if any(set(listed[i]["params"]) & {"search_query", "tokens"} for i in ids):
+        for anchor in canon.ANCHORS:
+            _, rows = execute(listed[canon.TITLE_STATEMENT]["statement"], {"project_id": canon.PROJECT_ID, "rid": anchor})
+            if rows:
+                titles[anchor] = rows[0].get("title")
+    for i in ids:
+        t0 = time.perf_counter()
+        before = stats["bytes"]
+        try:
+            doc = canon.run_statement(listed[i], execute, titles, row_cap)
+        except ReplyTooLarge as exc:
+            doc = {"id": i, "rule": listed[i]["rule"], "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
+        except Exception as exc:  # noqa: BLE001 - an engine refusal of a RUN statement is a result, not a crash
+            doc = {"id": i, "rule": listed[i]["rule"], "runs": [], "n": 0, "d": "", "error": str(exc)[:300]}
+        doc["ms"] = int((time.perf_counter() - t0) * 1000)
+        doc["bytes"] = stats["bytes"] - before
+        out[i] = doc
+    return out
+
+
+def _invoke_backup(lambda_client: Any, run_id: str, ids: Optional[List[str]]) -> Dict[str, Any]:
+    event: Dict[str, Any] = {"mode": "read_compare", "run_id": run_id}
+    if ids is not None:
+        event["statements"] = ids
+    resp = lambda_client.invoke(FunctionName=READ_COMPARE_BACKUP_FUNCTION, InvocationType="RequestResponse", Payload=json.dumps(event).encode())
+    raw = resp["Payload"].read()
+    if resp.get("FunctionError"):
+        raise RuntimeError(f"the backup function refused or failed: {raw[:300]!r}")
+    return json.loads(raw or b"{}")
+
+
+def _neo4j_doc(s3: Any, reply: Dict[str, Any]) -> Dict[str, Any]:
+    body = s3.get_object(Bucket=reply["bucket"], Key=reply["key"])["Body"].read()
+    if hashlib.sha256(body).hexdigest() != reply["sha256"]:
+        raise RuntimeError("the digest document read back does not match the sha256 the backup function reported")
+    return json.loads(body)["statements"]
+
+
+def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) -> Dict[str, Any]:
+    canon = _canon_module()
+    listed = read_statements()
+    run_ids = sorted(i for i, s in listed.items() if s["class"] == "RUN")
+    health = fn._invoke({"op": "health"})
+    cap = (health.get("config") or {}).get("RESULTSET_SIZE")
+    row_cap = cap if isinstance(cap, int) and cap > 0 else None
+    evidence: Dict[str, Any] = {"command": "read-compare", "run_id": run_id, "graph": fn.graph, "engine_module_version": health.get("module_version"),
+                                "row_cap": row_cap, "statements": [], "refused_by_design": [], "dialect": [], "no_row_contents": True}
+    first = _invoke_backup(lambda_client, run_id, None)
+    evidence["neo4j"] = {k: first[k] for k in ("key", "bytes", "sha256", "ms")}
+    neo = {s["id"]: s for s in first["statements"]}
+    fal = _falkordb_side(fn, canon, listed, run_ids, row_cap)
+    full: Dict[str, Any] = {}
+
+    def verdict(i: str, neo_doc: Dict[str, Any], fal_doc: Dict[str, Any], detail: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        rule = listed[i]["rule"]
+        if fal_doc.get("too_large") or fal_doc.get("capped") or neo_doc.get("capped"):
+            return {"result": "fails_cap_or_size", "n_neo4j": neo_doc["n"], "n_falkordb": fal_doc["n"], "differing": []}
+        if fal_doc.get("error"):
+            return {"result": "falkordb_refused_a_run_statement", "n_neo4j": neo_doc["n"], "n_falkordb": 0, "differing": [], "error": fal_doc["error"][:200]}
+        out = canon.compare_statement(rule, neo_doc, fal_doc)
+        if out["result"] != "equal" and rule not in ("meta", "row_exists", "flow") and detail is not None:
+            out = canon.compare_statement(rule, detail, fal_doc)
+        return out
+
+    first_pass = {i: verdict(i, neo[i], fal[i], None) for i in run_ids}
+    differing = [i for i in run_ids if first_pass[i]["result"] not in ("equal", "expected_difference")]
+    detail_error = ""
+    if differing:
+        try:
+            full = _neo4j_doc(s3, first)
+            first_pass.update({i: verdict(i, full[i], fal[i], full[i]) for i in differing})
+        except Exception as exc:  # noqa: BLE001 - without the S3 read the verdict stays at digest level (no record ids)
+            detail_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+    # both engines keep moving while this runs: a statement that differs is read a second time on both, and only what differs twice is reported
+    second_pass: Dict[str, Any] = {}
+    persistent: List[str] = []
+    if differing:
+        second_id = uuid.uuid4().hex
+        again = _invoke_backup(lambda_client, second_id, differing)
+        neo2 = {s["id"]: s for s in again["statements"]}
+        fal2 = _falkordb_side(fn, canon, listed, differing, row_cap)
+        for i in differing:
+            second_pass[i] = verdict(i, neo2[i], fal2[i], None)
+            if second_pass[i]["result"] not in ("equal", "expected_difference"):
+                persistent.append(i)
+        if persistent:
+            try:
+                full2 = _neo4j_doc(s3, again)
+                for i in persistent:
+                    second_pass[i] = verdict(i, full2[i], fal2[i], full2[i])
+            except Exception as exc:  # noqa: BLE001
+                detail_error = detail_error or f"{type(exc).__name__}: {str(exc)[:200]}"
+    for i in run_ids:
+        res = dict(first_pass[i])
+        if i in second_pass and i not in persistent:
+            res = dict(second_pass[i], read_twice="differed once, equal on the second read (writes in flight)")
+        elif i in persistent:
+            res = dict(second_pass[i], read_twice="differs on both reads")
+        evidence["statements"].append({"id": i, "rule": listed[i]["rule"], "callers": listed[i]["callers"],
+                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms")},
+                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes")},
+                                       "runs": len(fal[i]["runs"]), **res})
+    for i, s in sorted(listed.items()):
+        if s["class"] == "REFUSED":
+            evidence["refused_by_design"].append({"id": i, "result": "refused_as_expected", "sent_to_engine": False})
+    for i, s in sorted(listed.items()):
+        if s["class"] == "DIALECT":
+            evidence["dialect"].append(_dialect_rejection(fn, i, s, canon))
+    bad = canon.decide(evidence["statements"])
+    unexpected = [d["id"] for d in evidence["dialect"] if d["result"] != "rejected_as_expected"]
+    evidence.update({"differing_statements": bad["differing_statements"], "detail_unavailable": detail_error or None,
+                     "dialect_forms_compared": False, "dialect_unexpected": unexpected,
+                     "passed": bool(bad["passed"] and not unexpected)})
+    return evidence
+
+
+def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any) -> Dict[str, Any]:
+    """A DIALECT statement's Neo4j text is rejected by FalkorDB: that rejection is the right answer (the form comparison is a later step)."""
+    runs = canon.bind_runs(dict(s, rule=None), None)
+    label, params = runs[0]
+    try:
+        fn._invoke({"op": "query", "graph": fn.graph, "cypher": s["statement"], "params": dict(params, after="", page=1), "read_only": True})
+        return {"id": i, "result": "accepted_unexpectedly"}
+    except Exception as exc:  # noqa: BLE001
+        return {"id": i, "result": "rejected_as_expected", "error_type": type(exc).__name__}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes"):
+    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes", "read-compare"):
         s = sub.add_parser(name)
         s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
@@ -2746,6 +2932,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == "statement-run":
             fn.health()
             evidence = statement_run(fn, run_id)
+        elif a.cmd == "read-compare":
+            fn.health()
+            import boto3
+
+            evidence = read_compare(fn, boto3.client("lambda"), boto3.client("s3"), run_id)
         else:
             fn.health()
             import boto3

@@ -1,0 +1,769 @@
+{
+ "about": "ENC-TSK-T87-0F criterion 3: the read statements of the six graph functions for the gamma statement run (DOC-8522F1D7D3E8 and the document of this list). class RUN = run on both engines and compare by rule; REFUSED = Neo4j-only, the right answer on FalkorDB is a refusal, never run; DIALECT = FalkorDB rejects the Neo4j form, the right answer is that rejection (listed) and the FalkorDB form of falkordb_forms.py is run instead. Source: the statement snapshot over v4/main 5dae250c.",
+ "statements": [
+  {
+   "id": "R01",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_traversal",
+    "gqa._query_traversal[explicit ids]"
+   ],
+   "params": [
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH path = (start)-[:CHILD_OF*1..2]->(ancestor) WHERE start.record_id = $record_id AND start.project_id = $project_id UNWIND nodes(path) AS n RETURN DISTINCT n",
+   "rule": "nodeset"
+  },
+  {
+   "id": "R02",
+   "class": "DIALECT",
+   "callers": [
+    "gqa._query_neighbors",
+    "gqa._query_neighbors[explicit ids]"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH (start)-[r*1..2]-(neighbor) WHERE start.record_id = $record_id AND start.project_id = $project_id WITH start, neighbor, collect([rel IN r | {type: type(rel), start: startNode(rel).record_id, end: endNode(rel).record_id}])[..8] AS path_lists, min(size(r)) AS dist ORDER BY dist ASC RETURN neighbor, start, path_lists LIMIT $limit"
+  },
+  {
+   "id": "R03",
+   "class": "DIALECT",
+   "callers": [
+    "gqa._query_path",
+    "gqa._query_path[explicit ids]"
+   ],
+   "params": [
+    "from_id",
+    "project_id",
+    "to_id"
+   ],
+   "statement": "MATCH (a), (b), path = shortestPath((a)-[*..2]-(b)) WHERE a.record_id = $from_id AND a.project_id = $project_id AND b.record_id = $to_id AND b.project_id = $project_id AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) RETURN path"
+  },
+  {
+   "id": "R04",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_keyword",
+    "gqa._query_keyword[explicit ids]"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "search_query"
+   ],
+   "statement": "MATCH (n:Task) WHERE n.project_id = $project_id AND (toLower(n.title) CONTAINS toLower($search_query) OR n.record_id CONTAINS toUpper($search_query)) OPTIONAL MATCH (n)-[r]-(neighbor) WHERE neighbor.project_id = $project_id RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors LIMIT $limit",
+   "rule": "ranked"
+  },
+  {
+   "id": "R05",
+   "class": "RUN",
+   "callers": [
+    "gqa._laplacian_giant_component_sample",
+    "gqa._query_laplacian"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n)-[]-(m) WHERE n.project_id = $project_id AND m.project_id = $project_id AND coalesce(n.is_placeholder, false) = false AND coalesce(m.is_placeholder, false) = false RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1",
+   "rule": "ids"
+  },
+  {
+   "id": "R06",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_laplacian"
+   ],
+   "params": [
+    "limit",
+    "project_id"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND coalesce(n.is_placeholder, false) = false AND (n)-[]-() RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit",
+   "rule": "ids"
+  },
+  {
+   "id": "R07",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_laplacian[explicit ids]"
+   ],
+   "params": [
+    "ids",
+    "limit",
+    "project_id"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND n.record_id IN $ids AND coalesce(n.is_placeholder, false) = false RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit",
+   "rule": "ids"
+  },
+  {
+   "id": "R08",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_adjacency",
+    "gqa._query_adjacency[explicit ids]"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND NOT 'Project' IN labels(n) AND coalesce(n.is_placeholder, false) = false AND n.record_id IS NOT NULL RETURN count(n) AS c",
+   "rule": "count"
+  },
+  {
+   "id": "R09",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_adjacency",
+    "gqa._query_adjacency[explicit ids]"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (a)-[r]-(b) WHERE a.project_id = $project_id AND b.project_id = $project_id AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) AND coalesce(a.is_placeholder, false) = false AND coalesce(b.is_placeholder, false) = false AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL AND a.record_id < b.record_id RETURN count(DISTINCT [a.record_id, b.record_id]) AS c",
+   "rule": "count"
+  },
+  {
+   "id": "R10",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_adjacency",
+    "gqa._query_adjacency[explicit ids]"
+   ],
+   "params": [
+    "limit",
+    "offset",
+    "project_id"
+   ],
+   "statement": "MATCH (a)-[r]-(b) WHERE a.project_id = $project_id AND b.project_id = $project_id AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) AND coalesce(a.is_placeholder, false) = false AND coalesce(b.is_placeholder, false) = false AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL AND a.record_id < b.record_id WITH DISTINCT a.record_id AS s, b.record_id AS t ORDER BY s, t SKIP $offset LIMIT $limit RETURN s, t",
+   "rule": "ids"
+  },
+  {
+   "id": "R11",
+   "class": "RUN",
+   "callers": [
+    "fwe.compute_from_session",
+    "gqa._query_adjacency",
+    "gqa._query_adjacency[explicit ids]"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (a)-[r]-(b) WHERE a.project_id = $project_id AND b.project_id = $project_id AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) AND coalesce(a.is_placeholder, false) = false AND coalesce(b.is_placeholder, false) = false AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL RETURN coalesce(r.flow_weight, 1.0) AS fw",
+   "rule": "flow"
+  },
+  {
+   "id": "R12",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_sheaf_cohomology",
+    "gqa._query_sheaf_cohomology[explicit ids]"
+   ],
+   "params": [
+    "limit",
+    "project_id"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND NOT 'Project' IN labels(n) AND n.record_id IS NOT NULL RETURN n.record_id AS record_id, n.status AS status, CASE WHEN n.embedding IS NULL THEN 0 ELSE size(n.embedding) END AS embedding_dim LIMIT $limit",
+   "rule": "ids"
+  },
+  {
+   "id": "R13",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_traversal[up]"
+   ],
+   "params": [
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH path = (start)-[:RELATED_TO*1..2]->(ancestor) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n",
+   "rule": "nodeset"
+  },
+  {
+   "id": "R14",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_traversal[down]"
+   ],
+   "params": [
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH path = (child)-[:RELATED_TO*1..2]->(start) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n",
+   "rule": "nodeset"
+  },
+  {
+   "id": "R15",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_traversal[both]"
+   ],
+   "params": [
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH path = (start)-[:RELATED_TO*1..2]-(related) WHERE start.record_id = $record_id AND start.project_id = $project_id AND ALL(rel IN relationships(path) WHERE COALESCE(rel.weight, 1.0) >= 0.5) UNWIND nodes(path) AS n RETURN DISTINCT n",
+   "rule": "nodeset"
+  },
+  {
+   "id": "R16",
+   "class": "DIALECT",
+   "callers": [
+    "gqa._query_path[depth 9]"
+   ],
+   "params": [
+    "from_id",
+    "project_id",
+    "to_id"
+   ],
+   "statement": "MATCH (a), (b), path = shortestPath((a)-[*..5]-(b)) WHERE a.record_id = $from_id AND a.project_id = $project_id AND b.record_id = $to_id AND b.project_id = $project_id AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) RETURN path"
+  },
+  {
+   "id": "R17",
+   "class": "RUN",
+   "callers": [
+    "gqa._query_keyword[no type]"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "search_query"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND (toLower(n.title) CONTAINS toLower($search_query) OR n.record_id CONTAINS toUpper($search_query)) OPTIONAL MATCH (n)-[r]-(neighbor) WHERE neighbor.project_id = $project_id RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors LIMIT $limit",
+   "rule": "ranked"
+  },
+  {
+   "id": "R18",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._hybrid_keyword_ranks",
+    "gqa._hybrid_keyword_ranks[fulltext fails -> token fallback]",
+    "gqa._hybrid_keyword_ranks[fulltext fails, label]",
+    "gqa._hybrid_keyword_ranks[task]"
+   ],
+   "params": [
+    "ft_query",
+    "index_name",
+    "label",
+    "limit",
+    "project_id"
+   ],
+   "statement": "CALL db.index.fulltext.queryNodes($index_name, $ft_query) YIELD node, score WHERE node.project_id = $project_id AND ($label IS NULL OR $label IN labels(node)) RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit"
+  },
+  {
+   "id": "R19",
+   "class": "RUN",
+   "callers": [
+    "gqa._hybrid_keyword_ranks[fulltext fails -> token fallback]"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "tokens"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND ANY(t IN $tokens WHERE toLower(coalesce(n.title, '')) CONTAINS t) WITH n, reduce(s = 0.0, t IN $tokens | s + (CASE WHEN toLower(coalesce(n.title, '')) CONTAINS t THEN 3.0 ELSE 0.0 END) ) AS score WHERE score > 0.0 RETURN n.record_id AS rid, score ORDER BY score DESC LIMIT $limit",
+   "rule": "ranked"
+  },
+  {
+   "id": "R20",
+   "class": "RUN",
+   "callers": [
+    "gqa._hybrid_keyword_ranks[fulltext fails, label]"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "tokens"
+   ],
+   "statement": "MATCH (n:Issue) WHERE n.project_id = $project_id AND ANY(t IN $tokens WHERE toLower(coalesce(n.title, '')) CONTAINS t) WITH n, reduce(s = 0.0, t IN $tokens | s + (CASE WHEN toLower(coalesce(n.title, '')) CONTAINS t THEN 3.0 ELSE 0.0 END) ) AS score WHERE score > 0.0 RETURN n.record_id AS rid, score ORDER BY score DESC LIMIT $limit",
+   "rule": "ranked"
+  },
+  {
+   "id": "R21",
+   "class": "RUN",
+   "callers": [
+    "gqa._read_anchor_embedding"
+   ],
+   "params": [
+    "project_id",
+    "rid"
+   ],
+   "statement": "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
+   "rule": "rows"
+  },
+  {
+   "id": "R22",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._hybrid_vector_ranks",
+    "gqa._hybrid_vector_ranks[task]"
+   ],
+   "params": [
+    "index_name",
+    "k",
+    "project_id",
+    "query_embedding"
+   ],
+   "statement": "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) YIELD node, score WHERE node.project_id = $project_id AND node.superseded_by IS NULL RETURN node.record_id AS rid, score, labels(node) AS labels"
+  },
+  {
+   "id": "R23",
+   "class": "RUN",
+   "callers": [
+    "gqa._anchor_degree",
+    "gqa._hybrid_graph_ranks_cypher_fallback"
+   ],
+   "params": [
+    "project_id",
+    "rid"
+   ],
+   "statement": "MATCH (a)-[r:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO]-() WHERE a.record_id = $rid AND a.project_id = $project_id RETURN count(r) AS degree",
+   "rule": "count"
+  },
+  {
+   "id": "R24",
+   "class": "RUN",
+   "callers": [
+    "gqa._hybrid_graph_ranks_cypher_fallback"
+   ],
+   "params": [
+    "limit",
+    "project_id",
+    "rid"
+   ],
+   "statement": "MATCH path = (anchor)-[:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO*1..3]-(neighbor) WHERE anchor.record_id = $rid AND anchor.project_id = $project_id AND neighbor.project_id = $project_id AND neighbor.record_id <> $rid WITH neighbor, path, reduce(s = 0.0, rel IN relationships(path) | s + (CASE type(rel) WHEN 'IMPLEMENTS' THEN 1.0 WHEN 'ADDRESSES' THEN 0.9 WHEN 'INVESTIGATES' THEN 0.85 WHEN 'INVESTIGATED_BY' THEN 0.85 WHEN 'RELATED_TO' THEN 0.75 WHEN 'LEARNED_FROM' THEN 0.7 WHEN 'HANDS_OFF' THEN 0.65 WHEN 'CHILD_OF' THEN 0.6 WHEN 'PLAN_CONTAINS' THEN 0.55 WHEN 'TRACKS_WAVE_OF' THEN 0.5 WHEN 'HAS_WAVE_DOC' THEN 0.5 WHEN 'BELONGS_TO' THEN 0.3 ELSE 0.4 END) * coalesce(rel.flow_weight, 1.0)) * (0.85 ^ length(path)) AS path_score WITH neighbor.record_id AS rid, sum(path_score) AS score RETURN rid, score ORDER BY score DESC LIMIT $limit",
+   "rule": "ranked"
+  },
+  {
+   "id": "R25",
+   "class": "RUN",
+   "callers": [
+    "gqa._fetch_nodes_by_record_ids"
+   ],
+   "params": [
+    "project_id",
+    "rids"
+   ],
+   "statement": "MATCH (n) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.record_id IN $rids RETURN n",
+   "rule": "nodeset"
+  },
+  {
+   "id": "R26",
+   "class": "DIALECT",
+   "callers": [
+    "gqa._reconstruct_pathway_edges"
+   ],
+   "params": [
+    "pid",
+    "rid",
+    "rids"
+   ],
+   "statement": "MATCH (anchor {record_id: $rid, project_id: $pid}) MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid AND target.record_id <> $rid MATCH path = shortestPath((anchor)-[:IMPLEMENTS|ADDRESSES|INVESTIGATES|INVESTIGATED_BY|RELATED_TO|LEARNED_FROM|HANDS_OFF|CHILD_OF|PLAN_CONTAINS|TRACKS_WAVE_OF|HAS_WAVE_DOC|BELONGS_TO*1..3]-(target)) UNWIND relationships(path) AS rel WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, startNode(rel).record_id AS s, endNode(rel).record_id AS e RETURN edge_id, etype, s, e"
+  },
+  {
+   "id": "R27",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._hybrid_graph_ranks_gds",
+    "gqa._refresh_standing_projection"
+   ],
+   "params": [
+    "name"
+   ],
+   "statement": "CALL gds.graph.exists($name) YIELD exists WITH exists WHERE exists CALL gds.graph.drop($name) YIELD graphName RETURN graphName"
+  },
+  {
+   "id": "R28",
+   "class": "RUN",
+   "callers": [
+    "gqa._hybrid_graph_ranks_gds"
+   ],
+   "params": [
+    "project_id",
+    "rid"
+   ],
+   "statement": "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id RETURN id(a) AS nodeId LIMIT 1",
+   "rule": "row_exists"
+  },
+  {
+   "id": "R29",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._hybrid_graph_ranks_gds"
+   ],
+   "params": [
+    "anchorId",
+    "damping",
+    "limit",
+    "maxIter",
+    "name",
+    "weightProp"
+   ],
+   "statement": "CALL gds.pageRank.stream( $name, { sourceNodes: [$anchorId], dampingFactor: $damping, maxIterations: $maxIter, relationshipWeightProperty: $weightProp } ) YIELD nodeId, score RETURN nodeId, score ORDER BY score DESC LIMIT $limit"
+  },
+  {
+   "id": "R30",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._hybrid_graph_ranks_gds_warm",
+    "gqa._standing_projection_status"
+   ],
+   "params": [
+    "name"
+   ],
+   "statement": "CALL gds.graph.exists($name) YIELD exists RETURN exists"
+  },
+  {
+   "id": "R31",
+   "class": "RUN",
+   "callers": [
+    "gqa._standing_projection_status"
+   ],
+   "params": [
+    "name"
+   ],
+   "statement": "MATCH (m:GdsProjectionMeta {name: $name}) RETURN m.last_refresh AS last_refresh, m.last_refresh_epoch_ms AS lr_ms, timestamp() AS now_ms",
+   "rule": "meta"
+  },
+  {
+   "id": "R32",
+   "class": "REFUSED",
+   "callers": [
+    "gqa._check_gds_available"
+   ],
+   "params": [],
+   "statement": "CALL gds.list() YIELD name RETURN name LIMIT 1"
+  },
+  {
+   "id": "R33",
+   "class": "RUN",
+   "callers": [
+    "fwr._get_watermark"
+   ],
+   "params": [
+    "name"
+   ],
+   "statement": "MATCH (m:GdsProjectionMeta {name: $name}) RETURN m.last_watermark_epoch_ms AS wm",
+   "rule": "meta"
+  },
+  {
+   "id": "R34",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Task`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R35",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Issue`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R36",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Feature`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R37",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Plan`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R38",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Lesson`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R39",
+   "class": "RUN",
+   "callers": [
+    "dedup.compute_graph_signals",
+    "ghm._compute_dedup_signals"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (n:`Document`) WHERE n.project_id = $project_id AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid",
+   "rule": "ids"
+  },
+  {
+   "id": "R40",
+   "class": "RUN",
+   "callers": [
+    "ppr._load_edges"
+   ],
+   "params": [
+    "project_id"
+   ],
+   "statement": "MATCH (s)-[r:RELATED_TO|CHILD_OF]->(d) WHERE s.project_id = $project_id AND d.project_id = $project_id AND s.record_id IS NOT NULL AND d.record_id IS NOT NULL RETURN s.record_id AS src, d.record_id AS dst, type(r) AS t, coalesce(r.flow_weight, 1.0) AS fw",
+   "rule": "edges"
+  },
+  {
+   "id": "R41",
+   "class": "RUN",
+   "callers": [
+    "ghm._compute_metrics"
+   ],
+   "params": [],
+   "statement": "MATCH (n) RETURN count(n) AS total",
+   "rule": "count"
+  },
+  {
+   "id": "R42",
+   "class": "RUN",
+   "callers": [
+    "ghm._compute_metrics"
+   ],
+   "params": [],
+   "statement": "MATCH ()-[r]->() RETURN count(r) AS total",
+   "rule": "count"
+  },
+  {
+   "id": "R43",
+   "class": "RUN",
+   "callers": [
+    "ghm._compute_metrics"
+   ],
+   "params": [],
+   "statement": "MATCH (n) WHERE NOT (n)-[]-() RETURN count(n) AS isolated",
+   "rule": "count"
+  },
+  {
+   "id": "R44",
+   "class": "RUN",
+   "callers": [
+    "titan._probe_existing_hash"
+   ],
+   "params": [
+    "project_id",
+    "record_id"
+   ],
+   "statement": "MATCH (n:Task {record_id: $record_id, project_id: $project_id}) RETURN n.embedding_text_hash AS hash LIMIT 1",
+   "rule": "rows"
+  },
+  {
+   "id": "R45",
+   "class": "RUN",
+   "callers": [
+    "titan._coverage_for_label"
+   ],
+   "params": [],
+   "statement": "MATCH (n:Task) WHERE n.is_placeholder IS NULL OR n.is_placeholder = false RETURN count(n) AS total, count(n.embedding) AS with_embedding",
+   "rule": "count"
+  },
+  {
+   "id": "R46",
+   "class": "REFUSED",
+   "callers": [
+    "backup.collect_schema",
+    "backup.collect_schema[database]"
+   ],
+   "params": [],
+   "statement": "SHOW CONSTRAINTS YIELD *"
+  },
+  {
+   "id": "R47",
+   "class": "REFUSED",
+   "callers": [
+    "backup.collect_schema",
+    "backup.collect_schema[database]"
+   ],
+   "params": [],
+   "statement": "SHOW INDEXES YIELD *"
+  },
+  {
+   "id": "R48",
+   "class": "REFUSED",
+   "callers": [
+    "backup.collect_schema",
+    "backup.collect_schema[database]"
+   ],
+   "params": [],
+   "statement": "CALL db.labels() YIELD label RETURN label"
+  },
+  {
+   "id": "R49",
+   "class": "REFUSED",
+   "callers": [
+    "backup.collect_schema",
+    "backup.collect_schema[database]"
+   ],
+   "params": [],
+   "statement": "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType"
+  },
+  {
+   "id": "R50",
+   "class": "REFUSED",
+   "callers": [
+    "backup.collect_schema",
+    "backup.collect_schema[database]"
+   ],
+   "params": [],
+   "statement": "CALL dbms.components() YIELD name, versions, edition RETURN name, versions, edition"
+  },
+  {
+   "id": "R51",
+   "class": "DIALECT",
+   "callers": [
+    "backup.export_nodes",
+    "backup.iter_pages[node]"
+   ],
+   "params": [
+    "after",
+    "page"
+   ],
+   "statement": "MATCH (n) WHERE elementId(n) > $after RETURN elementId(n) AS eid, labels(n) AS labels, properties(n) AS props ORDER BY eid LIMIT $page"
+  },
+  {
+   "id": "R52",
+   "class": "DIALECT",
+   "callers": [
+    "backup.export_relationships",
+    "backup.iter_pages[rel]"
+   ],
+   "params": [
+    "after",
+    "page"
+   ],
+   "statement": "MATCH (a)-[r]->(b) WHERE elementId(r) > $after RETURN elementId(r) AS eid, type(r) AS type, properties(r) AS props, elementId(a) AS start_eid, elementId(b) AS end_eid, labels(a) AS start_labels, labels(b) AS end_labels, coalesce(a.record_id, a.doc_id, a.id, a.item_id, a.project_id) AS start_key, coalesce(b.record_id, b.doc_id, b.id, b.item_id, b.project_id) AS end_key ORDER BY eid LIMIT $page"
+  },
+  {
+   "id": "R53",
+   "class": "RUN",
+   "callers": [
+    "gs._read_node_version_seq"
+   ],
+   "params": [
+    "record_id"
+   ],
+   "statement": "MATCH (n:Task {record_id: $record_id}) RETURN n.version_seq AS v",
+   "rule": "rows"
+  },
+  {
+   "id": "R54",
+   "class": "RUN",
+   "callers": [
+    "gs._read_existing_embedding_hash"
+   ],
+   "params": [
+    "rid"
+   ],
+   "statement": "MATCH (n:Task {record_id: $rid}) RETURN n.embedding_text_hash AS h",
+   "rule": "rows"
+  },
+  {
+   "id": "R55",
+   "class": "RUN",
+   "callers": [
+    "backfill.report_counts"
+   ],
+   "params": [],
+   "statement": "MATCH (n) RETURN count(n) AS cnt",
+   "rule": "count"
+  },
+  {
+   "id": "R56",
+   "class": "RUN",
+   "callers": [
+    "backfill.report_counts"
+   ],
+   "params": [],
+   "statement": "MATCH ()-[r]->() RETURN count(r) AS cnt",
+   "rule": "count"
+  },
+  {
+   "id": "R57",
+   "class": "REFUSED",
+   "callers": [
+    "backfill.show_vector_indexes"
+   ],
+   "params": [],
+   "statement": "SHOW VECTOR INDEXES YIELD name, state, labelsOrTypes, properties, options"
+  },
+  {
+   "id": "R58",
+   "class": "RUN",
+   "callers": [
+    "backfill.edge_type_counts"
+   ],
+   "params": [],
+   "statement": "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS total, sum(CASE WHEN r.source_id IS NOT NULL THEN 1 ELSE 0 END) AS source_id, sum(CASE WHEN r.source_id IS NULL AND r.source IS NOT NULL THEN 1 ELSE 0 END) AS marked, sum(CASE WHEN r.source_id IS NULL AND r.source IS NULL THEN 1 ELSE 0 END) AS unmarked",
+   "rule": "count"
+  },
+  {
+   "id": "R59",
+   "class": "RUN",
+   "callers": [
+    "backfill.edge_type_counts"
+   ],
+   "params": [],
+   "statement": "MATCH (a)-[r]->(b) WITH type(r) AS t, a, b, count(*) AS c WHERE c > 1 RETURN t, count(*) AS shared_triples",
+   "rule": "count"
+  },
+  {
+   "id": "R60",
+   "class": "RUN",
+   "callers": [
+    "gs.batched_repository_flush",
+    "gs.batched_repository_flush[batch fails -> per record]"
+   ],
+   "params": [
+    "rids"
+   ],
+   "statement": "UNWIND $rids AS rid MATCH (n:Task {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h",
+   "rule": "rows"
+  },
+  {
+   "id": "R61",
+   "class": "RUN",
+   "callers": [
+    "gs.batched_repository_flush",
+    "gs.batched_repository_flush[batch fails -> per record]"
+   ],
+   "params": [
+    "rids"
+   ],
+   "statement": "UNWIND $rids AS rid MATCH (n:Issue {record_id: rid}) RETURN rid AS rid, n.version_seq AS v, n.embedding_text_hash AS h",
+   "rule": "rows"
+  }
+ ]
+}

@@ -844,6 +844,77 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
     }
 
 
+# ---------------------------------------------------------------------------
+# Read comparison mode (ENC-TSK-T87-0H). A separate mode of this function: an event {"mode": "read_compare", "run_id": <32 hex>, "statements":
+# [ids]} runs listed read statements, by id, on Neo4j in read transactions and writes DIGESTS (never rows) under the backup prefix. The statement
+# text comes only from the shipped list read_statements.json, never from the event. Gamma only: it refuses on any other environment before it
+# opens a connection. An event without "mode" never reaches this code, so the nightly export is as before.
+# ---------------------------------------------------------------------------
+
+READ_COMPARE_MODE = "read_compare"
+
+
+class ReadCompareRefused(RuntimeError):
+    """The read comparison mode refuses: not gamma, or an event that is not exactly what the mode accepts."""
+
+
+def _read_compare_check(event, cfg):
+    if cfg["env"] != "gamma":
+        raise ReadCompareRefused("read_compare runs on gamma only (this function is %s)" % cfg["env"])
+    if event.get("source_engine"):
+        raise ReadCompareRefused("read_compare reads Neo4j only; source_engine must not be set")
+    run_id = str(event.get("run_id", ""))
+    if len(run_id) != 32 or any(c not in "0123456789abcdef" for c in run_id):
+        raise ReadCompareRefused("run_id must be 32 lowercase hex characters")
+    extra = set(event) - {"mode", "run_id", "statements"}
+    if extra:
+        raise ReadCompareRefused("unknown event keys: %s" % ", ".join(sorted(extra)))
+    return run_id
+
+
+def _load_read_statements():
+    import read_compare_canon as canon  # shipped beside this file; one canonical form for both engines
+
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "read_statements.json")) as fh:
+        listed = {s["id"]: s for s in json.load(fh)["statements"]}
+    return canon, listed
+
+
+def _read_compare(driver, database, cfg, event, run_id, s3=None):
+    canon, listed = _load_read_statements()
+    wanted = event.get("statements")
+    if wanted is None:
+        wanted = sorted(i for i, s in listed.items() if s["class"] == "RUN")
+    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] != "RUN" for i in wanted):
+        raise ReadCompareRefused("statements must name ids of RUN statements of the shipped list")
+    session_kwargs = {"database": database} if database else {}
+    started = time.time()
+    docs = {}
+    with driver.session(**session_kwargs) as session:
+        def execute(text, params):
+            def _tx(tx):
+                result = tx.run(text, **params)
+                return list(result.keys()), [dict(rec) for rec in result]
+            return session.execute_read(_tx)
+
+        titles = {}
+        if any(set(listed[i]["params"]) & {"search_query", "tokens"} for i in wanted):
+            for anchor in canon.ANCHORS:
+                cols, rows = execute(listed[canon.TITLE_STATEMENT]["statement"], {"project_id": canon.PROJECT_ID, "rid": anchor})
+                if rows:
+                    titles[anchor] = rows[0].get("title")
+        for i in wanted:
+            t0 = time.time()
+            docs[i] = canon.run_statement(listed[i], execute, titles)
+            docs[i]["ms"] = int((time.time() - t0) * 1000)
+    document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "env": cfg["env"], "statements": docs}
+    key = "%sread-compare/%s/neo4j.json" % (cfg["prefix"], run_id)
+    written = _put_json(s3 or _get_s3(), cfg["bucket"], key, document)
+    return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"],
+            "sha256": written["sha256"], "ms": int((time.time() - started) * 1000),
+            "statements": [dict(canon.summary(docs[i]), ms=docs[i]["ms"]) for i in wanted]}
+
+
 def lambda_handler(event, context):
     """Export the Neo4j graph to S3 (or, with ``{"dry_run": true}``, probe it)."""
     event = event if isinstance(event, dict) else {}
@@ -855,6 +926,7 @@ def lambda_handler(event, context):
     try:
         stage.set("config")
         cfg = _config()
+        read_compare_run = _read_compare_check(event, cfg) if event.get("mode") == READ_COMPARE_MODE else None
 
         engine = _source_engine(event)
         if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
@@ -873,6 +945,9 @@ def lambda_handler(event, context):
             driver.verify_connectivity()
             logger.info("[INFO] Neo4j connection verified")
 
+        if read_compare_run:
+            stage.set("read_compare")
+            return _read_compare(driver, database, cfg, event, read_compare_run)
         if dry_run:
             return _dry_run(driver, database, stage)
         left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if hasattr(context, "get_remaining_time_in_millis") else None
