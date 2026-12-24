@@ -113,6 +113,11 @@ DESCRIPTION_MAX_CHARS = 20000
 #: (the one the commit gate reads) is always the task's current one.
 BLOCK_BEGIN = "<!-- enceladus-desk:begin -->"
 BLOCK_END = "<!-- enceladus-desk:end -->"
+#: The pull request a release bot opens has no CCI, because no task opened it (ENC-ISS-A13). github.pr.open may take one over for a
+#: task, and only this kind: the author and head branch that changesets/action uses when it runs on the workflow's own token.
+#: These are that tool's fixed names, the same in every repo that uses it. ``{base}`` is the branch the release goes into.
+RELEASE_BOT_LOGIN = "github-actions[bot]"
+RELEASE_BOT_HEAD = "changeset-release/{base}"
 
 WRITE_VERB_RULE = (
     "Write verbs on this repo need the delivery lease (BRD DOC-DAA271DB76AF section 5.5, A-14). io grants "
@@ -510,6 +515,23 @@ def _body_has_any_cci(pr: Mapping[str, Any], ccis: Any) -> bool:
     return any(c and c in text for c in ccis)
 
 
+def _is_unclaimed_release_pr(pr: Mapping[str, Any], base: str, repo: str) -> bool:
+    """True for an open pull request the release bot opened from its own branch into ``base`` that carries no CCI at all
+    (ENC-ISS-A13). The caller has checked that the head is the task's validated commit; a body that names any CCI
+    belongs to the task that CCI was issued for, so it is never taken over. A field that is missing is a no."""
+    user = pr.get("user") or {}
+    head_repo = str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or "")
+    return (
+        str(pr.get("state") or "") == "open"
+        and user.get("type") == "Bot"
+        and user.get("login") == RELEASE_BOT_LOGIN
+        and head_repo.lower() == repo.lower()
+        and str((pr.get("base") or {}).get("ref") or "") == base
+        and str((pr.get("head") or {}).get("ref") or "") == RELEASE_BOT_HEAD.format(base=base)
+        and not CCI_RE.search(str(pr.get("body") or ""))
+    )
+
+
 #: How many CCI-shaped strings from a task's history are checked against the token record, newest first. A worklog can
 #: name any number of them; only the ones the checkout service issued to this task count, and this bounds the reads.
 HISTORY_CCI_CANDIDATES = 20
@@ -696,6 +718,7 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
     pr: Optional[Mapping[str, Any]] = None
     created = False
     refreshed = False
+    adopted = False
     text_written = False
     if existing:
         match = existing[0]
@@ -707,16 +730,20 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
             )
             # The pull request is this task's own when it is in this repo, its head branch tip is the task's validated
             # commit, and its body carries a CCI this task held before (an agent may have re-validated the commit).
-            if not (same_repo and str((match.get("head") or {}).get("sha") or "").lower() == sha and _body_has_any_cci(match, older)):
+            # The release bot's pull request with no CCI becomes this task's own on the same two facts (ENC-ISS-A13).
+            same_commit = same_repo and str((match.get("head") or {}).get("sha") or "").lower() == sha
+            adopted = same_commit and _is_unclaimed_release_pr(match, base, caller.repo)
+            if not (adopted or (same_commit and _body_has_any_cci(match, older))):
                 raise _fail(
                     409, "PR_EXISTS",
                     f"pull request #{match.get('number')} is already open on {head} and does not carry this task's commit-complete id",
                     pr=_pr_view(match),
                 )
-            refreshed = True
+            refreshed = not adopted
         pr = match
-        if refreshed or new_title is not None or new_description is not None:
-            pr, text_written = _write_pr_text(deps, caller, pr, int(match.get("number")), dict(task, task_id=task_id), cci, held, new_title, new_description, cci_only=True)
+        if refreshed or adopted or new_title is not None or new_description is not None:
+            # An adopted body has no CCI to replace, so the desk's block goes on top and the bot's text stays below it.
+            pr, text_written = _write_pr_text(deps, caller, pr, int(match.get("number")), dict(task, task_id=task_id), cci, held, new_title, new_description, cci_only=not adopted)
     elif status_now == "pr":
         raise _fail(
             409, "PR_NOT_FOUND",
@@ -773,6 +800,7 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
         "pr_open", caller, pr=_pr_view(pr), created=created, resumed=not created,
         label_applied=label_applied, task={"id": task_id, "status": task_status},
         **({"refreshed": True} if refreshed else {}),
+        **({"adopted": True} if adopted else {}),
         **({"text_updated": True} if text_written and not created else {}),
     )
 
