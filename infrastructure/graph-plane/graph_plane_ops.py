@@ -871,14 +871,42 @@ def read_source_schema(s3: Any, bucket: str, prefix: str, plane: str = "gamma") 
     return summarize_schema(json.loads(raw))
 
 
-def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
-    """latest.json -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
+RUN_TS_RE = re.compile(r"^\d{8}T\d{6}Z$")
+
+
+def _stored_run_pointer(s3: Any, bucket: str, prefix: str, plane: str, run_ts: str) -> Dict[str, Any]:
+    """What latest.json would say about one STORED run (ENC-TSK-T86): the manifest is read at the path the writer used for that
+    run_ts. There is no pointer to compare the manifest's sha256 with, so the run is held to the path itself: the manifest is
+    the run's commit marker and must name exactly this run's prefix. File sizes and sha256s are checked as for the latest run."""
+    import hashlib
+
+    if not RUN_TS_RE.match(run_ts):
+        raise ExportFormatError(f"run_ts {run_ts!r} is not YYYYMMDDTHHMMSSZ")
+    run_prefix = f"{prefix}{run_ts[:4]}/{run_ts[4:6]}/{run_ts[6:8]}/{run_ts}/"
+    key = run_prefix + "manifest.json"
+    raw = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    manifest = json.loads(raw)
+    _need(manifest, MANIFEST_KEYS, "manifest.json")
+    if manifest["prefix"] != run_prefix:
+        raise ExportFormatError(f"manifest at {key} names prefix {manifest['prefix']!r}, not {run_prefix!r}")
+    for name, meta in (manifest["files"] or {}).items():
+        if not str((meta or {}).get("key", "")).startswith(run_prefix):
+            raise ExportFormatError(f"manifest.files.{name} is outside the run's prefix {run_prefix!r}")
+    return {"export_version": manifest["export_version"], "env": manifest["env"], "manifest_key": key,
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(), "run_ts": run_ts, "finished_at": manifest.get("finished_at"),
+            "node_count": manifest["node_count"], "rel_count": manifest["rel_count"]}
+
+
+def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma", run_ts: str = "") -> Tuple[Dict[str, Any], bytes, bytes]:
+    """latest.json (or, with ``run_ts``, that stored run) -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
     manifest's sha256 against latest.json's, each file's size and sha256 against manifest.files. Returns the evidence block,
     the nodes bytes and the relationships bytes."""
     import hashlib
 
-    latest_raw = s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read()
-    latest = json.loads(latest_raw)
+    if run_ts:
+        latest = _stored_run_pointer(s3, bucket, prefix, plane, run_ts)
+    else:
+        latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
     _need(latest, LATEST_KEYS, "latest.json")
     if latest["export_version"] != EXPORT_VERSION:
         raise ExportFormatError(f"latest.json export_version is {latest['export_version']!r}, this loader reads {EXPORT_VERSION}")
@@ -900,7 +928,8 @@ def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tupl
             raise ExportFormatError(f"manifest.files has no {name!r} (has {sorted(files)})")
         _need(files[name], FILE_KEYS, f"manifest.files.{name}")
     blobs: Dict[str, bytes] = {}
-    integrity: Dict[str, Any] = {"manifest_sha256_matches_latest": manifest_ok}
+    # a stored run has no pointer: the comparison did not happen, and the evidence says so instead of saying it matched
+    integrity: Dict[str, Any] = {"manifest_sha256_matches_latest": None if run_ts else manifest_ok}
     for name in ("nodes", "relationships"):
         meta = files[name]
         raw = s3.get_object(Bucket=bucket, Key=meta["key"])["Body"].read()
@@ -1343,14 +1372,14 @@ def _batches(rows: List[Any], n: int = BATCH, max_bytes: int = BATCH_BYTES) -> I
 
 
 def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False,
-                vectors: str = "") -> Dict[str, Any]:
+                vectors: str = "", run_ts: str = "") -> Dict[str, Any]:
     """``vectors`` says what to do with embedding-like properties (lists of 32 or more numbers): ``vecf32`` stores
     them as the engine's vector type, ``plain`` as ordinary lists, ``skip`` leaves them out. Left empty, a load
     that sees any refuses to start (a dry run reports them)."""
     if vectors not in ("", "vecf32", "plain", "skip"):
         raise ValueError(f"unknown --vectors mode {vectors!r}")
     prefix = prefix.rstrip("/") + "/"
-    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma")
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma", run_ts)
     manifest = block["manifest"]
     run_prefix = manifest["prefix"]
     evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
@@ -1674,10 +1703,10 @@ COMPARE_NODE_PAGE = 250  # nodes come back WITH their properties (titles, descri
 
 
 def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE,
-                   node_page: int = COMPARE_NODE_PAGE, flow_weight_mode: str = "strict") -> Dict[str, Any]:
+                   node_page: int = COMPARE_NODE_PAGE, flow_weight_mode: str = "strict", run_ts: str = "") -> Dict[str, Any]:
     if flow_weight_mode not in FLOW_MODES:
         raise ValueError(f"flow_weight_mode must be one of {FLOW_MODES}")
-    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma", run_ts)
     ex_flow: "collections.Counter" = collections.Counter()
     fk_flow: "collections.Counter" = collections.Counter()
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
@@ -2673,6 +2702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sc.add_argument("--graph", required=True, help="graph key compared with the export (read only on both sides)")
     sc.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sc.add_argument("--prefix", default="neo4j-backups/gamma/")
+    sc.add_argument("--run-ts", default="", help="compare with this stored run (YYYYMMDDTHHMMSSZ) instead of the latest one")
     sc.add_argument("--flow-weight-mode", default="strict", choices=list(FLOW_MODES),
                     help="strict (default): the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences, "
                          "which is what a load against the export it was loaded from requires; info: the count is printed and does not decide "
@@ -2683,6 +2713,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
+    sub.choices["export-load"].add_argument("--run-ts", default="", help="load this stored run (YYYYMMDDTHHMMSSZ) instead of the latest one")
     sub.choices["export-load"].add_argument("--vectors", default="", choices=["", "vecf32", "plain", "skip"],
                                             help="what to do with embedding-like properties; required when present")
     a = p.parse_args(argv)
@@ -2738,7 +2769,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode)
+            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
+                                      run_ts=a.run_ts)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
             evidence = ensure_vector_indexes(fn)
@@ -2750,7 +2782,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors)
+            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors, run_ts=a.run_ts)
     except EmptyRefused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

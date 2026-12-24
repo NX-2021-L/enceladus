@@ -212,6 +212,36 @@ class WriterFormatTests(unittest.TestCase):
         with self.assertRaises(ops.ExportFormatError):
             ops.export_load(_Fn(GOOD), _export(bucket="other"), "b", "neo4j-backups/gamma/", "r", dry_run=True)
 
+    def test_a_stored_run_is_read_by_its_run_ts_without_latest_json(self):
+        s3 = _export()
+        run = _run_prefix(s3)
+        ts = run.rstrip("/").rsplit("/", 1)[1]
+        del s3.files["neo4j-backups/gamma/latest.json"]
+        ev = ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True, run_ts=ts)
+        self.assertEqual((ev["run_prefix"], ev["latest"]["run_ts"]), (run, ts))
+        self.assertIsNone(ev["integrity"]["manifest_sha256_matches_latest"])  # nothing to compare with, and it says so
+        self.assertTrue(ev["integrity"]["nodes"]["sha256_matches"])
+
+    def test_a_stored_run_is_refused_when_its_manifest_or_files_do_not_belong_to_it(self):
+        s3 = _export()
+        run = _run_prefix(s3)
+        ts = run.rstrip("/").rsplit("/", 1)[1]
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", "latest")
+        good = s3.files[run + "manifest.json"]
+        for change in (lambda m: m.update(prefix="x/"), lambda m: m["files"]["nodes"].update(key="x/nodes"),
+                       lambda m: m.update(env="prod")):
+            manifest = json.loads(good)
+            change(manifest)
+            s3.files[run + "manifest.json"] = json.dumps(manifest).encode()
+            with self.assertRaises(ops.ExportFormatError):
+                ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", ts)
+        s3.files[run + "manifest.json"] = good
+        key = json.loads(good)["files"]["nodes"]["key"]
+        s3.files[key] = s3.files[key] + b"x"
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", ts)
+
     # integrity: the writer's own sha256 and size, checked before a row is counted
     def test_the_evidence_carries_the_integrity_result(self):
         ev = ops.export_load(_Fn(GOOD), _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
