@@ -2321,6 +2321,39 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_reopen
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-U07: github.pr.ready and github.pr.label, in checkout_service (desk_writes.py). Routes only: no new function, grant or table.
+  RoutePostCheckoutByProjectTaskByTaskIdPrReady:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_ready
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrReady:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_ready
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdPrLabel:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/pr_label
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdPrLabel:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/pr_label
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   # ENC-TSK-T66-0R (BRD DOC-DAA271DB76AF): the Actions run desk writes, in checkout_service (desk_runs.py). Routes only: no
   # new function, grant or table. Each verb checks its caller itself.
   RoutePostCheckoutByProjectTaskByTaskIdRunRerun:
