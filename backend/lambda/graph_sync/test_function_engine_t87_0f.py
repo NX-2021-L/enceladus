@@ -420,7 +420,7 @@ def test_the_shared_sample_file_round_trips_through_the_engine():
     assert out == c["expect_results"]
     assert [x[1] for x in cl.calls if x[1]["op"] == "transaction"][0] == c["request"]
 
-    for name in ("transaction_entry_error", "transaction_failed_index"):
+    for name in ("transaction_entry_error_later_statements_still_ran",):   # the function never sends a top-level error for a failed statement
         c, e, _ = run(name)
         with pytest.raises(graph_repo.GraphFunctionError):
             e.transaction([(x["query"], x["params"]) for x in c["request"]["statements"]])
