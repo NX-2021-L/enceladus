@@ -156,6 +156,8 @@ describe('decide through the kit path', () => {
   it('approve sends If-Match, Idempotency-Key and shows the receipt inline', async () => {
     await mount(<EscalationsRoute />)
     await openRow('DVP-ESC-100')
+    // the evidence list names records too: each has its copy button
+    expect(document.body.querySelector('li code [data-copy-id="DVP-TSK-1"]')).toBeTruthy()
     await click(byText('button', 'Approve & apply'))
     const p = posts()
     expect(p.length).toBe(1)

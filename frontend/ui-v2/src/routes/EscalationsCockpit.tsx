@@ -654,7 +654,7 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
         <Container header={<Header variant="h3">Evidence</Header>}>
           <ul>
             {card.evidence.map((e, i) => (
-              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code>{e.ref}</code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
+              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code><TextWithIds text={e.ref} /></code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
             ))}
           </ul>
         </Container>
