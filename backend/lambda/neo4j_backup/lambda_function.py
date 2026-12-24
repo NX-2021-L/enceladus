@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -845,9 +846,12 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
 
 
 # ---------------------------------------------------------------------------
-# Read comparison mode (ENC-TSK-T87-0H). A separate mode of this function: an event {"mode": "read_compare", "run_id": <32 hex>, "statements":
-# [ids]} runs listed read statements, by id, on Neo4j in read transactions and writes DIGESTS (never rows) under the backup prefix. The statement
-# text comes only from the shipped list read_statements.json, never from the event. Gamma only: it refuses on any other environment before it
+# Read comparison mode (ENC-TSK-T87-0H). A separate mode of this function: an event {"mode": "read_compare", "event_time": <UTC time of the
+# schedule firing>, "statements": [ids]} runs listed read statements, by id, on Neo4j in read transactions and writes the digest document under
+# the backup prefix, plus read-compare/latest.json that names it. The run id is derived from the event time, so each firing has its own
+# document and a repeated firing of the same time writes the same one. The scheduled event is the only way in: the graph-plane ops job reads
+# the document and latest.json from S3 and holds no right to invoke this function. The statement text comes only from the shipped list
+# read_statements.json, never from the event. Gamma only: it refuses on any other environment before it
 # opens a connection. An event without "mode" never reaches this code, so the nightly export is as before.
 # ---------------------------------------------------------------------------
 
@@ -863,13 +867,13 @@ def _read_compare_check(event, cfg):
         raise ReadCompareRefused("read_compare runs on gamma only (this function is %s)" % cfg["env"])
     if event.get("source_engine"):
         raise ReadCompareRefused("read_compare reads Neo4j only; source_engine must not be set")
-    run_id = str(event.get("run_id", ""))
-    if len(run_id) != 32 or any(c not in "0123456789abcdef" for c in run_id):
-        raise ReadCompareRefused("run_id must be 32 lowercase hex characters")
-    extra = set(event) - {"mode", "run_id", "statements"}
+    extra = set(event) - {"mode", "event_time", "statements"}
     if extra:
         raise ReadCompareRefused("unknown event keys: %s" % ", ".join(sorted(extra)))
-    return run_id
+    event_time = str(event.get("event_time", ""))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", event_time):
+        raise ReadCompareRefused("event_time must be the UTC time of the schedule firing, like 2026-12-25T04:20:00Z")
+    return hashlib.sha256(event_time.encode()).hexdigest()[:32]
 
 
 def _load_read_statements():
@@ -907,9 +911,13 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
             t0 = time.time()
             docs[i] = canon.run_statement(listed[i], execute, titles, paging=canon.paging_for("neo4j", canon.rule_of(listed[i])))
             docs[i]["ms"] = int((time.time() - t0) * 1000)
-    document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "env": cfg["env"], "statements": docs}
+    document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "event_time": event["event_time"], "env": cfg["env"], "statements": docs}
     key = "%sread-compare/%s/neo4j.json" % (cfg["prefix"], run_id)
-    written = _put_json(s3 or _get_s3(), cfg["bucket"], key, document)
+    s3 = s3 or _get_s3()
+    written = _put_json(s3, cfg["bucket"], key, document)
+    # the pointer is written last: a reader that finds it finds a complete document
+    _put_json(s3, cfg["bucket"], "%sread-compare/latest.json" % cfg["prefix"],
+              {"run_id": run_id, "event_time": event["event_time"], "key": key, "bytes": written["bytes"], "sha256": written["sha256"], "env": cfg["env"]})
     return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"],
             "sha256": written["sha256"], "ms": int((time.time() - started) * 1000),
             "statements": [dict(canon.summary(docs[i]), ms=docs[i]["ms"]) for i in wanted]}

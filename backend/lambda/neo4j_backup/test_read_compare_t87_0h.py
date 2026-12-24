@@ -24,7 +24,12 @@ _spec.loader.exec_module(ops)
 
 LISTED = ops.read_statements()
 RUN_IDS = sorted(i for i, s in LISTED.items() if s["class"] == "RUN")
-RID = "a" * 32
+import datetime
+import hashlib
+
+EVENT_TIME = "2026-12-25T04:20:00Z"
+RID = hashlib.sha256(EVENT_TIME.encode()).hexdigest()[:32]       # the run id is derived from the schedule's firing time
+NOW = datetime.datetime(2026, 12, 25, 6, 0, 0, tzinfo=datetime.timezone.utc)   # the ops job reads the digest 100 minutes later
 
 
 class Rec(dict):
@@ -171,8 +176,8 @@ CFG = {"bucket": "b", "prefix": "neo4j-backups/gamma/", "env": "gamma"}
 
 
 def run_neo4j(driver, event=None, s3=None):
-    ev = dict({"mode": "read_compare", "run_id": RID}, **(event or {}))
-    return lf._read_compare(driver, None, CFG, ev, RID, s3=s3 or FakeS3())
+    ev = dict({"mode": "read_compare", "event_time": EVENT_TIME}, **(event or {}))
+    return lf._read_compare(driver, None, CFG, ev, lf._read_compare_check(ev, dict(CFG)), s3=s3 or FakeS3())
 
 
 # ---- the canonical form --------------------------------------------------------------------------------------------------------------
@@ -272,14 +277,15 @@ def test_the_mode_refuses_on_production_before_anything_is_opened(monkeypatch):
     monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: opened.append("credentials") or {})
     monkeypatch.setattr(lf, "_open_driver", lambda creds: opened.append("driver"))
     with pytest.raises(lf.BackupError) as exc:
-        lf.lambda_handler({"mode": "read_compare", "run_id": RID}, None)
+        lf.lambda_handler({"mode": "read_compare", "event_time": EVENT_TIME}, None)
     assert "gamma only" in str(exc.value) and opened == []
 
 
 def test_the_mode_accepts_only_its_own_keys_and_ids_of_the_shipped_list(monkeypatch):
     monkeypatch.setenv("BACKUP_ENV", "gamma")
-    for bad in ({"statement": "MATCH (n) DETACH DELETE n"}, {"cypher": "x"}, {"dry_run": True}, {"source_engine": "falkordb"}, {"run_id": "nothex"}):
-        ev = dict({"mode": "read_compare", "run_id": RID}, **bad)
+    for bad in ({"statement": "MATCH (n) DETACH DELETE n"}, {"cypher": "x"}, {"dry_run": True}, {"source_engine": "falkordb"}, {"run_id": RID},
+                {"event_time": "nothex"}, {"event_time": "2026-12-25 04:20:00"}, {"event_time": ""}):
+        ev = dict({"mode": "read_compare", "event_time": EVENT_TIME}, **bad)
         with pytest.raises(lf.ReadCompareRefused):
             lf._read_compare_check(ev, CFG)
     with pytest.raises(lf.ReadCompareRefused):
@@ -357,34 +363,30 @@ class FakeFunction:
         return {"header": [[1, c] for c in cols], "rows": [[r[c] for c in cols] for r in rows], "counters": {}}
 
 
-class FakeLambda:
-    def __init__(self, driver, s3):
-        self.driver, self.s3, self.events = driver, s3, []
-
-    def invoke(self, FunctionName, InvocationType, Payload):
-        assert FunctionName == "enceladus-neo4j-backup-gamma"
-        event = json.loads(Payload)
-        self.events.append(event)
-        body = json.dumps(lf._read_compare(self.driver, None, CFG, event, event["run_id"], s3=self.s3)).encode()
-        import io
-        return {"Payload": io.BytesIO(body)}
+def write_neo4j_side(driver, s3, event_time=EVENT_TIME):
+    """What the scheduled gamma backup function does at the rule's firing: the digest document and latest.json in S3 (no lambda call)."""
+    ev = {"mode": "read_compare", "event_time": event_time}
+    run_id = lf._read_compare_check(ev, dict(CFG))
+    return lf._read_compare(driver, None, CFG, ev, run_id, s3=s3)
 
 
-def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=None, dialect_error=None):
+def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=None, dialect_error=None, now=NOW):
     s3 = s3 or FakeS3()
+    if not s3.objects:
+        write_neo4j_side(FakeNeo4j(neo_tamper), s3)
     fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(fal_tamper, cap, too_large, dialect_error))
-    lam = FakeLambda(FakeNeo4j(neo_tamper), s3)
-    return ops.read_compare(fn, lam, s3, "c" * 32), lam
+    return ops.read_compare(fn, s3, "b", "neo4j-backups/gamma/", "c" * 32, now=now), s3
 
 
 def test_equal_engines_pass_and_every_statement_is_accounted_for():
-    ev, lam = run_command()
+    ev, s3 = run_command()
     assert ev["passed"] is True and ev["differing_statements"] == []
     assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 51
     assert len(ev["refused_by_design"]) == 12 and all(not r["sent_to_engine"] for r in ev["refused_by_design"])
     assert len(ev["dialect"]) == 7 and ev["dialect_forms_compared"] is True
     assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"}
-    assert len(lam.events) == 1 and set(lam.events[0]) == {"mode", "run_id"}                  # nothing but the mode and a run id goes to the function
+    assert ev["neo4j"]["event_time"] == EVENT_TIME and ev["neo4j"]["run_id"] == RID and ev["neo4j"]["age_h"] == 1.67
+    assert {k for (_b, k) in s3.objects} == {"neo4j-backups/gamma/read-compare/%s/neo4j.json" % RID, "neo4j-backups/gamma/read-compare/latest.json"}
     assert ev["no_row_contents"] is True and "Fix the" not in json.dumps(ev)
 
 
@@ -392,12 +394,11 @@ def test_a_difference_that_stays_on_the_second_read_is_reported_with_the_record_
     def tamper(sid, params, rows):
         return [dict(r, v=9.0) if sid == "R40" or r.get("rid") == "ENC-TSK-3" and sid == "R12" else r for r in rows]
 
-    ev, lam = run_command(fal_tamper=tamper)
+    ev, _ = run_command(fal_tamper=tamper)
     bad = {s["id"]: s for s in ev["statements"] if s["result"] not in ("equal", "expected_difference")}
-    assert "R12" in bad and bad["R12"]["read_twice"] == "differs on both reads"
+    assert "R12" in bad and bad["R12"]["read_twice"] == "differs on both FalkorDB reads"
     assert {d["key"] for d in bad["R12"]["differing"]} == {"ENC-TSK-3"} and bad["R12"]["differing"][0]["fields"] == ["v"]
     assert ev["passed"] is False and "R12" in ev["differing_statements"]
-    assert len(lam.events) == 2 and lam.events[1]["statements"] == sorted(bad)             # the second read asks only for what differed
 
 
 def test_a_difference_that_goes_away_on_the_second_read_is_not_reported():
@@ -409,9 +410,9 @@ def test_a_difference_that_goes_away_on_the_second_read_is_not_reported():
             return rows[:1] if state["n"] == 1 else rows
         return rows
 
-    ev, lam = run_command(fal_tamper=tamper)
+    ev, _ = run_command(fal_tamper=tamper)
     r06 = next(s for s in ev["statements"] if s["id"] == "R06")
-    assert r06["result"] == "equal" and "second read" in r06["read_twice"] and ev["passed"] is True
+    assert r06["result"] == "equal" and "second FalkorDB read" in r06["read_twice"] and ev["passed"] is True
 
 
 def test_a_reply_at_the_row_cap_or_over_the_size_limit_fails_the_run():
@@ -422,18 +423,62 @@ def test_a_reply_at_the_row_cap_or_over_the_size_limit_fails_the_run():
     assert r08["result"] == "fails_cap_or_size" and ev["passed"] is False
 
 
-def test_the_digest_read_back_must_match_the_checksum_the_function_reported():
+def test_the_digest_document_must_match_the_checksum_latest_json_recorded():
     s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    doc_key = ("b", "neo4j-backups/gamma/read-compare/%s/neo4j.json" % RID)
+    s3.objects[doc_key] = s3.objects[doc_key] + b" "                      # one byte more than latest.json recorded
+    with pytest.raises(RuntimeError, match="sha256 and size"):
+        run_command(s3=s3)
 
-    class Tampering(FakeS3):
-        def get_object(self, Bucket, Key):
-            import io
-            return {"Body": io.BytesIO(b"{}")}
 
-    fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(lambda sid, p, rows: rows[:1] if sid == "R06" else rows))
-    lam = FakeLambda(FakeNeo4j(), s3)
-    ev = ops.read_compare(fn, lam, Tampering(), "c" * 32)
-    assert ev["detail_unavailable"] and "sha256" in ev["detail_unavailable"] and ev["passed"] is False
+def test_an_old_or_missing_digest_is_refused_not_compared():
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    with pytest.raises(RuntimeError, match="30 h"):
+        run_command(s3=s3, now=NOW + datetime.timedelta(hours=30))          # the schedule did not run today
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(None, None, None, None))
+    with pytest.raises(KeyError):                                              # the scheduled run never wrote anything: no latest.json
+        ops.read_compare(fn, FakeS3(), "b", "neo4j-backups/gamma/", "c" * 32, now=NOW)
+
+
+def test_each_firing_has_its_own_document_and_latest_json_is_written_last_and_names_it():
+    a, b = FakeS3(), FakeS3()
+    first = write_neo4j_side(FakeNeo4j(), a)
+    again = write_neo4j_side(FakeNeo4j(), b)                                 # the same firing time: the same run id, the same key
+    assert first["run_id"] == again["run_id"] == RID and first["key"] == again["key"]
+    other = write_neo4j_side(FakeNeo4j(), a, "2026-12-26T04:20:00Z")
+    assert other["run_id"] != RID and len({k for (_b, k) in a.objects if k.endswith("neo4j.json")}) == 2
+    latest = json.loads(a.objects[("b", "neo4j-backups/gamma/read-compare/latest.json")])
+    assert latest["run_id"] == other["run_id"] and latest["key"] == other["key"] and latest["sha256"] == other["sha256"]
+
+
+def test_the_ops_job_holds_no_way_to_invoke_the_backup_function():
+    text = Path(ops.__file__).read_text()
+    assert "backup_lambda_client" not in text and "READ_COMPARE_BACKUP_FUNCTION" not in text
+    assert "neo4j-backup" not in text.split("def read_compare")[1].split("def _falkordb_side")[0] if "def _falkordb_side" in text.split("def read_compare")[1] else True
+    import inspect
+    assert list(inspect.signature(ops.read_compare).parameters)[:2] == ["fn", "s3"]
+
+
+def test_the_rule_gets_a_second_target_on_the_existing_permission_and_no_new_right():
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+    Loader.add_multi_constructor("!", lambda l, suffix, node: l.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+                                 else l.construct_sequence(node) if isinstance(node, yaml.SequenceNode) else l.construct_mapping(node))
+    res = yaml.load((_HERE.parents[2] / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text(), Loader)["Resources"]
+    targets = res["Neo4jBackupSecondSchedule"]["Properties"]["Targets"]
+    assert res["Neo4jBackupSecondSchedule"]["Condition"] == "FalkorDBStageOn"                       # the rule exists on gamma at a stage other than neo4j only
+    second = [t for t in targets if isinstance(t, dict) and t.get("Id") == "neo4j-read-compare"]
+    assert len(second) == 1 and targets.index(second[0]) == 1
+    gated = [None, second[0]]
+    tr = second[0]["InputTransformer"]
+    assert tr["InputPathsMap"] == {"t": "$.time"} and json.loads(tr["InputTemplate"].replace("<t>", EVENT_TIME)) == {"mode": "read_compare", "event_time": EVENT_TIME}
+    assert res["Neo4jBackupSecondPermission"]["Properties"]["SourceArn"] == "Neo4jBackupSecondSchedule.Arn"      # the existing permission covers it
+    perms = [k for k, r in res.items() if r.get("Type") == "AWS::Lambda::Permission" and r["Properties"].get("FunctionName") == "Neo4jBackupFunction"]
+    assert all(res[k]["Properties"]["Principal"] == "events.amazonaws.com" for k in perms)       # no principal other than the schedule can invoke it
 
 
 # ---- the review points ----------------------------------------------------------------------------------------------------------
@@ -457,16 +502,10 @@ def test_only_an_engine_refusal_of_the_text_counts_as_a_rejection_anything_else_
     assert not ops.is_engine_refusal("ResponseError Unknown function 'foo'")
 
 
-def test_the_backup_function_client_never_retries_and_waits_longer_than_the_function_runs():
-    client = ops.backup_lambda_client()
-    cfg = client.meta.config
-    assert cfg.read_timeout == 910 and cfg.connect_timeout == 5 and cfg.retries["total_max_attempts"] == 1
-
-
-def test_the_ops_job_timeout_covers_two_runs_of_the_backup_function():
+def test_the_ops_job_timeout_covers_the_falkordb_side():
     import yaml
     wf = yaml.safe_load((_HERE.parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
-    assert wf["jobs"]["ops"]["timeout-minutes"] >= 2 * 15 + 10          # two 15-minute runs of the function plus the FalkorDB side
+    assert wf["jobs"]["ops"]["timeout-minutes"] >= 25          # the FalkorDB side of 51 statements, each read twice when it differs, with a margin
 
 
 def test_nan_and_infinity_have_fixed_forms_the_same_on_both_engines():
@@ -519,13 +558,13 @@ def test_a_path_that_is_longer_on_one_engine_is_reported_by_pair_and_a_missing_e
     assert set(bad) == {"R03", "R51"} and ev["passed"] is False
     assert bad["R03"]["differing"][0]["run"] == "%s>%s" % canon.ANCHORS[:2]
     assert bad["R51"]["differing"] == [{"run": "export", "key": "N7", "fields": [], "side": "neo4j_only"}]
-    assert bad["R03"]["read_twice"] == "differs on both reads"
+    assert bad["R03"]["read_twice"] == "differs on both FalkorDB reads"
 
 
 def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkeypatch):
     monkeypatch.setitem(canon.EXPORT_PAGES["neo4j"], "export_nodes", 3)
     monkeypatch.setitem(canon.EXPORT_PAGES["falkordb"], "export_nodes", 2)
-    ev, lam = run_command()
+    ev, _ = run_command()
     r51 = next(s for s in ev["statements"] if s["id"] == "R51")
     assert r51["result"] == "equal" and r51["neo4j"]["rows"] == r51["falkordb"]["rows"] == 7
     assert canon.paging_for("falkordb", "export_nodes")["next"](41) == 42 and canon.paging_for("neo4j", "export_rels")["start"] == ""
@@ -556,12 +595,12 @@ def different_but_right(sid, params, rows):
 
 
 def test_engines_that_answer_correctly_but_differently_pass_the_run():
-    ev, lam = run_command(fal_tamper=different_but_right)
+    ev, _ = run_command(fal_tamper=different_but_right)
     bad = [(s["id"], s["result"]) for s in ev["statements"] if s["result"] not in ("equal", "expected_difference", "informative_difference")]
     assert bad == [] and ev["passed"] is True
     r26 = next(s for s in ev["statements"] if s["id"] == "R26")
     assert r26["result"] == "informative_difference" and "R62" in r26["note"]
-    assert len(lam.events) == 1                                                  # nothing differed, so there was no second read
+    assert all("read_twice" not in x for x in ev["statements"])                  # nothing differed, so there was no second read
 
 
 def test_one_row_that_is_really_missing_fails_the_run_in_every_kind_of_statement():
