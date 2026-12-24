@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { BubbleMenu, type BubbleMenuProps } from './BubbleMenu'
-import { usePhoneShellStore } from './phoneShell'
+import { loadOrFallback, usePhoneShellStore } from './phoneShell'
 import { PhoneSearchBar, chosenFor, withChosen } from '../search/PhoneSearchBar'
 import type { Query } from '@io-kit/search'
 import { isDetailPath } from './PhoneBubble'
@@ -179,6 +179,17 @@ describe('filters and sort on a search page', () => {
     expect(host.textContent).toContain('24 results')
     bar({ operation: 'and', tokens: [{ operator: ':', value: 'tide table' }] })
     expect(host.textContent).toContain('“tide table”')
+  })
+})
+
+describe('when the bubble cannot be downloaded', () => {
+  it('tries once more, then shows the stand-in instead of taking the page down', async () => {
+    const once = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue('bubble')
+    expect(await loadOrFallback(once, 'stand-in')).toEqual({ default: 'bubble' })
+    expect(once).toHaveBeenCalledTimes(2)
+    const never = vi.fn().mockRejectedValue(new Error('gone'))
+    expect(await loadOrFallback(never, 'stand-in')).toEqual({ default: 'stand-in' })
+    expect(never).toHaveBeenCalledTimes(2)
   })
 })
 
