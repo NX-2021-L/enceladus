@@ -138,7 +138,7 @@ class TestNegativeControl(unittest.TestCase):
             r"\1- !If [IsArm64, !Ref AppConfigExtensionLayerArnArm64, !Ref AppConfigExtensionLayerArnX86]",
             mutant,
         )
-        assert n == 5, f"expected to re-wrap 5 AppConfig layer selectors, re-wrapped {n}"
+        assert n == 4, f"expected to re-wrap 4 AppConfig layer selectors, re-wrapped {n}"
         return mutant
 
     def test_arm64_function_with_x86_declared_layer_fails_the_gate(self):
@@ -150,8 +150,8 @@ class TestNegativeControl(unittest.TestCase):
         --scope declared can no longer resolve AWS-AppConfig-Extension:147's
         architecture and attribute a per-function [FAIL] to it the way it did
         pre-Q22. AC-7 (fails-closed count reconciliation) is what catches the
-        mutant instead: 5 functions carry (32 before ENC-TSK-T77 removed
-        the layer from 27 flag-less functions) a Layers attachment the reinstated
+        mutant instead: 4 functions carry (32 before ENC-TSK-T77 removed
+        the layer from 28 flag-less functions) a Layers attachment the reinstated
         IsArm64 conditional routes through, the declared-scope closure
         resolves zero of them, and a "zero attachments evaluated" run is
         exactly the vacuous-pass shape AC-7 exists to refuse."""
