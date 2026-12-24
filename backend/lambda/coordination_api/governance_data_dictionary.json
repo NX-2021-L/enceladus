@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.03",
-  "updated_at": "2026-12-24T01:36:40Z",
-  "last_change_summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed.",
+  "version": "2026-12-24.04",
+  "updated_at": "2026-12-24T02:17:09Z",
+  "last_change_summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12967,6 +12967,11 @@
       "version": "2026-12-24.03",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.04",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed."
     }
   ]
 }
