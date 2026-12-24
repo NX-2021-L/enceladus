@@ -4399,6 +4399,12 @@ Resources:
       # FeedPublisherSqsTrigger above.
       FunctionResponseTypes:
         - ReportBatchItemFailures
+      # ENC-ISS-982: at most two concurrent invocations. On 2026-12-21 about 100 records closed in 30 s ran in
+      # parallel (237 invocations in 10 minutes), deadlocked on one Neo4j hub node and timed out at 60 s, and 77
+      # messages reached the dead-letter queue. Two is the smallest value Lambda accepts; FIFO order per record
+      # is unchanged. (Production render differs from before by exactly this property.)
+      ScalingConfig:
+        MaximumConcurrency: 2
       Enabled: !If [IsGamma, false, true]
 
   # ---------------------------------------------------------------------------
