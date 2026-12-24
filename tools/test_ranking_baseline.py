@@ -8,8 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ranking_baseline as rb  # noqa: E402
 
 
-def _answer(ids, algo="cypher_fallback"):
-    body = {"nodes": [{"record_id": i} for i in ids]}
+def _answer(ids, algo="cypher_fallback", graph=True):
+    body = {"nodes": [{"record_id": i} for i in ids], "signal_availability": {"vector": True, "graph": graph, "keyword": True}}
     if algo is not None:
         body["graph_algorithm"] = algo
     return json.dumps({"result": body})
@@ -51,6 +51,17 @@ class Tests(unittest.TestCase):
         r = rb.compare(base, cand)
         self.assertEqual(r["compared"], 1)
         self.assertTrue(r["skipped"][0]["why"].startswith("algorithm unknown"))
+
+    def test_the_share_of_answers_without_a_graph_signal_is_reported_on_its_own_and_a_worse_candidate_is_flagged(self):
+        base = rb.take("gamma", ["x", "y", "z", "w"], 3, "cypher_fallback", runner=_runner(
+            {"x": _answer(list("abc")), "y": _answer(list("abc"), graph=False), "z": _answer(list("abc")), "w": _answer(list("abc"))}))
+        self.assertEqual((base["summary"]["no_graph_signal"], base["summary"]["no_graph_signal_share"]), (1, 0.25))
+        cand = rb.take("gamma", ["x", "y", "z", "w"], 3, "cypher_fallback", runner=_runner(
+            {"x": _answer(list("abc")), "y": _answer(list("abc"), graph=False), "z": _answer(list("abc"), graph=False), "w": _answer(list("abc"))}))
+        r = rb.compare(base, cand)
+        self.assertEqual(r["no_graph_signal_share"], {"baseline": 0.25, "candidate": 0.5, "worse_on_candidate": True})
+        same = rb.compare(base, base)
+        self.assertFalse(same["no_graph_signal_share"]["worse_on_candidate"])
 
     def test_identical_lists_are_perfect_and_a_mismatched_anchor_is_left_out(self):
         base = rb.take("gamma", ["x", "y"], 5, "cypher_fallback", runner=_runner({"x": _answer(list("abcde")), "y": _answer(["q"], "inproc_ppr")}))

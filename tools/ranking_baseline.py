@@ -73,8 +73,10 @@ def parse_answer(text: str) -> Dict[str, Any]:
     try:
         obj = json.loads(text)
     except ValueError:
-        return {"ids": [], "algorithm": None, "parse_error": True}
-    return {"ids": find_ids(obj), "algorithm": find_key(obj, "graph_algorithm"), "parse_error": False}
+        return {"ids": [], "algorithm": None, "graph_signal": None, "parse_error": True}
+    avail = find_key(obj, "signal_availability")
+    graph = avail.get("graph") if isinstance(avail, dict) else None  # True/False when the answer says; None when it does not
+    return {"ids": find_ids(obj), "algorithm": find_key(obj, "graph_algorithm"), "graph_signal": graph, "parse_error": False}
 
 
 def take(profile: str, anchors: List[str], top_n: int, expect_mode: str, runner=run_elr, clock=time.perf_counter,
@@ -85,14 +87,16 @@ def take(profile: str, anchors: List[str], top_n: int, expect_mode: str, runner=
         try:
             cp = runner(["compact_context", "--mode", "record", "--record-id", rid, "--profile", profile, "--top-n", str(top_n), "--json"])
             ok = cp.returncode == 0
-            parsed = parse_answer(cp.stdout) if ok else {"ids": [], "algorithm": None, "parse_error": False}
+            parsed = parse_answer(cp.stdout) if ok else {"ids": [], "algorithm": None, "graph_signal": None, "parse_error": False}
         except subprocess.TimeoutExpired:
-            ok, parsed = False, {"ids": [], "algorithm": None, "parse_error": False}
+            ok, parsed = False, {"ids": [], "algorithm": None, "graph_signal": None, "parse_error": False}
         row = {"anchor": rid, "ok": ok, "ids": parsed["ids"][:top_n], "algorithm": parsed["algorithm"],
                "wall_ms": round((clock() - t0) * 1000.0, 1), "parse_error": parsed["parse_error"],
                # an answer that names the WRONG algorithm, or NO algorithm (a wrong reading of the ELR shape would look the same), is out
                "mode_mismatch": bool(ok and parsed["algorithm"] != expect_mode),
-               "algorithm_unknown": bool(ok and parsed["algorithm"] in (None, ""))}
+               "algorithm_unknown": bool(ok and parsed["algorithm"] in (None, "")),
+               # the answer says it had no graph signal (gamma today: 29 of 141 answers): reported on its own, never mixed into the overlap
+               "graph_signal": parsed["graph_signal"], "no_graph_signal": bool(ok and parsed["graph_signal"] is False)}
         if show_shape and ok:
             row["shape"] = {"ids_found": len(parsed["ids"]), "algorithm_found": parsed["algorithm"]}
         rows.append(row)
@@ -100,6 +104,9 @@ def take(profile: str, anchors: List[str], top_n: int, expect_mode: str, runner=
             "summary": {"anchors": len(rows), "ok": sum(1 for r in rows if r["ok"]),
                         "mode_mismatch": sum(1 for r in rows if r["mode_mismatch"]),
                         "algorithm_unknown": sum(1 for r in rows if r["algorithm_unknown"]),
+                        "no_graph_signal": sum(1 for r in rows if r["no_graph_signal"]),
+                        "no_graph_signal_share": round(sum(1 for r in rows if r["no_graph_signal"]) / max(sum(1 for r in rows if r["ok"]), 1), 4),
+                        "graph_signal_not_stated": sum(1 for r in rows if r["ok"] and r["graph_signal"] is None),
                         "empty": sum(1 for r in rows if r["ok"] and not r["ids"]),
                         "wall_ms": percentiles([r["wall_ms"] for r in rows if r["ok"]])}}
 
@@ -160,6 +167,9 @@ def compare(base: Dict[str, Any], cand: Dict[str, Any], top_n: Optional[int] = N
             "spearman": {"mean": round(sum(sp) / len(sp), 4) if sp else None, "n": len(sp)},
             "top1_same_share": round(sum(1 for p in used if p["top1_same"]) / len(used), 4) if used else None,
             "latency_ms": {"baseline": base.get("summary", {}).get("wall_ms"), "candidate": cand.get("summary", {}).get("wall_ms")},
+            "no_graph_signal_share": {"baseline": base["summary"].get("no_graph_signal_share"),
+                                      "candidate": cand["summary"].get("no_graph_signal_share"),
+                                      "worse_on_candidate": (cand["summary"].get("no_graph_signal_share") or 0) > (base["summary"].get("no_graph_signal_share") or 0)},
             "empty_share": {"baseline": round(base["summary"]["empty"] / max(base["summary"]["ok"], 1), 4),
                             "candidate": round(cand["summary"]["empty"] / max(cand["summary"]["ok"], 1), 4)}}
 
