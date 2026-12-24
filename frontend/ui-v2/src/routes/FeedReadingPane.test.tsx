@@ -34,22 +34,19 @@ vi.mock('@tanstack/react-router', () => ({
 
 import { FeedReadingPane } from './FeedReadingPane'
 
-const FX = JSON.parse(readFileSync('node_modules/@io-kit/gates/fixtures/list-star.json', 'utf8')) as { response: Record<string, unknown> }
-const CARD = {
-  ...(FX.response.escalations as Record<string, unknown>[])[0],
-  id: 'ENC-ESC-900', project_id: 'enceladus', kind: 'escalation', family: 'decision', risk: 'high', state: 'pending', title: 'Rotate the signing key',
-  subject: { record_id: 'ENC-TSK-7', project: 'enceladus', version: '3' }, etag: '"e900"', requiredAuth: 'interactive_human',
-  justification: 'The old key is due.', why: undefined, decision: undefined, candidates: undefined, proposedCalls: undefined, diff: undefined, evidence: [{ label: 'Target record', ref: 'ENC-TSK-7' }],
-}
-/** Like the hub (coordination_api `_handle_escalations_feed`): the flat `escalations` list only for the all-projects scope. */
-const hub = (cards: Record<string, unknown>[]) => async (url: string) => {
+type Card = Record<string, unknown>
+type Answer = Record<string, unknown> & { pending: Card[]; terminal: Card[]; escalations?: Card[] }
+const HUB = JSON.parse(readFileSync('src/test/fixtures/escalations-hub.json', 'utf8')) as { allProjects: Answer; singleProject: Answer }
+const CARD = HUB.allProjects.pending[0]!
+/** Answers like the hub: the flat `escalations` list, the only one the kit reads, comes only for the all-projects scope. */
+const hub = (extra: Card[] = []) => async (url: string) => {
   const q = new URL(url, 'https://x.invalid').searchParams
   const states = q.get('state')?.split(',')
-  const served = cards.filter((c) => !states || states.includes(c.state as string))
+  const served = (cards: Card[]) => cards.filter((c) => !states || states.includes(c.state as string))
+  const answer = q.get('project_id') === '*' ? HUB.allProjects : HUB.singleProject
   const body = {
-    success: true, project_id: q.get('project_id'), pending: served.filter((c) => c.state === 'pending'),
-    terminal: served.filter((c) => c.state !== 'pending'), count: served.length,
-    ...(q.get('project_id') === '*' ? { scope: 'all_projects', escalations: served } : {}),
+    ...answer, pending: served([...answer.pending, ...extra]), terminal: served(answer.terminal),
+    ...(answer.escalations ? { escalations: served([...answer.escalations, ...extra]) } : {}),
   }
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
@@ -81,7 +78,7 @@ const feedStays = () => expect(container.querySelector('[data-testid="feed"]')).
 beforeEach(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   taskBody.fail = false
-  authFetch.mockReset().mockImplementation(hub([CARD]))
+  authFetch.mockReset().mockImplementation(hub())
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -108,18 +105,15 @@ describe('FeedReadingPane', () => {
   }, 30_000)
 
   it('opens a decided escalation too, and one that is newer than the list already held', async () => {
-    const decided = { ...CARD, id: 'ENC-ESC-902', state: 'decided', title: 'Already decided' }
-    authFetch.mockImplementation(hub([CARD, decided]))
     await show(hit('escalation', 'ENC-ESC-902'))
     expect(container.querySelector('[data-testid="escalation-pane"]')!.textContent).toContain('Already decided')
     expect(link()!.textContent).toBe('Open its page')
-    authFetch.mockImplementation(hub([CARD, decided, { ...CARD, id: 'ENC-ESC-903', title: 'Just arrived' }]))
+    authFetch.mockImplementation(hub([{ ...CARD, id: 'ENC-ESC-903', title: 'Just arrived' }]))
     await show(hit('escalation', 'ENC-ESC-903'))
     expect(container.querySelector('[data-testid="escalation-pane"]')!.textContent).toContain('Just arrived')
   }, 30_000)
 
   it('says so when the escalation cannot be read, and keeps the link', async () => {
-    authFetch.mockImplementation(hub([CARD]))
     await show(hit('escalation', 'ENC-ESC-901'))
     expect(container.textContent).toContain('This escalation could not be loaded here.')
     expect(link()!.getAttribute('href')).toBe('/escalations/ENC-ESC-901')

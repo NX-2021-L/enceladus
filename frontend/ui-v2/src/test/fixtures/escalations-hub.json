@@ -1,0 +1,610 @@
+{
+ "_about": "Shape of GET /api/v1/coordination/escalations as gamma served it on 2026-12-24 (envelopes and the decided card; gamma had no pending card, so that one follows _render_escalation_diff). Every value is invented.",
+ "allProjects": {
+  "success": true,
+  "project_id": "*",
+  "pending": [
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-900",
+    "justification": "The old key is due.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "requested",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Rotate the signing key",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-900",
+    "state": "pending",
+    "etag": "\"900\"",
+    "id": "ENC-ESC-900",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": "3"
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "diff": {
+     "mutation_type": "direct_state_override",
+     "target_record_id": "ENC-TSK-7",
+     "renderedAt": "2026-12-24T09:00:00Z",
+     "before": null,
+     "after": null,
+     "drift": false,
+     "field": "status",
+     "current": "open",
+     "requested": "closed"
+    }
+   }
+  ],
+  "terminal": [
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     },
+     {
+      "actor": "00000000",
+      "at": "2026-12-24T09:00:00Z",
+      "event_type": "denied"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-902",
+    "justification": "No longer needed.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "denied",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Already decided",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-902",
+    "state": "decided",
+    "etag": "\"902\"",
+    "id": "ENC-ESC-902",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": ""
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "decision": {
+     "acr": "urn:example:1",
+     "amr": [
+      "swk"
+     ],
+     "assurance": "aal1",
+     "auth_method": "interactive_human",
+     "auth_time": "2026-12-24T09:00:00Z",
+     "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "idempotencyKey": "ENC-ESC-902:deny:1",
+     "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "proof_method": "none",
+     "seq": 1,
+     "decidedAt": "2026-12-24T09:00:00Z",
+     "decider": "person@example.test",
+     "decision": "deny"
+    },
+    "decision_log": [
+     {
+      "acr": "urn:example:1",
+      "amr": [
+       "swk"
+      ],
+      "assurance": "aal1",
+      "auth_method": "interactive_human",
+      "auth_time": "2026-12-24T09:00:00Z",
+      "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "idempotencyKey": "ENC-ESC-902:deny:1",
+      "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proof_method": "none",
+      "seq": 1,
+      "actor": {
+       "id": "person@example.test",
+       "sub": "00000000",
+       "type": "human",
+       "authLevel": "interactive_human"
+      },
+      "at": "2026-12-24T09:00:00Z",
+      "cardEtag": "\"902\"",
+      "cardId": "ENC-ESC-902",
+      "event": "decided",
+      "kind": "escalation",
+      "payloadHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "subject": {
+       "project": "enceladus",
+       "recordId": "ENC-TSK-7",
+       "version": ""
+      },
+      "verdict": "deny"
+     }
+    ],
+    "decision_log_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "decision_log_valid": true
+   }
+  ],
+  "count": 2,
+  "scope": "all_projects",
+  "escalations": [
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-900",
+    "justification": "The old key is due.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "requested",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Rotate the signing key",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-900",
+    "state": "pending",
+    "etag": "\"900\"",
+    "id": "ENC-ESC-900",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": "3"
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "diff": {
+     "mutation_type": "direct_state_override",
+     "target_record_id": "ENC-TSK-7",
+     "renderedAt": "2026-12-24T09:00:00Z",
+     "before": null,
+     "after": null,
+     "drift": false,
+     "field": "status",
+     "current": "open",
+     "requested": "closed"
+    }
+   },
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     },
+     {
+      "actor": "00000000",
+      "at": "2026-12-24T09:00:00Z",
+      "event_type": "denied"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-902",
+    "justification": "No longer needed.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "denied",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Already decided",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-902",
+    "state": "decided",
+    "etag": "\"902\"",
+    "id": "ENC-ESC-902",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": ""
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "decision": {
+     "acr": "urn:example:1",
+     "amr": [
+      "swk"
+     ],
+     "assurance": "aal1",
+     "auth_method": "interactive_human",
+     "auth_time": "2026-12-24T09:00:00Z",
+     "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "idempotencyKey": "ENC-ESC-902:deny:1",
+     "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "proof_method": "none",
+     "seq": 1,
+     "decidedAt": "2026-12-24T09:00:00Z",
+     "decider": "person@example.test",
+     "decision": "deny"
+    },
+    "decision_log": [
+     {
+      "acr": "urn:example:1",
+      "amr": [
+       "swk"
+      ],
+      "assurance": "aal1",
+      "auth_method": "interactive_human",
+      "auth_time": "2026-12-24T09:00:00Z",
+      "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "idempotencyKey": "ENC-ESC-902:deny:1",
+      "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proof_method": "none",
+      "seq": 1,
+      "actor": {
+       "id": "person@example.test",
+       "sub": "00000000",
+       "type": "human",
+       "authLevel": "interactive_human"
+      },
+      "at": "2026-12-24T09:00:00Z",
+      "cardEtag": "\"902\"",
+      "cardId": "ENC-ESC-902",
+      "event": "decided",
+      "kind": "escalation",
+      "payloadHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "subject": {
+       "project": "enceladus",
+       "recordId": "ENC-TSK-7",
+       "version": ""
+      },
+      "verdict": "deny"
+     }
+    ],
+    "decision_log_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "decision_log_valid": true
+   }
+  ],
+  "projects_scanned": 2
+ },
+ "singleProject": {
+  "success": true,
+  "project_id": "enceladus",
+  "pending": [
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-900",
+    "justification": "The old key is due.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "requested",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Rotate the signing key",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-900",
+    "state": "pending",
+    "etag": "\"900\"",
+    "id": "ENC-ESC-900",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": "3"
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "diff": {
+     "mutation_type": "direct_state_override",
+     "target_record_id": "ENC-TSK-7",
+     "renderedAt": "2026-12-24T09:00:00Z",
+     "before": null,
+     "after": null,
+     "drift": false,
+     "field": "status",
+     "current": "open",
+     "requested": "closed"
+    }
+   }
+  ],
+  "terminal": [
+   {
+    "created_at": "2026-12-24T09:00:00Z",
+    "events": [
+     {
+      "actor": "ENC-SES-000",
+      "at": "2026-12-24T09:00:00Z",
+      "detail": {
+       "mutation_type": "direct_state_override",
+       "target_record_id": "ENC-TSK-7"
+      },
+      "event_type": "requested"
+     },
+     {
+      "actor": "00000000",
+      "at": "2026-12-24T09:00:00Z",
+      "event_type": "denied"
+     }
+    ],
+    "expected_version": "3",
+    "expiresAt": "2026-12-27T09:00:00Z",
+    "family": "decision",
+    "item_id": "ENC-ESC-902",
+    "justification": "No longer needed.",
+    "kind": "escalation",
+    "mutation_type": "direct_state_override",
+    "onExpire": "deny",
+    "payload": {
+     "target_status": "closed"
+    },
+    "project_id": "enceladus",
+    "record_type": "escalation",
+    "requested_by": {
+     "agent_type_id": "",
+     "sci_present": false,
+     "session_id": "ENC-SES-000"
+    },
+    "risk": "high",
+    "status": "denied",
+    "target_record_id": "ENC-TSK-7",
+    "target_record_type": "task",
+    "title": "Already decided",
+    "updated_at": "2026-12-24T09:00:00Z",
+    "write_kind": "governed",
+    "write_source": {
+     "channel": "mcp_server",
+     "coordination_request_id": "",
+     "dispatch_id": "",
+     "provider": "ENC-SES-000",
+     "timestamp": "2026-12-24T09:00:00Z"
+    },
+    "record_id": "escalation#ENC-ESC-902",
+    "state": "decided",
+    "etag": "\"902\"",
+    "id": "ENC-ESC-902",
+    "subject": {
+     "record_id": "ENC-TSK-7",
+     "project": "enceladus",
+     "version": ""
+    },
+    "requestedBy": "ENC-SES-000",
+    "createdAt": "2026-12-24T09:00:00Z",
+    "evidence": [
+     {
+      "label": "target",
+      "ref": "ENC-TSK-7"
+     }
+    ],
+    "decision": {
+     "acr": "urn:example:1",
+     "amr": [
+      "swk"
+     ],
+     "assurance": "aal1",
+     "auth_method": "interactive_human",
+     "auth_time": "2026-12-24T09:00:00Z",
+     "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "idempotencyKey": "ENC-ESC-902:deny:1",
+     "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "proof_method": "none",
+     "seq": 1,
+     "decidedAt": "2026-12-24T09:00:00Z",
+     "decider": "person@example.test",
+     "decision": "deny"
+    },
+    "decision_log": [
+     {
+      "acr": "urn:example:1",
+      "amr": [
+       "swk"
+      ],
+      "assurance": "aal1",
+      "auth_method": "interactive_human",
+      "auth_time": "2026-12-24T09:00:00Z",
+      "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "idempotencyKey": "ENC-ESC-902:deny:1",
+      "prevHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "proof_method": "none",
+      "seq": 1,
+      "actor": {
+       "id": "person@example.test",
+       "sub": "00000000",
+       "type": "human",
+       "authLevel": "interactive_human"
+      },
+      "at": "2026-12-24T09:00:00Z",
+      "cardEtag": "\"902\"",
+      "cardId": "ENC-ESC-902",
+      "event": "decided",
+      "kind": "escalation",
+      "payloadHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "subject": {
+       "project": "enceladus",
+       "recordId": "ENC-TSK-7",
+       "version": ""
+      },
+      "verdict": "deny"
+     }
+    ],
+    "decision_log_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "decision_log_valid": true
+   }
+  ],
+  "count": 2
+ }
+}
