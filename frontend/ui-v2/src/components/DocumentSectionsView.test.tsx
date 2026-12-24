@@ -460,6 +460,23 @@ describe('DocumentSectionsView', () => {
     expect(container.textContent).toContain('Changed elsewhere.')
   })
 
+  it('does not carry an open editor and its draft over to another document', async () => {
+    vi.mocked(fetchDocumentManifest).mockImplementation(async (id) => makeManifest({ document_id: id }))
+    await renderView()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Edit section Second"]')?.click())
+    const area = () => container.querySelector<HTMLTextAreaElement>('textarea')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(), 'Draft for the first document.')
+      area()!.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(area()?.value).toBe('Draft for the first document.')
+
+    await renderView({ ...RECORD, document_id: 'DOC-TEST02' })
+    expect(container.querySelector('[aria-label="Edit section Second"]')).not.toBeNull()
+    expect(area()).toBeNull()
+    expect(patchSection).not.toHaveBeenCalled()
+  })
+
   it('has no Edit button for a section without a match, and shows the full text', async () => {
     vi.mocked(fetchDocumentManifest).mockResolvedValue(
       makeManifest({ outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Gone'] }), SECOND_ENTRY] }),

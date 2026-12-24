@@ -38,7 +38,9 @@ export function DocumentSectionsView({ record }: { record: Document }) {
       </Suspense>
     )
   }
-  return <LegacyDocumentSectionsView record={record} />
+  // Keyed by document: the route keeps this component when it goes from one
+  // document to the next, and an open editor must not come along.
+  return <LegacyDocumentSectionsView key={record.document_id} record={record} />
 }
 
 function LegacyDocumentSectionsView({ record }: { record: Document }) {
