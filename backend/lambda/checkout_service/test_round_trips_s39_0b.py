@@ -152,10 +152,13 @@ class RoundTripsPerArcTests(unittest.TestCase):
 
     def test_advance_in_progress_reads_task_once(self):
         tracker = FakeTracker({"item_id": "ENC-TSK-1", "status": "open", "transition_type": "no_code",
-                               "components": [], "active_agent_session": False})
-        with mock.patch.object(co, "_tracker_request", side_effect=tracker):
+                               "components": ["comp-x"], "active_agent_session": False})
+        with mock.patch.object(co, "_tracker_request", side_effect=tracker), \
+                mock.patch.object(co, "_get_components_lifecycle", return_value={}), \
+                mock.patch.object(co, "_get_required_transition_type", return_value=None), \
+                mock.patch.object(co, "_get_component_required_transition_types", return_value=set()):
             r = co._handle_advance("enceladus", "ENC-TSK-1", {
-                "target_status": "in-progress", "provider": PROVIDER, "user_initiated": True,
+                "target_status": "in-progress", "provider": PROVIDER,
                 "active_agent_session_id": PROVIDER})
         self.assertEqual(r["statusCode"], 200)
         # pre-read once (not twice), then checkout POST, status PATCH, post-read, stamp PATCH

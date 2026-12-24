@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.14",
-  "updated_at": "2026-12-24T05:44:42Z",
-  "last_change_summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged.",
+  "version": "2026-12-24.15",
+  "updated_at": "2026-12-24T08:01:31Z",
+  "last_change_summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3871,7 +3871,7 @@
         },
         "no_components_block": {
           "type": "rule",
-          "definition": "If task.components is absent or empty AND body.user_initiated is falsy, checkout service returns 400. Only human operators via PWA (user_initiated=true Cognito path) can advance tasks with no components."
+          "definition": "If task.components is absent or empty, the checkout service returns 400, whatever the request body says (ENC-ISS-977: the body's user_initiated is not read). A signed-in person advances such a task in the PWA, through tracker_mutation."
         },
         "assistant_trigger": {
           "type": "rule",
@@ -3879,7 +3879,7 @@
         },
         "lifecycle_status_gate": {
           "type": "rule",
-          "definition": "ENC-FTR-076 / ENC-TSK-E10: _handle_advance() pre-checks each component's lifecycle_status BEFORE the strictness/transition-type matching. Helper _get_components_lifecycle() fetches per-component {lifecycle_status, rejection_reason} from component-registry. Blocking states: `proposed` -> 400 with code=component_not_approved + blocking component_ids array + 'Pending coordination lead approval. Wait for io to approve via PWA or escalate.' guidance; `rejected` -> 400 with code=component_rejected echoing rejection_reason for agent self-correction. Pass-through states: `active` (default; missing lifecycle_status defaults to active so pre-FTR-076 records are unaffected); `approved` is an unexpected-but-tolerated transient state demoted to active with a [WARNING] log line. user_initiated=true bypasses the gate so PWA closures of legacy tasks against unapproved components remain possible. Fail-open posture: components missing from the registry are skipped (matches _get_required_transition_type behavior)."
+          "definition": "ENC-FTR-076 / ENC-TSK-E10: _handle_advance() pre-checks each component's lifecycle_status BEFORE the strictness/transition-type matching. Helper _get_components_lifecycle() fetches per-component {lifecycle_status, rejection_reason} from component-registry. Blocking states: `proposed` -> 400 with code=component_not_approved + blocking component_ids array + 'Pending coordination lead approval. Wait for io to approve via PWA or escalate.' guidance; `rejected` -> 400 with code=component_rejected echoing rejection_reason for agent self-correction. Pass-through states: `active` (default; missing lifecycle_status defaults to active so pre-FTR-076 records are unaffected); `approved` is an unexpected-but-tolerated transient state demoted to active with a [WARNING] log line. No body field bypasses the gate (ENC-ISS-977); a signed-in person closes such a task in the PWA, through tracker_mutation. Fail-open posture: components missing from the registry are skipped (matches _get_required_transition_type behavior)."
         },
         "advance_failure_count": {
           "type": "integer",
@@ -3891,7 +3891,7 @@
         },
         "registry_enforcement_mode": {
           "type": "rule",
-          "definition": "ENC-TSK-S85 amendment: default is now enforce, with grandfather epoch env COMPONENT_ENFORCEMENT_EPOCH (ISO-8601 UTC, default 2026-11-15T06:00:00Z). In enforce mode a task whose created_at is earlier than the epoch, or missing/unparseable, behaves as observe for that call: logs '[COMPONENT-ENFORCE] mode=enforce grandfathered=true would_reject=true op=<op> task=<id> component=<cid> caller=<provider>' and continues; tasks created at or after the epoch are rejected with COMPONENT_NOT_REGISTERED. A task components field stored as a JSON string (legacy) is parsed to a list before checking. ENC-TSK-S83: env COMPONENT_REGISTRY_ENFORCEMENT = off|observe|enforce (originally default observe; unrecognised value reads as observe; no AppConfig, no CFN change). Applies to component ids absent from component-registry at checkout.task pre-validation and the checkout.advance lifecycle gate (agent-initiated advances; user_initiated PWA advances bypass as before). observe: log '[COMPONENT-ENFORCE] mode=observe would_reject=true op=<checkout.task|checkout.advance> task=<id> component=<cid> caller=<provider>' and continue. enforce: 400 code COMPONENT_NOT_REGISTERED naming the id, direct the caller to component.propose (io approves in the registry UI). off: unchanged fail-open. Transient registry read errors are never treated as unregistered. tracker_mutation tracker.create/tracker.set are not enforced (its role has no component-registry read)."
+          "definition": "ENC-TSK-S85 amendment: default is now enforce, with grandfather epoch env COMPONENT_ENFORCEMENT_EPOCH (ISO-8601 UTC, default 2026-11-15T06:00:00Z). In enforce mode a task whose created_at is earlier than the epoch, or missing/unparseable, behaves as observe for that call: logs '[COMPONENT-ENFORCE] mode=enforce grandfathered=true would_reject=true op=<op> task=<id> component=<cid> caller=<provider>' and continues; tasks created at or after the epoch are rejected with COMPONENT_NOT_REGISTERED. A task components field stored as a JSON string (legacy) is parsed to a list before checking. ENC-TSK-S83: env COMPONENT_REGISTRY_ENFORCEMENT = off|observe|enforce (originally default observe; unrecognised value reads as observe; no AppConfig, no CFN change). Applies to component ids absent from component-registry at checkout.task pre-validation and the checkout.advance lifecycle gate (every advance through this service; a person's PWA advance runs in tracker_mutation). observe: log '[COMPONENT-ENFORCE] mode=observe would_reject=true op=<checkout.task|checkout.advance> task=<id> component=<cid> caller=<provider>' and continue. enforce: 400 code COMPONENT_NOT_REGISTERED naming the id, direct the caller to component.propose (io approves in the registry UI). off: unchanged fail-open. Transient registry read errors are never treated as unregistered. tracker_mutation tracker.create/tracker.set are not enforced (its role has no component-registry read)."
         }
       }
     },
@@ -13045,6 +13045,11 @@
       "version": "2026-12-24.14",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
+    },
+    {
+      "version": "2026-12-24.15",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
     }
   ]
 }
