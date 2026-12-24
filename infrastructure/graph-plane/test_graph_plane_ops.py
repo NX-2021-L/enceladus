@@ -990,6 +990,26 @@ class FunctionSinkTests(unittest.TestCase):
             ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
 
 
+class _FakeTime:
+    """A clock that only moves when the code sleeps: the wait loops run in no real time."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+
+def _vec_rows(status_by_label):
+    return [{"label": l, "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": st}
+            for l, st in status_by_label.items()]
+
+
 class EnsureIndexesTests(unittest.TestCase):
     def test_spec_is_derived_from_the_code_that_writes_embeddings(self):
         spec = ops.derived_index_spec()
@@ -1011,7 +1031,8 @@ class EnsureIndexesTests(unittest.TestCase):
 
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
         fn.query = q
-        ev = ops.ensure_vector_indexes(fn)
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
         out = {r["label"]: r["outcome"] for r in ev["indexes"]}
         self.assertEqual(out["Task"], "created")
         self.assertEqual(out["Issue"], "already_existed")
@@ -1020,17 +1041,453 @@ class EnsureIndexesTests(unittest.TestCase):
         self.assertTrue(all("dimension: 256, similarityFunction: 'cosine'" in c
                             for c in calls if c.startswith("CREATE VECTOR INDEX")))
 
-    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+    LABELS = ("Task", "Issue", "Feature", "Plan", "Lesson", "Document")
+
+    def _fn(self, statuses_by_read):
+        """db.indexes() answers statuses_by_read[i] on its i-th read (the last one repeats); CREATE says the index already exists."""
+        reads = []
+
+        def q(c, p=None, graph=None):
+            if c.startswith("CREATE VECTOR"):
+                raise RuntimeError("Index already exists")
+            if c == "CALL db.indexes()":
+                reads.append(1)
+                return _vec_rows(statuses_by_read[min(len(reads), len(statuses_by_read)) - 1])
+            raise AssertionError(c)
+
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
-        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("Index already exists")) \
-            if c.startswith("CREATE VECTOR") else []
-        ev = ops.ensure_vector_indexes(fn)
+        fn.query = q
+        fn.reads = reads
+        return fn
+
+    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        fn, ft = self._fn([ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
         self.assertTrue(ev["passed"])
         self.assertEqual({r["outcome"] for r in ev["indexes"]}, {"already_existed"})
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (1, 0.0))
+
+    def test_an_index_that_becomes_ready_on_the_third_read_passes_and_the_wait_is_in_the_evidence(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        building = dict(ready, Task="[Indexing] 0/5114: UNDER CONSTRUCTION")
+        fn, ft = self._fn([building, building, ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertTrue(ev["passed"])
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (3, 6.0))
+        self.assertEqual(ev["not_operational_after_wait"], [])
+
+    def test_an_index_that_never_becomes_ready_fails_and_is_named_with_its_status(self):
+        building = {l: "OPERATIONAL" for l in self.LABELS}
+        building["Task"] = "[Indexing] 0/5114: UNDER CONSTRUCTION"
+        fn, ft = self._fn([building]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=30.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])  # every create was fine; the index is not ready
+        self.assertEqual(ev["not_operational_after_wait"], [{"label": "Task", "property": "embedding",
+                                                             "status": "[Indexing] 0/5114: UNDER CONSTRUCTION"}])
+        self.assertEqual(ev["wait"]["limit_s"], 30.0)
+        self.assertGreaterEqual(ev["wait"]["waited_s"], 30.0)
+        self.assertLessEqual(max(ft.sleeps), ops.INDEX_WAIT_STEP_S)
+
+    def test_an_index_missing_from_the_engines_list_is_not_ready(self):
+        fn, ft = self._fn([{l: "OPERATIONAL" for l in self.LABELS if l != "Plan"}]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["not_operational_after_wait"][0]["label"], "Plan")
+
+    def test_an_unreadable_list_fails(self):
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("down")) if c == "CALL db.indexes()" else []
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(len(ev["not_operational_after_wait"]), 6)
 
     def test_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
+
+
+class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vector-index class above: a repeated class name hides the first
+    """ENC-TSK-T85-0O: ordinary indexes on FalkorDB, derived from the seam's own statements and the source schema."""
+
+    def _golden(self):
+        import os
+        return ops.load_shapes(os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL))
+
+    def test_lookup_keys_are_derived_from_node_patterns_and_where_equalities_only(self):
+        shapes = [
+            {"text": "MERGE (n:Task {record_id: $rid}) SET n.status = $s, n.embedding = $e ON CREATE SET n.placeholder_created_at = $now",
+             "params": [], "callers": ["a.one"]},
+            {"text": "MATCH (a:Task) WHERE a.record_id = $x AND a.is_placeholder = false MATCH (b:Issue) WHERE b.record_id = $y "
+                     "SET b.title = $t RETURN a", "params": [], "callers": ["a.two"]},
+            {"text": "MATCH (s {record_id: $a}), (t {record_id: $b}) MERGE (s)-[r:X]->(t)", "params": [], "callers": ["a.edge"]},
+            {"text": "MATCH (p:Project {project_id: $pid}) RETURN p", "params": [], "callers": ["a.three"]},
+            {"text": "CALL gds.graph.exists($name) YIELD exists", "params": [], "callers": ["a.gds"]},
+        ]
+        keys, unlabelled = ops.derived_lookup_keys(shapes)
+        self.assertEqual(sorted(keys), [("Issue", "record_id"), ("Project", "project_id"), ("Task", "record_id")])
+        self.assertEqual(keys[("Task", "record_id")], ["a.one", "a.two"])
+        # a SET target is not a lookup, and neither is an equality with a literal
+        for k in (("Task", "status"), ("Task", "embedding"), ("Task", "placeholder_created_at"), ("Issue", "title"),
+                  ("Task", "is_placeholder")):
+            self.assertNotIn(k, keys, k)
+        # a label-less lookup cannot be served by a label index: reported, never indexed
+        self.assertEqual([u["property"] for u in unlabelled], ["record_id", "record_id"])
+        self.assertEqual({u["caller"] for u in unlabelled}, {"a.edge"})
+
+    def test_the_real_golden_statements_give_the_keys_the_seam_looks_nodes_up_by(self):
+        keys, unlabelled = ops.derived_lookup_keys(self._golden())
+        for must in (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                     ("Lesson", "record_id"), ("Document", "record_id"), ("Recipe", "record_id"), ("RecipeRun", "record_id"),
+                     ("AgentSession", "record_id"), ("Project", "project_id")):
+            self.assertIn(must, keys, must)
+        for never in (("Task", "status"), ("Task", "embedding"), ("Task", "embedding_text_hash"), ("Task", "placeholder_created_at"),
+                      ("RecipeRun", "gate_step_id")):
+            self.assertNotIn(never, keys, never)
+        self.assertTrue(unlabelled)  # e.g. the relationship upsert's (s {record_id: $source_id}): scans every node
+
+    def test_the_source_schema_adds_its_keys(self):
+        summary = ops.summarize_schema(SOURCE_SCHEMA)
+        self.assertEqual(ops.source_lookup_keys(summary), {("Task", "record_id"): "export schema", ("Issue", "status"): "export schema"})
+
+    class _E(ops.GraphFunction):
+        """An engine with a label index list, `indexing` polls before an index turns operational."""
+
+        def __init__(self, nodes=5, existing=(), indexing_polls=0, fail=None):
+            super().__init__("gamma", "g", invoke=lambda p: {})
+            self.nodes, self.indexes, self.polls, self.fail, self.log = nodes, [dict(i) for i in existing], indexing_polls, fail, []
+            self._left = {}
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher == "MATCH (n) RETURN count(n) AS c":
+                return [{"c": self.nodes}]
+            if cypher == "CALL db.indexes()":
+                for i in self.indexes:
+                    key = (i["label"], tuple(i["properties"]))
+                    if i.get("status") == "UNDER CONSTRUCTION":
+                        self._left[key] = self._left.get(key, self.polls) - 1
+                        if self._left[key] < 0:
+                            i["status"] = "OPERATIONAL"
+                return [dict(i) for i in self.indexes]
+            if cypher.startswith("CREATE INDEX FOR"):
+                import re as _re
+                label, prop = _re.search(r"\(n:`(\w+)`\) ON \(n\.`(\w+)`\)", cypher).groups()
+                if self.fail and (label, prop) in self.fail:
+                    raise RuntimeError(self.fail[(label, prop)])
+                if any(i["label"] == label and prop in i["properties"] for i in self.indexes):
+                    raise RuntimeError("Attribute '" + prop + "' is already indexed")
+                # the engine returns ONE row per label: properties a list, types a map by property; a new index on the label sets the
+                # whole row back to under construction (the vector index on it included)
+                row = next((i for i in self.indexes if i["label"] == label), None)
+                if row is None:
+                    row = {"label": label, "properties": [], "types": {}, "status": "OPERATIONAL"}
+                    self.indexes.append(row)
+                row["properties"] = list(row["properties"]) + [prop]
+                row["types"] = {**row["types"], prop: ["RANGE"]}
+                if self.polls:
+                    row["status"] = "UNDER CONSTRUCTION"
+                    self._left.pop((row["label"], tuple(row["properties"][:-1])), None)
+                return []
+            if cypher.startswith("MATCH (n:") and "IS NOT NULL" in cypher:
+                return [{"v": "T1"}]
+            if cypher.startswith("MATCH (n:") and "RETURN count(n) AS c" in cypher:
+                return [{"c": 1}]
+            raise AssertionError(cypher)
+
+    def test_one_merged_row_per_label_each_function_judges_its_own_property(self):
+        row = {"label": "Task", "properties": ["embedding", "record_id"],
+               "types": {"embedding": ["VECTOR"], "record_id": ["RANGE"]}, "status": "OPERATIONAL"}
+        vec_only = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        both = {"label": "Task", "properties": ["x"], "types": {"x": ["RANGE", "VECTOR"]}, "status": "OPERATIONAL"}
+        self.assertIs(ops._covers([row], "Task", "record_id"), row)            # (a) both found on the same row
+        self.assertIs(ops._vector_row([row], "Task", "embedding"), row)
+        self.assertIsNone(ops._vector_row([row], "Task", "record_id"))
+        self.assertIsNone(ops._covers([row], "Task", "embedding"))
+        self.assertIsNone(ops._covers([vec_only], "Task", "record_id"))        # (b) a vector index alone does not cover a lookup
+        self.assertIs(ops._covers([both], "Task", "x"), both)                  # (d) one property with both types
+        self.assertIs(ops._vector_row([both], "Task", "x"), both)
+
+    def test_apply_on_a_graph_that_already_has_the_vector_index_ends_green_and_a_dry_run_sees_the_missing_one(self):
+        vec = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        e = self._E(existing=[vec], indexing_polls=1)
+        dry = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in dry["missing_before"]])      # the vector index is not mistaken for a record_id index
+        ft = _FakeTime()
+        e2 = self._E(existing=[vec], indexing_polls=1)
+        ev = ops.ensure_indexes(e2, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)   # (c)
+        self.assertTrue(ev["passed"], ev.get("not_operational_after_wait"))
+        task_rows = [r for r in ev["indexes_after"] if r["label"] == "Task"]
+        self.assertEqual(len(task_rows), 1)
+        self.assertEqual(task_rows[0]["properties"], ["embedding", "record_id"])
+        self.assertEqual(task_rows[0]["types"], {"embedding": ["VECTOR"], "record_id": ["RANGE"]})
+
+    SHAPES = [{"text": "MERGE (n:Task {record_id: $rid}) SET n.x = $x", "params": [], "callers": ["gs.a"]},
+              {"text": "MATCH (p:Project {project_id: $p}) RETURN p", "params": [], "callers": ["gs.b"]}]
+
+    def test_a_dry_run_reports_and_creates_nothing(self):
+        e = self._E()
+        ev = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIsNone(ev["passed"])
+        self.assertEqual([m["label"] for m in ev["missing_before"]], ["Project", "Task"])
+        self.assertFalse([c for c in e.log if c.startswith("CREATE")])
+        self.assertIsNotNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_apply_creates_the_missing_ones_waits_until_operational_and_times_before_and_after(self):
+        e = self._E(indexing_polls=2)
+        ft = _FakeTime()
+        waits = ft.sleeps
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertTrue(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "created"])
+        self.assertTrue(waits)  # it polled db.indexes() until the indexes were operational
+        self.assertEqual(ev["not_operational_after_wait"], [])
+        self.assertIn("ms_min", ev["timing_before"])
+        self.assertIn("ms_min", ev["timing_after"])
+        self.assertEqual(ev["timing_before"]["key"], ev["timing_after"]["key"])
+
+    def test_apply_is_idempotent_and_finds_what_the_adapter_made(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["RANGE"]}, "status": "OPERATIONAL"}]
+        e = self._E(existing=existing)
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertEqual([c["label"] for c in ev["created"]], ["Project"])  # Task was present: not touched
+        self.assertTrue(ev["passed"])
+        again = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertEqual(again["created"], [])
+        self.assertTrue(again["passed"])
+
+    def test_an_error_or_an_index_that_never_turns_operational_is_red(self):
+        e = self._E(fail={("Task", "record_id"): "boom"})
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, wait_s=2.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "error"])
+        slow = self._E(indexing_polls=10 ** 6)
+        ft2 = _FakeTime()
+        ev2 = ops.ensure_indexes(slow, self.SHAPES, apply=True, wait_s=6.0, sleep=ft2.sleep, clock=ft2.clock)
+        self.assertFalse(ev2["passed"])
+        self.assertEqual(len(ev2["not_operational_after_wait"]), 2)
+
+    def test_a_vector_or_fulltext_index_does_not_count_as_a_lookup_index(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["VECTOR"]}, "status": "OPERATIONAL"}]
+        ev = ops.ensure_indexes(self._E(existing=existing), self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in ev["missing_before"]])
+
+    def test_an_empty_graph_has_no_timing(self):
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(self._E(nodes=0), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertIsNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_the_source_schema_is_read_with_the_same_integrity_checks(self):
+        s3 = _export()
+        summary = ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+        self.assertTrue(summary["available"])
+        key = _run_prefix(s3) + "schema.json"
+        s3.files[key] = s3.files[key] + b" "
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+
+    def test_the_cli_is_gamma_only_and_ensure_indexes_is_an_evidence_command(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["ensure-indexes", "--plane", "prod", "--graph", "g"])
+        self.assertIn("ensure-indexes", ops.EVIDENCE_COMMANDS)
+
+    def test_the_cli_reads_the_export_unless_told_not_to(self):
+        sent = []
+        orig = ops.GraphFunction._boto_invoke
+
+        def invoke(self, payload):
+            sent.append(payload)
+            return {"header": [], "rows": []}
+
+        ops.GraphFunction._boto_invoke = invoke
+        try:
+            import types
+            reads = []
+
+            class _S3Gone:
+                def get_object(self, **kw):
+                    reads.append(kw["Key"])
+                    raise RuntimeError("AccessDenied")
+
+            sys.modules["boto3"] = types.SimpleNamespace(client=lambda n: _S3Gone())
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus"]), 2)  # reads latest.json: refused
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--golden-only"]), 0)
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])  # --golden-only reads nothing from S3
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+            sys.modules.pop("boto3", None)
+
+
+class EdgeLabelCensusTests(unittest.TestCase):
+    """ENC-TSK-T85-0P: before graph_sync names the inferred label on both ends of an edge, the dry run counts the nodes it would skip."""
+
+    def _ev(self, nodes):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        return ops.export_load(_Fn(GOOD), _export(node_rows=rows, rel_rows=[]), "b", "neo4j-backups/gamma/", "r", dry_run=True)["edge_label_census"]
+
+    def test_a_clean_graph_is_zero(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+                      (["Component"], {"record_id": "comp-x"}), (["Document"], {"record_id": "DOC-AB12"}),
+                      (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A02"})])
+        self.assertTrue(c["zero"])
+        self.assertEqual((c["nodes"], c["inferred_label_matches"], c["nodes_without_record_id"]), (6, 5, 1))
+        self.assertEqual(c["label_differs_total"], 0)
+
+    def test_a_differing_label_is_counted_per_pair_without_ids(self):
+        c = self._ev([(["Issue"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-TSK-A02"}),
+                      (["Plan"], {"record_id": "ENC-TSK-A03"}), (["Task"], {"record_id": "ENC-TSK-A04"})])
+        self.assertEqual(c["label_differs_from_inferred"], {"Issue -> Task": 2, "Plan -> Task": 1})
+        self.assertEqual(c["label_differs_total"], 3)
+        self.assertFalse(c["zero"])
+        self.assertNotIn("ENC-TSK-A01", json.dumps(c))
+
+    def test_one_record_id_under_two_labels_is_counted_and_an_id_with_no_inference_is_listed_by_label(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task", "Extra"], {"record_id": "ENC-TSK-A01"}),
+                      (["Widget"], {"record_id": "weird"})])
+        self.assertEqual(c["record_ids_under_more_than_one_label"], 1)
+        self.assertEqual(c["no_label_inferred_by_label"], {"Widget": 1})
+        self.assertFalse(c["zero"])
+
+    def test_the_copy_of_the_inference_equals_graph_syncs_function_on_every_id_shape(self):
+        import importlib.util
+        import os
+        import sys
+        gs_dir = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_sync")
+        spec = importlib.util.spec_from_file_location("graph_sync_for_census_parity", os.path.join(gs_dir, "lambda_function.py"))
+        gs = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, gs_dir)
+        try:
+            spec.loader.exec_module(gs)
+        finally:
+            sys.path.remove(gs_dir)
+        self.assertEqual(ops._ID_PREFIX_TO_LABEL, gs.ID_PREFIX_TO_LABEL)
+        ids = ["", "ENC-TSK-A01", "ENC-ISS-1", "ENC-FTR-9", "ENC-PLN-1", "ENC-LSN-1", "ENC-DOC-1", "DOC-ABC", "doc-abc", "comp-x",
+               "COMP-X", "CRED-0f", "ENC-SES-029", "ENC-AGT-1", "ENC-GEN-1", "DVP-REC-1", "DVP-RUN-1", "DVP-DPL-1", "ENC-xyz-1",
+               "LEGACYFLAT", "a-b", "-", "ENC-tsk-1", "x'; DROP"]
+        for rid in ids:
+            self.assertEqual(ops.infer_label_from_id(rid), gs._infer_label_from_id(rid), rid)
+
+
+class CompareGraphsTests(unittest.TestCase):
+    """ENC-TSK-T85-0Q: the loaded graph against a verified export, read only, counts and sha256 only, no ids in the output."""
+
+    NODES = [(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task"], {"record_id": "ENC-TSK-A02"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+             (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A03"})]
+    # (type, start node index, end node index) in NODES
+    RELS = [("RELATED_TO", 0, 1), ("BELONGS_TO", 0, 3), ("RELATED_TO", 1, 2)]
+
+    def _s3(self, rels=None):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", {}, self.NODES[a][0], self.NODES[b][0])
+                 for n, (t, a, b) in enumerate(rels if rels is not None else self.RELS)]
+        return _export(node_rows=rows, rel_rows=rrows)
+
+    class _Fake:
+        graph = "g"
+
+        def __init__(self, nodes, rels, nodelist=None):
+            self.nodes, self.rels, self.log = list(nodes), list(rels), []
+            self.nodelist = nodelist
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher.startswith("MATCH (n) RETURN labels(n)"):
+                return [{"l": l, "r": p.get("record_id"), "p": p.get("project_id")}
+                        for l, p in self.nodes[params["skip"]:params["skip"] + params["n"]]]
+            if cypher.startswith("MATCH (a)-[r]->(b)"):
+                nl = self.nodelist or self.nodes
+                rows = [{"t": t, "al": nl[a][0], "ar": nl[a][1].get("record_id"), "ap": nl[a][1].get("project_id"),
+                         "bl": nl[b][0], "br": nl[b][1].get("record_id"), "bp": nl[b][1].get("project_id")} for t, a, b in self.rels]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            raise AssertionError(cypher)
+
+    def _same(self):
+        return self._Fake(self.NODES, self.RELS)
+
+    def _run(self, fn, s3=None, page=2000):
+        return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page)
+
+    def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
+        fn = self._same()
+        ev = self._run(fn, page=2)  # 5 nodes and 3 relationships in pages of 2
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["totals"]["nodes"], {"export": 5, "falkordb": 5, "missing": 0, "extra": 0})
+        self.assertEqual(ev["totals"]["relationships"], {"export": 3, "falkordb": 3, "missing": 0, "extra": 0})
+        self.assertEqual(ev["per_label"]["Task"]["sha256_export"], ev["per_label"]["Task"]["sha256_falkordb"])
+        self.assertEqual(ev["per_type"]["RELATED_TO"]["sha256_export"], ev["per_type"]["RELATED_TO"]["sha256_falkordb"])
+        self.assertEqual((ev["timing"]["calls"], ev["timing"]["by"]), (5, {"nodes": 3, "relationships": 2}))
+        text = json.dumps(ev)
+        for ident in ("ENC-TSK-A01", "ENC-ISS-A01", "enceladus\""):
+            self.assertNotIn(ident, text)
+        self.assertTrue(all(not c.lstrip().upper().startswith(("CREATE", "MERGE", "DELETE", "SET", "DROP")) for c in fn.log))  # read only
+
+    def test_a_missing_and_an_extra_node_that_offset_are_still_caught(self):
+        nodes = [n for n in self.NODES if n[1].get("record_id") != "ENC-TSK-A02"] + [(["Task"], {"record_id": "ENC-TSK-ZZZ"})]
+        ev = self._run(self._Fake(nodes, [], nodelist=nodes))
+        t = ev["per_label"]["Task"]
+        self.assertEqual((t["export"], t["falkordb"], t["missing"], t["extra"]), (3, 3, 1, 1))  # the counts agree; the ids do not
+        self.assertNotEqual(t["sha256_export"], t["sha256_falkordb"])
+        self.assertFalse(ev["nodes_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_missing_and_an_extra_relationship_of_the_same_type_that_offset_are_still_caught(self):
+        # same type, same count; the falkordb RELATED_TO joins other nodes (0 -> 2 instead of 1 -> 2)
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 0, 1), ("BELONGS_TO", 0, 3), ("RELATED_TO", 0, 2)]))
+        r = ev["per_type"]["RELATED_TO"]
+        self.assertEqual((r["export"], r["falkordb"], r["missing"], r["extra"]), (2, 2, 1, 1))
+        self.assertNotEqual(r["sha256_export"], r["sha256_falkordb"])
+        self.assertTrue(ev["nodes_agree"])
+        self.assertFalse(ev["relationships_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_duplicate_relationship_on_one_side_shows(self):
+        ev = self._run(self._Fake(self.NODES, self.RELS + [("RELATED_TO", 0, 1)]))  # the same relationship twice in falkordb, once in the export
+        r = ev["per_type"]["RELATED_TO"]
+        self.assertEqual((r["export"], r["falkordb"], r["missing"], r["extra"]), (2, 3, 0, 1))
+        self.assertFalse(ev["passed"])
+        # and the reverse: twice in the export, once in falkordb
+        ev2 = self._run(self._Fake(self.NODES, self.RELS), self._s3(self.RELS + [("RELATED_TO", 0, 1)]))
+        r2 = ev2["per_type"]["RELATED_TO"]
+        self.assertEqual((r2["export"], r2["falkordb"], r2["missing"], r2["extra"]), (3, 2, 1, 0))
+        self.assertFalse(ev2["passed"])
+
+    def test_the_direction_of_a_relationship_counts(self):
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 1, 0), ("BELONGS_TO", 0, 3), ("RELATED_TO", 1, 2)]))
+        self.assertEqual((ev["per_type"]["RELATED_TO"]["missing"], ev["per_type"]["RELATED_TO"]["extra"]), (1, 1))
+
+    def test_a_relationship_type_count_difference_fails(self):
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 0, 1), ("RELATED_TO", 1, 2)]))
+        self.assertEqual((ev["per_type"]["BELONGS_TO"]["export"], ev["per_type"]["BELONGS_TO"]["falkordb"]), (1, 0))
+        self.assertEqual(ev["per_type"]["BELONGS_TO"]["missing"], 1)
+        self.assertFalse(ev["passed"])
+
+    def test_a_label_only_in_one_graph_is_listed(self):
+        nodes = self.NODES + [(["Widget"], {"record_id": "w1"})]
+        ev = self._run(self._Fake(nodes, self.RELS, nodelist=nodes))
+        self.assertEqual(ev["per_label"]["Widget"]["export"], 0)
+        self.assertEqual(ev["per_label"]["Widget"]["extra"], 1)
+        self.assertFalse(ev["passed"])
+
+    def test_the_composite_record_id_prefix_is_stripped_on_both_sides(self):
+        nodes = [(l, dict(p, record_id="task#ENC-TSK-A03") if p.get("record_id") == "ENC-TSK-A03" else p) for l, p in self.NODES]
+        self.assertTrue(self._run(self._Fake(nodes, self.RELS, nodelist=nodes))["passed"])
+
+    def test_a_changed_export_file_is_refused_before_any_comparison(self):
+        s3 = self._s3()
+        key = _run_prefix(s3) + "nodes.ndjson.gz"
+        s3.files[key] = s3.files[key][:-1] + bytes([s3.files[key][-1] ^ 1])  # one flipped bit, same size
+        with self.assertRaises(ops.ExportFormatError):
+            self._run(self._same(), s3)
+
+    def test_the_cli_accepts_only_gamma(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["compare-graphs", "--plane", "prod", "--graph", "g"])
 
 
 class CouldNotRunTests(unittest.TestCase):
