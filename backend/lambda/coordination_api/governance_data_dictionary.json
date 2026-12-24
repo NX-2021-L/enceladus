@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.08",
-  "updated_at": "2026-12-24T04:50:00Z",
-  "last_change_summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Off, nothing changes.",
+  "version": "2026-12-24.09",
+  "updated_at": "2026-12-24T05:10:00Z",
+  "last_change_summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13013,6 +13013,11 @@
       "version": "2026-12-24.08",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Off, nothing changes."
+    },
+    {
+      "version": "2026-12-24.09",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
     }
   ]
 }

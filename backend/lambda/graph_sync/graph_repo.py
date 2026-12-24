@@ -653,6 +653,70 @@ def sink_from_env() -> Optional[Callable[[Statements], None]]:
     return lambda_invoke_sink(fn, graph)
 
 
+class FunctionReadRepository(GraphRepository):
+    """Read-only repository over the in-network graph function (``op=query``), for comparing a
+    second engine against the primary (ENC-TSK-T85-0D). ``query``/``query_one``/``read`` return
+    rows as plain dicts keyed by the column names the function reports. No write path."""
+
+    engine = "falkordb"
+    engine_name = "falkordb"
+
+    def __init__(self, function_name: str, graph: str, *, client: Any = None) -> None:
+        self._fn = function_name
+        self._graph = graph
+        self._client = client
+
+    def _invoke(self, op: str, **fields: Any) -> Dict[str, Any]:
+        if self._client is None:
+            import boto3
+            from botocore.config import Config
+
+            self._client = boto3.client("lambda", config=Config(retries={"max_attempts": 1},
+                                                                read_timeout=28, connect_timeout=2))
+        payload = json.dumps(dict(fields, op=op), default=str).encode()
+        resp = self._client.invoke(FunctionName=self._fn, InvocationType="RequestResponse", Payload=payload)
+        raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
+        if resp.get("FunctionError"):
+            raise RuntimeError(f"graph function error: {str(raw)[:300]}")
+        return json.loads(raw or b"{}")
+
+    def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        body = self._invoke("query", graph=self._graph, cypher=query, params=params)
+        header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
+        return [dict(zip(header, row)) for row in body.get("rows") or []]
+
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        return self.read(query, parameters, **kwargs)
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        rows = self.read(query, parameters, **kwargs)
+        return rows[0] if rows else None
+
+    def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            self._invoke("health")
+            return {"engine": self.engine_name, "healthy": True,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+        except Exception as exc:  # noqa: BLE001
+            return {"engine": self.engine_name, "healthy": False,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(exc)}
+
+    def verify_connectivity(self) -> None:
+        self._invoke("health")
+
+    def close(self) -> None:
+        self._client = None
+
+
+def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
+    fn = os.environ.get("GRAPH_DUAL_WRITE_FUNCTION", "").strip()
+    graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
+    return FunctionReadRepository(fn, graph) if fn and graph else None
+
+
 class DualWriteNeo4jRepository(Neo4jRepository):
     """Neo4j primary plus a best-effort secondary. Everything except ``flush`` is inherited."""
 
