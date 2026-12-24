@@ -16,9 +16,11 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Optional ARN of an existing SNS topic for alarm actions.
-      If empty, alarms are created without notification actions.
-      Create the topic manually: aws sns create-topic --name enceladus-deploy-alerts
+      Optional ARN of an SNS topic that REPLACES the default alarm action.
+      If empty (the normal case: the monitoring workflow passes only EnvironmentSuffix), every alarm notifies the topic
+      coordination-dead-letter of the plane (defined in 01-data.yaml: one confirmed mail subscription, no filter
+      policy). NOT devops-feed-alerts (ENC-ISS-A01): its mail subscription filters on message attributes, CloudWatch
+      alarm messages carry none, and SNS drops them silently (NumberOfNotificationsFilteredOut-NoMessageAttributes).
 
 Conditions:
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
@@ -75,7 +77,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-Q61 / ENC-ISS-847: Neo4j snapshot FRESHNESS alarm.
@@ -98,8 +100,9 @@ Resources:
   # first, then invoke the function or wait for 03:00 UTC.
   #
   # Prod only: gamma publishes Env=gamma and is intentionally not paged on.
-  # AlarmActions falls back to the enceladus-deploy-alerts topic by well-known
-  # ARN when SnsTopicArn is empty (cloudformation-monitoring-stack-deploy.yml
+  # AlarmActions falls back to the coordination-dead-letter topic of the plane
+  # when SnsTopicArn is empty (it was a topic enceladus-deploy-alerts that never existed;
+  # ENC-TSK-T75-0Q); cloudformation-monitoring-stack-deploy.yml
   # passes only EnvironmentSuffix, so an empty param is the normal case there). A
   # freshness alarm with no action would reproduce the silent failure it exists for.
   # ---------------------------------------------------------------------------
@@ -131,7 +134,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:enceladus-deploy-alerts"]
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ---------------------------------------------------------------------------
   # Health Probe Lambda — ENC-TSK-K44 / ENC-FTR-071: the Lambda function
@@ -229,7 +232,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   GraphSearchPathwayFailureRateAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -256,7 +259,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ENC-TSK-S04 (N10, DOC-F08AE0127D4E §10) — warm keeper. Invokes the existing
   # graph_query_api health route (functional probes: Neo4j ping + keyword +
@@ -407,7 +410,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ENC-TSK-T75-0M: GraphSyncIteratorAgeAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
@@ -468,7 +471,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # Lambda error rate alarm — Errors > 5 in 5 minutes across all functions
   LambdaErrorRateAlarm:
@@ -495,7 +498,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-K44 / ENC-FTR-071 — B66 Ph5 dashboard data-source alarms.
@@ -527,7 +530,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # graph_sync queue backlog — dashboard: graph_sync-lag panel.
   GraphSyncLagAlarm:
@@ -553,7 +556,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ENC-TSK-Q57 / ENC-ISS-543: per-queue loss detectors (sent vs received).
   GraphSyncQueueLossAlarm:
@@ -604,7 +607,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ENC-TSK-T75-0O (ENC-ISS-982): the graph-sync dead-letter queue must tell someone. Replaces the hand-made, action-less
   # graph-sync-dlq-messages (deleted by io after this one is proven). Production only; the queue name is the one the
@@ -632,7 +635,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   FeedQueueLossAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -679,7 +682,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # MCP cold-start baseline — dashboard: MCP-cold-start panel.
   MCPColdStartAlarm:
@@ -702,7 +705,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-K78 / ENC-PLN-067 — Gamma MCP edge synthetic monitor.
@@ -977,7 +980,7 @@ Resources:
       AlarmActions: !If
         - HasSnsTopic
         - [!Ref SnsTopicArn]
-        - !Ref "AWS::NoValue"
+        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-K46 (B66 Ph5 AC-2/AC-6/AC-7) — v4 architecture CloudWatch dashboard.
