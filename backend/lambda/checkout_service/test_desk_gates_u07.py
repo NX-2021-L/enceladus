@@ -5,6 +5,7 @@ workflows + Environments API); run_mark io_word on a repo with no separate worki
 the missing piece. Audit line first, saying which rule allowed it; approving or cancelling a waiting run is never done.
 """
 import base64
+import json
 import os
 import re
 import sys
@@ -61,12 +62,21 @@ def gated(env="prod"):
 
 UNGATED = wf(DEPLOY_JOB.replace("    environment: {env}\n", ""))
 INERT = wf("\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hello\n")
+def baseline(**entries):
+    """tools/prod_gate_baseline.json as the repo's guard keeps it: workflow file -> {class, gated_jobs}."""
+    wfs = {"deploy.yml": {"class": "prod-mutating", "gated_jobs": ["deploy"]}, "_deploy.yml": {"class": "prod-mutating", "gated_jobs": ["deploy"]}}
+    wfs.update(entries)
+    return json.dumps({"workflows": wfs})
+
+
 PROTECTED = {"protection_rules": [{"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"login": "io"}}]}], "can_admins_bypass": False}
 
 
 class GEnv(Env):
     def __init__(self, **over):
         self.files = {"deploy.yml": gated()}
+        self.baseline = baseline()
+        self.baseline_status = 200
         self.environments = {"prod": PROTECTED}
         self.variables = {}
         self.contents_status = None
@@ -75,6 +85,17 @@ class GEnv(Env):
         self.repo_name = None
 
     def gh(self, method, path, perms, body):
+        if method == "GET" and re.match(r"^/repos/[^/]+/[^/]+/commits\?", path):
+            self.calls.append((method, path, dict(perms), body))
+            return 200, [{"sha": "b" * 40}]
+        m = re.match(r"^/repos/([^/]+/[^/]+)/contents/tools/prod_gate_baseline\.json\?ref=(.+)$", path)
+        if method == "GET" and m:
+            self.calls.append((method, path, dict(perms), body))
+            if self.baseline_status != 200:
+                return self.baseline_status, {"message": "Not Found" if self.baseline_status == 404 else "Resource not accessible by integration"}
+            if self.baseline is None:
+                return 404, {"message": "Not Found"}
+            return 200, {"encoding": "base64", "sha": "a" * 40, "content": base64.b64encode(self.baseline.encode()).decode()}
         m = re.match(r"^/repos/([^/]+/[^/]+)/contents/\.github/workflows/([^?]+)\?ref=(.+)$", path)
         if method == "GET" and m:
             self.calls.append((method, path, dict(perms), body))
@@ -222,23 +243,26 @@ def test_an_environment_that_does_not_exist_is_not_a_gate():
     assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not exist" in out["message"]
 
 
+CALLER_BASELINE = baseline(**{"deploy.yml": {"class": "already-gated", "gated_jobs": []}})
+
+
 def test_a_reusable_workflow_job_without_an_environment_is_found():
     caller = wf("\n  call:\n    uses: ./.github/workflows/_deploy.yml\n")
-    env = make(files={"deploy.yml": caller, "_deploy.yml": UNGATED})
+    env = make(files={"deploy.yml": caller, "_deploy.yml": UNGATED}, baseline=CALLER_BASELINE)
     st, out = dispatch(env)
-    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "_deploy.yml" in out["message"] and not post_calls(env)
-    env = make(files={"deploy.yml": caller, "_deploy.yml": gated()})
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "_deploy.yml" in out["message"] and "names no Environment" in out["message"] and not post_calls(env)
+    env = make(files={"deploy.yml": caller, "_deploy.yml": gated()}, baseline=CALLER_BASELINE)
     st, out = dispatch(env)
     assert st == 200 and out["production_rule"] == "gate_proven"
 
 
-def test_a_reusable_workflow_from_elsewhere_or_a_missing_one_is_refused():
-    env = make(files={"deploy.yml": wf("\n  call:\n    uses: other/repo/.github/workflows/x.yml@main\n")})
+def test_a_reusable_workflow_from_elsewhere_or_one_the_baseline_does_not_cover_is_refused():
+    env = make(files={"deploy.yml": wf("\n  call:\n    uses: other/repo/.github/workflows/x.yml@main\n")}, baseline=CALLER_BASELINE)
     st, out = dispatch(env)
     assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "not a workflow file of this repo" in out["message"]
-    env = make(files={"deploy.yml": wf("\n  call:\n    uses: ./.github/workflows/gone.yml\n")})
+    env = make(files={"deploy.yml": wf("\n  call:\n    uses: ./.github/workflows/gone.yml\n")}, baseline=CALLER_BASELINE)
     st, out = dispatch(env)
-    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not exist" in out["message"]
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not cover gone.yml" in out["message"]
 
 
 def test_an_environment_expression_is_evaluated_with_the_inputs_of_this_call_so_no_input_routes_around_the_gate():
@@ -270,10 +294,110 @@ def test_a_repository_variable_is_resolved_through_the_api():
     assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not exist" in out["message"]
 
 
-def test_a_workflow_with_no_deploying_job_has_no_gate_to_prove_and_is_refused():
-    env = make(files={"deploy.yml": INERT})
+def test_the_baseline_is_the_source_of_truth_and_is_read_at_the_production_ref():
+    env = make()
     st, out = dispatch(env)
-    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "no job the desk can recognise" in out["message"]
+    assert st == 200
+    reads = [c for c in env.calls if "prod_gate_baseline.json" in c[1]]
+    assert reads and all(("ref=main" in c[1] or "sha=main" in c[1]) and c[2] == dg.GATE_READ_PERMISSIONS for c in reads)
+    assert "tools/prod_gate_baseline.json (blob " + "a" * 12 in env.log_lines[0] and "commit " + "b" * 12 in env.log_lines[0]
+
+
+def test_a_workflow_the_baseline_does_not_cover_or_a_missing_or_unreadable_baseline_is_not_proven():
+    env = make(baseline=json.dumps({"workflows": {"other.yml": {"class": "inert"}}}))
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not cover deploy.yml" in out["message"] and not post_calls(env) and not env.log_lines
+    env = make(baseline=None)
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "does not exist" in out["message"]
+    env = make(baseline="not json")
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "cannot be read as a classification" in out["message"]
+    env = make(baseline_status=403)
+    st, out = dispatch(env)
+    assert st == 503 and out["code"] == "GATE_CHECK_UNAVAILABLE" and out["next_step_owner"] == "io"
+
+
+def test_a_grace_entry_or_a_listed_job_the_workflow_lacks_is_not_proven():
+    env = make(baseline=baseline(**{"deploy.yml": {"class": "prod-mutating", "gated_jobs": []}}))
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "grace entry" in out["message"]
+    env = make(baseline=baseline(**{"deploy.yml": {"class": "prod-mutating", "gated_jobs": ["ghost"]}}))
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "no such job" in out["message"]
+
+
+PLAN_JOB = """
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::1:role/x
+      - run: |
+          aws cloudformation deploy --stack-name s \\
+            --template-file t.yaml --no-execute-changeset
+          aws cloudformation create-change-set --stack-name s
+          aws s3 cp s3://bucket/key ./local
+          aws lambda list-functions
+          aws dynamodb scan --table-name t
+"""
+
+
+def test_an_ungated_plan_job_that_only_reads_and_plans_passes_the_backstop():
+    env = make(files={"deploy.yml": wf(PLAN_JOB + DEPLOY_JOB.format(env="prod"))})
+    st, out = dispatch(env)
+    assert st == 200 and out["production_rule"] == "gate_proven" and "1 ungated job(s) checked" in env.log_lines[0]
+
+
+@pytest.mark.parametrize("command", [
+    "aws cloudformation deploy --stack-name s --template-file t.yaml",
+    "aws cloudformation execute-change-set --change-set-name c",
+    "aws lambda update-function-code --function-name f",
+    "aws s3 cp ./f s3://bucket/key",
+    "aws iam put-role-policy --role-name r",
+])
+def test_an_ungated_job_with_a_write_call_is_refused_by_the_backstop(command):
+    job = f"\n  plan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          {command}\n"
+    env = make(files={"deploy.yml": wf(job + DEPLOY_JOB.format(env="prod"))})
+    st, out = dispatch(env)
+    assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "runs ungated but contains a write call" in out["message"] and not post_calls(env)
+
+
+# one test per entry of the write list: a command that must match, and one that must not
+WRITE_TABLE = {
+    "cloudformation-deploy-and-execute": (["aws cloudformation deploy --stack-name s", "aws cloudformation execute-change-set --x", "aws cloudformation delete-stack --stack-name s", "aws cloudformation create-stack --x"],
+                                          ["aws cloudformation deploy --stack-name s --no-execute-changeset", "aws cloudformation describe-stacks", "aws cloudformation create-change-set --x"]),
+    "lambda-writes": (["aws lambda update-function-configuration --x", "aws lambda publish-version --x", "aws lambda update-alias --x", "aws lambda invoke --function-name f out"], ["aws lambda get-function --x", "aws lambda list-aliases --x"]),
+    "s3-writes": (["aws s3 rm s3://b/k", "aws s3api put-object --bucket b"], ["aws s3 ls s3://b", "aws s3api get-object --bucket b"]),
+    "iam-writes": (["aws iam create-role --x", "aws iam attach-role-policy --x", "aws iam delete-policy-version --x"], ["aws iam get-role --x", "aws iam simulate-principal-policy --x"]),
+    "dynamodb-writes": (["aws dynamodb put-item --x", "aws dynamodb update-item --x", "aws dynamodb create-table --x"], ["aws dynamodb get-item --x", "aws dynamodb query --x"]),
+    "ssm-secrets-events-writes": (["aws ssm send-command --x", "aws secretsmanager put-secret-value --x", "aws events put-rule --x"], ["aws ssm get-parameter --x", "aws secretsmanager describe-secret --x"]),
+    "edge-and-api-writes": (["aws cloudfront create-invalidation --x", "aws sqs send-message --x", "aws ec2 terminate-instances --x", "aws codedeploy create-deployment --x"], ["aws cloudfront get-distribution --x", "aws ec2 describe-instances"]),
+}
+
+
+@pytest.mark.parametrize("name", [n for n, _ in dg.WRITE_CALL_PATTERNS])
+def test_each_write_pattern_matches_its_writes_and_not_its_reads(name):
+    positives, negatives = WRITE_TABLE[name]
+    for cmd in positives:
+        assert name in dg.job_write_calls({"steps": [{"run": cmd}]}), cmd
+    for cmd in negatives:
+        assert name not in dg.job_write_calls({"steps": [{"run": cmd}]}), cmd
+    assert set(WRITE_TABLE) == {n for n, _ in dg.WRITE_CALL_PATTERNS}
+
+
+def test_s3_copy_is_a_write_only_toward_an_s3_destination():
+    assert dg.job_write_calls({"steps": [{"run": "aws s3 cp ./a s3://b/k --sse AES256"}]}) == ["s3-copy-to-s3"]
+    assert dg.job_write_calls({"steps": [{"run": "aws s3 sync dist s3://b/"}]}) == ["s3-copy-to-s3"]
+    assert dg.job_write_calls({"steps": [{"run": "aws s3 cp s3://b/k ./a"}]}) == []
+    assert dg.job_write_calls({"steps": [{"run": "aws cloudformation deploy --x \\\n  --no-execute-changeset"}]}) == []  # a plan, with a line continuation
+
+
+def test_a_gamma_only_workflow_with_no_production_job_and_no_write_call_has_nothing_to_gate():
+    env = make(files={"deploy.yml": INERT}, baseline=baseline(**{"deploy.yml": {"class": "gamma-only"}}))
+    st, out = dispatch(env)
+    assert st == 200 and out["production_rule"] == "gate_proven" and "no production job listed" in env.log_lines[0]
 
 
 def test_a_gate_that_cannot_be_read_is_unavailable_and_names_io_as_the_next_step():
@@ -485,3 +609,37 @@ def test_no_path_in_the_gate_or_run_modules_approves_rejects_or_reviews_a_deploy
     dispatch(make())
     for _m, p, _perms, _b in env.calls:
         assert "pending_deployments" not in p and not p.endswith("/approve")
+
+
+# ---------------------------------------------------------------------------- reviewed exceptions in the baseline
+
+
+def test_a_baseline_listed_ungated_write_step_with_a_reason_passes_and_without_one_does_not():
+    job = "\n  plan:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Clean up\n        run: |\n          aws cloudformation delete-stack --stack-name s\n"
+    files = {"deploy.yml": wf(job + DEPLOY_JOB.format(env="prod"))}
+    ok = baseline(**{"deploy.yml": {"class": "prod-mutating", "gated_jobs": ["deploy"], "ungated_write_steps": [{"job": "plan", "step": "Clean up", "reason": "gamma only"}]}})
+    st, out = dispatch(make(files=files, baseline=ok))
+    assert st == 200
+    for entry in ({"job": "plan", "step": "Clean up", "reason": ""}, {"job": "other", "step": "Clean up", "reason": "x"}, {"job": "plan", "step": "Different", "reason": "x"}):
+        bad = baseline(**{"deploy.yml": {"class": "prod-mutating", "gated_jobs": ["deploy"], "ungated_write_steps": [entry]}})
+        st, out = dispatch(make(files=files, baseline=bad))
+        assert st == 403 and out["code"] == "GATE_NOT_PROVEN" and "write call" in out["message"], entry
+
+
+def test_the_repos_own_baseline_exceptions_name_real_jobs_and_steps_and_carry_a_reason():
+    """The exceptions live in the file the coverage guard enforces: every one must still point at a real job and step, so
+    they cannot rot into silent holes."""
+    import yaml
+    root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+    base = json.load(open(os.path.join(root, "tools", "prod_gate_baseline.json")))["workflows"]
+    seen = 0
+    for name, entry in base.items():
+        for x in entry.get("ungated_write_steps") or []:
+            seen += 1
+            doc = yaml.safe_load(open(os.path.join(root, ".github", "workflows", name)))
+            job = doc["jobs"].get(x["job"])
+            assert job is not None, (name, x)
+            assert x["step"] in [s.get("name") for s in job.get("steps") or []], (name, x)
+            assert str(x.get("reason") or "").strip(), (name, x)
+            assert x["job"] not in (entry.get("gated_jobs") or []), (name, x)
+    assert seen >= 7
