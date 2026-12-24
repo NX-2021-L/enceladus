@@ -5,7 +5,13 @@ import json
 import unittest
 from unittest.mock import MagicMock
 
+import re
+
 import graph_plane_ops as ops
+
+_gr, _emb = ops._seam_modules()
+if not hasattr(_gr, "to_secondary_dialect"):  # this tree may predate ENC-TSK-T85-0C; the real one is tested there
+    _gr.to_secondary_dialect = lambda q: re.sub(r"(\.embedding\s*=\s*)\$(\w+)", r"\1vecf32($\2)", q)
 
 
 def _gz(rows):
@@ -243,6 +249,22 @@ class ShapesTests(unittest.TestCase):
         self.assertEqual(ops._fixture_value("project_id"), "x")
         self.assertEqual(len(ops._fixture_value("embedding")), 8)
 
+    def test_roundtrip_writes_with_the_replays_rewritten_statement(self):
+        seen = []
+
+        def invoke(p):
+            seen.append(p["cypher"])
+            if "queryNodes" in p["cypher"]:
+                return {"header": [[1, "vid"], [1, "score"]], "rows": [[1, 1.0], [3, 0.99]]}
+            return {"header": [], "rows": []}
+
+        r = ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=invoke))
+        self.assertTrue(r["ok"])
+        sets = [c for c in seen if "SET n.embedding" in c]
+        self.assertEqual(len(sets), 3)
+        self.assertTrue(all("vecf32($embedding)" in c for c in sets))
+        self.assertLess(seen.index([c for c in seen if "VECTOR INDEX" in c][0]), seen.index(sets[0]))
+
     def test_vector_roundtrip_passes_and_fails_loudly(self):
         def invoke(p):
             if "queryNodes" in p["cypher"]:
@@ -289,6 +311,49 @@ class FunctionSinkTests(unittest.TestCase):
     def test_log_group_sink_needs_a_group(self):
         with self.assertRaises(ValueError):
             ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
+
+
+class EnsureIndexesTests(unittest.TestCase):
+    def test_spec_is_derived_from_the_code_that_writes_embeddings(self):
+        spec = ops.derived_index_spec()
+        self.assertEqual({s[0] for s in spec}, {"Task", "Issue", "Feature", "Plan", "Lesson", "Document"})
+        self.assertEqual({s[1] for s in spec}, {_emb.EMBEDDING_PROPERTY})
+        self.assertEqual({s[2] for s in spec}, {_emb.EMBEDDING_DIMENSIONS})
+        self.assertEqual(_emb.EMBEDDING_DIMENSIONS, 256)
+
+    def test_created_existing_and_error_are_reported_separately(self):
+        calls = []
+
+        def q(cypher, params=None, graph=None):
+            calls.append(cypher)
+            if "`Issue`" in cypher:
+                raise RuntimeError("Index already exists for Issue")
+            if "`Plan`" in cypher:
+                raise RuntimeError("syntax error")
+            return []
+
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = q
+        ev = ops.ensure_vector_indexes(fn)
+        out = {r["label"]: r["outcome"] for r in ev["indexes"]}
+        self.assertEqual(out["Task"], "created")
+        self.assertEqual(out["Issue"], "already_existed")
+        self.assertEqual(out["Plan"], "error")
+        self.assertFalse(ev["passed"])
+        self.assertTrue(all("dimension: 256, similarityFunction: 'cosine'" in c
+                            for c in calls if c.startswith("CREATE VECTOR INDEX")))
+
+    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("Index already exists")) \
+            if c.startswith("CREATE VECTOR") else []
+        ev = ops.ensure_vector_indexes(fn)
+        self.assertTrue(ev["passed"])
+        self.assertEqual({r["outcome"] for r in ev["indexes"]}, {"already_existed"})
+
+    def test_cli_accepts_only_gamma(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
 
 
 class EmitTests(unittest.TestCase):

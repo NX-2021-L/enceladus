@@ -5,6 +5,8 @@ Run by a dispatch part of .github/workflows/graph-plane-deploy.yml under the dep
 network, so every statement goes through the plane's in-network graph function (enceladus-graph-<plane>-fn, op=query);
 nothing here opens a connection to the engine, reads Secrets Manager or touches production.
 
+  ensure-vector-indexes  create the six cosine vector indexes (labels, property and dimension derived from the seam's
+                  code), idempotent, reporting created / already_existed / error per label
   probe           the engine answers from outside its host: op health, then RETURN 1 on a scratch graph
   statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
                   an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
@@ -241,24 +243,41 @@ VEC_QUERY = (f"CALL db.idx.vector.queryNodes('{VEC_LABEL}', 'embedding', 2, vecf
              "YIELD node, score RETURN node.vid AS vid, score ORDER BY score")
 
 
+REPLAY_SET = ("MATCH (n:%s {record_id: $rid}) SET n.embedding = $embedding, n.embedding_text_hash = $hash"
+              % VEC_LABEL)
+
+
 def vector_roundtrip(fn: GraphFunction) -> Dict[str, Any]:
-    """vecf32 property, a cosine vector index and one nearest-neighbour query, as the load will rely on."""
+    """A vector written by the dual-write replay's REWRITTEN statement (to_secondary_dialect: SET n.embedding =
+    vecf32($embedding)) is found by a cosine vector index and one nearest-neighbour query."""
     steps: List[Dict[str, Any]] = []
 
-    def step(name: str, cypher: str) -> Any:
+    def step(name: str, cypher: str, params: Optional[Dict[str, Any]] = None) -> Any:
         try:
-            rows = fn.query(cypher)
+            rows = fn.query(cypher, params)
             steps.append({"name": name, "ok": True})
             return rows
         except Exception as exc:  # noqa: BLE001
             steps.append({"name": name, "ok": False, "error": str(exc)[:300]})
             return None
 
-    step("create_nodes", f"CREATE (:{VEC_LABEL} {{vid: 1, embedding: vecf32([1.0, 0.0, 0.0, 0.0])}}), "
-                         f"(:{VEC_LABEL} {{vid: 2, embedding: vecf32([0.0, 1.0, 0.0, 0.0])}}), "
-                         f"(:{VEC_LABEL} {{vid: 3, embedding: vecf32([0.9, 0.1, 0.0, 0.0])}})")
+    try:
+        rewrite = getattr(_seam_modules()[0], "to_secondary_dialect", None)
+        if rewrite is None:
+            raise RuntimeError("graph_repo has no to_secondary_dialect: the dual-write change (ENC-TSK-T85-0C) "
+                               "is not on this tree")
+        rewritten = rewrite(REPLAY_SET)
+    except Exception as exc:  # noqa: BLE001
+        return {"steps": [{"name": "load_replay_rewrite", "ok": False, "error": str(exc)[:300]}],
+                "returned_vids": None, "ok": False}
+    steps.append({"name": "replay_statement_rewritten", "ok": "vecf32($embedding)" in rewritten,
+                  "cypher": rewritten})
+    step("create_nodes", f"CREATE (:{VEC_LABEL} {{record_id: 'v1', vid: 1}}), (:{VEC_LABEL} {{record_id: 'v2', vid: 2}}), "
+                         f"(:{VEC_LABEL} {{record_id: 'v3', vid: 3}})")
     step("create_index", f"CREATE VECTOR INDEX FOR (n:{VEC_LABEL}) ON (n.embedding) "
                          "OPTIONS {dimension: 4, similarityFunction: 'cosine'}")
+    for rid, vec in (("v1", [1.0, 0.0, 0.0, 0.0]), ("v2", [0.0, 1.0, 0.0, 0.0]), ("v3", [0.9, 0.1, 0.0, 0.0])):
+        step(f"replay_set_{rid}", rewritten, {"rid": rid, "embedding": vec, "hash": "h"})
     rows = step("nearest_neighbour", VEC_QUERY)
     order = [r.get("vid") for r in rows] if rows else None
     good = bool(rows) and order[:2] == [1, 3]  # nearest first: itself, then the near twin; the orthogonal one is out
@@ -369,6 +388,63 @@ def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
 
 
 VECTOR_MIN_DIM = 32  # a list of at least this many numbers is treated as an embedding
+
+
+def _seam_modules() -> Tuple[Any, Any]:
+    """graph_sync's graph_repo and embedding modules (stdlib-only at import), so the index definition and the
+    replay rewrite are DERIVED from the code that writes embeddings, not copied."""
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    d = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "graph_sync"))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import embedding  # type: ignore[import-not-found]
+    import graph_repo  # type: ignore[import-not-found]
+
+    return graph_repo, embedding
+
+
+def derived_index_spec() -> List[Tuple[str, str, int]]:
+    """(label, property, dimension) for every vector index the seam uses: labels and property from
+    graph_repo.VECTOR_INDEXES, dimension from embedding.EMBEDDING_DIMENSIONS (the Titan V2 request that produces
+    every stored embedding)."""
+    graph_repo, embedding = _seam_modules()
+    spec = []
+    for (label, prop) in sorted(graph_repo.VECTOR_INDEXES):
+        if prop != embedding.EMBEDDING_PROPERTY:
+            raise RuntimeError(f"vector index property {prop!r} differs from the embedding property "
+                               f"{embedding.EMBEDDING_PROPERTY!r}")
+        spec.append((label, prop, int(embedding.EMBEDDING_DIMENSIONS)))
+    return spec
+
+
+def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None
+                          ) -> Dict[str, Any]:
+    """Idempotent: create each cosine vector index, report created / already_existed / error per label."""
+    spec = spec if spec is not None else derived_index_spec()
+    results: List[Dict[str, Any]] = []
+    for label, prop, dim in spec:
+        cypher = (f"CREATE VECTOR INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)}) "
+                  f"OPTIONS {{dimension: {int(dim)}, similarityFunction: 'cosine'}}")
+        row: Dict[str, Any] = {"label": label, "property": prop, "dimension": dim, "similarity": "cosine"}
+        try:
+            fn.query(cypher)
+            row["outcome"] = "created"
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            if row["outcome"] == "error":
+                row["error"] = msg[:300]
+        results.append(row)
+    evidence: Dict[str, Any] = {"command": "ensure-vector-indexes", "graph": fn.graph, "indexes": results,
+                                "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS"}
+    try:
+        evidence["engine_index_list"] = fn.query("CALL db.indexes()")
+    except Exception as exc:  # noqa: BLE001 - informational
+        evidence["engine_index_list"] = f"unavailable: {str(exc)[:150]}"
+    evidence["passed"] = bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+    return evidence
 
 
 def _is_vector(value: Any) -> bool:
@@ -504,7 +580,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "statement-run", "export-load"):
+    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes"):
         s = sub.add_parser(name)
         s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
@@ -527,6 +603,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if a.cmd == "probe":
             evidence = probe(fn, run_id)
+        elif a.cmd == "ensure-vector-indexes":
+            fn.health()
+            evidence = ensure_vector_indexes(fn)
+            evidence["run_id"] = run_id
         elif a.cmd == "statement-run":
             fn.health()
             evidence = statement_run(fn, run_id)
