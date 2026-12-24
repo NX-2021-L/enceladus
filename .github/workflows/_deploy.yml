@@ -1426,11 +1426,13 @@ jobs:
     # ENC-TSK-Q21 FR-10: also record a prod promote deploy (dispatched by
     # promote-merged-dispatch.yml after the promote PR merges to main), not
     # only the gamma push path. The gamma DPL behaviour below is unchanged.
+    # ENC-TSK-T84-0C (ENC-ISS-914): a dispatched gamma deploy is recorded too.
     if: >-
       always() && needs.deploy.result == 'success' &&
       (
         (github.event_name == 'push' && github.ref_name == 'v4/main') ||
-        (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'prod')
+        (github.event_name == 'workflow_dispatch' &&
+          (inputs.target_environment == 'prod' || inputs.target_environment == 'gamma'))
       )
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -1515,7 +1517,6 @@ jobs:
           # (empty on the gamma push path -- the python below treats "" as
           # "not carried").
           GAMMA_SHA: ${{ inputs.gamma_sha }}
-          TRIGGER_EVENT: ${{ github.event_name }}
         run: |
           BODY=$(python3 - <<'PY'
           import json, os, sys
@@ -1541,8 +1542,9 @@ jobs:
           # ENC-TSK-Q21 FR-8/FR-10: the gamma push path deploys github.sha
           # straight off v4/main; the prod promote path deploys a main
           # merge commit that was dispatched (never pushed) -- record which
-          # lane this DPL record came from.
-          branch = 'main' if os.environ.get('TRIGGER_EVENT') == 'workflow_dispatch' else 'v4/main'
+          # lane this DPL record came from. By environment, not by trigger: a gamma
+          # deploy can also be dispatched (ENC-TSK-T84-0C).
+          branch = 'main' if env == 'prod' else 'v4/main'
           changes = [
               f"commit_sha: {sha}",
               f"branch: {branch}",
