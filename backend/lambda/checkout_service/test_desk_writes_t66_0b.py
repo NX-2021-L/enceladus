@@ -917,7 +917,43 @@ def test_every_table_the_code_reads_from_a_setting_has_that_setting_in_the_templ
         value = variables.get(name)
         assert value, f"{name} is read by the code but not set: gamma would ask for production's table"
         assert "${EnvironmentSuffix}" in value["Sub"], (name, value)
-    assert not left_open & set(variables), "see the docstring: ENC-ISS-947 comes first"
+
+
+def test_the_older_component_gates_stay_without_a_table_setting_until_enc_iss_947_is_closed():
+    """The scope check has SCOPE_REGISTRY_TABLE; COMPONENTS_TABLE, which the older gates read, is not set.
+
+    Why: 27 rows of component-registry-gamma have no required_transition_type (ENC-ISS-947). A gate that can read
+    them refuses every checkout and advance that names one. Fill the rows first, then set the variable.
+    """
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    assert "SCOPE_REGISTRY_TABLE" in variables
+    assert "COMPONENTS_TABLE" not in variables, "ENC-ISS-947 comes first: see the docstring"
+
+
+def test_the_new_read_right_does_not_wake_an_older_gate_on_gamma():
+    """The older gates ask for the unsuffixed table. No statement that this template gives gamma's checkout role
+    reaches it, not through a wildcard either, so they stay denied exactly as before."""
+    from fnmatch import fnmatchcase
+
+    def on_gamma(value):
+        text = value["Sub"] if isinstance(value, dict) and "Sub" in value else json.dumps(value) if isinstance(value, dict) else value
+        for name, real in (("${EnvironmentSuffix}", "-gamma"), ("${AWS::Region}", "us-west-2"), ("${AWS::AccountId}", "111122223333")):
+            text = text.replace(name, real)
+        return text
+
+    asked = "arn:aws:dynamodb:us-west-2:111122223333:table/component-registry"  # the code default of COMPONENTS_TABLE
+    seen = []
+    for name, res in _compute_template()["Resources"].items():
+        if res.get("Type") not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy") or res.get("Condition") == "IsProduction":
+            continue
+        props = res["Properties"]
+        if "enceladus-checkout-service-role-gamma" not in [on_gamma(r) for r in props.get("Roles") or []]:
+            continue
+        for st in props["PolicyDocument"]["Statement"]:
+            resources = st["Resource"] if isinstance(st["Resource"], list) else [st["Resource"]]
+            seen += [(name, on_gamma(r)) for r in resources]
+    assert ("CheckoutServiceRoleAgentSessionsGammaAccess", asked + "-gamma") in seen  # the search sees the new right
+    assert [x for x in seen if fnmatchcase(asked, x[1])] == []
 
 
 def test_the_scope_check_has_its_own_table_setting_and_gamma_may_read_it_by_key_only():
