@@ -33,6 +33,9 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* A name may wrap, so a long one is never cut off on a phone; an id in it still stays on one line. */
+.ev2-esc__names .enc-record-link-copyable { white-space: nowrap; }
+
 .ev2-esc__idlink {
   font-family: var(--font-mono, monospace);
   font-size: var(--text-row);
