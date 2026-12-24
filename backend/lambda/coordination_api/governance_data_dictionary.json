@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-24.26",
+  "version": "2026-12-24.29",
   "updated_at": "2026-12-24T12:00:00Z",
   "last_change_summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id).",
   "owners": [
@@ -13205,6 +13205,11 @@
     },
     {
       "version": "2026-12-24.26",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0S: the FalkorDB export pages by id with a parameter named min_id and never sends a negative id (the first page starts at id >= 0 and resumes at the last id + 1): statement run 51592622819 showed the engine matching nothing for id(n) > -1, so the node file would have been empty. neo4j_backup function code only; no new environment key, no schema or response change. The Neo4j statements and the export manifest are unchanged."
+    },
+    {
+      "version": "2026-12-24.29",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
     }

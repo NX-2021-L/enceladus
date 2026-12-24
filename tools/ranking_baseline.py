@@ -30,14 +30,36 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 ELR = os.path.expanduser("~/.enceladus/elr/elr")
+ELR_PROFILE = {"gamma": "v4-gamma", "prod": "prod"}  # the ELR names its environments prod and v4-gamma; "gamma" is refused ("invalid choice")
 
 
 def run_elr(args: List[str], timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run([ELR] + args, capture_output=True, text=True, timeout=timeout)
 
 
+def sample_ids(profile: str, n: int) -> List[str]:
+    """The ids of the first closed tasks of the project, from `elr list` (read only), under the ELR's own profile name."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        prof = ELR_PROFILE.get(profile, profile)
+        base = ["list", "--project", "enceladus", "--type", "task", "--status", "closed", "--lists-dir", d, "--profile", prof]
+        run_elr(base + ["--census"])  # the ELR pages only from a census file it wrote itself
+        run_elr(base + ["--page-size", str(min(max(n, 1), 200)), "--pages", "1"])
+        ids: List[str] = []
+        for fn in sorted(os.listdir(d)):
+            if fn.endswith(".ids"):
+                with open(os.path.join(d, fn)) as fh:
+                    ids += [ln.strip() for ln in fh if ln.strip()]
+    return ids[:n]
+
+
 def find_ids(obj: Any) -> List[str]:
-    """The ranked record ids in an ELR answer: the first list (depth first) whose items are objects carrying record_id."""
+    """The ranked record ids in an ELR answer. The real ELR answer carries "ranking": a list of rows, the record id first
+    ([["ENC-TSK-C64","task",1,...], ...]); read first (proven on the first real run, ENC-TSK-T85-0K). Otherwise the first list
+    (depth first) whose items are objects carrying record_id."""
+    if isinstance(obj, dict) and isinstance(obj.get("ranking"), list) and obj["ranking"] \
+            and all(isinstance(r, list) and r and isinstance(r[0], str) for r in obj["ranking"]):
+        return [r[0] for r in obj["ranking"]]
     if isinstance(obj, list):
         if obj and all(isinstance(x, dict) and "record_id" in x for x in obj):
             return [str(x["record_id"]) for x in obj]
@@ -85,7 +107,7 @@ def take(profile: str, anchors: List[str], top_n: int, expect_mode: str, runner=
     for rid in anchors:
         t0 = clock()
         try:
-            cp = runner(["compact_context", "--mode", "record", "--record-id", rid, "--profile", profile, "--top-n", str(top_n), "--json"])
+            cp = runner(["compact_context", "--mode", "record", "--record-id", rid, "--profile", ELR_PROFILE.get(profile, profile), "--top-n", str(top_n), "--json"])
             ok = cp.returncode == 0
             parsed = parse_answer(cp.stdout) if ok else {"ids": [], "algorithm": None, "graph_signal": None, "parse_error": False}
         except subprocess.TimeoutExpired:
@@ -196,9 +218,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.anchors_file:
         anchors = [ln.strip() for ln in open(a.anchors_file) if ln.strip()]
     elif a.sample:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from graphsearch_probe import sample_ids  # noqa: E402
-
         anchors = sample_ids(a.profile, a.sample)
     else:
         print("give --anchors-file or --sample", file=sys.stderr)
