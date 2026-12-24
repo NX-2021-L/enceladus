@@ -131,26 +131,28 @@ class TemplateShapeTests(unittest.TestCase):
         t["Resources"][other]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
 
-    def test_the_functions_with_the_stage_and_no_sink_are_a_pinned_set_each_with_a_reason(self):
-        self.assertEqual(set(G.NO_SINK_CALLERS), G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)
+    def test_the_functions_with_the_stage_and_no_sink_are_two_pinned_sets(self):
+        self.assertEqual(G.NO_SINK_CALLERS, G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)
+        self.assertEqual(G.NO_SINK_NO_WRITES & G.NO_SINK_KNOWN_GAP, frozenset())
         t = self.with_callers(self.tpl())
         self.assertEqual(G.check_template_shape(t), [])
-        # a pinned function that gains a sink fails (the pin must change on purpose)
-        gone = sorted(G.NO_SINK_CALLERS)[0]
+        gone = sorted(G.NO_SINK_CALLERS)[0]  # a pinned function that gains a sink fails: the pin changes on purpose
         t["Resources"][gone]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("no-sink set" in f or "sites are on" in f for f in G.check_template_shape(t)))
         line = G.no_sink_line(G.GRAPH_CALLERS, G.DUAL_WRITE_CALLERS)
-        self.assertIn("ProdHealthMonitorFunction: reads only", line)
-        self.assertIn("GraphQueryApiFunction: WRITES and the writes are not replayed", line)
-        self.assertIn("UNPINNED (no reason given)", G.no_sink_line(G.GRAPH_CALLERS | {"ExtraFunction"}, G.DUAL_WRITE_CALLERS))
+        self.assertIn("known gap, owner ENC-TSK-T85-0K): GraphQueryApiFunction", line)
+        self.assertIn("lambda_function.py:2109", line)
+        self.assertIn("flow_weight_refresh.py:295", line)
+        self.assertTrue(line.endswith("no writes: ProdHealthMonitorFunction"))
+        self.assertIn("UNPINNED: ExtraFunction", G.no_sink_line(G.GRAPH_CALLERS | {"ExtraFunction"}, G.DUAL_WRITE_CALLERS))
 
-    def test_an_entry_without_a_reason_fails(self):
+    def test_a_known_gap_without_an_owner_or_sites_fails(self):
         from unittest import mock
         t = self.with_callers(self.tpl())
-        for empty in ("", "   ", None):
-            bad = dict(G.NO_SINK_CALLERS, ProdHealthMonitorFunction=empty)
-            with mock.patch.object(G, "NO_SINK_CALLERS", bad):
-                self.assertTrue(any("without a reason" in f for f in G.check_template_shape(t)), empty)
+        with mock.patch.object(G, "NO_SINK_KNOWN_GAP_OWNER", " "):
+            self.assertTrue(any("no owner" in f for f in G.check_template_shape(t)))
+        with mock.patch.object(G, "NO_SINK_KNOWN_GAP_SITES", ()):
+            self.assertTrue(any("no owner" in f for f in G.check_template_shape(t)))
 
     def test_the_real_template_passes(self):
         import cfn_env_resolver as R

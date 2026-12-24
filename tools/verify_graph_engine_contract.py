@@ -61,23 +61,34 @@ IMPLICIT_ENGINE = "neo4j"
 GRAPH_CALLERS = frozenset(
     {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"}
 )
-# ENC-TSK-T85-0T: the graph callers that carry the engine stage and NO dual-write sink, each with the reason (an entry without one fails the
-# template check), so a function that gets the stage and no sink is a failed test or a changed line here, never only a WARNING at
-# graph_repo.py line 926 at run time. The two entries are NOT the same case.
-NO_SINK_CALLERS = {
-    "ProdHealthMonitorFunction": "reads only: it sends no statement, prod_health_monitor/lambda_function.py:217-220 opens the repository "
-                                 "and calls verify_connectivity()",
-    "GraphQueryApiFunction": "WRITES and the writes are not replayed: flow_weight reinforcement and decay nightly (graph_query_api/"
-                             "flow_weight_refresh.py:295 and :359), the refresh watermark (:161) and the projection marker (lambda_function.py"
-                             ":2109); the engines differ there until ENC-TSK-T85-0K's reload at the switch",
-}
+# ENC-TSK-T85-0T: the graph callers that carry the engine stage and NO dual-write sink, pinned by name in two sets, so a function that gets
+# the stage and no sink is a failed test or a changed line here, never only a WARNING at graph_repo.py line 926 at run time. The two are
+# NOT the same case.
+#   NO_SINK_NO_WRITES: sends no write to the graph (prod_health_monitor/lambda_function.py:217-220 only opens the repository and calls
+#                      verify_connectivity()).
+#   NO_SINK_KNOWN_GAP: DOES write and the writes are NOT replayed to the second engine. Owner: ENC-TSK-T85-0K (the reload at the switch).
+#                      Sites: graph_query_api/flow_weight_refresh.py:161 the refresh watermark MERGE/SET, :295 the reinforcement SET
+#                      r.flow_weight, :359 the decay SET (nightly, rule enceladus-graph-flow-weight-refresh-gamma), and
+#                      graph_query_api/lambda_function.py:2109 the projection marker MERGE/SET (idle while the projection prefix is unset).
+NO_SINK_NO_WRITES = frozenset({"ProdHealthMonitorFunction"})
+NO_SINK_KNOWN_GAP = frozenset({"GraphQueryApiFunction"})
+NO_SINK_KNOWN_GAP_OWNER = "ENC-TSK-T85-0K"
+NO_SINK_KNOWN_GAP_SITES = (
+    "graph_query_api/flow_weight_refresh.py:161", "graph_query_api/flow_weight_refresh.py:295", "graph_query_api/flow_weight_refresh.py:359",
+    "graph_query_api/lambda_function.py:2109",
+)
+NO_SINK_CALLERS = NO_SINK_NO_WRITES | NO_SINK_KNOWN_GAP
 
 
 def no_sink_line(carriers: "set[str]", dual: "set[str]") -> str:
-    """The one line the dual-write evidence carries: every function with the engine stage on and no sink, each with its reason."""
-    rest = sorted(set(carriers) - set(dual))
-    parts = [f"{n}: {NO_SINK_CALLERS.get(n) or 'UNPINNED (no reason given)'}" for n in rest]
-    return "engine stage on, no dual-write sink: " + " | ".join(parts)
+    """The one line the dual-write evidence carries: every function with the engine stage on and no sink, split by whether it writes."""
+    rest = set(carriers) - set(dual)
+    line = ("engine stage on, no dual-write sink: writes NOT replayed (known gap, owner " + NO_SINK_KNOWN_GAP_OWNER + "): "
+            + ", ".join(sorted(rest & NO_SINK_KNOWN_GAP)) + " [" + ", ".join(NO_SINK_KNOWN_GAP_SITES) + "]"
+            + "; no writes: " + ", ".join(sorted(rest & NO_SINK_NO_WRITES)))
+    if rest - NO_SINK_CALLERS:
+        line += "; UNPINNED: " + ", ".join(sorted(rest - NO_SINK_CALLERS))
+    return line
 
 
 def signals(env: Dict[str, str], layers: List[str]) -> Dict[str, Any]:
@@ -232,12 +243,11 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
             and DUAL_WRITE_VAR in ((((res.get("Properties") or {}).get("Environment") or {}).get("Variables")) or {})}
     if dual != DUAL_WRITE_CALLERS:
         failures.append(f"{DUAL_WRITE_VAR} sites are on {sorted(dual)} but must be exactly {sorted(DUAL_WRITE_CALLERS)}")
-    if carriers - dual != set(NO_SINK_CALLERS):
+    if carriers - dual != NO_SINK_CALLERS:
         failures.append(f"functions with {ENGINE_VAR} and no {DUAL_WRITE_VAR} are {sorted(carriers - dual)} but the pinned no-sink set is "
                         f"{sorted(NO_SINK_CALLERS)}: change both lists on purpose")
-    for name, why in NO_SINK_CALLERS.items():
-        if not str(why or "").strip():
-            failures.append(f"{name} is pinned as having no dual-write sink without a reason")
+    if NO_SINK_NO_WRITES & NO_SINK_KNOWN_GAP or not NO_SINK_KNOWN_GAP_OWNER.strip() or not NO_SINK_KNOWN_GAP_SITES:
+        failures.append("the no-sink sets overlap, or the known gap has no owner or no sites")
     if carriers != GRAPH_CALLERS:
         failures.append(
             f"GRAPH_ENGINE sites are on {sorted(carriers)} but the graph callers are {sorted(GRAPH_CALLERS)}; "

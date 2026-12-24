@@ -222,7 +222,9 @@ def no_sink_functions() -> Dict[str, Any]:
     spec = importlib.util.spec_from_file_location("verify_graph_engine_contract_t85_0t", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    return {"functions": dict(mod.NO_SINK_CALLERS), "line": mod.no_sink_line(mod.GRAPH_CALLERS, mod.DUAL_WRITE_CALLERS)}
+    return {"writes_not_replayed_known_gap": sorted(mod.NO_SINK_KNOWN_GAP), "known_gap_owner": mod.NO_SINK_KNOWN_GAP_OWNER,
+            "known_gap_sites": list(mod.NO_SINK_KNOWN_GAP_SITES), "no_writes": sorted(mod.NO_SINK_NO_WRITES),
+            "line": mod.no_sink_line(mod.GRAPH_CALLERS, mod.DUAL_WRITE_CALLERS)}
 
 
 def _fixture_value(name: str) -> Any:
