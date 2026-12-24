@@ -29,4 +29,20 @@ export function newlyOwnedFor(review: ProposalReview | undefined, componentId: s
   return review.newly_owned.filter((n) => n.component_id === componentId).reduce((sum, n) => sum + n.count, 0)
 }
 
+/** Repositories compare without case, paths with case (contract section 3). */
+const claimKey = (claim: string) => {
+  const i = claim.indexOf(':')
+  return claim.slice(0, i).toLowerCase() + claim.slice(i)
+}
+
+export function claimDiff(before: string[], after: string[]) {
+  const was = new Set(before.map(claimKey))
+  const will = new Set(after.map(claimKey))
+  return {
+    lost: before.filter((c) => !will.has(claimKey(c))),
+    gained: after.filter((c) => !was.has(claimKey(c))),
+    kept: after.filter((c) => was.has(claimKey(c))),
+  }
+}
+
 export const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`

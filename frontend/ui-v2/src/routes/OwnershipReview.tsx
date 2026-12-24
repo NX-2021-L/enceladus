@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { Alert, Button } from '../design-system'
 import { listProposalFiles, type ClaimConflict, type ComponentProposal, type ProposalChange, type ProposalFilesPage } from '../api/components'
-import { conflictsOf, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
+import { claimDiff, conflictsOf, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
 
 function ConflictLine({ c }: { c: ClaimConflict }) {
   if (!c.claim) return <li>{c.message ?? c.proposal_ref ?? 'Unnamed conflict'}</li>
@@ -82,9 +82,24 @@ function FileList({ proposalRef, componentId, count }: { proposalRef: string; co
   )
 }
 
-function Claims({ claims }: { claims: string[] }) {
+function Claims({ claims, label = 'Claims' }: { claims: string[]; label?: string }) {
   if (claims.length === 0) return <p className="ev2-queue__sug">No claims.</p>
-  return <ul className="ev2-own__paths" aria-label="Claims">{claims.map((c) => <li key={c}>{c}</li>)}</ul>
+  return <ul className="ev2-own__paths" aria-label={label}>{claims.map((c) => <li key={c}>{c}</li>)}</ul>
+}
+
+/** Lost first, then gained, then kept, each named in words. */
+function ClaimChanges({ diff }: { diff: ReturnType<typeof claimDiff> }) {
+  const groups = [['Loses', diff.lost], ['Gains', diff.gained], ['Keeps', diff.kept]] as const
+  return (
+    <>
+      {groups.filter(([, list]) => list.length > 0).map(([word, list]) => (
+        <div key={word} className={word === 'Loses' ? 'ev2-own__lost' : undefined}>
+          <h3 className="ev2-own__h3">{word} {plural(list.length, 'claim')}</h3>
+          <Claims claims={list} label={`${word} claims`} />
+        </div>
+      ))}
+    </>
+  )
 }
 
 function Counts({ items }: { items: [string, number | string | undefined][] }) {
@@ -99,17 +114,25 @@ function Counts({ items }: { items: [string, number | string | undefined][] }) {
 function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChange }) {
   const claims = change.ownership_claims ?? []
   const files = newlyOwnedFor(p.review, change.component_id)
+  const replaces = change.action !== 'create'
+  const before = replaces ? p.review?.claims_before?.[change.component_id] : undefined
+  const diff = before ? claimDiff(before, claims) : undefined
   const [opened, setOpened] = useState(false)
   return (
     <details className="ev2-own__change" onToggle={(e) => { if (e.currentTarget.open) setOpened(true) }}>
       <summary>
         <span className="ev2-reg__id">{change.component_id}</span>
-        <span className="ev2-queue__sug">{plural(claims.length, 'claim')}{files === undefined ? '' : ` · ${plural(files, 'newly owned file')}`}</span>
+        <span className="ev2-queue__sug">
+          {diff ? `${plural(diff.lost.length, 'claim')} lost · ${diff.gained.length} gained` : plural(claims.length, 'claim')}
+          {files === undefined ? '' : ` · ${plural(files, 'newly owned file')}`}
+        </span>
+        {replaces && claims.length === 0 && <strong className="ev2-own__none">Left with no claims</strong>}
       </summary>
       {opened && (
         <div className="ev2-own__changebody">
           {change.display_name && <p>{change.display_name}</p>}
-          <Claims claims={claims} />
+          {replaces && !before && <p className="ev2-queue__sug">The current claims were not sent, so what is lost cannot be shown.</p>}
+          {diff ? <ClaimChanges diff={diff} /> : <Claims claims={claims} />}
           {files !== undefined && <FileList proposalRef={p.component_id} componentId={change.component_id} count={files} />}
         </div>
       )}

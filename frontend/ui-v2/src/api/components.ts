@@ -137,6 +137,8 @@ export interface ProposalReview {
   newly_owned?: { component_id?: string | null; count: number; sample?: string[] }[]
   released_count?: number
   unowned_after?: number
+  /** What each set_claims component holds in the repository now (contract section 13.2). Absent on older responses. */
+  claims_before?: Record<string, string[]>
   conflicts?: ClaimConflict[]
   pending_conflicts?: ClaimConflict[]
   warnings?: (string | { message?: string })[]

@@ -138,6 +138,50 @@ describe('review screen', () => {
   })
 })
 
+describe('claims a manifest replaces (contract section 13.2)', () => {
+  const A = `${REPO}:a/**`, B = `${REPO}:b/**`, C = `${REPO}:c/**`
+  async function open(after: string[], claims_before?: Record<string, string[]>) {
+    const proposal = {
+      ...MANIFEST, changes: [{ action: 'set_claims', component_id: 'comp-old', ownership_claims: after }],
+      review: { ...MANIFEST.review, ...(claims_before ? { claims_before } : {}) },
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal })))
+    await review()
+    const item = host!.querySelector('details')!
+    const folded = item.querySelector('summary')!.textContent!
+    await act(async () => { item.open = true; item.dispatchEvent(new Event('toggle')) })
+    return { folded, body: item.querySelector('.ev2-own__changebody')! }
+  }
+  const headings = (el: Element) => [...el.querySelectorAll('h3')].map((h) => h.textContent)
+  const listed = (el: Element, label: string) => [...el.querySelectorAll(`ul[aria-label="${label}"] li`)].map((l) => l.textContent)
+
+  it('shows lost, then gained, then kept, in words', async () => {
+    const { body } = await open([B, C], { 'comp-old': [A, B.replace('NX-2021-L', 'nx-2021-l')] })
+    expect(headings(body)).toEqual(['Loses 1 claim', 'Gains 1 claim', 'Keeps 1 claim'])
+    expect(listed(body, 'Loses claims')).toEqual([A])
+    expect(listed(body, 'Gains claims')).toEqual([C])
+    expect(listed(body, 'Keeps claims')).toEqual([B])
+  })
+  it('counts lost and gained in the folded line', async () => {
+    const { folded } = await open([C], { 'comp-old': [A, B] })
+    expect(folded).toContain('2 claims lost · 1 gained')
+    expect(folded).not.toContain('Left with no claims')
+  })
+  it('says in the folded line that a component is left with no claims', async () => {
+    const { folded, body } = await open([], { 'comp-old': [A] })
+    expect(folded).toContain('1 claim lost · 0 gained')
+    expect(folded).toContain('Left with no claims')
+    expect(listed(body, 'Loses claims')).toEqual([A])
+  })
+  it('keeps the plain list and says so when the current claims were not sent', async () => {
+    const { folded, body } = await open([B])
+    expect(folded).toContain('1 claim ·')
+    expect(folded).not.toContain('lost')
+    expect(listed(body, 'Claims')).toEqual([B])
+    expect(body.textContent).toContain('The current claims were not sent')
+  })
+})
+
 describe('queue', () => {
   it('does not approve a manifest from the list and links to its review', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [MANIFEST] })))
