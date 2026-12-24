@@ -12507,6 +12507,42 @@ def _log_escalation_refusal(
     logger.warning("escalation decision refused %s", json.dumps(line, sort_keys=True))
 
 
+def _decision_origins() -> Set[str]:
+    """Origins this plane lets decide: the app's own (APP_BASE_URL), CORS_ORIGIN and the hub shells.
+
+    APP_BASE_URL is the plane's web app address. CORS_ORIGIN alone is not enough: a stack may
+    carry an older override that is not the address the app is served from.
+    """
+    own = {CORS_ORIGIN.rstrip("/")}
+    app = str(os.environ.get("APP_BASE_URL") or "").strip()
+    if app.startswith("https://"):
+        host = app[len("https://"):].split("/", 1)[0].strip()
+        if host and "@" not in host:
+            own.add(f"https://{host}")
+    if _hub_exchange is None:
+        return own
+    return _hub_exchange.shell_origins(own)
+
+
+def _decision_request_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """ENC-TSK-U13 / ENC-ISS-961: refuse a cross-site forged decision before anything is read.
+
+    The session cookie is SameSite=None and authenticates these routes, so the request
+    itself has to show it was not an HTML form post. A form cannot send application/json;
+    a script on another site needs a CORS preflight to do it. Returns the refusal, or None.
+    """
+    content_type = _gate_header(event, "Content-Type").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return _error(415, "Content-Type must be application/json.", reason="content_type_required")
+    origin = _gate_header(event, "Origin").rstrip("/")
+    present = any(str(k).lower() == "origin" for k in (event.get("headers") or {}))
+    allowed = present and origin in _decision_origins()
+    cross_site = _gate_header(event, "Sec-Fetch-Site").lower() == "cross-site"
+    if (present or cross_site) and not allowed:
+        return _error(403, "This origin may not decide.", reason="origin_not_allowed")
+    return None
+
+
 def _handle_escalation_decision(
     project_id: str, escalation_id: str, decision: str,
     event: Dict[str, Any], claims: Dict[str, Any],
@@ -19869,6 +19905,12 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         r"/api/v1/coordination/escalations/([a-z0-9_\-]+)/([A-Za-z0-9\-]+)/(approve|deny)", path
     )
     if method == "POST" and match_escalation_decision:
+        # ENC-TSK-U13 / ENC-ISS-961: request shape and origin, before the card is read.
+        refusal = _decision_request_guard(event)
+        if refusal is not None:
+            _log_escalation_refusal(match_escalation_decision.group(1), match_escalation_decision.group(2),
+                                    match_escalation_decision.group(3), event, refusal)
+            return refusal
         return _handle_escalation_decision(
             match_escalation_decision.group(1),
             match_escalation_decision.group(2),
