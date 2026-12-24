@@ -1,0 +1,32 @@
+{
+  "_comment": "ENC-TSK-T75-0E / T-E5. Each metric dimension multiplies billed CloudWatch series. allowed_dimensions are the BOUNDED dimension names the code emits today (seeded 2026-12-23 from the full scan). A pull request adding a dimension outside this list fails tools/cost_resource_guard.py --scan-metrics. Adding a name, or an entry under exceptions, needs a dated reason and io's review; the cost-approved label does NOT bypass this check.",
+  "allowed_dimensions": [
+    "Category",
+    "Env",
+    "Environment",
+    "FunctionName",
+    "GateClass",
+    "Grooming",
+    "HttpStatus",
+    "Invariant",
+    "Mode",
+    "ProjectId",
+    "QueueName",
+    "RecordType",
+    "SearchType",
+    "Service",
+    "Surface",
+    "TableName",
+    "Tenant",
+    "Tier",
+    "tool"
+  ],
+  "exceptions": [
+    {
+      "file": "backend/lambda/document_api/lambda_function.py",
+      "dimension": "DocumentId",
+      "added": "2026-12-23",
+      "reason": "Existing IntegrityViolation metric (ENC-TSK-P72) is dimensioned by DocumentId, which is unbounded in principle. It only fires on a hash mismatch (should be zero). Recorded so the current code passes; the follow-up is to move the document id to a log field."
+    }
+  ]
+}

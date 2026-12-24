@@ -212,6 +212,36 @@ class WriterFormatTests(unittest.TestCase):
         with self.assertRaises(ops.ExportFormatError):
             ops.export_load(_Fn(GOOD), _export(bucket="other"), "b", "neo4j-backups/gamma/", "r", dry_run=True)
 
+    def test_a_stored_run_is_read_by_its_run_ts_without_latest_json(self):
+        s3 = _export()
+        run = _run_prefix(s3)
+        ts = run.rstrip("/").rsplit("/", 1)[1]
+        del s3.files["neo4j-backups/gamma/latest.json"]
+        ev = ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True, run_ts=ts)
+        self.assertEqual((ev["run_prefix"], ev["latest"]["run_ts"]), (run, ts))
+        self.assertIsNone(ev["integrity"]["manifest_sha256_matches_latest"])  # nothing to compare with, and it says so
+        self.assertTrue(ev["integrity"]["nodes"]["sha256_matches"])
+
+    def test_a_stored_run_is_refused_when_its_manifest_or_files_do_not_belong_to_it(self):
+        s3 = _export()
+        run = _run_prefix(s3)
+        ts = run.rstrip("/").rsplit("/", 1)[1]
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", "latest")
+        good = s3.files[run + "manifest.json"]
+        for change in (lambda m: m.update(prefix="x/"), lambda m: m["files"]["nodes"].update(key="x/nodes"),
+                       lambda m: m.update(env="prod")):
+            manifest = json.loads(good)
+            change(manifest)
+            s3.files[run + "manifest.json"] = json.dumps(manifest).encode()
+            with self.assertRaises(ops.ExportFormatError):
+                ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", ts)
+        s3.files[run + "manifest.json"] = good
+        key = json.loads(good)["files"]["nodes"]["key"]
+        s3.files[key] = s3.files[key] + b"x"
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_export(s3, "b", "neo4j-backups/gamma/", "gamma", ts)
+
     # integrity: the writer's own sha256 and size, checked before a row is counted
     def test_the_evidence_carries_the_integrity_result(self):
         ev = ops.export_load(_Fn(GOOD), _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
@@ -1809,6 +1839,35 @@ class RepairFromExportTests(unittest.TestCase):
                          "bl": self.nodes[b][0], "br": self.nodes[b][1].get("record_id"), "bp": self.nodes[b][1].get("project_id"),
                          "pr": dict(p)} for t, a, b, p in self.rels]
                 return rows[params["skip"]:params["skip"] + params["n"]]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:") and "ON CREATE SET" in cypher:   # ENC-TSK-T85-0Y: created only, an existing node is matched and untouched
+                self.writes.append(cypher)
+                if self.before_write:
+                    self.before_write(self)
+                    self.before_write = None
+                done = 0
+                for r in params["rows"]:
+                    if any(p.get("record_id") == r["k"] or p.get("project_id") == r["k"] for _l, p in self.nodes):
+                        continue
+                    labels = cypher.split("MERGE (n:", 1)[1].split(" {", 1)[0].replace("`", "").split(":")
+                    kp = cypher.split(" {", 1)[1].split(":", 1)[0].replace("`", "")
+                    self.nodes.append((labels, dict(r["props"], **{kp: r["k"]})))
+                    done += 1
+                return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (n:"):   # ENC-TSK-T85-0Y: the node update, held back when a differing property no longer holds the planned value
+                self.writes.append(cypher)
+                if self.before_write:
+                    self.before_write(self)
+                    self.before_write = None
+                import re as _re
+                names = _re.findall(r"n\.`?(\w+)`? = r\.fk\.`?\1`?", cypher)
+                done = 0
+                for r in params["rows"]:
+                    for l, p in self.nodes:
+                        if p.get("record_id") == r["k"] or p.get("project_id") == r["k"]:
+                            if all(p.get(k) == r["fk"].get(k) for k in names):
+                                p.clear(); p.update(r["props"]); done += 1
+                            break
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
                 self.writes.append(cypher)
                 if self.before_write:
@@ -1827,6 +1886,15 @@ class RepairFromExportTests(unittest.TestCase):
                         self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
                         done += 1
                 return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r OPTIONAL MATCH (a:"):   # ENC-TSK-T85-0Y: the read-only diagnosis of planned relationships
+                out = []
+                for r in params["rows"]:
+                    xs = [p for l, p in self.nodes if p.get("record_id") == r["s"] or p.get("project_id") == r["s"]]
+                    ys = [p for l, p in self.nodes if p.get("record_id") == r["e"] or p.get("project_id") == r["e"]]
+                    ok = lambda p: p.get("updated_at") is None or str(p["updated_at"])[:19] < params["start"]
+                    out.append({"i": r["i"], "na": len(xs), "nb": len(ys), "ta": [p.get("updated_at") for p in xs], "tb": [p.get("updated_at") for p in ys],
+                                "oka": [ok(p) for p in xs], "okb": [ok(p) for p in ys]})
+                return out
             if cypher.startswith("UNWIND $rows AS r MATCH (a:") and "SET x += r.props" in cypher:
                 self.writes.append(cypher)
                 t = cypher.split("-[x:", 1)[1].split("]", 1)[0].replace("`", "")
@@ -1846,8 +1914,10 @@ class RepairFromExportTests(unittest.TestCase):
                 self.writes.append(cypher)
                 done = 0
                 for r in params["rows"]:
-                    ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
-                    ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    ia = next((i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"]), None)
+                    ib = next((i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"]), None)
+                    if ia is None or ib is None:
+                        continue   # an end that is not there: the MATCH finds nothing, the row is not written
                     if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
                            for i in (ia, ib)):
                         continue
@@ -1895,12 +1965,12 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None):
+    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None, exclude_ids=None):
         if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
             import datetime as dt
             switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
         return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time,
-                                      updates_digest=updates_digest)
+                                      updates_digest=updates_digest, exclude_ids=exclude_ids)
 
     def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
         import datetime as dt
@@ -1960,14 +2030,22 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(done["after"]["would_write"], {"nodes": 0, "relationships": 0})
         self.assertNotIn("is_placeholder", [k for k, v in eng.nodes[1][1].items() if v is True])
 
-    def test_a_node_without_updated_at_that_is_not_a_placeholder_is_still_not_repaired(self):
+    def test_a_node_without_updated_at_that_is_not_a_placeholder_is_planned_but_never_written_without_the_digest(self):
         def drift(eng, old, new):
             eng.nodes[1][1].pop("updated_at", None)
             eng.nodes[1][1]["title"] = "other"
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3)
-        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertEqual(ev["totals"]["nodes"].get("different_without_time"), 1)
+        self.assertNotIn("no_time_property_not_repaired", ev["totals"]["nodes"])
         self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
+        self.assertEqual(ev["would_write"]["nodes"], 0)                                  # the time-bearing path writes nothing for it
+        self.assertEqual(ev["node_property_updates"]["would_write"], 1)
+        done = self._run(eng, s3, apply=True)                                          # no digest: planned, not written
+        self.assertEqual(done["node_property_updates"]["not_confirmed"], 1)
+        self.assertEqual(done["node_property_updates"]["written"], 0)
+        self.assertEqual(eng.nodes[1][1]["title"], "other")
+        self.assertFalse(done["passed"])
 
     def test_a_changed_property_of_a_single_existing_edge_is_set_from_the_export_but_flow_weight_is_not_touched(self):
         def drift(eng, old, new):
@@ -2102,11 +2180,11 @@ class RepairFromExportTests(unittest.TestCase):
             eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3, apply=True)
-        self.assertEqual(ev["written"], {"nodes": 2, "relationships": 0, "single_edges_matched_or_created": 1})
+        self.assertEqual({k: ev["written"][k] for k in ("nodes", "relationships", "single_edges_matched_or_created")}, {"nodes": 2, "relationships": 0, "single_edges_matched_or_created": 1})
         self.assertTrue(ev["passed"])
         self.assertEqual(ev["after"]["would_write"], {"nodes": 0, "relationships": 0})
         again = self._run(eng, s3, apply=True)
-        self.assertEqual(again["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
+        self.assertEqual({k: again["written"][k] for k in ("nodes", "relationships", "single_edges_matched_or_created")}, {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
         self.assertTrue(all("DELETE" not in w.upper() for w in eng.writes))
 
     def test_a_node_changed_after_the_export_start_is_reported_and_not_repaired(self):
@@ -2115,7 +2193,7 @@ class RepairFromExportTests(unittest.TestCase):
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3, apply=True)
         self.assertEqual(ev["totals"]["nodes"].get("changed_since_export"), 1)
-        self.assertEqual(ev["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
+        self.assertEqual({k: ev["written"][k] for k in ("nodes", "relationships", "single_edges_matched_or_created")}, {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
         self.assertEqual(eng.nodes[0][1]["title"], "NEWER FROM DUAL WRITE")  # never overwritten with the older export
 
     def test_a_relationship_next_to_a_changed_node_is_changed_since_export_not_missing(self):
@@ -2199,15 +2277,121 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertTrue(any(p.get("record_id") == "ENC-TSK-ZZZ" for _l, p in eng.nodes))
         self.assertEqual(ev["deletes"], 0)
 
-    def test_a_node_without_a_time_property_is_never_repaired(self):
+    def test_a_node_without_a_time_property_that_differs_is_written_only_with_the_confirmed_digest(self):
         def drift(eng, old, new):
             eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
         def exp(nodes, rels, old, new):
             nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
         eng, s3 = self._build(drift, exp)
-        ev = self._run(eng, s3, apply=True)
-        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
-        self.assertEqual(ev["written"]["nodes"], 0)
+        dry = self._run(eng, s3)
+        self.assertEqual(dry["totals"]["nodes"].get("different_without_time"), 1)
+        item = dry["node_property_updates"]["planned"][0]
+        self.assertEqual((item["id"], item["differing_properties"], item["values"]),
+                         ("Project:p1", ["name"], {"name": {"export": "right", "falkordb": "wrong"}}))   # id, names and the present value, in the evidence
+        self.assertEqual(len(dry["node_property_updates"]["digest"]), 64)
+        self.assertEqual(dry["ids"]["different"]["listed"], ["Project:p1"])
+        self.assertEqual(dry["ids"]["no_time"]["listed"], ["Project:p1"])
+        none = self._run(eng, s3, apply=True)                                            # no digest: nothing written
+        self.assertEqual((none["written"]["nodes"], none["node_property_updates"]["written"]), (0, 0))
+        with self.assertRaises(ops.EmptyRefused):                                        # a digest of another plan is refused before any write
+            self._run(eng, s3, apply=True, updates_digest="0" * 64)
+        self.assertEqual(eng.nodes[-1][1]["name"], "wrong")
+        done = self._run(eng, s3, apply=True, updates_digest=dry["node_property_updates"]["digest"])
+        self.assertEqual(done["node_property_updates"]["written"], 1)
+        self.assertEqual(eng.nodes[-1][1]["name"], "right")
+        self.assertTrue(done["passed"])
+
+    def test_a_node_without_a_time_property_that_changed_between_plan_and_write_keeps_its_values(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
+        eng, s3 = self._build(drift, exp)
+        digest = self._run(eng, s3)["node_property_updates"]["digest"]
+        # the plan inside the writing run reads the graph as it is; dual-write then changes the node before the write statement
+        eng.before_write = lambda e: e.nodes[-1][1].update(name="dual-write was here")
+        done = self._run(eng, s3, apply=True, updates_digest=digest)
+        self.assertEqual((done["node_property_updates"]["written"], done["node_property_updates"]["held_back"]), (0, 1))
+        self.assertEqual(eng.nodes[-1][1]["name"], "dual-write was here")
+
+    def test_a_missing_node_without_a_time_property_is_created_and_an_existing_one_is_never_changed(self):
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p2", "name": "from export"}))
+        eng, s3 = self._build(None, exp)
+        dry = self._run(eng, s3)
+        self.assertEqual(dry["totals"]["nodes"].get("missing_without_time"), 1)
+        self.assertEqual(dry["would_write_without_time"], {"nodes_created": 1, "node_updates": 0})
+        self.assertEqual(dry["ids"]["missing"]["listed"], ["Project:p2"])
+        done = self._run(eng, s3, apply=True)
+        self.assertEqual(done["written"]["nodes_created_without_time"], 1)
+        self.assertEqual(eng.nodes[-1][1], {"project_id": "p2", "name": "from export"})
+        self.assertTrue(done["passed"])
+        self.assertIn("ON CREATE SET", [w for w in eng.writes if "ON CREATE SET" in w][0])
+        self.assertNotIn("SET n = r.props, n.repair_created_flag = true WITH n WHERE n.updated_at", " ".join(eng.writes))   # no time-condition path
+
+    def test_a_node_dual_write_created_between_plan_and_write_keeps_its_values(self):
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p2", "name": "from export"}))
+        eng, s3 = self._build(None, exp)
+        eng.before_write = lambda e: e.nodes.append((["Project"], {"project_id": "p2", "name": "dual-write made me"}))
+        done = self._run(eng, s3, apply=True)
+        self.assertEqual((done["written"]["nodes_created_without_time"], done["written"]["nodes_without_time_already_there"]), (0, 1))
+        self.assertEqual([p for _l, p in eng.nodes if p.get("project_id") == "p2"], [{"project_id": "p2", "name": "dual-write made me"}])
+
+    def test_a_node_in_the_id_list_is_left_out_of_the_plan_and_named(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
+            nodes.append((["Project"], {"project_id": "p2", "name": "new"}))
+        eng, s3 = self._build(drift, exp)
+        ev = self._run(eng, s3, exclude_ids=["Project:p1", "p2"])
+        self.assertEqual(ev["would_write_without_time"], {"nodes_created": 0, "node_updates": 0})
+        self.assertEqual(ev["totals"]["nodes"].get("left_out_by_id_list"), 2)
+        self.assertEqual(sorted(ev["ids"]["changed_since_export"]["listed"]), ["Project:p1", "Project:p2"])
+        self.assertEqual(ev["left_out_by_id_list"], ["Project:p1", "p2"])
+
+    def test_the_id_lists_are_capped_and_say_how_many_there_are(self):
+        def exp(nodes, rels, old, new):
+            for i in range(5):
+                nodes.append((["Project"], {"project_id": f"p{i}", "name": "n"}))
+        eng, s3 = self._build(None, exp)
+        saved = ops.ID_LIST_MAX
+        ops.ID_LIST_MAX = 3
+        try:
+            ev = self._run(eng, s3)
+        finally:
+            ops.ID_LIST_MAX = saved
+        self.assertEqual((ev["ids"]["missing"]["total"], len(ev["ids"]["missing"]["listed"])), (5, 3))
+
+    def test_a_duplicate_key_is_named_with_its_count_on_each_side_and_an_equal_duplicate_is_not_open(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Task"], dict(eng.nodes[0][1])))           # FalkorDB holds ENC-TSK-A01 twice, the export once: open
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["ids"]["ambiguous"]["listed"], [{"id": "Task:ENC-TSK-A01", "export": 1, "falkordb": 2, "equal": False}])
+        self.assertEqual(ev["totals"]["nodes"].get("ambiguous_duplicate_key"), 1)
+        def drift2(eng, old, new):
+            eng.nodes.append((["Task"], dict(eng.nodes[0][1])))
+        def exp2(nodes, rels, old, new):
+            nodes.append((["Task"], dict(nodes[0][1])))                   # both sides hold it twice with the same values: an equal duplicate
+        eng2, s32 = self._build(drift2, exp2)
+        ev2 = self._run(eng2, s32)
+        self.assertEqual(ev2["ids"]["ambiguous"]["listed"], [{"id": "Task:ENC-TSK-A01", "export": 2, "falkordb": 2, "equal": True}])
+        self.assertEqual((ev2["totals"]["nodes"].get("equal_duplicate"), ev2["totals"]["nodes"].get("ambiguous_duplicate_key")), (1, None))
+
+    def test_a_relationship_to_a_node_that_is_not_there_yet_is_shown_and_follows_the_node_in_the_same_run(self):
+        def exp(nodes, rels, old, new):
+            nodes.append((["Task"], {"record_id": "ENC-TSK-A03", "title": "no time"}))   # no updated_at: missing without time
+            rels.append(("RELATED_TO", 0, len(nodes) - 1, {"w": 3}))
+        eng, s3 = self._build(None, exp)
+        dry = self._run(eng, s3)
+        self.assertEqual(dry["relationships_following_missing_nodes"]["total"], 1)
+        self.assertEqual(dry["relationships_following_missing_nodes"]["listed"][0]["end"][1], "ENC-TSK-A03")
+        done = self._run(eng, s3, apply=True)
+        self.assertEqual(done["written"]["nodes_created_without_time"], 1)
+        self.assertEqual(done["written"]["single_edges_matched_or_created"], 1)    # the edge was written right after its node
+        self.assertTrue(done["passed"])
 
     def test_a_duplicate_key_is_ambiguous_and_left_alone(self):
         def drift(eng, old, new):
@@ -2215,6 +2399,64 @@ class RepairFromExportTests(unittest.TestCase):
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3, apply=True)
         self.assertEqual(ev["totals"]["nodes"].get("ambiguous_duplicate_key"), 1)
+
+    def _offset_time(self, s3, hours=9):
+        """A time two hours BEFORE the export start (UTC) written in a zone ahead of UTC: the plan reads it as old, the write compares its text."""
+        import datetime as dt
+        st = self._start(s3)
+        return (st - dt.timedelta(hours=2) + dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S") + "+%02d:00" % hours
+
+    def test_a_relationship_held_by_the_time_test_is_listed_with_the_raw_value_and_what_the_plan_read(self):
+        # the write compares the first 19 characters of updated_at as TEXT; the plan parses the time: a zone ahead of UTC makes them disagree
+        probe = self._s3()
+        def drift(eng, old, new):
+            eng.nodes[1][1]["updated_at"] = self._offset_time(probe)        # the end node of the first relationship, old in UTC, text after the start
+            eng.rels = eng.rels[1:]                                         # and the relationship is missing in FalkorDB
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["would_write"]["relationships"], 1)
+        diag = ev["relationship_write_diagnosis"]
+        self.assertEqual(diag["by_reason"], {"held_by_time": 1})
+        e = diag["not_written_listed"][0]
+        self.assertEqual((e["type"], e["end"][1]), ("RELATED_TO", "ENC-TSK-A02"))
+        self.assertEqual(e["detail"]["write_time_test_passes"], {"start": True, "end": False})
+        self.assertEqual((e["detail"]["end_updated_at"]["type"], e["detail"]["end_updated_at"]["plan_reads_it_as"]), ("str", "before the export start"))
+        done = self._run(eng, s3, apply=True)
+        self.assertEqual(done["relationship_rows_not_written"]["by_reason"], {"held_by_time": 1})
+        self.assertEqual((done["changed_while_repairing"]["relationships_held_by_time"], done["changed_while_repairing"]["relationships_not_matched"]), (1, 0))
+        self.assertFalse(done["passed"])
+
+    def test_a_relationship_whose_end_is_not_found_or_matches_several_nodes_is_named_apart_from_one_held_by_time(self):
+        def drift(eng, old, new):
+            eng.rels = []                                                    # both relationships missing in FalkorDB
+            eng.nodes.append((["Issue"], dict(eng.nodes[2][1])))             # ENC-ISS-A01 twice in FalkorDB: several matches for the second relationship
+        def exp(nodes, rels, old, new):
+            nodes.append((["Task"], {"record_id": "ENC-TSK-A03", "title": "no time"}))
+            rels.append(("RELATED_TO", 0, len(nodes) - 1, {"w": 3}))
+        eng, s3 = self._build(drift, exp)
+        ev = self._run(eng, s3, exclude_ids=["Task:ENC-TSK-A03"])            # the end node is left out of the plan, so it stays absent
+        self.assertEqual(ev["relationship_write_diagnosis"]["by_reason"], {"end_not_found": 1, "several_matches": 1, "would_be_written": 1})
+        by = {e["reason"]: e for e in ev["relationship_write_diagnosis"]["not_written_listed"]}
+        self.assertEqual(by["end_not_found"]["detail"], {"start_matches": 1, "end_matches": 0})
+        self.assertEqual(by["several_matches"]["detail"], {"start_matches": 1, "end_matches": 2})
+        done = self._run(eng, s3, apply=True, exclude_ids=["Task:ENC-TSK-A03"])
+        self.assertEqual(done["relationship_rows_not_written"]["by_reason"], {"end_not_found": 1})      # the stand-in writes to the first of two matches
+        self.assertEqual((done["changed_while_repairing"]["relationships_held_by_time"], done["changed_while_repairing"]["relationships_not_matched"]), (0, 1))
+
+    def test_the_after_state_has_per_type_per_label_and_the_ids_of_the_nodes_that_stay_open(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
+            eng.nodes.append((["Task"], dict(eng.nodes[0][1])))              # a duplicate key that stays open
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
+        eng, s3 = self._build(drift, exp)
+        done = self._run(eng, s3, apply=True)                                # no digest: the Project update is not written
+        after = done["after"]
+        self.assertEqual(after["per_label"]["Project"], {"different_without_time": 1})
+        self.assertEqual(after["per_label"]["Task"]["ambiguous_duplicate_key"], 1)
+        self.assertIn("RELATED_TO", after["per_type"])
+        self.assertEqual(after["ids"]["no_time"]["listed"], ["Project:p1"])
+        self.assertEqual(after["ids"]["ambiguous"]["listed"], [{"id": "Task:ENC-TSK-A01", "export": 1, "falkordb": 2, "equal": False}])
 
     def test_the_guards_for_a_writing_repair(self):
         import os
@@ -2268,6 +2510,33 @@ class RepairShapeChecksTests(unittest.TestCase):
                 return [{"c": len(self.nodes)}]
             if cypher.startswith("MATCH (:`RepairA`)-[r]->(:`RepairA`) RETURN count(r)"):
                 return [{"c": len(self.rels)}]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:") and "ON CREATE SET" in cypher:
+                done = 0
+                for r in params["rows"]:
+                    if r["k"] not in self.nodes:
+                        self.nodes[r["k"]] = dict(r["props"])
+                        done += 1
+                return [{"w": done}]
+            if cypher.startswith("MATCH (n:`RepairA`) WHERE n.repair_created_flag IS NOT NULL RETURN count(n)"):
+                return [{"c": 0}]
+            if cypher.startswith("UNWIND $rows AS r OPTIONAL MATCH (a:"):
+                out = []
+                for r in params["rows"]:
+                    xs, ys = [v for k, v in self.nodes.items() if k == r["s"]], [v for k, v in self.nodes.items() if k == r["e"]]
+                    ok = lambda p: p.get("updated_at") is None or str(p["updated_at"])[:19] < params["start"]
+                    out.append({"i": r["i"], "na": len(xs), "nb": len(ys), "ta": [p.get("updated_at") for p in xs], "tb": [p.get("updated_at") for p in ys],
+                                "oka": [ok(p) for p in xs], "okb": [ok(p) for p in ys]})
+                return out
+            if cypher.startswith("UNWIND $rows AS r MATCH (n:"):
+                import re as _re
+                names = _re.findall(r"n\.`?(\w+)`? = r\.fk\.`?\1`?", cypher)
+                done = 0
+                for r in params["rows"]:
+                    cur = self.nodes.get(r["k"])
+                    if cur is not None and all(cur.get(k) == r["fk"].get(k) for k in names):
+                        self.nodes[r["k"]] = dict(r["props"])
+                        done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
                 done = 0
                 for r in params["rows"]:
@@ -2319,12 +2588,17 @@ class RepairShapeChecksTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in checks], ["repair_node_merge_with_time_condition", "repair_node_vector_set",
                                                        "repair_single_edge_merge_on_create_with_both_end_conditions",
                                                        "repair_several_edges_create", "repair_relationship_property_update_keeps_other_properties",
-                                                       "properties_function_on_a_node_and_a_relationship"])
+                                                       "properties_function_on_a_node_and_a_relationship",
+                                                       "repair_node_create_on_create_only_never_changes_an_existing_node",
+                                                       "repair_node_update_only_while_the_planned_value_still_holds",
+                                                       "repair_relationship_diagnosis_read_counts_matches_and_applies_the_time_test"])
         self.assertTrue(all(c["ok"] and c["required"] for c in checks), [c for c in checks if not c["ok"]])
         for text in (ops.repair_node_cypher("`RepairA`", "record_id"), ops.repair_node_cypher("`RepairA`", "record_id", ["embedding"]),
                      ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge"),
                      ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create"),
-                     ops.repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO")):
+                     ops.repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO"),
+                     ops.repair_node_create_cypher("`RepairA`", "record_id"), ops.repair_node_update_cypher("`RepairA`", "record_id", ["title"]),
+                     ops.repair_rel_diagnose_cypher("RepairA", "record_id", "RepairA", "record_id")):
             self.assertIn(text, e.log)  # the statements the repair sends are the ones proven
 
     def test_an_engine_that_refuses_a_shape_makes_that_case_red_with_the_reason(self):

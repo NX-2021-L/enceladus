@@ -134,6 +134,11 @@ on:
         type: string
         required: false
         default: ""
+      run_ts:
+        description: "ops, export-load and compare-graphs only: use this stored export run (YYYYMMDDTHHMMSSZ) instead of the latest one. Empty (default): the latest. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
       confirm_graph:
         description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
         type: string
@@ -607,6 +612,7 @@ jobs:
       VECTORS: ${{ github.event.inputs.vectors }}
       CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
       SWITCH_TIME: ${{ github.event.inputs.switch_time }}
+      RUN_TS: ${{ github.event.inputs.run_ts }}
       UPDATES_DIGEST: ${{ github.event.inputs.updates_digest }}
       FLOW_WEIGHT_MODE: ${{ github.event.inputs.flow_weight_mode }}
       TRIAL: ${{ github.event.inputs.trial }}
@@ -659,6 +665,12 @@ jobs:
           if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
             [ "${CONFIRM_GRAPH}" = "${GRAPH}" ] || { echo "::error::a repair-from-export that writes needs confirm_graph equal to graph (the key typed twice)"; exit 1; }
           fi
+          if [ -n "${RUN_TS:-}" ]; then
+            if [ "${COMMAND}" != "export-load" ] && [ "${COMMAND}" != "compare-graphs" ]; then
+              echo "::error::run_ts applies to export-load and compare-graphs only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+            fi
+            [[ "${RUN_TS}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "::error::run_ts must be YYYYMMDDTHHMMSSZ (got '${RUN_TS}')"; exit 1; }
+          fi
           if [ "${COMMAND}" != "empty-graph" ] && [ "${TRIAL}" = "true" ]; then
             echo "::error::trial applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
           fi
@@ -683,6 +695,9 @@ jobs:
           if [ "${COMMAND}" = "export-load" ]; then
             [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
             [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          if [ -n "${RUN_TS:-}" ]; then
+            args+=(--run-ts "${RUN_TS}")
           fi
           if [ "${COMMAND}" = "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ]; then
             args+=(--flow-weight-mode "${FLOW_WEIGHT_MODE:-}")
