@@ -105,6 +105,15 @@ class ExportLoadTests(unittest.TestCase):
         ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
         self.assertEqual([c for c, _ in fn.log], ["MATCH (n) RETURN count(n) AS c"])  # one read, no write
         self.assertEqual(ev["export_rows"], {"nodes": 3, "relationships": 2})
+        # the dry run states what the target holds BEFORE anything is written (ENC-TSK-T85-0H)
+        self.assertEqual(ev["existing_nodes_in_target"], 0)
+        self.assertIs(ev["target_is_empty"], True)
+
+    def test_dry_run_says_when_the_target_is_not_empty(self):
+        fn = _Fn(dict(GOOD, existing=5))
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["existing_nodes_in_target"], 5)
+        self.assertIs(ev["target_is_empty"], False)
 
     def test_unsafe_label_is_refused(self):
         s3 = _export()
@@ -171,6 +180,15 @@ class StatementRunTests(unittest.TestCase):
             ev = ops.statement_run(fn, "abcdef123456")
             self.assertFalse(ev["passed"], rows)
             self.assertFalse([c for c in ev["checks"] if c["name"] == "pathway_walk_edge_triples"][0]["ok"])
+
+    def test_a_wrong_edge_or_a_wrong_direction_fails_the_walk(self):
+        good = self.GOOD_WALK
+        wrong_dir = [good[0], {"etype": "PARENT_OF", "s": "C", "e": "B"}, good[2]]   # B-C reversed
+        wrong_type = [good[0], {"etype": "RELATES_TO", "s": "B", "e": "C"}, good[2]]  # type swapped
+        wrong_edge = [good[0], good[1], {"etype": "RELATES_TO", "s": "A", "e": "E"}]  # right type, wrong end
+        for rows in (wrong_dir, wrong_type, wrong_edge):
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], rows)
+            self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"], rows)
 
     def test_the_fixture_has_one_shortest_path_to_each_walk_target(self):
         import re
@@ -366,7 +384,11 @@ class ShapesTests(unittest.TestCase):
         # typed, so the write statements are really tried (the first run sent the string "x" for every one of these)
         self.assertIsInstance(ops._fixture_value("props"), dict)
         for v in ops._fixture_value("props").values():
-            self.assertTrue(isinstance(v, (str, int, float, bool)) or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
+            self.assertTrue(v is None or isinstance(v, (str, int, float, bool))
+                            or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
+        self.assertIn(None, ops._fixture_value("props").values())  # a missing value is one of the kinds graph_sync writes
+        self.assertTrue(any(isinstance(v, dict) for v in ops.PROPS_NESTED.values()))
+        self.assertFalse(any(isinstance(v, dict) for v in ops.PROPS_REAL.values()))
         self.assertEqual(ops._fixture_value("tokens"), ["x"])
         self.assertIsInstance(ops._fixture_value("offset"), int)
         self.assertIsInstance(ops._fixture_value("page"), int)
@@ -405,6 +427,90 @@ class ShapesTests(unittest.TestCase):
         r = ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=broken))
         self.assertFalse(r["ok"])
         self.assertIn("syntax error", json.dumps(r))
+
+
+class DualWriteFormTests(unittest.TestCase):
+    """ENC-TSK-T85-0H: the writes are also run as the seam's replay sends them, and a rejected one fails the run."""
+
+    EMB = {"text": "MATCH (n:Task {record_id: $rid}) SET n.embedding = $embedding", "params": ["rid", "embedding"],
+           "callers": ["gs._write_embedding"]}
+    UPS = {"text": "MERGE (n:Task {record_id: $record_id}) SET n += $props", "params": ["record_id", "props"],
+           "callers": ["gs._upsert_node"]}
+    READ = {"text": "MATCH (n) RETURN n LIMIT $limit", "params": ["limit"], "callers": ["gqa._q"]}
+    FWR = {"text": "MATCH ()-[r]-() WHERE elementId(r) = $rid SET r.w = 1", "params": ["rid"],
+           "callers": ["fwr._apply_decay"]}
+
+    def _fn(self, reject=lambda cypher, params: False):
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: {})
+        fn.sent = []
+
+        def q(cypher, params=None, graph=None):
+            fn.sent.append((cypher, params))
+            if reject(cypher, params or {}):
+                raise RuntimeError("rejected: " + cypher[:40])
+            return []
+
+        fn.query = q
+        return fn
+
+    def _rw(self):
+        gr, _ = ops._seam_modules()
+        return gr.to_secondary_dialect
+
+    def test_the_replay_form_is_what_gets_sent_and_reads_are_not_run_twice(self):
+        fn = self._fn()
+        r = ops.run_shapes(fn, [self.EMB, self.UPS, self.READ], rewrite=self._rw())
+        dw = r["dual_write_form"]
+        self.assertEqual((dw["write_shapes"], dw["changed_by_rewrite"], dw["accepted"]), (2, 1, 2))
+        self.assertIn("vecf32($embedding)", [c for c, _ in fn.sent if "embedding" in c][-1])
+        self.assertTrue(any("RETURN n LIMIT" in c for c, _ in fn.sent))
+        self.assertEqual(sum(1 for c, _ in fn.sent if "RETURN n LIMIT" in c), 1)  # the read ran once, in the raw list
+        self.assertEqual(dw["gating_rejected"], [])
+
+    def test_a_write_the_replay_form_gets_rejected_for_is_gating(self):
+        fn = self._fn(lambda c, p: "vecf32" in c)  # the engine refuses the rewritten embedding write
+        dw = ops.run_shapes(fn, [self.EMB, self.UPS], rewrite=self._rw())["dual_write_form"]
+        self.assertEqual(len(dw["gating_rejected"]), 1)
+        self.assertEqual(dw["gating_rejected"][0]["callers"], ["gs._write_embedding"])
+
+    def test_a_write_from_a_caller_without_a_sink_is_listed_but_does_not_gate(self):
+        fn = self._fn(lambda c, p: "elementId" in c)
+        dw = ops.run_shapes(fn, [self.FWR, self.UPS], rewrite=self._rw())["dual_write_form"]
+        self.assertEqual(dw["gating_rejected"], [])
+        self.assertEqual(len(dw["not_replayed_by_configuration_rejected"]), 1)
+
+    def test_the_run_fails_on_a_gating_write_and_passes_without_one(self):
+        class F(StatementRunTests):
+            pass
+
+        t = StatementRunTests()
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        self.assertTrue(ops.statement_run(fn, "abcdef123456")["passed"])
+        base = fn.query
+
+        def q(cypher, params=None, graph=None):
+            if cypher.startswith("MERGE (n:Task {record_id: $record_id}) SET n += $props SET n.is_placeholder = false SET n.status"):
+                raise RuntimeError("Property values can only be of primitive types")
+            return base(cypher, params, graph)
+
+        fn.query = q
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertFalse(ev["dual_write_writes_ok"])
+        self.assertFalse(ev["passed"])
+
+    def test_nested_map_probe_reports_rejected_and_accepted_apart(self):
+        rej = ops.run_shapes(self._fn(lambda c, p: isinstance((p.get("props") or {}).get("meta"), dict)),
+                             [self.UPS], rewrite=self._rw())
+        self.assertTrue(rej["nested_map_probe"]["all_rejected"])
+        self.assertEqual(rej["dual_write_form"]["gating_rejected"], [])  # the real property kinds pass
+        acc = ops.run_shapes(self._fn(), [self.UPS], rewrite=self._rw())
+        self.assertFalse(acc["nested_map_probe"]["all_rejected"])  # accepted means a real record can carry one
+
+    def test_real_property_kinds_are_what_the_writes_are_tried_with(self):
+        fn = self._fn()
+        ops.run_shapes(fn, [self.UPS], rewrite=self._rw())
+        props = [p["props"] for c, p in fn.sent if p and "props" in p][0]
+        self.assertEqual({type(v).__name__ for v in props.values()}, {"str", "int", "float", "bool", "list", "NoneType"})
 
 
 class FunctionSinkTests(unittest.TestCase):

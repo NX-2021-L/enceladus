@@ -193,6 +193,16 @@ NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT"
 LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch",
               "touched")
 MAP_NAMES = ("props", "properties")
+# The property kinds graph_sync really writes: string, integer, float, boolean, list of strings, and a missing value (None).
+PROPS_REAL = {"title": "t", "status": "open", "priority": 2, "score": 0.5, "is_placeholder": False,
+              "tags": ["a", "b"], "description": None}
+# One property FalkorDB does NOT accept (a nested map). It must be reported as rejected: it tells whether a real record
+# that carries one can break an upsert on the second engine.
+PROPS_NESTED = dict(PROPS_REAL, meta={"a": 1})
+WRITE_RE = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE)\b", re.I)
+# Callers whose Lambda has a dual-write sink (GRAPH_DUAL_WRITE_GRAPH is set on GraphSync and GraphHealthMetrics only,
+# 02-compute.yaml); every other caller's writes are NOT replayed (the sink is None, graph_repo logs a warning).
+SINK_CALLERS = ("gs", "backfill", "ghm")
 
 
 def _fixture_value(name: str) -> Any:
@@ -204,7 +214,7 @@ def _fixture_value(name: str) -> Any:
     if n == "tokens":
         return ["x"]
     if n in MAP_NAMES:  # SET n += $props needs a map of primitives, not a string (ENC-TSK-T85-0H)
-        return {"title": "x", "status": "open", "priority": 1, "tags": ["a", "b"], "is_placeholder": False}
+        return dict(PROPS_REAL)
     if n in ("embedding", "query_embedding", "vec"):
         return [0.1] * 8
     if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
@@ -229,7 +239,55 @@ def load_shapes(golden_path: str) -> List[Dict[str, Any]]:
     return list(seen.values())
 
 
-def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _is_write(text: str) -> bool:
+    return bool(WRITE_RE.search(text))
+
+
+def _has_sink(callers: List[str]) -> bool:
+    return any(str(c).split(".")[0] in SINK_CALLERS for c in callers)
+
+
+def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
+               rewrite: Optional[Callable[[str], str]] = None) -> Dict[str, Any]:
+    """Two lists. RAW: every shape as the pre-seam tree sent it. DUAL_WRITE_FORM: every WRITE shape as the seam's replay
+    sends it (``rewrite`` is graph_repo.to_secondary_dialect). A write rejected in the second list, from a caller that has
+    a sink, fails the run (``gating_rejected``); reads stay evidence only."""
+    out = _run_raw(fn, shapes)
+    if rewrite is None:
+        return out
+    writes = [sh for sh in shapes if _is_write(sh["text"]) and not any(tok in sh["text"] for tok in NEO4J_ONLY)]
+    dw: Dict[str, Any] = {"write_shapes": len(writes), "changed_by_rewrite": 0, "accepted": 0, "rejected": [],
+                          "gating_rejected": [], "not_replayed_by_configuration_rejected": []}
+    for sh in writes:
+        sent = rewrite(sh["text"])
+        if sent != sh["text"]:
+            dw["changed_by_rewrite"] += 1
+        params = {name: _fixture_value(name) for name in sh["params"]}
+        try:
+            fn.query(sent, params)
+            dw["accepted"] += 1
+        except Exception as exc:  # noqa: BLE001
+            rec = {"text": sent[:600], "callers": sh["callers"], "error": str(exc)[:300]}
+            dw["rejected"].append(rec)
+            (dw["gating_rejected"] if _has_sink(sh["callers"]) else dw["not_replayed_by_configuration_rejected"]).append(rec)
+    out["dual_write_form"] = dw
+    # a nested map in a property map: rejected is the expected answer; accepted means a real record can carry one
+    probe: List[Dict[str, Any]] = []
+    for sh in writes:
+        if "props" not in sh["params"]:
+            continue
+        params = {name: _fixture_value(name) for name in sh["params"]}
+        params["props"] = dict(PROPS_NESTED)
+        try:
+            fn.query(rewrite(sh["text"]), params)
+            probe.append({"callers": sh["callers"], "rejected": False})
+        except Exception as exc:  # noqa: BLE001
+            probe.append({"callers": sh["callers"], "rejected": True, "error": str(exc)[:200]})
+    out["nested_map_probe"] = {"statements": probe, "all_rejected": bool(probe) and all(x["rejected"] for x in probe)}
+    return out
+
+
+def _run_raw(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
     ok: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     neo4j_only: List[Dict[str, Any]] = []
@@ -325,7 +383,8 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
-            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden))
+            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden),
+                                                      rewrite=_seam_modules()[0].to_secondary_dialect)
         except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
     finally:
@@ -343,8 +402,14 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             evidence["scratch_after_cleanup"] = {"error": str(exc)[:200]}
     empty = evidence.get("scratch_after_cleanup", {})
     evidence["scratch_empty"] = empty.get("nodes") == 0 and empty.get("relationships") == 0
+    shapes = evidence.get("statement_shapes") or {}
+    dw = shapes.get("dual_write_form")
+    # a write shape the seam would replay (a caller with a sink) and the engine rejects fails the run; a run whose shape
+    # step could not run at all (no dual_write_form) fails too, since the writes are then unproven
+    evidence["dual_write_writes_ok"] = dw is not None and not dw["gating_rejected"]
     evidence["passed"] = (all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
-                          and evidence["scratch_empty"] and "cleanup_error" not in evidence)
+                          and evidence["scratch_empty"] and "cleanup_error" not in evidence
+                          and evidence["dual_write_writes_ok"])
     return evidence
 
 
@@ -560,9 +625,11 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     try:  # the target must be empty: a second run or a wrong key would add a second copy to a graph in use
         existing = int(fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"])
         evidence["existing_nodes_in_target"] = existing
+        evidence["target_is_empty"] = existing == 0
     except Exception as exc:  # noqa: BLE001
         existing = None
         evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
+        evidence["target_is_empty"] = None
     if vector_fields and not vectors and not dry_run:
         raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
                          + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
