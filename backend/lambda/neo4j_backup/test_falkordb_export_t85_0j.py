@@ -376,3 +376,27 @@ def test_a_second_failure_or_too_little_time_is_red_with_the_attempts_in_the_err
     with pytest.raises(lf.BackupError) as e2:
         lf.lambda_handler(EV, Ctx())
     assert '"attempt": 2' not in str(e2.value) and '"attempt": 1' in str(e2.value)
+
+
+def test_a_falkordb_export_reports_what_it_used_against_the_limits_and_neo4j_adds_nothing(wired, monkeypatch):
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "2048")
+
+    class Ctx:
+        @staticmethod
+        def get_remaining_time_in_millis():
+            return 900_000
+    reader = FakeReader(n_nodes=10, n_rels=7)
+    s3, _ = wired(reader)
+    out = lf.lambda_handler(EV, Ctx())
+    _k, m = _manifest(s3)
+    r = m["resources"]
+    assert out["resources"] == r and out["engine"] == "falkordb"
+    assert r["memory_limit_mb"] == 2048.0 and r["time_limit_s"] == 900.0 and r["attempts"] == 1
+    for key in ("duration_s", "max_rss_mb", "spool_mb_max_attempt", "tmp_total_mb", "time_headroom_pct", "memory_headroom_pct", "tmp_headroom_pct"):
+        assert key in r
+    assert r["memory_headroom_pct"] is not None and r["memory_headroom_pct"] < 100.0
+
+
+def test_the_resources_headroom_arithmetic():
+    r = lf._resources(450.0, 900.0, 1024 * 1024 * 512, 2)
+    assert r["time_headroom_pct"] == 50.0 and r["attempts"] == 2 and r["spool_mb_max_attempt"] == 512.0
