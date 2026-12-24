@@ -504,6 +504,7 @@ jobs:
           python3 -m pip install --quiet boto3 moto pyjwt cryptography pytest
           (cd backend/lambda/tracker_mutation && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_component_scope_u27.py -q -p no:cacheprovider)
           (cd backend/lambda/coordination_api && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_component_ownership.py test_component_ownership_api.py test_component_ownership_guard.py test_component_ownership_store.py test_component_scope_mode_u27.py -q -p no:cacheprovider)
+          (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_scope_*_u27.py -q -p no:cacheprovider)
 
       # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
       # the gate serves one repo. github_integration's registry tests run in the step above.

@@ -43,6 +43,7 @@ Environment variables:
     CORS_ORIGIN                   default: https://enceladus.jreese.net
     TOKEN_TTL_DAYS                token expiry in days (default: 90)
     COMPONENTS_TABLE              component registry DynamoDB table (default: component-registry)
+    SCOPE_REGISTRY_TABLE          the same registry as the scope check reads it (default: COMPONENTS_TABLE; none on gamma)
     DOCUMENT_API_BASE             document API base URL (defaults from TRACKER_API_BASE sibling)
     CHECKOUT_ASSISTANT_KEY        secret key for checkout-service-assistant auto-remediation
     COORDINATION_API_BASE         base URL for coordination API (default: https://enceladus.jreese.net/api/v1/coordination)
@@ -123,6 +124,12 @@ import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
 import merge_commit_rule as _merge_rule  # ENC-TSK-T66-0W: merged-main only on the task's own commit (lane D)
 import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
+
+try:  # ENC-TSK-U27: the component scope verdict. The service must work without it.
+    import scope_gate as _scope_gate
+except Exception as _scope_exc:  # noqa: BLE001
+    logging.getLogger(__name__).error("[SCOPE] error=%s at=import", type(_scope_exc).__name__)
+    _scope_gate = None
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -805,6 +812,9 @@ def _build_tracker_event(
         event["queryStringParameters"] = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
     if body is not None:
         event["body"] = json.dumps(body)
+    # ENC-TSK-U27: how the tracker knows this service from another holder of the shared key. A caller that comes over
+    # HTTP cannot set a top-level key of the event, so this is never a header or a body field, and never sent over HTTP.
+    event["enceladus_internal_caller"] = "checkout_service"
     return event
 
 
@@ -1932,6 +1942,76 @@ def _session_terminal_state(session: Optional[dict]) -> Tuple[bool, str]:
 # Route handlers
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-U27 (ENC-PLN-116 S3, contract DOC-BAB9E188BDBD): the component scope verdict.
+# The rules are in scope_gate.py; this is the wiring to this function's data.
+# ---------------------------------------------------------------------------
+
+_FUNCTION_SECONDS = 30.0  # this function's Timeout
+_scope_ddb = None
+
+
+def _scope_registry_table() -> str:
+    """The component registry as the scope check reads it (ENC-TSK-U27-0N).
+
+    Its own setting: on gamma COMPONENTS_TABLE is unset on purpose, so the older component gates pass there
+    (ENC-ISS-947). Without the setting, production reads the table its gates read. Gamma gets no table name at all:
+    every read then fails before it leaves the function and is logged as unreadable, never a silent pass.
+    """
+    table = os.environ.get("SCOPE_REGISTRY_TABLE", "").strip()
+    return table or ("" if _is_gamma_environment() else COMPONENTS_TABLE)
+
+
+def _scope_deps() -> "_scope_gate.Deps":
+    global _scope_ddb
+    if _scope_ddb is None:  # its own client: _ddb would wait a minute for a table that does not answer
+        _scope_ddb = boto3.client(
+            "dynamodb", region_name=CHECKOUT_TOKENS_REGION,
+            config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2}),
+        )
+    code_repos = _desk_writes._code_repos
+
+    def repo_entry(repo: str) -> Optional[Dict[str, Any]]:
+        found = code_repos.lookup(code_repos.load_registry(_scope_ddb, PROJECTS_TABLE), repo)
+        return found["entry"] if found else None
+
+    def github(repo: str, path: str, timeout: float) -> Tuple[int, Any]:
+        if not GITHUB_APP_ID or not GITHUB_INSTALLATION_ID:
+            raise _scope_gate.ScopeUnavailable("github_app_not_configured")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, "GET", path, timeout=timeout, extra_headers={"User-Agent": "checkout-service/1.0"},
+            repo=repo,
+            scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"contents": "read", "pull_requests": "read"}},
+        )
+
+    started = _WA.get("t0")
+    return _scope_gate.Deps(
+        ddb=_scope_ddb, components_table=_scope_registry_table(), repo_entry=repo_entry, task_repo=_resolve_task_github_repo,
+        github=github, claim=_lookup_sci, get_task=_get_task, set_field=_set_task_field, log=_log_task,
+        uses_github=lambda t: str(t or "github_pr_deploy").strip().lower() not in VALID_TRANSITION_TYPES - _GITHUB_PR_TYPES,
+        time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
+    )
+
+
+def _scope_call(hook: str, *args: Any, **kwargs: Any) -> Any:
+    """The one way from this service into scope_gate. Whatever goes wrong there is one log line and None, which
+    every caller reads as "no refusal, nothing to add"."""
+    if _scope_gate is None:
+        return None
+    try:
+        return getattr(_scope_gate, hook)(_scope_deps(), *args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - the write gate of every lane must not fail on the scope check
+        logger.warning("[SCOPE] error=%s at=%s", type(exc).__name__, hook)
+        return None
+
+
+def _scope_error(refusal: Dict[str, Any]) -> dict:
+    return _error(
+        refusal["status"], refusal["message"], code=refusal["code"], details=refusal["details"],
+        next_actions=refusal["details"].get("ways_to_clear"),
+    )
+
+
 def _handle_checkout(
     project_id: str, task_id: str, body: dict, prefetched_task: Optional[dict] = None
 ) -> dict:
@@ -2088,6 +2168,13 @@ def _handle_checkout(
                     },
                 )
 
+    # ENC-TSK-U27: may this component list be pinned? Refuses only when the repository's mode is enforce.
+    scope_state = _scope_call(
+        "checkout_before", project_id, task_id, pre_task, pre_components, provider, body.get("sci")
+    )
+    if scope_state and scope_state.refusal:
+        return _scope_error(scope_state.refusal)
+
     # Step 1: Check out the task (sets active_agent_session=True)
     status, result = _checkout_task(project_id, task_id, provider)
     if status not in (200, 201):
@@ -2143,6 +2230,8 @@ def _handle_checkout(
         project_id, task_id, provider, checkout_count_val,
     )
 
+    scope = _scope_call("checkout_after", scope_state, project_id, task_id, pre_task, pre_components, provider)
+
     return _response(200, {
         "success": True,
         "task": task,
@@ -2151,6 +2240,7 @@ def _handle_checkout(
         "coordination_request_id": coordination_request_id or None,
         "checkout_transition_type": checkout_transition_type,
         "checkout_count": checkout_count_val,
+        **({"scope": scope} if scope else {}),
     })
 
 
@@ -3851,6 +3941,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     if status != 200:
         return _error(status, task.get("error", f"Task not found: {task_id}"))
 
+    # ENC-TSK-U27: a latched task moves only to committed with another commit (enforce only).
+    latched = _scope_call("latch_refusal", project_id, task_id, task, target_status, transition_evidence)
+    if latched:
+        return _scope_error(latched)
+
     current_status = (task.get("status") or "").lower()
     active_session = task.get("active_agent_session", False)
     session_id = task.get("active_agent_session_id", "")
@@ -4095,6 +4190,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     # --- Per-status gate logic ---
     response_extras: dict = {}
     recommit_pending: Optional[Tuple[str, str]] = None  # (new CCI, old CCI) until the tracker accepts the move
+    scope_state = None  # ENC-TSK-U27: the scope verdict of this move, stored once the tracker accepts it
 
     if nonforward is not None:
         # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
@@ -4287,6 +4383,14 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 },
             )
 
+        # ENC-TSK-U27: the change set against the pinned components, before any id is minted
+        scope_state = _scope_call(
+            "judge_advance", "committed", project_id, task_id, task, provider, body.get("sci"), f"{owner}/{repo}",
+            commit_sha=commit_sha,
+        )
+        if scope_state and scope_state.refusal:
+            return _scope_error(scope_state.refusal)
+
         # Generate + store Commit Complete ID
         previous_cci = task.get("commit_complete_id", "")
         cci = _generate_token("CCI")
@@ -4409,6 +4513,13 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         merge_refusal = _merge_commit_refusal(task, task_id, owner, repo, int(pr_id))
         if merge_refusal is not None:
             return merge_refusal
+        # ENC-TSK-U27: what the merged pull request changed against the pinned components, and no idle component
+        scope_state = _scope_call(
+            "judge_advance", "merged-main", project_id, task_id, task, provider, body.get("sci"), f"{owner}/{repo}",
+            pr_id=pr_id,
+        )
+        if scope_state and scope_state.refusal:
+            return _scope_error(scope_state.refusal)
         transition_evidence["pr_id"] = pr_id
         transition_evidence["merged_at"] = merged_at
 
@@ -4680,6 +4791,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                         provider=provider or session_id,
                     )
 
+        # ENC-TSK-U27 (I7, AT-10): not under another project's documentation component. Follows ownership-mode#*.
+        foreign = _scope_call("close_refusal", project_id, task_id, task, components)
+        if foreign:
+            return _scope_error(foreign)
+
     else:
         # Generic advance — let tracker_mutation validate the transition
         pass
@@ -4724,6 +4840,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             response_extras["commit_complete_id_superseded"] = old_cci
             if not _supersede_token(old_cci, provider or session_id):
                 response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"
+
+    # --- ENC-TSK-U27: store the scope verdict of the accepted move ---
+    scope = _scope_call("settle_advance", scope_state, project_id, task_id, task, provider) if scope_state else None
+    if scope:
+        response_extras["scope"] = scope
 
     # --- Post-advance: clear tokens on deploy-success ---
     if target_status == "deploy-success":
@@ -4850,8 +4971,11 @@ def _handle_status(project_id: str, task_id: str) -> dict:
     })
 
 
-def _handle_validate_cci(cci_id: str) -> dict:
-    """GET /validate/commit-complete/{cci_id} — Validate a CCI token (GitHub Actions gate)."""
+def _handle_validate_cci(cci_id: str, query: Optional[dict] = None) -> dict:
+    """GET /validate/commit-complete/{cci_id} — Validate a CCI token (GitHub Actions gate).
+
+    ENC-TSK-U27: with the query fields repo and head (and base) of a pull request, the answer for a valid id also
+    has ``scope``, the scope verdict on that head. The status code and every other field stay as they are."""
     if not re.match(r'^CCI-[0-9a-f]{32}$', cci_id):
         return _error(
             400,
@@ -4880,6 +5004,7 @@ def _handle_validate_cci(cci_id: str) -> dict:
             "superseded_at": token_record.get("superseded_at"),
         })
 
+    scope = _scope_call("validate_commit_complete", token_record, query) if query else None
     return _response(200, {
         "valid": True,
         "token_id": cci_id,
@@ -4887,6 +5012,7 @@ def _handle_validate_cci(cci_id: str) -> dict:
         "task_id": token_record.get("task_id"),
         "project_id": token_record.get("project_id"),
         "created_at": token_record.get("created_at"),
+        **({"scope": scope} if scope else {}),
     })
 
 
@@ -5419,6 +5545,8 @@ def _desk_deps() -> "_desk_writes.Deps":
         log=_desk_log,
         lookup_cci=_desk_lookup_cci,
         main_repo=_desk_main_repo,
+        scope_latch=lambda *a: _scope_call("latch_refusal", *a),
+        scope_commit=lambda *a: _scope_call("commit_refusal", *a),
     )
 
 
@@ -5579,7 +5707,7 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
     route = parsed.get("route")
 
     if route == "validate_cci":
-        return _handle_validate_cci(parsed["cci_id"])
+        return _handle_validate_cci(parsed["cci_id"], event.get("queryStringParameters"))
 
     if route == "task_action":
         project_id = parsed["project_id"]
