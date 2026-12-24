@@ -204,7 +204,10 @@ class OpsWorkflowTests(unittest.TestCase):
         import pathlib
         import yaml
         script = pathlib.Path(__file__).with_name("graph_plane_ops.py")
-        import graph_plane_ops as ops
+        # loaded by path: CI runs this file with `python -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py` from the repo root
+        spec = importlib.util.spec_from_file_location("graph_plane_ops_for_deploy_test", script)
+        ops = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ops)
         wf = yaml.safe_load((self.root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
         inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
         function_list = tuple(self._ns()["_COMMANDS"])
