@@ -85,6 +85,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 
@@ -102,6 +103,12 @@ from urllib.parse import unquote
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 from enceladus_shared.github_app_auth import (
     GitHubAppConfig,
@@ -634,15 +641,40 @@ def _extract_jwt_cookie(headers: dict) -> Optional[str]:
     return None
 
 
-def _is_authenticated(event: dict) -> bool:
-    """Return True if request carries valid JWT cookie or valid internal key."""
-    headers = event.get("headers") or {}
-
-    # Internal service key (multi-key)
+def _has_internal_key(headers: dict) -> bool:
+    """A valid internal service key (multi-key)."""
     for header_name in ("x-coordination-internal-key", "X-Coordination-Internal-Key"):
         presented = headers.get(header_name, "")
         if presented and _INTERNAL_API_KEYS and presented in _INTERNAL_API_KEYS:
             return True
+    return False
+
+
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: dict, method: str) -> Optional[dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None.
+    A request without a valid internal key got in on the cookie."""
+    refused = cookie_write_guard.check(
+        method, event.get("headers"), _write_origins(), not _has_internal_key(event.get("headers") or {}))
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED", details={"reason": reason})
+
+
+def _is_authenticated(event: dict) -> bool:
+    """Return True if request carries valid JWT cookie or valid internal key."""
+    headers = event.get("headers") or {}
+
+    if _has_internal_key(headers):
+        return True
 
     # JWT cookie
     token = _extract_jwt_cookie(headers)
@@ -5521,6 +5553,9 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
     # Auth check
     if not _is_authenticated(event):
         return _error(401, "Unauthorized: valid session or internal key required")
+    refused = _cookie_write_refusal(event, method)
+    if refused:
+        return refused
 
     # Parse body
     body: dict = {}

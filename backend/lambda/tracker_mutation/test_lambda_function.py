@@ -53,7 +53,7 @@ def _make_event(
 
     return {
         "requestContext": {"http": {"method": method, "path": path}},
-        "headers": {"cookie": cookie} if cookie else {"host": "example.com"},
+        "headers": {"cookie": cookie, "content-type": "application/json"} if cookie else {"host": "example.com"},
         "body": json.dumps(body),
         "rawPath": path,
     }
