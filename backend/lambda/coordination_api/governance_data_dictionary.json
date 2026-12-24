@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.05",
-  "updated_at": "2026-12-24T04:00:00Z",
-  "last_change_summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax.",
+  "version": "2026-12-24.06",
+  "updated_at": "2026-12-24T04:10:00Z",
+  "last_change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2326,6 +2326,10 @@
             "client_credentials"
           ],
           "usage_guidance": "Advertised in /.well-known/oauth-authorization-server metadata. authorization_code (with PKCE/S256) is the primary flow for Claude.ai connectors. refresh_token enables silent renewal without user interaction. client_credentials is available for programmatic access."
+        },
+        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
+          "type": "boolean",
+          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
         },
         "ENCELADUS_MCP_TOKEN_TTL": {
           "type": "number",
@@ -11494,7 +11498,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax.",
+  "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12998,6 +13002,11 @@
       "version": "2026-12-24.05",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax."
+    },
+    {
+      "version": "2026-12-24.06",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server."
     }
   ]
 }
