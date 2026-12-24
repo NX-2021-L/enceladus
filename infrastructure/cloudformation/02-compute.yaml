@@ -4298,10 +4298,16 @@ Resources:
     Properties:
       Name: !Sub "enceladus-arc-walk-metrics-hourly${EnvironmentSuffix}"
       ScheduleExpression: "rate(1 hour)"
-      State: ENABLED
+      # ENC-TSK-T76 (ENC-PLN-110 E-B3): gamma does not run the arc-walk telemetry (its figures
+      # are production's dashboard); production keeps ENABLED.
+      State: !If [IsGamma, DISABLED, ENABLED]
       Targets:
         - Arn: !GetAtt ArcWalkMetricsFunction.Arn
           Id: arc-walk-metrics-hourly
+
+  # ENC-TSK-T76-0B (retries zero) is NOT in this change: the CFN deploy role has no
+  # lambda:*FunctionEventInvokeConfig grant, so an AWS::Lambda::EventInvokeConfig here would fail the stack apply
+  # (and the deploy-role reach guard refuses an unclassified type). It follows once io grants it.
 
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
@@ -4349,6 +4355,26 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              # ENC-TSK-T76: bounded read. Changed records only (type-updated-index + BatchGetItem)...
+              - Sid: TrackerBoundedRead
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}/index/type-updated-index"
+              # ...and its one state row, in the stream-less feed-publish-state table.
+              - Sid: ArcWalkStateRow
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/enceladus-feed-publish-state${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - "__arc_walk_metrics__"
       Tags:
         - Key: Project
           Value: enceladus
