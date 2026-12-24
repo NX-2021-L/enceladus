@@ -37,6 +37,7 @@ import collections
 import gzip
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -45,7 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -664,6 +665,71 @@ class ExportFormatError(ValueError):
     """The export is not in the format the writer produces; nothing was read past the point of the mismatch."""
 
 
+# ENC-TSK-T85-0P: graph_sync's relationship edge upsert/delete name the label that _infer_label_from_id gives each end. This is a
+# COPY of that function and its map (backend/lambda/graph_sync/lambda_function.py); a test loads the real one and compares them on
+# every id shape, so a change there fails here. It exists only to COUNT, before a release, the nodes that function would not match.
+_ID_PREFIX_TO_LABEL = {"TSK": "Task", "ISS": "Issue", "FTR": "Feature", "PLN": "Plan", "LSN": "Lesson", "DOC": "Document",
+                       "GEN": "Generation", "REC": "Recipe", "RUN": "RecipeRun", "DPL": "DeploymentDecision",
+                       "SES": "AgentSession", "AGT": "AgentIdentity"}
+
+
+def infer_label_from_id(record_id: str) -> str:
+    if not record_id:
+        return ""
+    parts = record_id.split("-")
+    if parts[0].upper() == "DOC":
+        return "Document"
+    if parts[0].lower() == "comp":
+        return "Component"
+    if parts[0].upper() == "CRED":
+        return "AgentCredential"
+    if len(parts) < 2:
+        return ""
+    return _ID_PREFIX_TO_LABEL.get(parts[1].upper(), "")
+
+
+class EdgeLabelCensus:
+    """Counts only, no ids in the output. Per node: its record_id (bare, as graph_sync's _bare_id), its labels, the label inferred from it.
+    differs: (label, inferred label) -> nodes, for a node that has labels and an inferred label it does not carry (the edge match
+    by the inferred label would skip it). no_inference: label -> nodes whose id gives no label (their match stays label-less).
+    more_than_one_label: record_ids that occur under more than one label (the label-less match reaches all of them today)."""
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.without_record_id = 0
+        self.differs: Dict[str, int] = collections.defaultdict(int)
+        self.no_inference: Dict[str, int] = collections.defaultdict(int)
+        self.matches = 0
+        self._labels_by_id: Dict[str, set] = collections.defaultdict(set)
+
+    def add(self, labels: List[str], props: Dict[str, Any]) -> None:
+        self.nodes += 1
+        rid = props.get("record_id")
+        if not isinstance(rid, str) or not rid:
+            self.without_record_id += 1
+            return
+        rid = rid.split("#", 1)[-1]
+        key = ":".join(sorted(labels)) or "(no label)"
+        self._labels_by_id[rid].add(key)
+        inferred = infer_label_from_id(rid)
+        if not inferred:
+            self.no_inference[key] += 1
+        elif inferred in labels:
+            self.matches += 1
+        else:
+            self.differs[f"{key} -> {inferred}"] += 1
+
+    def summary(self) -> Dict[str, Any]:
+        multi = sum(1 for v in self._labels_by_id.values() if len(v) > 1)
+        return {"nodes": self.nodes, "nodes_without_record_id": self.without_record_id,
+                "inferred_label_matches": self.matches,
+                "label_differs_from_inferred": dict(sorted(self.differs.items())),
+                "label_differs_total": sum(self.differs.values()),
+                "no_label_inferred_by_label": dict(sorted(self.no_inference.items())),
+                "record_ids_under_more_than_one_label": multi,
+                "zero": sum(self.differs.values()) == 0 and multi == 0}
+
+
 def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
     missing = [k for k in NODE_KEYS if k not in row]
     if missing:
@@ -713,6 +779,30 @@ def summarize_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "vector_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "VECTOR"),
             "fulltext_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "FULLTEXT"),
             "server": schema.get("server", {}).get("version")}
+
+
+def read_source_schema(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Dict[str, Any]:
+    """Only latest.json -> manifest -> schema.json, each verified against what the writer recorded (no data file is downloaded)."""
+    import hashlib
+
+    latest_raw = s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read()
+    latest = json.loads(latest_raw)
+    _need(latest, LATEST_KEYS, "latest.json")
+    if latest["export_version"] != EXPORT_VERSION or latest["env"] != plane:
+        raise ExportFormatError(f"latest.json is export_version {latest['export_version']!r} env {latest['env']!r}, not {EXPORT_VERSION}/{plane!r}")
+    manifest_raw = s3.get_object(Bucket=bucket, Key=latest["manifest_key"])["Body"].read()
+    if hashlib.sha256(manifest_raw).hexdigest() != latest["manifest_sha256"]:
+        raise ExportFormatError("the manifest's sha256 does not match latest.json's manifest_sha256")
+    manifest = json.loads(manifest_raw)
+    _need(manifest, MANIFEST_KEYS, "manifest.json")
+    meta = (manifest["files"] or {}).get("schema")
+    if not meta:
+        raise ExportFormatError(f"manifest.files has no 'schema' (has {sorted(manifest['files'])})")
+    _need(meta, ("key", "bytes", "sha256"), "manifest.files.schema")
+    raw = s3.get_object(Bucket=bucket, Key=meta["key"])["Body"].read()
+    if len(raw) != meta["bytes"] or hashlib.sha256(raw).hexdigest() != meta["sha256"]:
+        raise ExportFormatError(f"schema file {meta['key']} does not match the manifest: not reading it")
+    return summarize_schema(json.loads(raw))
 
 
 def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
@@ -859,9 +949,62 @@ def derived_index_spec() -> List[Tuple[str, str, int]]:
     return spec
 
 
-def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None
-                          ) -> Dict[str, Any]:
-    """Idempotent: create each cosine vector index, report created / already_existed / error per label."""
+INDEX_WAIT_S = 300.0      # upper limit: an index on this graph builds in seconds to a few minutes, and a search on one that is not ready
+INDEX_WAIT_STEP_S = 3.0   # gives missing or no hits WITHOUT an error (run 51570227526 said passed while Task read "[Indexing] 0/5114")
+
+
+def _status_text(row: Optional[Dict[str, Any]]) -> str:
+    return "(no such index in the engine's list)" if row is None else str(row.get("status", "")) or "(the engine reports no status)"
+
+
+def wait_until_operational(fn: "GraphFunction", not_ready: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+                           wait_s: float = INDEX_WAIT_S, step_s: float = INDEX_WAIT_STEP_S,
+                           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic
+                           ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Read CALL db.indexes() until not_ready(rows) is empty or wait_s seconds have passed. Returns (the last rows, what is still not
+    ready, {waited_s, reads, limit_s}). Only the engine's own word OPERATIONAL counts as ready."""
+    t0 = clock()
+    reads = 0
+    while True:
+        rows = fn.query("CALL db.indexes()")
+        reads += 1
+        pending = not_ready(rows)
+        waited = clock() - t0
+        if not pending or waited >= wait_s:
+            return rows, pending, {"waited_s": round(waited, 1), "reads": reads, "limit_s": wait_s}
+        sleep(min(step_s, max(wait_s - waited, 0.0)))
+
+
+def _prop_types(row: Dict[str, Any], prop: str) -> Optional[str]:
+    """The engine returns ONE row per label: `properties` is a list and `types` a map by property (e.g. {"embedding": ["VECTOR"],
+    "record_id": ["RANGE"]}). Returns the lower-cased types of THIS property, or None when the engine gives none for it."""
+    types = row.get("types")
+    if isinstance(types, dict) and prop in types:
+        return json.dumps(types[prop]).lower()
+    return None
+
+
+def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or []
+        props = props if isinstance(props, list) else [props]
+        if label not in labels or prop not in props:
+            continue
+        kind = _prop_types(r, prop)
+        if kind is None:
+            kind = json.dumps(r.get("types") or {}).lower()
+        if "vector" in kind:
+            return r
+    return None
+
+
+def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None,
+                          wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
+                          clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """Idempotent: create each cosine vector index, report created / already_existed / error per label, then read the engine's list
+    until every wanted index is OPERATIONAL (an index still under construction answers a search with no hits and no error)."""
     spec = spec if spec is not None else derived_index_spec()
     results: List[Dict[str, Any]] = []
     for label, prop, dim in spec:
@@ -879,11 +1022,25 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
         results.append(row)
     evidence: Dict[str, Any] = {"command": "ensure-vector-indexes", "graph": fn.graph, "indexes": results,
                                 "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS"}
+
+    def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = []
+        for label, prop, _dim in spec:
+            r = _vector_row(rows, label, prop)
+            if r is None or str(r.get("status", "")).upper() != "OPERATIONAL":
+                out.append({"label": label, "property": prop, "status": _status_text(r)})
+        return out
+
     try:
-        evidence["engine_index_list"] = fn.query("CALL db.indexes()")
-    except Exception as exc:  # noqa: BLE001 - informational
+        rows, pending, waited = wait_until_operational(fn, not_ready, wait_s, sleep=sleep, clock=clock)
+        evidence["engine_index_list"] = rows
+        evidence["wait"] = waited
+        evidence["not_operational_after_wait"] = pending
+    except Exception as exc:  # noqa: BLE001 - without the list nothing can be proven ready
         evidence["engine_index_list"] = f"unavailable: {str(exc)[:150]}"
-    evidence["passed"] = bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+        evidence["not_operational_after_wait"] = [{"label": l, "property": p, "status": "(the list could not be read)"} for l, p, _d in spec]
+    evidence["passed"] = (bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+                          and not evidence["not_operational_after_wait"])
     return evidence
 
 
@@ -961,9 +1118,11 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     np_nodes: Dict[str, int] = {}
     np_rels: Dict[str, int] = {}
     np_examples: List[Dict[str, Any]] = []
+    census = EdgeLabelCensus()
     for row in _read_ndjson_gz(nodes_raw):
         nid, labels, props = _node_fields(row)
         key = tuple(sorted(labels))
+        census.add(labels, props)
         _count_non_primitive(np_nodes, np_examples, ":".join(key) or "(no label)", nid, props)
         plain, vecs = _split_vectors(props)
         for vk, vv in vecs.items():
@@ -1017,6 +1176,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     evidence["non_primitive_properties"] = {"nodes": np_nodes, "relationships": np_rels,
                                             "total": sum(np_nodes.values()) + sum(np_rels.values()),
                                             "examples": np_examples}
+    evidence["edge_label_census"] = census.summary()  # ENC-TSK-T85-0P: what the labelled edge match would skip (0 = ship as is)
     evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
                                  for k, v in sorted(vector_fields.items())}
     evidence["vectors_mode"] = vectors or "(not chosen)"
@@ -1094,6 +1254,300 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
                               and all(d["graph"] == d["manifest"] - sum(
                                   1 for nl in not_loaded if nl["type"] == t) for t, d in type_diff.items()))
     return evidence
+
+
+# ------------------------------------------------------------------------------------------------
+# compare-graphs (ENC-TSK-T85-0Q): the loaded graph against a verified export, READ ONLY on both sides. Counts alone can hide an add
+# and a delete that offset, so it also compares the key of every node (record_id, else project_id) as missing and extra COUNTS per
+# label set and a sha256 of each side's sorted keys; no key appears in the output.
+COMPARE_PAGE = 2000
+
+
+def _label_key(labels: Any) -> str:
+    return ":".join(sorted(labels or [])) or "(no label)"
+
+
+def _digest(keys: List[str]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for k in sorted(keys):
+        h.update(k.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _node_key(labels: Any, record_id: Any, project_id: Any) -> Tuple[str, Optional[str]]:
+    """(label set, key): record_id with any 'type#' prefix stripped, else project_id, else None."""
+    lk = _label_key(labels)
+    if isinstance(record_id, str) and record_id:
+        return lk, record_id.split("#", 1)[-1]
+    if isinstance(project_id, str) and project_id:
+        return lk, project_id
+    return lk, None
+
+
+def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: Dict[str, int], fk_none: Dict[str, int]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for name in sorted(set(ex) | set(fk) | set(ex_none) | set(fk_none)):
+        e, f = collections.Counter(ex.get(name, [])), collections.Counter(fk.get(name, []))  # a multiset: a duplicate counts
+        out[name] = {"export": sum(e.values()) + ex_none.get(name, 0), "falkordb": sum(f.values()) + fk_none.get(name, 0),
+                     "missing": sum((e - f).values()), "extra": sum((f - e).values()),
+                     "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
+                     "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+    return out
+
+
+def _side_ok(summary: Dict[str, Any]) -> bool:
+    return all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
+               and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in summary.values())
+
+
+def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], what: str) -> Iterable[Dict[str, Any]]:
+    skip = 0
+    while True:
+        t0 = time.monotonic()
+        rows = fn.query(cypher, {"skip": skip, "n": page})
+        ms = int((time.monotonic() - t0) * 1000)
+        timing["calls"] += 1
+        timing["ms_total"] += ms
+        timing["ms_max_call"] = max(timing["ms_max_call"], ms)
+        timing.setdefault("by", {}).setdefault(what, 0)
+        timing["by"][what] += 1
+        yield from rows
+        if len(rows) < page:
+            return
+        skip += page
+
+
+def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE) -> Dict[str, Any]:
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
+    ex_no_key: Dict[str, int] = collections.defaultdict(int)
+    eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
+    for row in _read_ndjson_gz(nodes_raw):
+        eid, labels, props = _node_fields(row)
+        lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
+        eid_key[eid] = (lk, key)
+        if key is not None:
+            ex_keys[lk].append(key)
+        else:
+            ex_no_key[lk] += 1
+    # a relationship is identified by (type, start label set and key, end label set and key); a repeat is a repeat
+    ex_rels: Dict[str, List[str]] = collections.defaultdict(list)
+    ex_rel_no_key: Dict[str, int] = collections.defaultdict(int)
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, start, end, _props = _rel_fields(row)
+        (sl, sk), (el, ek) = eid_key.get(start, ("(missing node)", None)), eid_key.get(end, ("(missing node)", None))
+        if sk is None or ek is None:
+            ex_rel_no_key[rtype] += 1
+        else:
+            ex_rels[rtype].append(f"{sl}|{sk}|{el}|{ek}")
+
+    timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
+    fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
+    fk_no_key: Dict[str, int] = collections.defaultdict(int)
+    for row in _paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
+                      page, timing, "nodes"):
+        lk, key = _node_key(row.get("l"), row.get("r"), row.get("p"))
+        if key is not None:
+            fk_keys[lk].append(key)
+        else:
+            fk_no_key[lk] += 1
+    fk_rels: Dict[str, List[str]] = collections.defaultdict(list)
+    fk_rel_no_key: Dict[str, int] = collections.defaultdict(int)
+    for row in _paged(fn, "MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                          "labels(b) AS bl, b.record_id AS br, b.project_id AS bp ORDER BY id(r) SKIP $skip LIMIT $n",
+                      page, timing, "relationships"):
+        (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
+        if sk is None or ek is None:
+            fk_rel_no_key[row["t"]] += 1
+        else:
+            fk_rels[row["t"]].append(f"{sl}|{sk}|{el}|{ek}")
+
+    per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
+    per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
+    nodes_ok, rels_ok = _side_ok(per_label), _side_ok(per_type)
+    return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
+            "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
+            "per_label": per_label, "per_type": per_type, "timing": timing,
+            "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values()),
+                                 "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
+                       "relationships": {"export": sum(v["export"] for v in per_type.values()), "falkordb": sum(v["falkordb"] for v in per_type.values()),
+                                         "missing": sum(v["missing"] for v in per_type.values()), "extra": sum(v["extra"] for v in per_type.values())}},
+            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok)}
+
+
+# ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
+# MERGE or MATCH by record_id scans a whole label. Derived, never typed by hand: the union of (a) the lookup keys of the pre-seam
+# statements (the golden capture: a node pattern {prop: $param} or a WHERE var.prop = $param on a labelled node) and (b) the keys
+# the SOURCE graph indexes or makes unique (the export's schema.json, ordinary_lookup_keys). Vector indexes are ensure-vector-indexes.
+# ------------------------------------------------------------------------------------------------
+_NODE_RE = re.compile(r"\((\w*)\s*(?::\s*`?(\w+)`?)?\s*(\{[^{}]*\})?\s*\)")
+_MAPKEY_RE = re.compile(r"(\w+)\s*:\s*(?:\$\w+|__row\.\w+)")
+_WHERE_EQ_RE = re.compile(r"\b(\w+)\.(\w+)\s*=\s*(?:\$\w+|__row\.\w+)")
+_CLAUSE_END_RE = re.compile(r"\b(?:SET|RETURN|WITH|MERGE|CREATE|DELETE|DETACH|OPTIONAL|MATCH|ORDER|LIMIT|ON|REMOVE|UNWIND|CALL)\b")
+
+
+def derived_lookup_keys(shapes: List[Dict[str, Any]]) -> Tuple[Dict[Tuple[str, str], List[str]], List[Dict[str, Any]]]:
+    """((label, property) -> callers) for every equality lookup of a LABELLED node in a MATCH or MERGE, and the lookups that name no
+    label (a label index cannot serve them: reported, never indexed). SET clauses are not lookups and are cut away."""
+    keys: Dict[Tuple[str, str], List[str]] = collections.defaultdict(list)
+    unlabelled: List[Dict[str, Any]] = []
+
+    def add(label: str, prop: str, caller: str) -> None:
+        if caller not in keys[(label, prop)]:
+            keys[(label, prop)].append(caller)
+
+    for sh in shapes:
+        text = sh["text"]
+        if any(tok in text for tok in NEO4J_ONLY):
+            continue
+        caller = str(sh["callers"][0])
+        var: Dict[str, str] = {}
+        for m in _NODE_RE.finditer(text):
+            v, label, mp = m.group(1), m.group(2), m.group(3)
+            if v and label:
+                var[v] = label
+            if mp:
+                for prop in _MAPKEY_RE.findall(mp):
+                    if label:
+                        add(label, prop, caller)
+                    else:
+                        unlabelled.append({"property": prop, "caller": caller, "statement": " ".join(text.split())[:140]})
+        # WHERE ... only: from the word WHERE to the next clause keyword
+        for wm in re.finditer(r"\bWHERE\b", text):
+            tail = text[wm.end():]
+            end = _CLAUSE_END_RE.search(tail)
+            for v, prop in _WHERE_EQ_RE.findall(tail[: end.start()] if end else tail):
+                if v in var:
+                    add(var[v], prop, caller)
+    return dict(keys), unlabelled
+
+
+def source_lookup_keys(summary: Dict[str, Any]) -> Dict[Tuple[str, str], str]:
+    """(label, property) pairs the source graph covers with a uniqueness constraint or a range index (single-property only: a
+    composite key becomes one index per property, which is more than the source has but never less)."""
+    out: Dict[Tuple[str, str], str] = {}
+    for k in (summary or {}).get("ordinary_lookup_keys", []):
+        for label in k["labels"]:
+            for prop in k["properties"]:
+                out[(label, prop)] = "export schema"
+    return out
+
+
+def _ensure_index_cypher(label: str, prop: str) -> str:
+    return f"CREATE INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)})"
+
+
+def _index_rows(fn: "GraphFunction") -> List[Dict[str, Any]]:
+    """The engine's own list: CALL db.indexes() -> rows with label, properties, types, status (field names as the engine returns)."""
+    return fn.query("CALL db.indexes()")
+
+
+def _is_operational(row: Dict[str, Any]) -> bool:
+    return str(row.get("status", "")).upper() == "OPERATIONAL"  # only the engine's own word counts (run 51570227526: "[Indexing] 0/5114")
+
+
+def _covers(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or r.get("fields") or []
+        props = props if isinstance(props, list) else [props]
+        if label not in labels or prop not in props:
+            continue
+        kind = _prop_types(r, prop)
+        if kind is None:  # the engine gave no type for this property: judge as before, by the row as a whole
+            whole = json.dumps(r.get("types") or {}).lower()
+            if "vector" not in whole and "fulltext" not in whole:
+                return r
+        elif "range" in kind:  # judge THIS property: a vector or full-text entry on the same label row does not cover a lookup
+            return r
+    return None
+
+
+def _timed_lookup(fn: "GraphFunction", label: str, prop: str, value: Any, repeats: int = 5) -> Dict[str, Any]:
+    """Wall-clock milliseconds of one lookup by the key, measured from the script (it includes the invoke); the function also logs
+    its own [GRAPH-OP] ms for the same calls, readable from its log group. The graph function returns no engine statistics and gets
+    none added, so this is the evidence available; a small graph shows little difference."""
+    cypher = f"MATCH (n:{_ident(label)} {{{_ident(prop)}: $v}}) RETURN count(n) AS c"
+    times: List[float] = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        fn.query(cypher, {"v": value})
+        times.append(round((time.perf_counter() - t0) * 1000.0, 1))
+    return {"cypher": cypher, "ms_each": times, "ms_min": min(times), "ms_median": sorted(times)[len(times) // 2]}
+
+
+def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_summary: Optional[Dict[str, Any]] = None,
+                   apply: bool = False, wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
+                   clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
+    exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
+    timed before and after, when the graph holds data.
+    The engine returns one row per label (properties a list, types a map by property) and an ordinary index on a label may set the whole
+    row, a vector index included, back to under construction: run this BEFORE ensure_vector_indexes after a load."""
+    golden, unlabelled = derived_lookup_keys(shapes)
+    wanted: Dict[Tuple[str, str], List[str]] = {k: list(v) for k, v in golden.items()}
+    for k, src in source_lookup_keys(source_summary or {}).items():
+        wanted.setdefault(k, [])
+        if src not in wanted[k]:
+            wanted[k].append(src)
+    ev: Dict[str, Any] = {"command": "ensure-indexes", "graph": fn.graph, "apply": apply,
+                          "wanted": [{"label": k[0], "property": k[1], "from": v} for k, v in sorted(wanted.items())],
+                          "lookups_without_a_label": unlabelled,
+                          "source_schema_used": bool((source_summary or {}).get("available"))}
+    nodes = fn.query("MATCH (n) RETURN count(n) AS c")
+    ev["nodes_in_graph"] = int(nodes[0]["c"]) if nodes else -1
+    before_rows = _index_rows(fn)
+    ev["indexes_before"] = before_rows
+    probe_key, probe_value = None, None
+    if ev["nodes_in_graph"] > 0:
+        for (label, prop) in (("Task", "record_id"),) + tuple(sorted(wanted)):
+            vals = fn.query(f"MATCH (n:{_ident(label)}) WHERE n.{_ident(prop)} IS NOT NULL RETURN n.{_ident(prop)} AS v LIMIT 1")
+            if vals:
+                probe_key, probe_value = (label, prop), vals[0]["v"]
+                break
+    if probe_key:
+        ev["timing_before"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
+    else:
+        ev["timing_before"] = None
+    missing = [k for k in sorted(wanted) if _covers(before_rows, k[0], k[1]) is None]
+    ev["missing_before"] = [{"label": k[0], "property": k[1]} for k in missing]
+    if not apply:
+        ev["passed"] = None  # a dry run reports
+        return ev
+    results: List[Dict[str, Any]] = []
+    for label, prop in missing:
+        row: Dict[str, Any] = {"label": label, "property": prop}
+        try:
+            fn.query(_ensure_index_cypher(label, prop))
+            row["outcome"] = "created"
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            if row["outcome"] == "error":
+                row["error"] = msg[:300]
+        results.append(row)
+    ev["created"] = results
+    def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = []
+        for k in sorted(wanted):
+            r = _covers(rows, k[0], k[1])
+            if r is None or not _is_operational(r):
+                out.append({"label": k[0], "property": k[1], "status": _status_text(r)})
+        return out
+
+    after_rows, pending, waited = wait_until_operational(fn, not_ready, wait_s, sleep=sleep, clock=clock)
+    ev["indexes_after"] = after_rows
+    ev["not_operational_after_wait"] = pending
+    ev["wait"] = waited
+    ev["waited_s"] = waited["waited_s"]
+    if probe_key:
+        ev["timing_after"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
+    ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted))
+    return ev
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1223,6 +1677,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     se.add_argument("--evidence-log-group", default="")
     se.add_argument("--evidence-stream", default="")
     se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    si = sub.add_parser("ensure-indexes", help="ordinary indexes. ORDER after a load: ensure-indexes FIRST, then ensure-vector-indexes: an ordinary "
+                        "index on a label may set the whole label row (a vector index on it included) back to under construction, and a vector "
+                        "search counts only after its row is OPERATIONAL again")
+    si.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    si.add_argument("--graph", required=True, help="graph key whose ordinary indexes are ensured")
+    si.add_argument("--apply", action="store_true", help="create the missing indexes; without it the command only reports (the default)")
+    si.add_argument("--golden-only", action="store_true",
+                    help="do not read the export's schema.json: only the lookup keys of the pre-seam statements (an explicit choice)")
+    si.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    si.add_argument("--prefix", default="neo4j-backups/gamma/")
+    si.add_argument("--evidence-log-group", default="")
+    si.add_argument("--evidence-stream", default="")
+    si.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    sc = sub.add_parser("compare-graphs")
+    sc.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    sc.add_argument("--graph", required=True, help="graph key compared with the export (read only on both sides)")
+    sc.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sc.add_argument("--prefix", default="neo4j-backups/gamma/")
+    sc.add_argument("--evidence-log-group", default="")
+    sc.add_argument("--evidence-stream", default="")
+    sc.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -1249,6 +1724,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             evidence["guards"] = guards
         elif a.cmd == "probe":
             evidence = probe(fn, run_id)
+        elif a.cmd == "ensure-indexes":
+            fn.health()
+            golden = os.path.join(os.path.dirname(os.path.abspath(__file__)), GOLDEN_REL)
+            summary = None
+            if not a.golden_only:
+                import boto3
+
+                summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
+            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply)
+            evidence["run_id"] = run_id
+        elif a.cmd == "compare-graphs":
+            fn.health()
+            import boto3
+
+            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
             evidence = ensure_vector_indexes(fn)

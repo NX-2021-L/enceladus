@@ -38,6 +38,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import lambda_function as sf  # noqa: E402
+import pytest
 
 
 GOOD_PILLARS = {"efficiency": 0.8, "human_protection": 0.7, "intention": 0.6, "alignment": 0.75}
@@ -184,6 +185,7 @@ def _scoring_message(**over):
     return msg
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 def test_score_lesson_wires_f_governance_through():
     outcome_good, detail_good = sf.score_lesson(_scoring_message(f_governance=0.0))
     outcome_poor, detail_poor = sf.score_lesson(_scoring_message(
@@ -195,11 +197,13 @@ def test_score_lesson_wires_f_governance_through():
     assert detail_good["resonance_score"] > detail_poor["resonance_score"]
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 def test_score_lesson_missing_f_governance_omits_detail_key():
     _outcome, detail = sf.score_lesson(_scoring_message())
     assert "f_governance" not in detail
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 def test_score_lesson_malformed_f_governance_degrades_gracefully():
     # A non-numeric f_governance must not raise or poison the score — it is
     # logged and treated as absent (same as the omitted case).
