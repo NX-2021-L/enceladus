@@ -96,5 +96,91 @@ class TwoEngineTests(unittest.TestCase):
         self.assertFalse(repo.health()["healthy"])
 
 
+class TimeBoundTests(unittest.TestCase):
+    """ENC-TSK-T85-0G: no retry, 8 s per read, 20 s for the whole comparison."""
+
+    def test_the_client_config_never_retries_and_reads_with_the_short_timeout(self):
+        seen = {}
+
+        def fake_client(service, config=None, **kw):
+            seen["config"] = config
+            return MagicMock(invoke=MagicMock(return_value={"Payload": io.BytesIO(b"{}")}))
+
+        with patch("boto3.client", fake_client):
+            graph_repo.FunctionReadRepository("fn", "g").read("RETURN 1")
+        cfg = seen["config"]
+        self.assertEqual(cfg.retries, {"total_max_attempts": 1})
+        self.assertEqual(cfg.read_timeout, 8.0)
+
+    def test_a_read_timeout_is_attempted_once_against_a_real_client(self):
+        import socket
+        import threading
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        accepted = []
+        stop = threading.Event()
+
+        def serve():
+            srv.settimeout(0.2)
+            conns = []
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                    accepted.append(1)
+                    conns.append(c)  # accept and never answer
+                except OSError:
+                    pass
+            for c in conns:
+                c.close()
+
+        th = threading.Thread(target=serve, daemon=True)
+        th.start()
+        env = {"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "AWS_DEFAULT_REGION": "us-west-2"}
+        try:
+            with patch.dict(os.environ, env):
+                repo = graph_repo.FunctionReadRepository(
+                    "fn", "g", read_timeout_s=0.4, endpoint_url=f"http://127.0.0.1:{srv.getsockname()[1]}")
+                with self.assertRaises(Exception):
+                    repo.read("RETURN 1")
+        finally:
+            stop.set()
+            th.join(2)
+            srv.close()
+        self.assertEqual(len(accepted), 1, "a timed-out read must not be sent a second time")
+
+    def test_the_budget_stops_the_comparison_before_the_next_read(self):
+        import time as _t
+
+        class _Slow:
+            n = 0
+
+            def invoke(self, **kw):
+                _Slow.n += 1
+                _t.sleep(0.06)
+                return {"Payload": io.BytesIO(json.dumps({"header": [[1, "v"]], "rows": [[1]]}).encode())}
+
+        repo = graph_repo.FunctionReadRepository("fn", "g", client=_Slow(), budget_s=0.1)
+        sec = lf._structural_counts(repo)
+        self.assertEqual(_Slow.n, 2)  # the third statement never reached the function
+        self.assertEqual(sec["nodes"], 1)
+        self.assertTrue(str(sec["isolated_nodes"]).startswith("error:"))
+        self.assertIn("budget", sec["isolated_nodes"])
+        self.assertFalse(lf._compare_structural(lf._structural_counts(_Repo(1, 1, 1)), sec)["agree"])
+
+    def test_the_budget_counts_from_the_first_read_and_env_overrides_apply(self):
+        env = {"GRAPH_DUAL_WRITE_FUNCTION": "fn", "GRAPH_DUAL_WRITE_GRAPH": "g",
+               "GRAPH_STATS_COMPARE_READ_TIMEOUT_S": "3", "GRAPH_STATS_COMPARE_BUDGET_S": "9"}
+        with patch.dict(os.environ, env):
+            repo = graph_repo.function_read_repository_from_env()
+        self.assertEqual((repo._read_timeout_s, repo._budget_s), (3.0, 9.0))
+        with patch.dict(os.environ, {"GRAPH_DUAL_WRITE_FUNCTION": "fn", "GRAPH_DUAL_WRITE_GRAPH": "g"}):
+            os.environ.pop("GRAPH_STATS_COMPARE_BUDGET_S", None)
+            os.environ.pop("GRAPH_STATS_COMPARE_READ_TIMEOUT_S", None)
+            repo = graph_repo.function_read_repository_from_env()
+        self.assertEqual((repo._read_timeout_s, repo._budget_s), (8.0, 20.0))
+
+
 if __name__ == "__main__":
     unittest.main()

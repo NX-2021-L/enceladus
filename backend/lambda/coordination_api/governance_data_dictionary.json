@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.14",
+  "version": "2026-12-24.19",
   "updated_at": "2026-12-24T05:44:42Z",
-  "last_change_summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged.",
+  "last_change_summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13045,6 +13045,11 @@
       "version": "2026-12-24.14",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
+    },
+    {
+      "version": "2026-12-24.19",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on."
     }
   ]
 }
