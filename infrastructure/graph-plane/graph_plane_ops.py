@@ -1090,9 +1090,9 @@ def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
 
     def nodes() -> List[Dict[str, Any]]:
         seed()
-        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"from": 0, "page": 10})
-        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"from": 0, "page": 1})
-        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"from": one[0]["eid"] + 1, "page": 10}) if one else []
+        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10})
+        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 1})
+        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": one[0]["eid"] + 1, "page": 10}) if one else []
         return [{"rows": rows, "first_page": one, "next_page": nxt}]
 
     def nodes_ok(r: List[Dict[str, Any]]) -> bool:
@@ -1110,8 +1110,8 @@ def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
 
     def rels() -> List[Dict[str, Any]]:
         seed()
-        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"from": 0, "page": 10})}
-        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"from": 0, "page": 10}), "ids": n}]
+        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10})}
+        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"min_id": 0, "page": 10}), "ids": n}]
 
     def rels_ok(r: List[Dict[str, Any]]) -> bool:
         rows, ids = r[0]["rows"], r[0]["ids"]

@@ -87,14 +87,14 @@ REL_PAGE_CYPHER = (
 # statements above are byte for byte the pre-existing ones (the no-op snapshot test pins them).
 # NEVER a negative id: the engine turns `id(n) > <negative number>` into an id seek and wraps the number to a huge unsigned value, so the
 # first page of the first real run (statement run 51592622819) came back with 0 rows on a graph that held nodes. The pages therefore start
-# at `id >= 0` and resume at `id >= last id + 1` (the parameter is named $from, and it is never below 0).
+# at `id >= 0` and resume at `id >= last id + 1` (the parameter is named $min_id (not $from: FROM is a word of the query language), and it is never below 0).
 NODE_PAGE_CYPHER_FALKORDB = (
-    "MATCH (n) WHERE id(n) >= $from "
+    "MATCH (n) WHERE id(n) >= $min_id "
     "RETURN id(n) AS eid, labels(n) AS labels, properties(n) AS props "
     "ORDER BY eid LIMIT $page"
 )
 REL_PAGE_CYPHER_FALKORDB = (
-    "MATCH (a)-[r]->(b) WHERE id(r) >= $from "
+    "MATCH (a)-[r]->(b) WHERE id(r) >= $min_id "
     "RETURN id(r) AS eid, type(r) AS type, properties(r) AS props, "
     "id(a) AS start_eid, id(b) AS end_eid, "
     "labels(a) AS start_labels, labels(b) AS end_labels, "
@@ -383,7 +383,7 @@ def _iter_pages_falkordb(reader, cypher, page_rows, max_pages=None):
     size = page_rows
     while True:
         try:
-            rows = reader.read(cypher, {"from": start, "page": size})
+            rows = reader.read(cypher, {"min_id": start, "page": size})
         except Exception as exc:
             if not _too_big(exc):
                 raise

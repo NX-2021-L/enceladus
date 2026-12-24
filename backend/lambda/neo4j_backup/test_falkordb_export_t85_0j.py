@@ -65,8 +65,8 @@ class FakeReader:
         assert is_node or cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"), cypher
         rows = self.nodes if is_node else self.rels
         # like the real engine: a comparison with a NEGATIVE number wraps to a huge unsigned id and matches nothing (statement run 51592622819)
-        self.requested.append(("nodes" if is_node else "rels", params["from"], params["page"]))
-        sel = [] if params["from"] < 0 else [dict(r) for r in rows if r["eid"] >= params["from"]][:params["page"]]
+        self.requested.append(("nodes" if is_node else "rels", params["min_id"], params["page"]))
+        sel = [] if params["min_id"] < 0 else [dict(r) for r in rows if r["eid"] >= params["min_id"]][:params["page"]]
         sel.sort(key=lambda r: r["eid"])
         if self.refuse_above_rows is not None and len(sel) > self.refuse_above_rows:
             raise RuntimeError("graph function error: b'{\"errorType\": \"Function.ResponseSizeTooLarge\"}'")
@@ -203,7 +203,7 @@ def test_a_row_written_twice_is_red_even_when_the_counts_agree(wired):
 
     def dup(cypher, params=None, **kw):
         rows = orig(cypher, params, **kw)
-        if cypher.startswith("MATCH (n) WHERE id(n)") and params["from"] == 5:
+        if cypher.startswith("MATCH (n) WHERE id(n)") and params["min_id"] == 5:
             rows = rows + [dict(rows[0])]  # a boundary row delivered twice
         return rows
     reader.read = dup
@@ -464,7 +464,7 @@ def test_no_page_parameter_is_ever_below_zero_and_the_first_page_starts_at_zero(
 
 def test_the_statements_compare_with_greater_or_equal_a_from_parameter_never_after():
     for q in (lf.NODE_PAGE_CYPHER_FALKORDB, lf.REL_PAGE_CYPHER_FALKORDB):
-        assert ">= $from" in q and "$after" not in q and "> $from" not in q.replace(">= $from", "")
+        assert ">= $min_id" in q and "$after" not in q and "> $min_id" not in q.replace(">= $min_id", "")
 
 
 def test_an_export_that_reads_no_node_while_the_graph_has_nodes_is_refused(wired):
@@ -474,7 +474,7 @@ def test_an_export_that_reads_no_node_while_the_graph_has_nodes_is_refused(wired
 
     def blind(cypher, params=None, **kw):
         if cypher.startswith("MATCH (n) WHERE id(n)"):
-            reader.requested.append(("nodes", params["from"], params["page"]))
+            reader.requested.append(("nodes", params["min_id"], params["page"]))
             return []  # every node page empty, the counts below still say 10
         return orig(cypher, params, **kw)
     reader.read = blind

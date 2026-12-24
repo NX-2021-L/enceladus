@@ -2070,10 +2070,10 @@ class ExportPageChecksTests(unittest.TestCase):
                               {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
                 return []
             if cypher.startswith("MATCH (n) WHERE id(n) >"):
-                self.params_seen.append(params["from"])
-                if params["from"] < 0:  # the real engine wraps a negative bound and matches nothing (statement run 51592622819)
+                self.params_seen.append(params["min_id"])
+                if params["min_id"] < 0:  # the real engine wraps a negative bound and matches nothing (statement run 51592622819)
                     return []
-                return [dict(n) for n in self.nodes if n["eid"] >= params["from"]][:params["page"]]
+                return [dict(n) for n in self.nodes if n["eid"] >= params["min_id"]][:params["page"]]
             if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
                 return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
                          "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
