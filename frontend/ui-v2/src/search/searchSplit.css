@@ -129,34 +129,35 @@
   .ev2-pfs {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
-    padding-bottom: var(--space-2);
+    gap: 0.875rem;
   }
   .ev2-pfs__group {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: 0.375rem;
   }
   .ev2-pfs__label {
-    font-family: var(--font-body);
+    font-family: var(--font-heading);
     font-size: var(--text-sm);
+    font-weight: var(--fw-medium);
+    line-height: 1.3;
     color: var(--enc-frost);
   }
   .ev2-pfs__chips {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-2);
+    gap: var(--space-2) 0.375rem;
   }
   .ev2-pfs__chip,
   .ev2-pfs__segment {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: var(--space-2);
+    gap: 0.375rem;
     box-sizing: border-box;
     min-width: var(--control-h-lg);
     min-height: var(--control-h-lg);
-    padding: var(--space-0) 0.875rem;
+    padding: var(--space-0) 0.6875rem;
     border: 1px solid var(--border);
     border-radius: var(--radius-pill);
     background: var(--surface-sunken);
@@ -187,25 +188,36 @@
     box-shadow: inset 0 0 0 1px var(--border);
   }
   .ev2-pfs__segment {
-    flex: 1 0 auto;
-    padding-inline: var(--space-3);
+    flex: 1 0 0;
+    padding-inline: var(--space-2);
     border-color: transparent;
     background: transparent;
+  }
+  .ev2-pfs__picker {
+    position: relative;
+    display: block;
+  }
+  .ev2-pfs__picker svg {
+    position: absolute;
+    inset-block: 0;
+    right: 0.8125rem;
+    width: 1.125rem;
+    height: 1.125rem;
+    margin-block: auto;
+    stroke-width: 1.75;
+    pointer-events: none;
   }
   .ev2-pfs__select {
     box-sizing: border-box;
     width: 100%;
     min-height: var(--control-h-lg);
-    padding: var(--space-0) 0.875rem;
+    padding: var(--space-0) 2.25rem var(--space-0) 0.875rem;
     border: 1px solid var(--border);
-    /* Drawn here: iOS drops its own arrow from a styled select. */
     appearance: none;
-    background:
-      linear-gradient(45deg, transparent 50%, var(--text) 50%) no-repeat right 1.1875rem center / 0.375rem 0.375rem,
-      linear-gradient(-45deg, transparent 50%, var(--text) 50%) no-repeat right 0.8125rem center / 0.375rem 0.375rem,
-      var(--surface-sunken);
+    background: var(--surface-sunken);
     color: var(--text);
     font-family: var(--font-body);
+    text-overflow: ellipsis;
   }
   /* The last row clears the taller block while it is open. */
   .ev2-fill[data-phone-search='open'] {

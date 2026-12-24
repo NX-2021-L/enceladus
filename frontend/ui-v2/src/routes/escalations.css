@@ -243,6 +243,18 @@
   .ev2-esc__notesheet .ev2-esc__textarea:focus {
     outline-offset: -2px;
   }
+  .ev2-esc__choices {
+    margin: var(--space-0);
+    padding: var(--space-0);
+    border: 0;
+  }
+  .ev2-esc__choices .ev2-esc__candidate {
+    min-height: 44px;
+    margin: var(--space-0);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
   .ev2-esc__notehint {
     margin: var(--space-3) var(--space-0) var(--space-0);
     font-family: var(--font-body);

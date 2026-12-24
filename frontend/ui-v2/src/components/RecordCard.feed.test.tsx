@@ -17,6 +17,8 @@ import { OpChip, UrgencyBadge } from './Pill'
 
 const copyCss = readFileSync(resolve(process.cwd(), 'src/components/copyIdButton.css'), 'utf8')
 
+const cardCss = readFileSync(resolve(process.cwd(), 'src/components/recordCard.css'), 'utf8')
+
 /**
  * ENC-TSK-M35 -- smoke coverage for the dense "feed" RecordCard variant
  * (Enceladus-v4-Feed-Review.md §3/§4). No @testing-library/react in this
@@ -72,6 +74,20 @@ describe('RecordCard variant="feed"', () => {
 
     const titleEl = container.querySelector('.ev2-rc__feed-title')
     expect(titleEl).not.toBeNull()
+  })
+
+  // ENC-TSK-U94, approved phone board E2: type word first, project and short time at the end; wide screens stay as they were.
+  it('names the record type and carries a time that phones shorten', () => {
+    act(() => {
+      root.render(<RecordCard recordId="ENC-TSK-M31" recordType="task" title="t" variant="feed" projectLabel="enceladus" timestamp="46m ago" />)
+    })
+    expect(container.querySelector('.ev2-rc__feed-ids')?.firstElementChild?.textContent).toBe('Task')
+    expect(container.querySelector('.ev2-rc__feed-time')?.textContent).toBe('46m ago')
+    expect(container.querySelector('.ev2-rc__feed-ago')?.textContent).toBe(' ago')
+    const [wide, phone] = cardCss.split('@media (max-width: 48rem)')
+    expect(wide).toMatch(/\.ev2-rc__feed-kind \{\s*display: none;/)
+    expect(phone).toMatch(/\.ev2-rc__feed-kind \{\s*display: inline;/)
+    expect(phone).toMatch(/\.ev2-rc__feed-ago \{\s*display: none;/)
   })
 
   it('draws the rail from record type, not priority (closed P0 task: done pill, task rail)', () => {

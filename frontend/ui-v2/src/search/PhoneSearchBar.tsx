@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react'
-import { Check, Search, SlidersHorizontal, X } from 'lucide-react'
+import { Check, ChevronDown, Search, SlidersHorizontal, X } from 'lucide-react'
 import { fieldOf } from '@io-kit/search'
 import type { IndexRow, PropertyDef, Query, Token } from '@io-kit/search'
 import type { FilterInputProps, SortOption } from '@io-kit/search-ui'
@@ -78,6 +78,18 @@ function Group({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
+/** The phone's own picker behind the app's look: the arrow is drawn here, iOS drops its own from a styled select. */
+function Picker({ label, value, onChoose, children }: { label: string; value: string; onChoose: (value: string) => void; children: ReactNode }) {
+  return (
+    <span className="ev2-pfs__picker">
+      <select className="ev2-pfs__select" aria-label={label} value={value} onChange={(event) => onChoose(event.target.value)}>
+        {children}
+      </select>
+      <ChevronDown aria-hidden="true" />
+    </span>
+  )
+}
+
 function FilterSheet({
   search,
   properties,
@@ -146,16 +158,15 @@ function FilterSheet({
         {chips('record_type')}
         {project ? (
           <Group label={project.property.label}>
-            <select
-              className="ev2-pfs__select"
-              aria-label={project.property.label}
+            <Picker
+              label={project.property.label}
               value={project.chosen.length > 1 ? 'several' : (project.chosen[0] ?? '')}
-              onChange={(event) => choose(SELECT_GROUP, event.target.value ? [event.target.value] : [])}
+              onChoose={(value) => choose(SELECT_GROUP, value ? [value] : [])}
             >
               <option value="">Every project</option>
               {project.chosen.length > 1 ? <option value="several" disabled>{`${project.chosen.length} projects`}</option> : null}
               {[...project.values].sort((a, b) => a.localeCompare(b)).map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
+            </Picker>
           </Group>
         ) : null}
         {chips('status')}
@@ -177,14 +188,9 @@ function FilterSheet({
           </Group>
         ) : null}
         <Group label="Sort by">
-          <select
-            className="ev2-pfs__select"
-            aria-label="Sort by"
-            value={search.sortId}
-            onChange={(event) => search.onSortChange(event.target.value)}
-          >
+          <Picker label="Sort by" value={search.sortId} onChoose={search.onSortChange}>
             {search.sortOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
-          </select>
+          </Picker>
         </Group>
         {others.length > 0 ? (
           <Group label="Also on">

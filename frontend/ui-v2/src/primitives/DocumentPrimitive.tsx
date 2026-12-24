@@ -79,9 +79,9 @@ export function DocumentPrimitive({ record }: { record: Document }) {
           onClick: () => downloadTextFile(fileName, record.content ?? '', 'text/markdown'),
         },
       ]}
-      overview={
+      overview={<Prose projectId={record.project_id}>{record.description}</Prose>}
+      details={
         <>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
           <MetaRow label="File">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' }}>
               <FileText size={14} strokeWidth={1.5} color="var(--accent)" />

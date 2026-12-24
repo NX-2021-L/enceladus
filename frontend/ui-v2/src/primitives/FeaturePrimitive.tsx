@@ -25,16 +25,16 @@ export function FeaturePrimitive({ record }: { record: Feature }) {
       vitals={vitals}
       chips={
         <>
-          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} />
+          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} checkedOut={checkedOut} />
           <CheckoutChip
             checkedOut={checkedOut}
             checkedOutBy={record.checked_out_by}
             checkedInBy={record.checked_in_by}
           />
           <CategoryChip category={record.category} />
-          <ComponentChips components={record.components} />
         </>
       }
+      tags={<ComponentChips components={record.components} />}
       mutation={{
         projectId: record.project_id,
         recordType: 'feature',
@@ -55,6 +55,10 @@ export function FeaturePrimitive({ record }: { record: Feature }) {
           ) : null}
           <SectionHeading>Description</SectionHeading>
           <Prose projectId={record.project_id}>{record.description}</Prose>
+        </>
+      }
+      details={
+        <>
           <MetaRow label="Owners">
             {(record.owners ?? []).length > 0 ? (record.owners ?? []).join(', ') : 'Unowned'}
           </MetaRow>
