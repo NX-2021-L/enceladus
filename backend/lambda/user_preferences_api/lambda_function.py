@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
@@ -43,6 +44,12 @@ from urllib.parse import unquote
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 try:
     import jwt
@@ -327,6 +334,25 @@ def _handle_put(sub: str, raw_body: str) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: Dict[str, Any]) -> Optional[Dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None."""
+    method = (
+        (event.get("requestContext") or {}).get("http", {}).get("method") or event.get("httpMethod", ""))
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, reason=reason, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED")
+
+
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict:
     method = (
         event.get("requestContext", {}).get("http", {}).get("method")
@@ -345,6 +371,10 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict:
     claims, auth_error = _authenticate(event)
     if auth_error:
         return auth_error
+    # ENC-TSK-U19: this Lambda authenticates from the session cookie only.
+    refused = _cookie_write_refusal(event)
+    if refused:
+        return refused
 
     sub = str(claims.get("sub", "")).strip()
     if not sub:

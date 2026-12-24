@@ -48,6 +48,7 @@ import uuid
 
 _WA_T0 = time.perf_counter()  # ENC-TSK-S26-0A: init_ms origin
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.error
 import urllib.parse
 import urllib.request
 from urllib.parse import unquote
@@ -75,6 +76,14 @@ except ImportError:
         from enceladus_shared import delivery_lease as _delivery_lease
     except ImportError:
         _delivery_lease = None  # type: ignore[assignment]
+# ENC-TSK-U34: the repo_add card. Same packaging; without it the handler fails closed.
+try:
+    import repo_add as _repo_add
+except ImportError:
+    try:
+        from enceladus_shared import repo_add as _repo_add
+    except ImportError:
+        _repo_add = None  # type: ignore[assignment]
 try:
     from enceladus_shared.version_seq import allocate_version_seq, version_seq_attr, version_seq_update_clause
 
@@ -1110,6 +1119,87 @@ def _delivery_lease_registry_entries(project_id: str) -> List[Dict[str, Any]]:
     return _cr.load_project_entries(_get_ddb(), PROJECTS_TABLE, project_id)
 
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-U34: mutation_type repo_add. Filing writes a card. This function holds no GitHub key and no write
+# on the projects table, so the apply asks coordination_api, which reads the card again for itself.
+# ---------------------------------------------------------------------------
+# Per socket step (connect, then read), so two of them stay inside this function's own 29 and a slow
+# answer is recorded as a failed apply, never a card stuck in applying. A retry checks first.
+_REPO_ADD_TIMEOUT_SECONDS = 12
+
+
+def _repo_add_organization() -> str:
+    return os.environ.get("GITHUB_QUEUE_REPO", "NX-2021-L/enceladus").split("/")[0]
+
+
+def _repo_add_registry() -> Dict[str, Dict[str, Any]]:
+    try:
+        import code_repos as _cr
+    except ImportError:
+        from enceladus_shared import code_repos as _cr
+    return _cr.load_registry(_get_ddb(), PROJECTS_TABLE)
+
+
+def _validate_repo_add_payload(payload: Dict, target_record_type: str) -> str:
+    if _repo_add is None:
+        return "repo_add is not packaged in this function; it cannot be requested here."
+    if target_record_type != "task":
+        return "repo_add targets the task that needs the repository; it must be a task record."
+    return _repo_add.validate_payload(payload)
+
+
+def _validate_repo_add_request(project_id: str, payload: Dict, session_id: str) -> str:
+    """Refuse at filing a card that could only fail at apply: wrong organization, or already registered."""
+    return _repo_add.placement_problem(payload, _repo_add_organization(), _repo_add_registry())
+
+
+def _repo_add_gate_fields(payload: Dict, gate_fields: Dict) -> str:
+    """The parts of the card the requester does not get to write. '' or why the card is refused."""
+    if gate_fields.get("candidates") is not None:
+        return "repo_add takes no 'candidates'; file one card per repository."
+    gate_fields["title"] = _repo_add.card_title(payload)
+    # A created repository cannot be removed from here. The mark also keeps the card out of a bulk approval.
+    gate_fields["blastRadius"] = {"records": 1, "stacks": [], "irreversible": True}
+    return ""
+
+
+def _repo_add_url(project_id: str) -> str:
+    base = os.environ.get("ENCELADUS_COORDINATION_API_BASE") or (
+        "https://enceladus-gamma.jreese.net/api/v1/coordination"
+        if _gov_hash_is_gamma()
+        else "https://enceladus.jreese.net/api/v1/coordination"
+    )
+    return f"{base.rstrip('/')}/projects/{project_id}/code-repos"
+
+
+def _apply_repo_add(project_id: str, escalation: Dict, target: Dict) -> Dict:
+    """Ask coordination_api to carry out this one approved card. Only the card's id is sent."""
+    body = json.dumps({"escalation_id": str(escalation.get("item_id") or "")}).encode("utf-8")
+    problem = "no internal key is configured"
+    for key in _gov_hash_keys():
+        req = urllib.request.Request(_repo_add_url(project_id), data=body, method="PUT", headers={
+            "Accept": "application/json", "Content-Type": "application/json",
+            "User-Agent": "enceladus-tool-lambda/repo-add", "X-Coordination-Internal-Key": key,
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=_REPO_ADD_TIMEOUT_SECONDS) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                answer = json.loads(exc.read().decode("utf-8") or "{}")
+            except ValueError:
+                answer = {}
+            problem = str((answer or {}).get("error") or f"HTTP {exc.code}") if isinstance(answer, dict) else f"HTTP {exc.code}"
+            if exc.code == 401:  # this key is not accepted; nothing ran
+                continue
+            raise ValueError(problem) from None
+        added = data.get("added") if isinstance(data, dict) else None
+        if not isinstance(added, dict) or not added.get("repo"):
+            raise ValueError("coordination_api did not confirm the repository; retry the apply, it checks first")
+        return {"before": {"repo_add": None}, "after": {"repo_add": added}, "repo_add": added}
+    raise ValueError(f"coordination_api refused the call: {problem}")
+
+
 # §5.3 mutation handler registry (v4-shaped). Each handler grows three
 # functions across the feature: validate_payload (request time, Ph1/ENC-TSK-J68),
 # render_diff (approval time, Ph3/ENC-TSK-J70), and apply (invoked ONLY by
@@ -1128,6 +1218,12 @@ _ESCALATION_MUTATION_HANDLERS = {
         "validate_payload": _validate_delivery_lease_payload,
         "validate_request": _validate_delivery_lease_request,
         "apply": _apply_delivery_lease,
+    },
+    "repo_add": {  # ENC-TSK-U34
+        "validate_payload": _validate_repo_add_payload,
+        "validate_request": _validate_repo_add_request,
+        "gate_fields": _repo_add_gate_fields,
+        "apply": _apply_repo_add,
     },
 }
 
@@ -10520,6 +10616,11 @@ def _handle_escalation_request(project_id: str, body: Dict, hub: Optional[Dict] 
     gate_fields, gate_err = _escalation_gate_request_fields(body, _gate_now())
     if gate_err:
         return _error(400, gate_err)
+    set_gate_fields = handler.get("gate_fields")  # ENC-TSK-U34: a handler may own parts of its card
+    if set_gate_fields is not None:
+        gate_err = set_gate_fields(payload, gate_fields)
+        if gate_err:
+            return _error(400, gate_err)
     if gate_fields["sourcePrincipal"]:  # a claimed producer principal is always verified
         _src, principal_err = _gate_resolve_producer(gate_fields["sourcePrincipal"], body.get("source"))
         if principal_err:

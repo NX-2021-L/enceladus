@@ -215,7 +215,7 @@ def check_neo4j(secret_name: str) -> Dict[str, Any]:
         resp = _get_secrets().get_secret_value(SecretId=secret_name)
         creds = json.loads(resp["SecretString"])
         driver = graph_repo.open_repository(
-            creds, driver_options={"connection_acquisition_timeout": 10}).driver
+            creds, driver_options={"connection_acquisition_timeout": 10})
         try:
             driver.verify_connectivity()
             return {"service": "neo4j", "healthy": True}
