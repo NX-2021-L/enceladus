@@ -41,6 +41,13 @@ appconfig_environment_id: ""
 # Cold-start latency is a prod concern only. Re-enable with a version-prune step.
 enable_snapstart: "false"
 environment_suffix: "-gamma"
+# ENC-TSK-T84-0U (ENC-PLN-111): graph engine stage of the gamma graph callers (neo4j, dual-write, falkordb).
+# Must equal expected_graph_engine.gamma in infrastructure/lambda_workflow_manifest.json (tools/verify_graph_engine_contract.py
+# fails otherwise). Counts only where the plane-keyed condition FalkorDBStageOn is true; production is unaffected.
+graph_engine_stage: "neo4j"
+# ENC-TSK-T84-1G: FalkorDB graph key of the dual-write replay (the --graph of the export load). Empty is valid only at stage neo4j;
+# the compute workflow passes it as GraphDualWriteGraph, which renders only where the stage condition is true.
+graph_dual_write_graph: ""
 codedeploy_app_name: "enceladus-lambda-gamma"
 
 # ENC-FTR-090 / ENC-TSK-F59 Phase 1 \u2014 artifact promotion fields.

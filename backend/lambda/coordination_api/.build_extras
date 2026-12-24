@@ -30,3 +30,6 @@ backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
 
 # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5): the delivery lease module, vendored to the function root from its one source.
 backend/lambda/shared_layer/python/enceladus_shared/delivery_lease.py
+
+# ENC-TSK-U34: the repo_add card (rules, and create-or-adopt). Imported as `repo_add`.
+backend/lambda/shared_layer/python/enceladus_shared/repo_add.py

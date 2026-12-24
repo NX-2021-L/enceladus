@@ -44,7 +44,7 @@ import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import boto3
 
@@ -169,7 +169,7 @@ def _get_neo4j_driver():
         user = creds.get("NEO4J_USERNAME", "neo4j")
         password = creds["NEO4J_PASSWORD"]
         _neo4j_driver = graph_repo.open_repository(
-            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password}).driver
+            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password})
     return _neo4j_driver
 
 
@@ -231,6 +231,57 @@ def _compute_metrics(driver) -> Dict[str, float]:
             )
 
     return metrics
+
+
+STRUCTURAL_STATEMENTS = (
+    ("nodes", "MATCH (n) RETURN count(n) AS v"),
+    ("relationships", "MATCH ()-[r]->() RETURN count(r) AS v"),
+    ("isolated_nodes", "MATCH (n) WHERE NOT (n)-[]-() RETURN count(n) AS v"),
+)
+
+
+def _structural_counts(repo) -> Dict[str, Any]:
+    """ENC-TSK-T85-0D (BRD V5-FR-6): the structural statistics as exact integers, read through the
+    repository so any engine answers the same statements. A statement that fails is reported as
+    its error text, never as a number."""
+    out: Dict[str, Any] = {}
+    for name, cypher in STRUCTURAL_STATEMENTS:
+        try:
+            row = repo.query_one(cypher)
+            out[name] = int(row["v"]) if row is not None else 0
+        except Exception as exc:  # noqa: BLE001
+            out[name] = f"error: {str(exc)[:200]}"
+    return out
+
+
+def _compare_structural(primary: Dict[str, Any], secondary: Dict[str, Any]) -> Dict[str, Any]:
+    """Exact agreement per statistic; ``agree`` is True only when every statistic is an integer on both
+    engines and equal."""
+    diffs = {k: {"primary": primary.get(k), "secondary": secondary.get(k)}
+             for k in primary
+             if not (isinstance(primary.get(k), int) and isinstance(secondary.get(k), int)
+                     and primary[k] == secondary[k])}
+    return {"agree": not diffs, "primary": primary, "secondary": secondary, "differences": diffs}
+
+
+def _two_engine_statistics(primary_repo) -> Optional[Dict[str, Any]]:
+    """Both engines while both hold the graph. Off unless GRAPH_STATS_COMPARE=on and the secondary
+    function is configured; never raises, never changes the published metrics."""
+    stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"  # the template's stage
+    if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
+        return None
+    try:
+        import graph_repo
+        secondary = graph_repo.function_read_repository_from_env()
+        if secondary is None:
+            return {"agree": False, "error": "secondary function is not configured"}
+        result = _compare_structural(_structural_counts(primary_repo), _structural_counts(secondary))
+        logger.info("[INFO] two-engine statistics agree=%s primary=%s secondary=%s differences=%s",
+                    result["agree"], result["primary"], result["secondary"], result["differences"])
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.error("[ERROR] two-engine statistics failed: %s", exc, exc_info=True)
+        return {"agree": False, "error": str(exc)[:300]}
 
 
 def _publish_to_cloudwatch(metrics: Dict[str, float]) -> None:
@@ -462,6 +513,7 @@ def _run_metrics(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         driver = _get_neo4j_driver()
         metrics = _compute_metrics(driver)
         _publish_to_cloudwatch(metrics)
+        two_engine = _two_engine_statistics(driver)  # ENC-TSK-T85-0D: None unless GRAPH_STATS_COMPARE=on
 
         # ENC-TSK-I10: dedup-convergence probe. Isolated so a dedup failure
         # (e.g. a missing vector index) never breaks the C10 graph-health path.
@@ -488,6 +540,7 @@ def _run_metrics(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                 "implementation_path": "cloudwatch_proxy",
                 "gds_available": False,
                 "dedup_convergence": dedup_result,
+                **({"two_engine_statistics": two_engine} if two_engine is not None else {}),
             }),
         }
     except Exception as exc:

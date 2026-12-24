@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""Graph plane operations that need the engine host (ENC-TSK-T83-0D, ENC-TSK-T85-0A, ENC-PLN-111).
+
+Run by a dispatch part of .github/workflows/graph-plane-deploy.yml under the deploy role. The engine host is in a private
+network, so every statement goes through the plane's in-network graph function (enceladus-graph-<plane>-fn, op=query);
+nothing here opens a connection to the engine, reads Secrets Manager or touches production.
+
+  ensure-vector-indexes  create the six cosine vector indexes (labels, property and dimension derived from the seam's
+                  code), idempotent, reporting created / already_existed / error per label
+  probe           the engine answers from outside its host: op health, then RETURN 1 on a scratch graph
+  statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
+                  an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
+  export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
+                  and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
+                  not loaded with its reason
+
+Embeddings (ENC-TSK-T85-0A). Aura stores an embedding as a plain list of floats. FalkorDB, per its documentation (NOT yet
+run against 6.0.3 on gamma; the first dry run and a one-node trial are the proof), keeps a vector as its own property
+type, written with vecf32([...]) and queried through a vector index created per label and property with a dimension and a
+similarity function; a plain list property is an ordinary array that no vector index will see. So export-load takes
+--vectors: vecf32 (convert each list of 32 or more numbers on load), plain (keep lists; no vector search) or skip. A dry run
+lists every such field with its node count and dimensions; a real load refuses to start until a mode is chosen. Creating
+the vector indexes is not done here; it belongs to the adapter's ensure step so index parameters live in one place.
+
+Evidence is ONE JSON document. It is printed to stdout and, with --evidence-log-group, written as CloudWatch Logs events
+(stream <command>/<run_id>) so a session can read it; a workflow run summary is not readable by sessions.
+Exit 0 = every check passed, 1 = a check failed (evidence still written), 2 = could not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import gzip
+import io
+import json
+import re
+import sys
+import time
+import uuid
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
+GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+BATCH = 500
+BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); keep a batch well under it
+EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
+
+
+class GraphFunction:
+    """The plane's graph function. ``invoke`` is injectable for tests."""
+
+    def __init__(self, plane: str, graph: str, invoke: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None):
+        self.name = f"enceladus-graph-{plane}-fn"
+        self.graph = graph
+        self._invoke = invoke or self._boto_invoke
+        self.calls = 0
+
+    def _boto_invoke(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import boto3
+        from botocore.config import Config
+
+        client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1}, read_timeout=60, connect_timeout=5))
+        resp = client.invoke(FunctionName=self.name, InvocationType="RequestResponse",
+                             Payload=json.dumps(payload, default=str).encode())
+        raw = resp["Payload"].read()
+        if resp.get("FunctionError"):
+            raise RuntimeError(f"graph function error: {raw[:300]!r}")
+        return json.loads(raw or b"{}")
+
+    def query(self, cypher: str, params: Optional[Dict[str, Any]] = None, graph: Optional[str] = None
+              ) -> List[Dict[str, Any]]:
+        self.calls += 1
+        body = self._invoke({"op": "query", "graph": graph or self.graph, "cypher": cypher, "params": params or {}})
+        header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
+        return [dict(zip(header, row)) for row in body.get("rows") or []]
+
+    def health(self) -> None:
+        self._invoke({"op": "health"})
+
+
+EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
+
+
+def send_evidence_via_function(fn: "GraphFunction", command: str, run_id: str, text: str) -> int:
+    """Send the evidence document through op=evidence of the graph function, which prints each chunk as one log line
+    (fixed prefix GRAPH_EVIDENCE) into its own log group. Returns the number of chunks. Raises when a chunk is refused."""
+    chunks = [text[i:i + EVIDENCE_CHUNK] for i in range(0, len(text), EVIDENCE_CHUNK)] or [""]
+    for seq, chunk in enumerate(chunks):
+        reply = fn._invoke({"op": "evidence", "doc": chunk, "seq": seq, "total": len(chunks),
+                            "run_id": run_id, "command": command})
+        if not (isinstance(reply, dict) and reply.get("ok")):
+            raise RuntimeError(f"evidence chunk {seq + 1}/{len(chunks)} was not accepted: {str(reply)[:200]}")
+    return len(chunks)
+
+
+def emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str],
+         logs_client: Any = None, out: Any = None, stream: Optional[str] = None,
+         sink: str = "stdout", fn: Optional["GraphFunction"] = None) -> None:
+    text = json.dumps(evidence, indent=2, sort_keys=True, default=str)
+    (out or sys.stdout).write(text + "\n")
+    if sink == "function":
+        if fn is None:
+            raise ValueError("--evidence-sink function needs the graph function")
+        send_evidence_via_function(fn, command, run_id, text)
+        return
+    if sink == "stdout" and not log_group:
+        return
+    if not log_group:
+        raise ValueError("--evidence-sink log-group needs --evidence-log-group")
+    client = logs_client
+    if client is None:
+        import boto3
+
+        client = boto3.client("logs")
+    stream = stream or f"{command}/{run_id}"
+    try:
+        client.create_log_group(logGroupName=log_group)
+    except Exception as exc:  # noqa: BLE001 - already exists is the normal case
+        if "ResourceAlreadyExistsException" not in repr(exc):
+            raise
+    client.create_log_stream(logGroupName=log_group, logStreamName=stream)
+    # one event per 200 KB chunk keeps each under the 256 KB event limit
+    chunks = [text[i:i + 200_000] for i in range(0, len(text), 200_000)] or [""]
+    now = int(time.time() * 1000)
+    client.put_log_events(logGroupName=log_group, logStreamName=stream,
+                          logEvents=[{"timestamp": now + i, "message": c} for i, c in enumerate(chunks)])
+
+
+# ------------------------------------------------------------------------------------------------
+# statement-run
+# ------------------------------------------------------------------------------------------------
+FIXTURE = (
+    "CREATE (p:Project {record_id: 'P', project_id: 'x'}), "
+    "(a:Task {record_id: 'A', project_id: 'x'}), (b:Task {record_id: 'B', project_id: 'x'}), "
+    "(c:Task {record_id: 'C', project_id: 'x'}), (d:Task {record_id: 'D', project_id: 'x'}), "
+    "(a)-[:RELATES_TO]->(b), (b)-[:RELATES_TO]->(c), (a)-[:RELATES_TO]->(d), (d)-[:PARENT_OF]->(c), "
+    "(a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
+)
+ALLOWED = "RELATES_TO|PARENT_OF"
+
+# graph_query_api/lambda_function.py, the non-Neo4j branch of the path search (about line 996)
+PATH_STATEMENT = (
+    "MATCH (a), (b) "
+    "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+    "AND b.record_id = $to_id AND b.project_id = $project_id "
+    f"WITH a, b, shortestPath((a)-[:{ALLOWED}*..5]-(b)) AS path "
+    "WHERE path IS NOT NULL "
+    "RETURN length(path) AS hops, [n IN nodes(path) | n.record_id] AS ids"
+)
+# the non-Neo4j branch of the pathway walk (about line 2800)
+WALK_STATEMENT = (
+    "MATCH (anchor {record_id: $rid, project_id: $pid}) "
+    "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+    "AND target.record_id <> $rid "
+    "WITH anchor, target, "
+    f"shortestPath((anchor)-[:{ALLOWED}*1..3]-(target)) AS path "
+    "UNWIND relationships(path) AS rel "
+    "WITH DISTINCT type(rel) AS etype, "
+    "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
+    "RETURN etype, s, e"
+)
+ID_PROBE = "MATCH (a {record_id: 'A'})-[r:RELATES_TO]->(b {record_id: 'B'}) RETURN id(r) AS rid"
+
+
+def _check(name: str, cypher: str, run: Callable[[], List[Dict[str, Any]]],
+           expect: Callable[[List[Dict[str, Any]]], bool], required: bool = True) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        rows = run()
+        ok = bool(expect(rows))
+        return {"name": name, "cypher": cypher, "ok": ok, "required": required, "rows": rows,
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+    except Exception as exc:  # noqa: BLE001
+        return {"name": name, "cypher": cypher, "ok": False, "required": required, "error": str(exc)[:400],
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+
+
+# ------------------------------------------------------------------------------------------------
+# statement shapes: every distinct statement the six graph functions send today (the golden capture of the pre-seam tree),
+# run once each with fixture parameters, so the list of what FalkorDB rejects exists BEFORE dual-write is switched on.
+# ------------------------------------------------------------------------------------------------
+GOLDEN_REL = "../../backend/lambda/graph_sync/golden_neo4j_statements_pre_seam_8b76abc4.json"
+NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT", "DROP CONSTRAINT", "CREATE INDEX",
+              "CREATE VECTOR INDEX", "DROP INDEX", "db.labels", "db.relationshipTypes", "db.propertyKeys",
+              "db.schema", "db.index.vector.queryNodes", "apoc.")
+LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch")
+
+
+def _fixture_value(name: str) -> Any:
+    n = name.lower().lstrip("_")
+    if n in ("k", "top_k", "limit", "max_depth", "depth", "n"):
+        return 3
+    if n in ("threshold", "weight", "score", "alpha", "decay"):
+        return 0.5
+    if n in ("embedding", "query_embedding", "vec"):
+        return [0.1] * 8
+    if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
+        return 1
+    if any(n == w or n.endswith("_" + w) or n.endswith(w) for w in LIST_NAMES):
+        return []
+    return "x"
+
+
+def load_shapes(golden_path: str) -> List[Dict[str, Any]]:
+    with open(golden_path, encoding="utf-8") as fh:
+        calls = json.load(fh)
+    seen: Dict[str, Dict[str, Any]] = {}
+    for call in calls:
+        for st in call.get("statements") or []:
+            if "text" not in st:  # a session-open record, not a statement
+                continue
+            text = st["text"]
+            e = seen.setdefault(text, {"text": text, "params": list(st.get("params") or []), "callers": []})
+            if call.get("call") not in e["callers"]:
+                e["callers"].append(call.get("call"))
+    return list(seen.values())
+
+
+def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    ok: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    neo4j_only: List[Dict[str, Any]] = []
+    for sh in shapes:
+        text = sh["text"]
+        if any(tok in text for tok in NEO4J_ONLY):
+            neo4j_only.append({"text": text[:300], "callers": sh["callers"]})
+            continue
+        params = {name: _fixture_value(name) for name in sh["params"]}
+        try:
+            fn.query(text, params)
+            ok.append({"text": text[:120], "callers": sh["callers"]})
+        except Exception as exc:  # noqa: BLE001 - a rejection is the finding, not a crash
+            rejected.append({"text": text[:600], "callers": sh["callers"], "error": str(exc)[:300]})
+    return {"distinct_statements": len(shapes), "accepted": len(ok), "rejected": len(rejected),
+            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected,
+            "neo4j_only": neo4j_only}
+
+
+VEC_LABEL = "VecProbe"
+VEC_QUERY = (f"CALL db.idx.vector.queryNodes('{VEC_LABEL}', 'embedding', 2, vecf32([1.0, 0.0, 0.0, 0.0])) "
+             "YIELD node, score RETURN node.vid AS vid, score ORDER BY score")
+
+
+REPLAY_SET = ("MATCH (n:%s {record_id: $rid}) SET n.embedding = $embedding, n.embedding_text_hash = $hash"
+              % VEC_LABEL)
+
+
+def vector_roundtrip(fn: GraphFunction) -> Dict[str, Any]:
+    """A vector written by the dual-write replay's REWRITTEN statement (to_secondary_dialect: SET n.embedding =
+    vecf32($embedding)) is found by a cosine vector index and one nearest-neighbour query."""
+    steps: List[Dict[str, Any]] = []
+
+    def step(name: str, cypher: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        try:
+            rows = fn.query(cypher, params)
+            steps.append({"name": name, "ok": True})
+            return rows
+        except Exception as exc:  # noqa: BLE001
+            steps.append({"name": name, "ok": False, "error": str(exc)[:300]})
+            return None
+
+    try:
+        rewrite = getattr(_seam_modules()[0], "to_secondary_dialect", None)
+        if rewrite is None:
+            raise RuntimeError("graph_repo has no to_secondary_dialect: the dual-write change (ENC-TSK-T85-0C) "
+                               "is not on this tree")
+        rewritten = rewrite(REPLAY_SET)
+    except Exception as exc:  # noqa: BLE001
+        return {"steps": [{"name": "load_replay_rewrite", "ok": False, "error": str(exc)[:300]}],
+                "returned_vids": None, "ok": False}
+    steps.append({"name": "replay_statement_rewritten", "ok": "vecf32($embedding)" in rewritten,
+                  "cypher": rewritten})
+    step("create_nodes", f"CREATE (:{VEC_LABEL} {{record_id: 'v1', vid: 1}}), (:{VEC_LABEL} {{record_id: 'v2', vid: 2}}), "
+                         f"(:{VEC_LABEL} {{record_id: 'v3', vid: 3}})")
+    step("create_index", f"CREATE VECTOR INDEX FOR (n:{VEC_LABEL}) ON (n.embedding) "
+                         "OPTIONS {dimension: 4, similarityFunction: 'cosine'}")
+    for rid, vec in (("v1", [1.0, 0.0, 0.0, 0.0]), ("v2", [0.0, 1.0, 0.0, 0.0]), ("v3", [0.9, 0.1, 0.0, 0.0])):
+        step(f"replay_set_{rid}", rewritten, {"rid": rid, "embedding": vec, "hash": "h"})
+    rows = step("nearest_neighbour", VEC_QUERY)
+    order = [r.get("vid") for r in rows] if rows else None
+    good = bool(rows) and order[:2] == [1, 3]  # nearest first: itself, then the near twin; the orthogonal one is out
+    return {"steps": steps, "returned_vids": order, "ok": all(x["ok"] for x in steps) and good}
+
+
+def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    scratch = f"{fn.graph}-t83-0d-{run_id[:8]}"
+    fn.graph = scratch
+    evidence: Dict[str, Any] = {"command": "statement-run", "run_id": run_id, "graph": scratch, "checks": []}
+    try:
+        version = fn.query("CALL dbms.procedures() YIELD name RETURN count(name) AS procedures")
+        evidence["procedures_listed"] = version[0]["procedures"] if version else None
+    except Exception as exc:  # noqa: BLE001 - informational only
+        evidence["procedures_listed"] = f"unavailable: {str(exc)[:120]}"
+    try:
+        fn.query(FIXTURE)
+        checks = evidence["checks"]
+        checks.append(_check(
+            "path_search_with_clause", PATH_STATEMENT,
+            lambda: fn.query(PATH_STATEMENT, {"from_id": "A", "to_id": "C", "project_id": "x"}),
+            # A-B-C and A-D-C are both two hops; neither may pass through the Project hub
+            lambda rows: len(rows) == 1 and rows[0]["hops"] == 2 and "P" not in rows[0]["ids"]
+            and rows[0]["ids"][0] == "A" and rows[0]["ids"][-1] == "C"))
+        checks.append(_check(
+            "pathway_walk_edge_triples", WALK_STATEMENT,
+            lambda: fn.query(WALK_STATEMENT, {"rid": "A", "pid": "x", "rids": ["C", "D"]}),
+            lambda rows: {(r["etype"], r["s"], r["e"]) for r in rows} >= {
+                ("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C")}
+            and all(r["etype"] in ALLOWED.split("|") for r in rows)))
+        checks.append(_check(
+            "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
+            lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
+        vr = vector_roundtrip(fn)
+        checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        try:
+            import os as _os
+            golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
+            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden))
+        except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
+            evidence["statement_shapes"] = {"error": str(exc)[:300]}
+    finally:
+        try:
+            fn.query("MATCH (n) DETACH DELETE n")
+        except Exception as exc:  # noqa: BLE001
+            evidence["cleanup_error"] = str(exc)[:200]
+    evidence["passed"] = all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+    return evidence
+
+
+def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    """The first proof the plane owes: the engine answers a caller that is not on its host."""
+    scratch = f"{fn.graph}-probe-{run_id[:8]}"
+    fn.graph = scratch
+    ev: Dict[str, Any] = {"command": "probe", "run_id": run_id, "graph": scratch, "function": fn.name, "checks": []}
+    t0 = time.perf_counter()
+    try:
+        fn.health()
+        ev["checks"].append({"name": "health", "ok": True, "ms": round((time.perf_counter() - t0) * 1000.0, 1)})
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "health", "ok": False, "error": str(exc)[:300]})
+    t1 = time.perf_counter()
+    try:
+        rows = fn.query("RETURN 1 AS one")
+        ev["checks"].append({"name": "return_1", "ok": rows == [{"one": 1}], "rows": rows,
+                             "ms": round((time.perf_counter() - t1) * 1000.0, 1)})
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "return_1", "ok": False, "error": str(exc)[:300]})
+    try:
+        fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
+    except Exception as exc:  # noqa: BLE001
+        ev["cleanup_error"] = str(exc)[:200]
+    ev["passed"] = all(c["ok"] for c in ev["checks"])
+    return ev
+
+
+# ------------------------------------------------------------------------------------------------
+# export-load
+# ------------------------------------------------------------------------------------------------
+def _read_ndjson_gz(data: bytes) -> Iterable[Dict[str, Any]]:
+    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+
+def _ident(value: str) -> str:
+    if not IDENT_RE.match(value):
+        raise ValueError(f"unsafe identifier in export: {value!r}")
+    return f"`{value}`"
+
+
+def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
+    nid = row.get("id", row.get("element_id", row.get("elementId")))
+    labels = row.get("labels") or []
+    if nid in (None, "None", ""):
+        raise ValueError(f"export node row has no id (keys: {sorted(row)})")
+    return str(nid), list(labels), dict(row.get("properties") or row.get("props") or {})
+
+
+def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
+    start = row.get("start", row.get("start_id", row.get("startNode")))
+    end = row.get("end", row.get("end_id", row.get("endNode")))
+    if row.get("type") is None or start is None or end is None:
+        raise ValueError(f"export relationship row lacks type or endpoints (keys: {sorted(row)})")
+    return str(row.get("type")), str(start), str(end), dict(row.get("properties") or row.get("props") or {})
+
+
+VECTOR_MIN_DIM = 32  # a list of at least this many numbers is treated as an embedding
+
+
+def _seam_modules() -> Tuple[Any, Any]:
+    """graph_sync's graph_repo and embedding modules (stdlib-only at import), so the index definition and the
+    replay rewrite are DERIVED from the code that writes embeddings, not copied."""
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    d = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "graph_sync"))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import embedding  # type: ignore[import-not-found]
+    import graph_repo  # type: ignore[import-not-found]
+
+    return graph_repo, embedding
+
+
+def derived_index_spec() -> List[Tuple[str, str, int]]:
+    """(label, property, dimension) for every vector index the seam uses: labels and property from
+    graph_repo.VECTOR_INDEXES, dimension from embedding.EMBEDDING_DIMENSIONS (the Titan V2 request that produces
+    every stored embedding)."""
+    graph_repo, embedding = _seam_modules()
+    spec = []
+    for (label, prop) in sorted(graph_repo.VECTOR_INDEXES):
+        if prop != embedding.EMBEDDING_PROPERTY:
+            raise RuntimeError(f"vector index property {prop!r} differs from the embedding property "
+                               f"{embedding.EMBEDDING_PROPERTY!r}")
+        spec.append((label, prop, int(embedding.EMBEDDING_DIMENSIONS)))
+    return spec
+
+
+def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None
+                          ) -> Dict[str, Any]:
+    """Idempotent: create each cosine vector index, report created / already_existed / error per label."""
+    spec = spec if spec is not None else derived_index_spec()
+    results: List[Dict[str, Any]] = []
+    for label, prop, dim in spec:
+        cypher = (f"CREATE VECTOR INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)}) "
+                  f"OPTIONS {{dimension: {int(dim)}, similarityFunction: 'cosine'}}")
+        row: Dict[str, Any] = {"label": label, "property": prop, "dimension": dim, "similarity": "cosine"}
+        try:
+            fn.query(cypher)
+            row["outcome"] = "created"
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            if row["outcome"] == "error":
+                row["error"] = msg[:300]
+        results.append(row)
+    evidence: Dict[str, Any] = {"command": "ensure-vector-indexes", "graph": fn.graph, "indexes": results,
+                                "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS"}
+    try:
+        evidence["engine_index_list"] = fn.query("CALL db.indexes()")
+    except Exception as exc:  # noqa: BLE001 - informational
+        evidence["engine_index_list"] = f"unavailable: {str(exc)[:150]}"
+    evidence["passed"] = bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+    return evidence
+
+
+def _is_vector(value: Any) -> bool:
+    return (isinstance(value, list) and len(value) >= VECTOR_MIN_DIM
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value))
+
+
+def _split_vectors(props: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
+    plain = {k: v for k, v in props.items() if not _is_vector(v)}
+    vecs = {k: v for k, v in props.items() if _is_vector(v)}
+    return plain, vecs
+
+
+def _batches(rows: List[Any], n: int = BATCH, max_bytes: int = BATCH_BYTES) -> Iterable[List[Any]]:
+    """At most ``n`` rows and about ``max_bytes`` of JSON per batch (a row larger than the byte bound goes alone)."""
+    batch: List[Any] = []
+    size = 0
+    for row in rows:
+        rb = len(json.dumps(row, default=str))
+        if batch and (len(batch) >= n or size + rb > max_bytes):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += rb
+    if batch:
+        yield batch
+
+
+def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False,
+                vectors: str = "") -> Dict[str, Any]:
+    """``vectors`` says what to do with embedding-like properties (lists of 32 or more numbers): ``vecf32`` stores
+    them as the engine's vector type, ``plain`` as ordinary lists, ``skip`` leaves them out. Left empty, a load
+    that sees any refuses to start (a dry run reports them)."""
+    if vectors not in ("", "vecf32", "plain", "skip"):
+        raise ValueError(f"unknown --vectors mode {vectors!r}")
+    prefix = prefix.rstrip("/") + "/"
+    latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
+    run_prefix = (latest.get("prefix") or latest.get("run_prefix") or latest.get("key") or "").rstrip("/") + "/"
+    if run_prefix == "/":
+        raise RuntimeError(f"latest.json names no run prefix (keys: {sorted(latest)})")
+    manifest = json.loads(s3.get_object(Bucket=bucket, Key=run_prefix + "manifest.json")["Body"].read())
+    evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
+                                "run_prefix": run_prefix, "manifest_counts": {
+                                    "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
+                                    "per_label": manifest.get("per_label_counts"),
+                                    "per_type": manifest.get("per_type_counts")}}
+    nodes_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "nodes.ndjson.gz")["Body"].read()
+    rels_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "relationships.ndjson.gz")["Body"].read()
+
+    by_labels: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
+    first_label: Dict[str, str] = {}
+    unlabeled: List[Dict[str, Any]] = []
+    vector_fields: Dict[str, Dict[str, Any]] = {}
+    n_total = 0
+    for row in _read_ndjson_gz(nodes_raw):
+        nid, labels, props = _node_fields(row)
+        key = tuple(sorted(labels))
+        plain, vecs = _split_vectors(props)
+        for vk, vv in vecs.items():
+            f = vector_fields.setdefault(f"{':'.join(key)}.{vk}", {"nodes": 0, "dimensions": set()})
+            f["nodes"] += 1
+            f["dimensions"].add(len(vv))
+        if vectors == "plain":
+            plain, vecs = props, {}
+        elif vectors == "skip":
+            vecs = {}
+        n_total += 1
+        first_label[nid] = key[0] if key else ""
+        if not key:  # "CREATE (n:)" is a syntax error; list the node with its reason instead
+            unlabeled.append({"id": nid, "reason": "node has no label"})
+            continue
+        by_labels[(key, tuple(sorted(vecs)))].append({"id": nid, "props": plain, "vecs": vecs})
+
+    by_rel: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    not_loaded: List[Dict[str, Any]] = []
+    r_total = 0
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, start, end, props = _rel_fields(row)
+        r_total += 1
+        if start not in first_label:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "start node missing from export"})
+        elif end not in first_label:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "end node missing from export"})
+        elif not first_label[start] or not first_label[end]:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "an endpoint has no label"})
+        else:
+            by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
+    evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
+                                 for k, v in sorted(vector_fields.items())}
+    evidence["vectors_mode"] = vectors or "(not chosen)"
+    evidence["nodes_not_loaded"] = unlabeled
+    try:  # the target must be empty: a second run or a wrong key would add a second copy to a graph in use
+        existing = int(fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"])
+        evidence["existing_nodes_in_target"] = existing
+    except Exception as exc:  # noqa: BLE001
+        existing = None
+        evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
+    if vector_fields and not vectors and not dry_run:
+        raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
+                         + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
+    if dry_run:
+        evidence["not_loaded"] = not_loaded
+        evidence["passed"] = None
+        return evidence
+    if existing != 0:
+        evidence["refused"] = ("target graph is not empty (or its size could not be read); nothing was loaded: "
+                               "use a fresh --graph key")
+        evidence["passed"] = False
+        return evidence
+
+    labels_used = sorted({k[0][0] for k in by_labels if k[0]})
+    for label in labels_used:
+        fn.query(f"CREATE INDEX FOR (n:{_ident(label)}) ON (n.{EID})")
+    for (labels, vec_keys), rows in by_labels.items():
+        label_expr = ":".join(_ident(x) for x in labels)
+        vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
+        for chunk in _batches(rows):
+            fn.query(f"UNWIND $rows AS r CREATE (n:{label_expr}) SET n = r.props, n.{EID} = r.id{vec_sets}",
+                     {"rows": chunk})
+    for (l1, rtype, l2), rows in by_rel.items():
+        for chunk in _batches(rows):
+            fn.query(
+                f"UNWIND $rows AS r MATCH (a:{_ident(l1)} {{{EID}: r.s}}), (b:{_ident(l2)} {{{EID}: r.e}}) "
+                f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props", {"rows": chunk})
+    got_labels = {r["label"]: r["c"] for r in fn.query(
+        "MATCH (n) UNWIND labels(n) AS label RETURN label, count(n) AS c")}
+    got_types = {r["t"]: r["c"] for r in fn.query("MATCH ()-[r]->() RETURN type(r) AS t, count(r) AS c")}
+    got_nodes = fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"]
+    got_rels = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")[0]["c"]
+    fn.query(f"MATCH (n) REMOVE n.{EID}")
+    for label in labels_used:
+        try:
+            fn.query(f"DROP INDEX FOR (n:{_ident(label)}) ON (n.{EID})")
+        except Exception as exc:  # noqa: BLE001 - an index left behind is harmless but is reported
+            evidence.setdefault("index_drop_errors", []).append(f"{label}: {str(exc)[:120]}")
+
+    want_labels = manifest.get("per_label_counts") or {}
+    want_types = manifest.get("per_type_counts") or {}
+    label_diff = {k: {"manifest": want_labels.get(k), "graph": got_labels.get(k)}
+                  for k in sorted(set(want_labels) | set(got_labels)) if want_labels.get(k) != got_labels.get(k)}
+    type_diff = {k: {"manifest": want_types.get(k), "graph": got_types.get(k)}
+                 for k in sorted(set(want_types) | set(got_types)) if want_types.get(k) != got_types.get(k)}
+    listed = len(not_loaded)
+    unexplained = (manifest.get("rel_count") or r_total) - got_rels - listed
+    evidence.update({"graph_counts": {"nodes": got_nodes, "relationships": got_rels},
+                     "label_differences": label_diff, "type_differences": type_diff,
+                     "not_loaded": not_loaded, "not_loaded_count": listed,
+                     "relationships_unexplained": unexplained})
+    evidence["nodes_not_loaded_count"] = len(unlabeled)
+    nodes_equal = got_nodes + len(unlabeled) == manifest.get("node_count") and not label_diff
+    # V1 as filed: every count equals the manifest, and any relationship that is not loaded is listed with its reason
+    evidence["passed"] = bool(nodes_equal and unexplained == 0
+                              and all(d["graph"] == d["manifest"] - sum(
+                                  1 for nl in not_loaded if nl["type"] == t) for t, d in type_diff.items()))
+    return evidence
+
+
+# ------------------------------------------------------------------------------------------------
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes"):
+        s = sub.add_parser(name)
+        s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
+        s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
+        s.add_argument("--evidence-log-group", default="")
+        s.add_argument("--evidence-stream", default="", help="default <command>/<run_id>")
+        s.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"],
+                       help="stdout always prints; function sends chunks through op=evidence of the graph function "
+                            "(its own log group, prefix GRAPH_EVIDENCE); log-group needs --evidence-log-group")
+    sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
+    sub.choices["export-load"].add_argument("--dry-run", action="store_true")
+    sub.choices["export-load"].add_argument("--vectors", default="", choices=["", "vecf32", "plain", "skip"],
+                                            help="what to do with embedding-like properties; required when present")
+    a = p.parse_args(argv)
+    if not PLANE_RE.match(a.plane) or not GRAPH_RE.match(a.graph):
+        print("refused: plane or graph name is not valid", file=sys.stderr)
+        return 2
+    run_id = uuid.uuid4().hex
+    fn = GraphFunction(a.plane, a.graph)
+    try:
+        if a.cmd == "probe":
+            evidence = probe(fn, run_id)
+        elif a.cmd == "ensure-vector-indexes":
+            fn.health()
+            evidence = ensure_vector_indexes(fn)
+            evidence["run_id"] = run_id
+        elif a.cmd == "statement-run":
+            fn.health()
+            evidence = statement_run(fn, run_id)
+        else:
+            fn.health()
+            import boto3
+
+            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors)
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not run: {exc}", file=sys.stderr)
+        return 2
+    try:
+        emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
+             sink=a.evidence_sink, fn=fn)
+    except Exception as exc:  # noqa: BLE001 - the result was printed; a lost sink is an inability to report
+        print(f"evidence sink failed: {exc}", file=sys.stderr)
+        return 2
+    return 0 if evidence.get("passed") in (True, None) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
