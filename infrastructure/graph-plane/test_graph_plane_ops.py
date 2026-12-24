@@ -383,9 +383,18 @@ class ExportLoadTests(unittest.TestCase):
 class NoSinkLineTests(unittest.TestCase):
     def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
         got = ops.no_sink_functions()
-        self.assertEqual(got["writes_not_replayed_known_gap"], ["GraphQueryApiFunction"])
-        self.assertEqual(got["no_writes"], ["ProdHealthMonitorFunction"])
-        self.assertIn("known gap", got["line"])
+        self.assertEqual(sorted(got["functions"]), ["GraphQueryApiFunction", "ProdHealthMonitorFunction"])
+        self.assertTrue(all(str(v).strip() for v in got["functions"].values()))
+        self.assertIn("WRITES and the writes are not replayed", got["line"])
+        self.assertIn("reads only", got["line"])
+
+    def test_compare_graphs_leaves_the_flow_weight_properties_out_and_says_so(self):
+        a = ops.property_digest({"title": "t", "flow_weight": 0.7})
+        self.assertEqual(a, ops.property_digest({"title": "t", "flow_weight": 0.1}))   # a nightly refresh difference is not a difference
+        self.assertEqual(ops.property_digest({"name": "m", "last_watermark_epoch_ms": 1, "last_refresh": "a"}),
+                         ops.property_digest({"name": "m", "last_watermark_epoch_ms": 2, "last_refresh": "b"}))
+        self.assertNotEqual(a, ops.property_digest({"title": "u", "flow_weight": 0.7}))  # every other property still counts
+        self.assertEqual(sorted(ops.COMPARE_LEFT_OUT_PROPERTIES), ["flow_weight", "last_refresh", "last_watermark_epoch_ms"])
 
 
 class StatementRunTests(unittest.TestCase):

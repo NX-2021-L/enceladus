@@ -222,8 +222,7 @@ def no_sink_functions() -> Dict[str, Any]:
     spec = importlib.util.spec_from_file_location("verify_graph_engine_contract_t85_0t", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    return {"writes_not_replayed_known_gap": sorted(mod.NO_SINK_KNOWN_GAP), "no_writes": sorted(mod.NO_SINK_NO_WRITES),
-            "line": mod.no_sink_line(mod.GRAPH_CALLERS, mod.DUAL_WRITE_CALLERS)}
+    return {"functions": dict(mod.NO_SINK_CALLERS), "line": mod.no_sink_line(mod.GRAPH_CALLERS, mod.DUAL_WRITE_CALLERS)}
 
 
 def _fixture_value(name: str) -> Any:
@@ -1524,12 +1523,23 @@ def vector_digest(vec: List[float]) -> str:
     return h.hexdigest()
 
 
+# Properties the comparison LEAVES OUT, named in its evidence (ENC-TSK-T85-0T): Neo4j's nightly flow-weight refresh rewrites them and nothing
+# replays that to the second engine (graph_query_api/flow_weight_refresh.py:161/:295/:359, ENC-TSK-T85-0K), so from the first night of dual-write
+# they differ on nearly every weighted edge and the refresh meta node, and would hide real differences. flow_weight is compared again after
+# the reload at the switch (the property then drops out of this list in the change that builds the reload).
+COMPARE_LEFT_OUT_PROPERTIES = {
+    "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
+    "last_watermark_epoch_ms": "the refresh watermark of the FlowWeightMeta node, same cause",
+    "last_refresh": "the refresh timestamp of the FlowWeightMeta node, same cause",
+}
+
+
 def property_digest(props: Optional[Dict[str, Any]]) -> str:
     import hashlib
 
     out: Dict[str, Any] = {}
     for k, v in sorted((props or {}).items()):
-        if v is None:
+        if v is None or k in COMPARE_LEFT_OUT_PROPERTIES:
             continue
         if _is_vector(v):
             out[k] = {"vector_float32": vector_digest(v), "dim": len(v)}
@@ -1654,6 +1664,7 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
     per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
     per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
     values: Dict[str, Any] = {"rule": canonical_value.__doc__, "compared": values_error is None, "vector_precision": "float32",
+                              "properties_left_out": dict(COMPARE_LEFT_OUT_PROPERTIES),
                               "vectors": "compared as float32 (each float rounded to float32, dimension kept); equal exactly between "
                                          "two FalkorDB exports, equal at float32 precision against a Neo4j export"}
     if values_error is None:
