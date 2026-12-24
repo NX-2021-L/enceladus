@@ -599,6 +599,46 @@ class ProposalTests(Base):
         self.patch("comp-util", {"ownership_claims": claims_of("api/util.py")})
         self.assertEqual(self.view(ref)["review"]["conflicts"][0]["conflicts_with"]["component_id"], "comp-util")
 
+    def test_a_refusal_names_what_the_caller_sent_never_the_proposal_ref(self):
+        for label, over, name in (
+            ("suggested id", {}, "comp-api"),
+            ("display name only", {"suggested_component_id": "", "display_name": "Api service"}, "Api service"),
+        ):
+            with self.subTest(label):
+                resp = self.propose(proposal_body("comp-api", [], **over))
+                self.assertEqual(code_of(resp), "CLAIMS_REQUIRED", resp["body"])
+                problem = body_of(resp)["problems"][0]
+                self.assertEqual((problem["component_id"], problem["message"]),
+                                 (name, f"{name} is a code component and needs at least one claim"))
+                self.assertNotIn("cprop-", resp["body"])
+        resp = self.propose(proposal_body("comp-api", claims_of("api/**", "api/util.py")))
+        self.assertEqual(code_of(resp), "CLAIM_SELF_OVERLAP", resp["body"])
+        problem = body_of(resp)["problems"][0]
+        self.assertEqual((problem["component_id"], problem["conflicts_with"]["component_id"]),
+                         ("comp-api", "comp-api"))
+        self.assertIn(" of comp-api match the same file", problem["message"])
+        self.assertNotIn("cprop-", resp["body"])
+
+    def test_a_stored_warning_names_what_the_caller_sent(self):
+        for label, over, name in (
+            ("suggested id", {}, "comp-api"),
+            ("display name only", {"suggested_component_id": "", "display_name": "Api service"}, "Api service"),
+        ):
+            with self.subTest(label):
+                rows = f"comp-{len(label)}"  # each proposal needs its own address
+                ref = self.proposed(proposal_body(rows, claims_of("api/**"),
+                                                  **{"suggested_component_id": "comp-api", **over}))
+                warning = self.view(ref)["review"]["warnings"][0]
+                self.assertEqual((warning["code"], warning["component_id"]), ("REPO_DIR_UNCLAIMED", name))
+                self.assertEqual(warning["message"],
+                                 f"component_repo_dir 'rows/{rows}' of {name} is covered by none of its claims")
+
+    def test_renaming_leaves_a_quoted_claim_or_path_alone(self):
+        ref = "cprop-0123456789"
+        message = f"'o/r:{ref}/**' of {ref} overlaps 'o/r:a/{ref}' held by comp-x"
+        named = API._named_for_caller([{"message": message, "component_id": ref}], ref, "comp-new")[0]
+        self.assertEqual(named["message"], f"'o/r:{ref}/**' of comp-new overlaps 'o/r:a/{ref}' held by comp-x")
+
     def test_a_code_proposal_without_claims_is_refused(self):
         resp = self.propose(proposal_body("comp-api", []))
         self.assertEqual((resp["statusCode"], code_of(resp)), (422, "CLAIMS_REQUIRED"), resp["body"])

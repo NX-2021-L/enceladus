@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -710,6 +711,23 @@ def _check_item_size(item: Mapping[str, Any]) -> None:
         raise refuse("MANIFEST_TOO_LARGE", "the proposal is too large to store; split it", "changes")
 
 
+def _named_for_caller(problems: Iterable[Mapping[str, Any]], ref: str, name: str) -> List[Dict[str, Any]]:
+    """A single proposal is judged under its ref, an id its caller has not seen: say
+    ``name`` instead. In a message only the ref standing as a word of its own is
+    rewritten, so a claim or a path quoted there is left as it is."""
+    alone = re.compile(rf"(?<![\w./:'-]){re.escape(ref)}(?![\w./:'-])")
+    out: List[Dict[str, Any]] = []
+    for problem in problems:
+        named = {**problem, "message": alone.sub(lambda _: name, _text(problem.get("message")))}
+        if named.get("component_id") == ref:
+            named["component_id"] = name
+        other = named.get("conflicts_with")
+        if other and other.get("component_id") == ref:
+            named["conflicts_with"] = {**other, "component_id": name}
+        out.append(named)
+    return out
+
+
 def review_single(host: Any, item: Dict[str, Any], body: Mapping[str, Any]) -> Dict[str, Any]:
     """Judge a single proposal when it is made. Returns the attributes to add to it."""
     raw = read_claims(body.get("ownership_claims"))
@@ -720,8 +738,10 @@ def review_single(host: Any, item: Dict[str, Any], body: Mapping[str, Any]) -> D
     candidate["ownership_claims"] = claims
     judged = judge(host, [candidate], [], registry=registry or None)
     refusing, pending = rules.split_proposal_problems(judged.problems, [ref])
+    name = _text(item.get("suggested_component_id")) or _text(item.get("component_name")) or ref
     if refusing:
-        raise refuse_problems(refusing)
+        raise refuse_problems(_named_for_caller(refusing, ref, name))
+    judged.warnings = _named_for_caller(judged.warnings, ref, name)
     added: Dict[str, Any] = {"proposal_type": "component", "ownership_claims": claims}
     proposal = {**item, **added}
     review, base = _build_review(host, proposal, judged, host._scan_component_registry_claims() if claims else [])
