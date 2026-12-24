@@ -227,6 +227,12 @@ class EmitTests(unittest.TestCase):
         events = logs.put_log_events.call_args.kwargs["logEvents"]
         self.assertEqual(json.loads(events[0]["message"]), {"passed": True})
 
+    def test_explicit_stream_name_and_one_event_for_a_small_document(self):
+        logs = MagicMock()
+        ops.emit("probe", "rid", {"a": 1}, "/g", logs_client=logs, out=io.StringIO(), stream="probe/custom")
+        self.assertEqual(logs.create_log_stream.call_args.kwargs["logStreamName"], "probe/custom")
+        self.assertEqual(len(logs.put_log_events.call_args.kwargs["logEvents"]), 1)
+
     def test_no_log_group_means_stdout_only(self):
         logs = MagicMock()
         ops.emit("x", "r", {"a": 1}, None, logs_client=logs, out=io.StringIO())

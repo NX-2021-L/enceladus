@@ -78,7 +78,7 @@ class GraphFunction:
 
 
 def emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str],
-         logs_client: Any = None, out: Any = None) -> None:
+         logs_client: Any = None, out: Any = None, stream: Optional[str] = None) -> None:
     text = json.dumps(evidence, indent=2, sort_keys=True, default=str)
     (out or sys.stdout).write(text + "\n")
     if not log_group:
@@ -88,7 +88,7 @@ def emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optiona
         import boto3
 
         client = boto3.client("logs")
-    stream = f"{command}/{run_id}"
+    stream = stream or f"{command}/{run_id}"
     try:
         client.create_log_group(logGroupName=log_group)
     except Exception as exc:  # noqa: BLE001 - already exists is the normal case
@@ -387,6 +387,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
         s.add_argument("--evidence-log-group", default="")
+        s.add_argument("--evidence-stream", default="", help="default <command>/<run_id>")
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -412,7 +413,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
         return 2
-    emit(a.cmd, run_id, evidence, a.evidence_log_group or None)
+    emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None)
     return 0 if evidence.get("passed") in (True, None) else 1
 
 
