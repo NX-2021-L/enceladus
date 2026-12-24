@@ -242,7 +242,8 @@ class TestHubPrincipal(HubBase):
         self.assertEqual("hub_exchange", feed.call_args.args[1]["auth_mode"])
         with mock.patch.object(coord, "_handle_escalation_decision", return_value={"statusCode": 200, "body": "{}"}) as dec:
             resp = coord.lambda_handler(
-                api_event("POST", "/api/v1/coordination/escalations/enceladus/ENC-ESC-001/approve", auth, {}), None)
+                api_event("POST", "/api/v1/coordination/escalations/enceladus/ENC-ESC-001/approve",
+                          dict(auth, **{"content-type": "application/json"}), {}), None)  # ENC-TSK-U13
         self.assertEqual(200, resp["statusCode"])
         self.assertEqual("io@jreese.net", dec.call_args.args[4]["email"])
 
