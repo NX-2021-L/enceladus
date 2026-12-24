@@ -229,9 +229,8 @@ Resources:
     Properties:
       LogGroupName: !Sub "/enceladus/graph-plane/evidence-${Plane}"
       RetentionInDays: 14
-      Tags:
-        - { Key: plane, Value: !Ref Plane }
-        - { Key: cost-stack, Value: !Sub "enceladus-graph-network-${Plane}" }
+      # No Tags property on purpose: tagging a log group at creation needs logs:TagResource, which the deploy role does not hold (the function
+      # stack's log group is untagged for the same reason). The stack's own tags still mark the cost line.
 
 Outputs:
   EvidenceLogGroupName:
