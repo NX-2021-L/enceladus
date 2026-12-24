@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.25",
-  "updated_at": "2026-12-24T12:00:00Z",
-  "last_change_summary": "ENC-TSK-T85-0K and ENC-TSK-T85-0J (ENC-PLN-111 W2.3): graph_query_api: on an engine without graph data science (FalkorDB) the hybrid answer says the GDS arms were skipped (summary suffix 'gds=skipped: gds_unsupported_on_engine', a graph_gds field, health graph_mode reason gds_unsupported_on_engine); with Neo4j, including dual-write, answers are unchanged. The FalkorDB flow-weight statements (reinforcement by triple, decay of untouched edges) now live in falkordb_forms.py. Environment: GRAPH_SIGNAL_MODE=cypher_fallback on the GAMMA query function only (production unset, its code default is already cypher_fallback). neo4j_backup: can export the FalkorDB graph: the engine comes from the invocation (event source_engine=falkordb, accepted only where FALKORDB_FUNCTION_NAME is set) or from the stage falkordb; pages by id(), sized by the answer size (halved near 6 MB, a refused page repeated with half the rows, a single row too large fails loudly); counts before and after, distinct ids, relationship end keys against the node file; a failed consistency check is repeated once; written under neo4j-backups/<env>/falkordb/ with its own latest.json; manifest gains source.engine, consistency and resources (FalkorDB exports only). The Neo4j export (keys, statements, manifest, metric) is unchanged. Environment: GRAPH_DUAL_WRITE_GRAPH on the backup function, only where the stage is not neo4j. The freshness metric (EnceladusBackup/Neo4jSnapshotSucceeded, dimension Env, the existing alarm) is now sent only by the nightly of the stage's own primary engine, for an event that does not name source_engine; an invocation that names source_engine never sends it, for either engine. Gamma, only while the graph stage is not neo4j: a second EventBridge rule (enceladus-neo4j-backup-second-gamma, 04:20 UTC, one hour after the primary's 03:20) invokes the backup function with a fixed input for the engine that is NOT the primary (falkordb at dual-write, neo4j at falkordb), and one Lambda permission for exactly that rule. Production and gamma at stage neo4j render no new resource.",
+  "version": "2026-12-24.28",
+  "updated_at": "2026-12-24T13:45:00Z",
+  "last_change_summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3107,7 +3107,7 @@
         "validate_endpoint": {
           "type": "string",
           "definition": "Endpoint to validate a CCI token. Used by GitHub Actions PR Commit Gate workflow.",
-          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure."
+          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure. With the query fields repo, head and base of a pull request, the answer for a valid id also has scope, the scope verdict on that head (checkout_service.component_scope pr_gate)."
         }
       }
     },
@@ -11601,6 +11601,55 @@
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
         }
       }
+    },
+    "checkout_service.component_scope": {
+      "description": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD): a task changes only files its pinned components own. checkout_service/scope_verdict.py holds the rules, scope_store.py the reads, scope_gate.py the points. The mode is the repository's row (component_registry.ownership scope_mode). In observe, the default, a verdict is logged, stored and added to the answer as scope; nothing is refused and no other part of an answer changes. In enforce a failing verdict refuses. One verdict takes at most 5 seconds in observe.",
+      "fields": {
+        "point": {
+          "type": "enum",
+          "enum": [
+            "checkout.task",
+            "github.commit.create",
+            "github.pr",
+            "committed",
+            "pr-commit-gate",
+            "merged-main",
+            "closed"
+          ],
+          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned. closed checks documentation components under the mode of ownership-mode#*."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "SCOPE_OUTSIDE",
+            "SCOPE_UNOWNED",
+            "SCOPE_COMPONENT_IDLE",
+            "SCOPE_NO_CLAIMS",
+            "SCOPE_NOT_PINNED",
+            "SCOPE_LATCHED",
+            "SCOPE_CLAIM_REQUIRED",
+            "SCOPE_CHANGE_SET_UNAVAILABLE",
+            "DOCUMENTATION_COMPONENT_FOREIGN"
+          ],
+          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
+        },
+        "checkout_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], and in enforce not_stored (scope fields the tracker did not take)."
+        },
+        "advance_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, and in enforce not_stored."
+        },
+        "pr_gate": {
+          "type": "object",
+          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message. The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
+        },
+        "log_line": {
+          "type": "string",
+          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
@@ -13202,6 +13251,11 @@
       "version": "2026-12-24.25",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0K and ENC-TSK-T85-0J (ENC-PLN-111 W2.3): graph_query_api: on an engine without graph data science (FalkorDB) the hybrid answer says the GDS arms were skipped (summary suffix 'gds=skipped: gds_unsupported_on_engine', a graph_gds field, health graph_mode reason gds_unsupported_on_engine); with Neo4j, including dual-write, answers are unchanged. The FalkorDB flow-weight statements (reinforcement by triple, decay of untouched edges) now live in falkordb_forms.py. Environment: GRAPH_SIGNAL_MODE=cypher_fallback on the GAMMA query function only (production unset, its code default is already cypher_fallback). neo4j_backup: can export the FalkorDB graph: the engine comes from the invocation (event source_engine=falkordb, accepted only where FALKORDB_FUNCTION_NAME is set) or from the stage falkordb; pages by id(), sized by the answer size (halved near 6 MB, a refused page repeated with half the rows, a single row too large fails loudly); counts before and after, distinct ids, relationship end keys against the node file; a failed consistency check is repeated once; written under neo4j-backups/<env>/falkordb/ with its own latest.json; manifest gains source.engine, consistency and resources (FalkorDB exports only). The Neo4j export (keys, statements, manifest, metric) is unchanged. Environment: GRAPH_DUAL_WRITE_GRAPH on the backup function, only where the stage is not neo4j. The freshness metric (EnceladusBackup/Neo4jSnapshotSucceeded, dimension Env, the existing alarm) is now sent only by the nightly of the stage's own primary engine, for an event that does not name source_engine; an invocation that names source_engine never sends it, for either engine. Gamma, only while the graph stage is not neo4j: a second EventBridge rule (enceladus-neo4j-backup-second-gamma, 04:20 UTC, one hour after the primary's 03:20) invokes the backup function with a fixed input for the engine that is NOT the primary (falkordb at dual-write, neo4j at falkordb), and one Lambda permission for exactly that rule. Production and gamma at stage neo4j render no new resource."
+    },
+    {
+      "version": "2026-12-24.28",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict."
     }
   ]
 }
