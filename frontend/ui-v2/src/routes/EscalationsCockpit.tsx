@@ -502,7 +502,7 @@ function BubbleDecision({ slots, id, note, onNote, deciding, onDeny, main }: {
 interface BulkFlashItem {
   id: string
   type: 'success' | 'warning' | 'error'
-  header: string
+  header: ReactNode
   content: ReactNode
   dismissible: boolean
 }
