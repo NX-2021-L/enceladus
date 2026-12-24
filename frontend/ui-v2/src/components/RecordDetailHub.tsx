@@ -1,4 +1,6 @@
-import { createContext, useContext, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { Check, Copy, Ellipsis } from 'lucide-react'
 import { RecordId } from './RecordId'
 import { StatusPill } from './StatusPill'
 import { statusRole } from '../status/statusRole'
@@ -18,6 +20,7 @@ import { getEnceladusCorpusStore } from '../search/corpusSource'
 import { MarkdownContent } from './MarkdownContent'
 import { useRecordMutation } from '../hooks/useRecordMutation'
 import { computePrimaryActions, type TransitionAction } from '../utils/transitionArcs'
+import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import './recordDetailHub.css'
 
 /**
@@ -133,6 +136,8 @@ export function RecordDetailHub({
   initialTabId?: string
 }) {
   const [copied, setCopied] = useState(false)
+  const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
+  const inBubble = usePhoneShellStore((s) => s.actionsInBubble)
   const [activeTabId, setActiveTabId] = useState(initialTabId ?? 'overview')
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
@@ -310,6 +315,16 @@ export function RecordDetailHub({
     )
   }
 
+  // The phone bubble shows one action by name: giving the checkout back, else the step forward.
+  const next = primaryActions.find((a) => a.kind === 'check-in') ?? primaryActions.find((a) => a.kind === 'advance' && !a.disabled)
+  const mainAction = next
+    ? {
+        label: next.label,
+        disabled: recordMutation.isPending,
+        run: () => (next.kind === 'check-in' ? runCheckIn() : openTransition(next)),
+      }
+    : null
+
   return (
     <RecordHubTabJumpContext.Provider value={setActiveTabId}>
     <div className="ev2-rdh">
@@ -360,13 +375,20 @@ export function RecordDetailHub({
         </section>
       </div>
 
-      <div
-        className="ev2-rdh__actionbar ev2-rdh__actionbar--sticky"
-        role="toolbar"
-        aria-label="Record actions"
-      >
-        {renderActionButtons()}
-      </div>
+      {/* ENC-TSK-U41: with the phone bubble on screen the actions live in it; a second bar is never stacked on it. */}
+      {phoneSlots ? (
+        <BubbleActions slots={phoneSlots} copied={copied} onCopy={copyId} main={mainAction}>
+          {renderActionButtons()}
+        </BubbleActions>
+      ) : inBubble ? null : (
+        <div
+          className="ev2-rdh__actionbar ev2-rdh__actionbar--sticky"
+          role="toolbar"
+          aria-label="Record actions"
+        >
+          {renderActionButtons()}
+        </div>
+      )}
 
       {/* Note bottom sheet (ENC-TSK-M33 AC-3) -- appends an immediate,
           visible worklog entry through the governed write path. */}
@@ -560,6 +582,85 @@ function ActionButtons({
           </button>
         ),
       )}
+    </>
+  )
+}
+
+/** The record's actions inside the phone bubble: copy id and the main action at once, all of them in a panel above it. */
+function BubbleActions({
+  slots,
+  copied,
+  onCopy,
+  main,
+  children,
+}: {
+  slots: DetailSlots
+  copied: boolean
+  onCopy: () => void
+  main: { label: string; disabled: boolean; run: () => void } | null
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const onPointer = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (!panelRef.current?.contains(target) && !buttonRef.current?.contains(target)) setOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+  return (
+    <>
+      {createPortal(
+        <>
+          <button type="button" className="ev2-bubble__btn" onClick={onCopy} aria-label="Copy record id">
+            {copied ? <Check className="ev2-bubble__small" aria-hidden="true" /> : <Copy className="ev2-bubble__small" aria-hidden="true" />}
+          </button>
+          <span className="ev2-bubble__space" />
+          <button
+            ref={buttonRef}
+            type="button"
+            className="ev2-bubble__btn"
+            aria-label="Actions"
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+          >
+            <Ellipsis aria-hidden="true" />
+          </button>
+          {main ? (
+            <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" disabled={main.disabled} onClick={main.run}>
+              <span className="ev2-bubble__pilltext">{main.label}</span>
+            </button>
+          ) : null}
+        </>,
+        slots.bar,
+      )}
+      {open
+        ? createPortal(
+            <div
+              ref={panelRef}
+              className="ev2-dock__panel ev2-glass ev2-rdh__bubble-actions"
+              role="toolbar"
+              aria-label="Record actions"
+              onClick={(event) => {
+                if ((event.target as Element).closest('button, a')) setOpen(false)
+              }}
+            >
+              {children}
+            </div>,
+            slots.panel,
+          )
+        : null}
     </>
   )
 }
