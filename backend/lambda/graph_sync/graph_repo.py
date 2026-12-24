@@ -1036,6 +1036,10 @@ class FunctionEngine:
         self._health = None
         self._invoke("health", graph=self.graph)
 
+    def verify_connectivity(self) -> None:
+        """Same name the callers use on a driver (the per-container liveness check): one op health call."""
+        self.ping()
+
     def close(self) -> None:
         self._client = None
 
