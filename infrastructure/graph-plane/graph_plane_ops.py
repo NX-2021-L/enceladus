@@ -61,13 +61,21 @@ MEMORY_LIMIT_SHARE = 0.70     # twice used_memory_rss must stay under this share
 
 
 def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
-    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. Unknown (a zero total) is red."""
-    rss, total = int(numbers.get("used_memory_rss") or 0), int(numbers.get("total_system_memory") or 0)
+    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. used_memory, used_memory_rss
+    and total_system_memory must each be measured (above 0): a number the engine did not give reads 0 and would make 2 x 0 pass every
+    limit, so it is red with the reason 'not measured: <name>'. maxmemory 0 is allowed (the engine's word for no limit) and is said so."""
+    nums = {k: int(numbers.get(k) or 0) for k in MEMORY_KEYS}
+    missing = [k for k in ("used_memory", "used_memory_rss", "total_system_memory") if nums[k] <= 0]
+    rss, total = nums["used_memory_rss"], nums["total_system_memory"]
     need = MEMORY_RSS_FACTOR * rss
-    ok = total > 0 and need < MEMORY_LIMIT_SHARE * total
-    return {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
-            "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total else None,
-            "share_of_total_after_doubling": round(need / total, 4) if total else None}
+    ok = not missing and need < MEMORY_LIMIT_SHARE * total
+    out: Dict[str, Any] = {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
+                           "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total > 0 else None,
+                           "share_of_total_after_doubling": round(need / total, 4) if total > 0 else None,
+                           "maxmemory_note": "maxmemory 0 means the engine has no memory limit of its own" if nums["maxmemory"] == 0 else "maxmemory is set"}
+    if missing:
+        out["error"] = "not measured: " + ", ".join(missing)
+    return out
 
 
 class GraphFunction:
@@ -676,8 +684,11 @@ def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     try:  # ENC-TSK-T85-0U: the host's memory headroom, numbers only (a function without op=memory fails this check, which is the signal to deploy it)
         numbers = fn.memory()
         verdict = memory_headroom(numbers)
-        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k != "ok"}}
-        ev["checks"].append({"name": "memory_headroom", "ok": verdict["ok"], "required": True})
+        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k not in ("ok", "error")}}
+        chk = {"name": "memory_headroom", "ok": verdict["ok"], "required": True}
+        if verdict.get("error"):
+            chk["error"] = verdict["error"]
+        ev["checks"].append(chk)
     except Exception as exc:  # noqa: BLE001
         ev["checks"].append({"name": "memory_headroom", "ok": False, "required": True, "error": str(exc)[:300]})
     ev["passed"] = all(c["ok"] for c in ev["checks"])
