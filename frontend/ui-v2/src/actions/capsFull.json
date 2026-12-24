@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T00:00:03Z",
+  "generatedAt": "2026-12-24T00:50:18Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -4022,6 +4022,59 @@
       "dryRun": true
     },
     {
+      "name": "github.run.cancel",
+      "title": "Cancel a queued or running Actions run",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "governance_hash": {
+            "type": "string",
+            "description": "Current governance hash; obtain from governance.hash (search)."
+          },
+          "record_id": {
+            "type": "string",
+            "description": "The task you are delivering."
+          },
+          "run_id": {
+            "type": "integer",
+            "description": "A queued or running run to cancel. A run waiting at an Environment gate is io's and is refused."
+          },
+          "io_word": {
+            "type": "boolean",
+            "description": "true only when io, or the session coordinating you, told you to cancel this run of the production branch. Send it with head_sha. Off the production branch the delivery lease applies and io_word does not stand in for it."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "Required with io_word: the run's head commit (40 hex) as you read it."
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider identity forwarded to the backend for checkout-ownership checks."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
+          }
+        },
+        "required": [
+          "governance_hash",
+          "record_id",
+          "run_id",
+          "provider",
+          "sci"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false
+      },
+      "requiresGovernanceHash": true,
+      "via": "execute",
+      "dryRun": true
+    },
+    {
       "name": "github.run.dispatch",
       "title": "Dispatch a workflow",
       "inputSchema": {
@@ -4041,11 +4094,19 @@
           },
           "ref": {
             "type": "string",
-            "description": "Branch or tag to run it on, not a commit sha. The production branch is io's and is refused. IAM, governance and infrastructure workflows are io's too (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."
+            "description": "Branch or tag to run it on, not a commit sha. The production branch needs io_word and head_sha and then a proven gate or io's run_mark (ENC-TSK-U07). IAM, governance and infrastructure workflows are io's (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."
           },
           "inputs": {
             "type": "object",
             "description": "Workflow inputs: a flat object of names to string, number or true/false values (at most 25)."
+          },
+          "io_word": {
+            "type": "boolean",
+            "description": "true only when io, or the session coordinating you, told you to dispatch this workflow on the production branch. Send it with head_sha. The desk cannot verify it: it records that you stated it."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "Required with io_word: the production branch's tip (40 hex) as you read it; a different tip is refused HEAD_MOVED."
           },
           "provider": {
             "type": "string",
@@ -4193,7 +4254,11 @@
           },
           "io_word": {
             "type": "boolean",
-            "description": "true only when io, or the session coordinating you, told you to re-run this pull request's run (pull_request runs only). It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
+            "description": "true only when io, or the session coordinating you, told you to re-run this pull request's run (pull_request runs only). It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. The desk cannot verify it: it records that you stated it. Never for a waiting run. For a run OF the production branch (a push or dispatch run) send it with head_sha: the desk then re-runs it only if the workflow's gate is proven at call time or the repo carries io's run_mark (ENC-TSK-U07)."
+          },
+          "head_sha": {
+            "type": "string",
+            "description": "Required with io_word for a run of the production branch: the run's head commit (40 hex) as you read it; it must be the branch tip."
           },
           "provider": {
             "type": "string",

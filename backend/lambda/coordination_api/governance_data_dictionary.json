@@ -10842,7 +10842,7 @@
           "type": "list<object>",
           "default": [],
           "definition": "The project's repo registry entries. Absent or empty means the project reads no repo through the registry, whatever its parent, its children or its single repo field hold.",
-          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, default_ref, tied_to_other_people, scan_run_id, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
+          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, run_mark, default_ref, tied_to_other_people, scan_run_id, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
         },
         "code_repos.repo": {
           "type": "string",
@@ -10868,6 +10868,16 @@
           ],
           "default": "io_word",
           "definition": "io's standing word for a merge on the repo (D-23, D-26). Absent is treated as io_word. The mark changes only by io. enceladus is io_word; the gamma lane becomes when_green at W5, a change io makes then."
+        },
+        "code_repos.run_mark": {
+          "type": "enum",
+          "enum": [
+            "off",
+            "io_word"
+          ],
+          "default": "off",
+          "definition": "ENC-TSK-U07. io's switch that lets the desk start, re-start or cancel a deploy workflow on the repo's production branch on io's word alone (io_word true with head_sha), with no Environment gate to prove. Absent is off. Honoured ONLY on a repo with no separate working branch (default_ref absent or equal to the default branch); on a repo with a working branch (enceladus) it is ignored and only the gated rule applies. The deny-list of io-only workflows still refuses first. Only io sets it, by the path that sets merge_mark; the desk never writes it.",
+          "usage_guidance": "Read by code_repos.effective_run_mark(entry, default_branch) in checkout_service desk_gates.decide_production_run."
         },
         "code_repos.default_ref": {
           "type": "string",
@@ -11156,11 +11166,11 @@
       }
     },
     "checkout_service.desk_runs": {
-      "description": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; BRD DOC-DAA271DB76AF 5.4, 5.5): the Actions run desk writes in checkout_service/desk_runs.py, routed like the pull request verbs. Three verbs: run_rerun, run_start, run_dispatch. No new IAM grant, function, table or cost; only API Gateway routes.",
+      "description": "ENC-TSK-T66-0R (ENC-PLN-109 lane B; BRD DOC-DAA271DB76AF 5.4, 5.5): the Actions run desk writes in checkout_service/desk_runs.py, routed like the pull request verbs. Three verbs: run_rerun, run_start, run_dispatch. No new IAM grant, function, table or cost; only API Gateway routes. ENC-TSK-U07 (DOC-0084FDA399CA G3 and G4): a fourth verb run_cancel, and io's word on the production branch through the decision order of desk_gates.py (deny-list, gate proven at call time, run_mark io_word on a single-branch repo, else refused).",
       "fields": {
         "route": {
           "type": "api_route",
-          "definition": "POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch (internal key; the MCP server calls them). Body: provider (an ENC-SES id), sci, governance_hash, plus run_id (rerun, start; failed_only for rerun, default true) or workflow, ref and inputs (dispatch). Answer {success, verb, repo, ...} or {success: false, verb, code, message, ...}."
+          "definition": "POST /api/v1/checkout/{project}/task/{task}/run_rerun | run_start | run_dispatch | run_cancel (internal key; the MCP server calls them). Body: provider (an ENC-SES id), sci, governance_hash, plus run_id (rerun, start; failed_only for rerun, default true) or workflow, ref and inputs (dispatch). Answer {success, verb, repo, ...} or {success: false, verb, code, message, ...}."
         },
         "caller_checks": {
           "type": "behavior",
@@ -11172,7 +11182,7 @@
         },
         "run_rerun": {
           "type": "verb",
-          "definition": "Reads the run (404 NOT_FOUND), refuses one waiting at a gate (ENVIRONMENT_GATE_IS_IOS), a run of the production branch or of a pull request into it (PRODUCTION_IS_IOS), an unfinished run, and with failed_only a run that did not fail (NOT_RERUNNABLE); writes the audit line; POST /actions/runs/{id}/rerun-failed-jobs (failed_only, default) or /rerun. Answer: run_id, failed_only, rerun_requested true, run {run_id, workflow, event, status, conclusion, attempt, head_sha, url} as it was."
+          "definition": "Reads the run (404 NOT_FOUND), refuses one waiting at a gate (ENVIRONMENT_GATE_IS_IOS), a run of the production branch or of a pull request into it (PRODUCTION_IS_IOS), an unfinished run, and with failed_only a run that did not fail (NOT_RERUNNABLE); writes the audit line; POST /actions/runs/{id}/rerun-failed-jobs (failed_only, default) or /rerun. Answer: run_id, failed_only, rerun_requested true, run {run_id, workflow, event, status, conclusion, attempt, head_sha, url} as it was. ENC-TSK-U07: a run OF the production branch (event other than pull_request) is re-run only with io_word true and the run's head_sha, which must be the branch tip (HEAD_MOVED, STALE_RUN), a workflow not on the deny-list and the decision order of desk_gates; the inputs of an old run are unknown, so an Environment expression that reads inputs is not provable."
         },
         "run_start": {
           "type": "verb",
@@ -11180,7 +11190,7 @@
         },
         "run_dispatch": {
           "type": "verb",
-          "definition": "workflow is a file name such as deploy.yml or its numeric id; ref is a branch or tag, not a sha, and never the production branch (PRODUCTION_IS_IOS); inputs a flat object of at most 25 names to string, number or true/false values (each at most 1000 characters). Notes the newest workflow_dispatch run id first, audit line (workflow, ref, number of inputs), POST /actions/workflows/{workflow}/dispatches {ref, inputs}; then up to 3 reads, 1.5 s apart, for a run newer than the noted one. Answer: workflow, ref, inputs_sent, dispatched true, run (null with a note when GitHub has not listed it yet: do not dispatch again). 404 WORKFLOW_NOT_FOUND; a workflow without the trigger is NOT_ALLOWED_NOW."
+          "definition": "workflow is a file name such as deploy.yml or its numeric id; ref is a branch or tag, not a sha, and never the production branch (PRODUCTION_IS_IOS); inputs a flat object of at most 25 names to string, number or true/false values (each at most 1000 characters). Notes the newest workflow_dispatch run id first, audit line (workflow, ref, number of inputs), POST /actions/workflows/{workflow}/dispatches {ref, inputs}; then up to 3 reads, 1.5 s apart, for a run newer than the noted one. Answer: workflow, ref, inputs_sent, dispatched true, run (null with a note when GitHub has not listed it yet: do not dispatch again). 404 WORKFLOW_NOT_FOUND; a workflow without the trigger is NOT_ALLOWED_NOW. ENC-TSK-U07: on the production branch (PRODUCTION_IS_IOS without it) a dispatch takes io_word true with the head_sha of the branch tip you read (HEAD_MOVED otherwise) and is then decided by desk_gates.decide_production_run; the audit line says which rule allowed it (gate_proven or run_mark) and the answer carries on_io_word, production_rule and environments. io_word elsewhere is INVALID_INPUT."
         },
         "audit_line": {
           "type": "behavior",
@@ -11201,6 +11211,18 @@
         "guards": {
           "type": "behavior",
           "definition": "WORKFLOW_IS_IOS (dispatch of iam-*, governance-prod-backstop-grant.yml, cloudformation-github-roles-stack-deploy.yml, opensearch-failover-drill.yml; shared-layer-build.yml only with dry_run true; numeric ids resolved to the file first), FORK_RUN_IS_IOS (head_repository is not the task's own repo; start and rerun), STALE_RUN (rerun of a push run of the working branch whose head_sha is not the branch tip), io_word (start and rerun, boolean, pull_request runs only: lifts the production-base rule and the delivery lease, audit line says the caller stated io's word, response on_io_word true; never for push or dispatch runs, waiting runs, runs whose own head branch is production, or fork runs; dispatch takes none)."
+        },
+        "run_cancel": {
+          "type": "verb",
+          "definition": "ENC-TSK-U07. Cancels a queued or running run (POST /actions/runs/{id}/cancel). A run waiting at an Environment gate is refused (ENVIRONMENT_GATE_IS_IOS): cancelling it would reject the deployment, which is io's. Off the production branch the delivery lease applies and io_word does not stand in for it; a run of the production branch needs io_word true with its head_sha and the decision order of desk_gates. Not queued or running is 409 NOT_CANCELLABLE. Audit line first."
+        },
+        "production_run_decision": {
+          "type": "rule",
+          "definition": "ENC-TSK-U07 (io's decision 2026-12-24, DOC-0084FDA399CA sections 4 to 6). The order for a start, re-run or cancel of a run on a repo's production branch: 1 deny-list (WORKFLOW_IS_IOS, the io-only workflows until io lists them); 2 gate proven at call time (desk_gates.prove_gate: the workflow file at the production ref and every reusable workflow it calls in the repo; every job that takes cloud credentials or deploys names an Environment that evaluates, for this call's inputs, to one that exists, has a required-reviewers rule with a reviewer and does not let admins bypass; an expression it cannot evaluate, a job without an Environment, a called workflow from elsewhere or a workflow with no deploying job is GATE_NOT_PROVEN, next step io; an unreadable gate is GATE_CHECK_UNAVAILABLE); 3 run_mark io_word on the registry entry of a repo with NO separate working branch (code_repos.effective_run_mark; never honoured on enceladus); 4 else refused (GATE_NOT_PROVEN on a repo with a working branch, RUN_MARK_OFF on a single-branch repo). Allowed only with io_word true and head_sha; audit line first, naming the rule."
+        },
+        "gate_read_token": {
+          "type": "rule",
+          "definition": "ENC-TSK-U07. The gate is read with one token scoped to the one repo with contents read, environments read and actions_variables read (desk_gates.GATE_READ_PERMISSIONS), and nothing else; the run itself is then written with actions write only (RUN_WRITE_PERMISSIONS). If the Enceladus GitHub App installation lacks one of the three reads, the answer is GATE_CHECK_UNAVAILABLE, next step io."
         }
       }
     },
@@ -11217,7 +11239,7 @@
         },
         "github.run.rerun": {
           "type": "execute_action",
-          "definition": "execute(github.run.rerun, {record_id, provider, sci, governance_hash, run_id, failed_only?}) -> {success, verb run_rerun, run_id, failed_only, rerun_requested, run}. failed_only defaults to true. io_word true (optional, pull_request runs only) as described in checkout_service.desk_runs guards."
+          "definition": "execute(github.run.rerun, {record_id, provider, sci, governance_hash, run_id, failed_only?}) -> {success, verb run_rerun, run_id, failed_only, rerun_requested, run}. failed_only defaults to true. io_word true (optional, pull_request runs only) as described in checkout_service.desk_runs guards. ENC-TSK-U07: head_sha with io_word for a run of the production branch."
         },
         "github.run.start": {
           "type": "execute_action",
@@ -11225,7 +11247,7 @@
         },
         "github.run.dispatch": {
           "type": "execute_action",
-          "definition": "execute(github.run.dispatch, {record_id, provider, sci, governance_hash, workflow, ref, inputs?}) -> {success, verb run_dispatch, workflow, ref, inputs_sent, dispatched, run | null, note?}."
+          "definition": "execute(github.run.dispatch, {record_id, provider, sci, governance_hash, workflow, ref, inputs?, io_word?, head_sha?}) -> {success, verb run_dispatch, workflow, ref, inputs_sent, dispatched, run | null, note?}. ENC-TSK-U07: on the production branch send io_word true with head_sha (the branch tip you read); the route decides (deny-list, gate proven, run_mark)."
         },
         "arguments": {
           "type": "behavior",
@@ -11238,6 +11260,10 @@
         "answers_are_clean": {
           "type": "constraint",
           "definition": "No answer carries a title, a body, a log, a token or a workflow input value; token-shaped text is redacted a second time."
+        },
+        "github.run.cancel": {
+          "type": "execute_action",
+          "definition": "execute(github.run.cancel, {record_id, provider, sci, governance_hash, run_id, io_word?, head_sha?}) -> {success, verb run_cancel, run_id, cancel_requested, run, on_io_word?, production_rule?}. Cancels a queued or running run. v4/main with the delivery lease; a run of the production branch only with io_word true and its head_sha through the decision order. A run waiting at an Environment is never cancelled."
         }
       }
     },

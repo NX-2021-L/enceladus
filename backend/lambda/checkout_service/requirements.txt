@@ -1,1 +1,2 @@
 PyJWT[crypto]>=2.8.0
+PyYAML>=6.0

@@ -246,6 +246,7 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         # one audit line on the task first, never retried; none of the three can approve an Environment gate.
         "github.run.rerun": _entry("github_run_rerun", "Re-run a finished Actions run", TRANSITION, gov=True),
         "github.run.start": _entry("github_run_start", "Start a run held as action_required", TRANSITION, gov=True),
+        "github.run.cancel": _entry("github_run_cancel", "Cancel a queued or running Actions run", TRANSITION, gov=True),  # ENC-TSK-U07
         "github.run.dispatch": _entry("github_run_dispatch", "Dispatch a workflow", TRANSITION, gov=True),
         # ENC-TSK-T66-0Q: the text of the task's own pull request, and closing and reopening it.
         "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),

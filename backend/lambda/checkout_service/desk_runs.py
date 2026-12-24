@@ -37,6 +37,14 @@ Rules, all of them the pull request verbs' own:
 10. Re-running a push run of the working branch whose head is no longer the branch's tip is refused (``STALE_RUN``):
    it would put older code back on gamma.
 
+ENC-TSK-U07 (io's decision 2026-12-24; DOC-0084FDA399CA G3 and G4) replaces the blanket refusal of rule 6 by the decision order of
+desk_gates.py. A dispatch on the production branch, a re-run of a production-branch run (any event but pull_request) and
+a cancel of one are allowed ONLY with io_word true and the head_sha you read (the branch tip, or the run's own head),
+after the deny-list (rule 7) and then either the gate proven at call time or run_mark io_word on a repo with no separate
+working branch; an audit line that names the rule is written first. A run that waits at an Environment is still never
+re-run, started or cancelled (``ENVIRONMENT_GATE_IS_IOS``): approving, rejecting or cancelling a gate is io's. A new verb
+``run_cancel`` cancels a queued or running run (v4/main with the lease, the production branch on io's word as above).
+
 Nothing returned carries a log, a token, a workflow input value or a pull request title or body.
 """
 
@@ -48,6 +56,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+import desk_gates as _gates
 import desk_writes as _dw
 from desk_writes import Caller, DeskWriteError, Deps, _fail, _ok, _perm, check_caller
 
@@ -55,6 +64,7 @@ logger = logging.getLogger(__name__)
 
 #: What the one token may do: Actions on the one repo. Nothing else, and never ``deployments`` or ``environments``.
 RUN_WRITE_PERMISSIONS: Mapping[str, str] = {"actions": "write"}
+CANCELLABLE_STATUSES = frozenset({"queued", "in_progress", "pending", "requested"})
 
 ENVIRONMENT_GATE_RULE = (
     "A run waiting at an Environment gate, production or any other, is io's: the desk never approves, rejects or "
@@ -85,8 +95,10 @@ IOS_WORKFLOWS = frozenset({
 DRY_RUN_ONLY_WORKFLOWS = frozenset({"shared-layer-build.yml"})
 
 PRODUCTION_RUN_RULE = (
-    "A run on the repo's production branch, or on a pull request into it, is io's: the desk never re-runs, starts "
-    "or dispatches one. The promotion relay and io decide production."
+    "A run on the repo's production branch, or on a pull request into it, is io's. The desk starts, re-runs or cancels a "
+    "production-branch run only on io's word (io_word true with the head_sha you read) and only for a workflow whose gate "
+    "it can prove (every job that deploys waits at a protected Environment) or on a repo io has marked run_mark io_word. "
+    "Approving or rejecting a run that waits at an Environment is always io's."
 )
 
 _RUN_ID_RE = re.compile(r"^[0-9]{1,12}$")
@@ -218,8 +230,11 @@ def _production_branch_name(deps: Deps, caller: Caller) -> Optional[str]:
     return None
 
 
+_UNSET: Any = object()
+
+
 def _refuse_production_run(
-    deps: Deps, caller: Caller, run: Mapping[str, Any], what: str, *, on_io_word: bool = False,
+    deps: Deps, caller: Caller, run: Mapping[str, Any], what: str, *, on_io_word: bool = False, production: Any = _UNSET,
 ) -> None:
     """Refuse a run of the production branch, or of a pull request whose base is it (the head branch of a pull
     request run is the pull request's, so the pull requests list on the run is read as well).
@@ -227,7 +242,8 @@ def _refuse_production_run(
     ``on_io_word`` (a pull_request run only, decided by the caller): a pull request INTO the production branch is
     allowed, so that a merge io told the agent to make can go green. A run whose own head branch is the production
     branch never is."""
-    production = _production_branch_name(deps, caller)
+    if production is _UNSET:
+        production = _production_branch_name(deps, caller)
     if production is None:
         return
     bases = {str(((pr or {}).get("base") or {}).get("ref") or "") for pr in (run.get("pull_requests") or []) if isinstance(pr, dict)}
@@ -318,6 +334,67 @@ def _map_actions_error(status: int, data: Any, what: str) -> DeskWriteError:
 # The verbs
 # ---------------------------------------------------------------------------
 
+def _run_workflow_file(run: Mapping[str, Any]) -> str:
+    """The file name of the workflow a run belongs to, from the run's own path ('.github/workflows/x.yml@refs/heads/main')."""
+    path = str(run.get("path") or "").split("@", 1)[0]
+    name = path.rsplit("/", 1)[-1]
+    if not path.startswith(".github/workflows/") or not _WORKFLOW_RE.match(name) or name.isdigit():
+        raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not name the workflow file of run {run.get('id')}")
+    return name
+
+
+def _is_production_run(run: Mapping[str, Any], production: Optional[str]) -> Optional[str]:
+    """The production branch name when ``run`` is a run OF it (not a pull request into it), else None."""
+    if production and str(run.get("head_branch") or "") == production and str(run.get("event") or "") != "pull_request":
+        return production
+    return None
+
+
+def _check_production_head(deps: Deps, caller: Caller, production: str, run: Mapping[str, Any], asked: str) -> None:
+    """The run's head must be the head the caller read and the production branch's tip (older code is never put back)."""
+    data = _dw._expect_ok(
+        *_gh(deps, caller, "GET", f"/repos/{caller.repo}/branches/{urllib.parse.quote(production, safe='/')}"), f"the branch {production}",
+    )
+    tip = str((((data or {}).get("commit") or {}) if isinstance((data or {}).get("commit"), dict) else {}).get("sha") or "")
+    if not _SHA_RE.match(tip):
+        raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not name the tip of {production}")
+    head = str(run.get("head_sha") or "")
+    if asked != head:
+        raise _fail(
+            409, "HEAD_MOVED",
+            f"the run's head is {head[:12] or 'unknown'}, not the head_sha you gave ({asked[:12]}); nothing was done. Read the run again.",
+            head_sha=head or None,
+        )
+    if head != tip:
+        raise _fail(
+            409, "STALE_RUN",
+            f"run {run.get('id')} is a run of {production} at {head[:12]}, but the branch is now at {tip}; acting on it would touch older code. "
+            f"The tip is {tip}.", branch=production, branch_tip=tip,
+        )
+
+
+def _production_run_decision(
+    deps: Deps, caller: Caller, run: Mapping[str, Any], production: str,
+) -> Dict[str, Any]:
+    """Deny-list, then gate proven, then run_mark. Inputs of an existing run are not known: expressions that read them refuse."""
+    workflow_file = _run_workflow_file(run)
+    _refuse_ios_workflow(workflow_file, {})
+    default = _dw._repo_default_branch(deps, caller, RUN_WRITE_PERMISSIONS)
+    return _gates.decide_production_run(deps, caller, workflow_file, production, default, None, str(run.get("event") or ""))
+
+
+def _prod_word_head(body: Mapping[str, Any]) -> str:
+    """io_word true AND a 40-hex head_sha, for a production run. Raises INVALID_INPUT with the next step otherwise."""
+    on_word, head = _dw._io_word_args(body)
+    if not on_word:
+        raise _fail(
+            403, "PRODUCTION_IS_IOS",
+            "this is a run of the production branch; the desk acts on it only on io's word: call again with io_word true and the head_sha you read, "
+            "when io, or the session coordinating you, told you to. " + PRODUCTION_RUN_RULE,
+        )
+    return head
+
+
 def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     on_word = _io_word(body)
     caller = check_caller(deps, project_id, task_id, body, skip_lease=on_word)
@@ -325,8 +402,16 @@ def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
     failed_only = _failed_only(body)
     run = _load_run(deps, caller, run_id)
     view = _run_view(run)
-    if on_word and str(run.get("event") or "") != "pull_request":
-        # io_word means nothing for a push or dispatch run: the lease applies after all, and the production rule stays.
+    production_branch = _production_branch_name(deps, caller)
+    production = _is_production_run(run, production_branch)
+    decision: Optional[Dict[str, Any]] = None
+    if production and run.get("status") != "waiting":
+        asked = _prod_word_head(body)  # a production run needs io's word with the head, or it is refused here
+        _refuse_fork_run(caller, run, "re-run")
+        _check_production_head(deps, caller, production, run, asked)
+        decision = _production_run_decision(deps, caller, run, production)
+    elif on_word and str(run.get("event") or "") != "pull_request":
+        # io_word means nothing for a push or dispatch run of a working branch: the lease applies after all.
         caller = check_caller(deps, project_id, task_id, body)
         on_word = False
     if run.get("status") == "waiting":
@@ -336,7 +421,8 @@ def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
             run=view,
         )
     _refuse_fork_run(caller, run, "re-run")
-    _refuse_production_run(deps, caller, run, "re-run", on_io_word=on_word)
+    if decision is None:
+        _refuse_production_run(deps, caller, run, "re-run", on_io_word=on_word, production=production_branch)
     if run.get("status") != "completed":
         raise _fail(409, "NOT_RERUNNABLE", f"run {run_id} is {run.get('status')}; only a finished run can be re-run", run=view)
     if failed_only and str(run.get("conclusion")) not in RERUN_FAILED_CONCLUSIONS:
@@ -349,13 +435,16 @@ def rerun_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
     _write_audit(
         deps, project_id, task_id, body, caller, "RUN-RERUN",
         f"re-run of run {run_id} ({'failed jobs only' if failed_only else 'all jobs'})"
-        + (", on io's word as the session stated it (io_word true)" if on_word else ""),
+        + (", on io's word as the session stated it (io_word true)" if on_word else "")
+        + (f", of a run of the production branch {production}, allowed by rule {decision['rule']}: {decision['text']}" if decision else ""),
     )
     path = f"/repos/{caller.repo}/actions/runs/{run_id}/" + ("rerun-failed-jobs" if failed_only else "rerun")
     status, data = _gh(deps, caller, "POST", path, {})
     if not 200 <= status < 300:
         raise _map_actions_error(status, data, "the re-run")
-    extra = {"on_io_word": True} if on_word else {}
+    extra: Dict[str, Any] = {"on_io_word": True} if on_word else {}
+    if decision:
+        extra.update(on_io_word=True, production_rule=decision["rule"])
     return 200, _ok("run_rerun", caller, run_id=run_id, failed_only=failed_only, rerun_requested=True, run=view, **extra)
 
 
@@ -391,6 +480,52 @@ def start_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
         raise _map_actions_error(status, data, "starting the run")
     extra = {"on_io_word": True} if on_word else {}
     return 200, _ok("run_start", caller, run_id=run_id, started=True, run=view, **extra)
+
+
+def cancel_run(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """github.run.cancel (ENC-TSK-U07): cancel a queued or running run. Never one that waits at an Environment gate."""
+    on_word = _io_word(body)
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_word)
+    run_id = _run_id(body)
+    run = _load_run(deps, caller, run_id)
+    view = _run_view(run)
+    if run.get("status") == "waiting":
+        raise _fail(
+            403, "ENVIRONMENT_GATE_IS_IOS",
+            f"run {run_id} is waiting at an Environment gate or for a reviewer; the desk does not cancel it, which would reject the deployment. "
+            + ENVIRONMENT_GATE_RULE,
+            run=view,
+        )
+    production_branch = _production_branch_name(deps, caller)
+    production = _is_production_run(run, production_branch)
+    decision: Optional[Dict[str, Any]] = None
+    if production:
+        asked = _prod_word_head(body)
+        _refuse_fork_run(caller, run, "cancel")
+        if str(run.get("status")) not in CANCELLABLE_STATUSES:
+            raise _fail(409, "NOT_CANCELLABLE", f"run {run_id} is {run.get('status')}; only a queued or running run can be cancelled", run=view)
+        head = str(run.get("head_sha") or "")
+        if asked != head:
+            raise _fail(409, "HEAD_MOVED", f"the run's head is {head[:12] or 'unknown'}, not the head_sha you gave ({asked[:12]}); nothing was done", head_sha=head or None)
+        decision = _production_run_decision(deps, caller, run, production)
+    else:
+        if on_word:  # io's word does not stand in for the lease on a run that is not a production-branch run
+            caller = check_caller(deps, project_id, task_id, body)
+            on_word = False
+        _refuse_fork_run(caller, run, "cancel")
+        _refuse_production_run(deps, caller, run, "cancel", production=production_branch)
+        if str(run.get("status")) not in CANCELLABLE_STATUSES:
+            raise _fail(409, "NOT_CANCELLABLE", f"run {run_id} is {run.get('status')}; only a queued or running run can be cancelled", run=view)
+    _write_audit(
+        deps, project_id, task_id, body, caller, "RUN-CANCEL",
+        f"cancel of run {run_id}"
+        + (f", of a run of the production branch {production}, on io's word as the session stated it (io_word true), allowed by rule {decision['rule']}: {decision['text']}" if decision else ""),
+    )
+    status, data = _gh(deps, caller, "POST", f"/repos/{caller.repo}/actions/runs/{run_id}/cancel", {})
+    if not 200 <= status < 300:
+        raise _map_actions_error(status, data, "the cancel")
+    extra: Dict[str, Any] = {"on_io_word": True, "production_rule": decision["rule"]} if decision else {}
+    return 200, _ok("run_cancel", caller, run_id=run_id, cancel_requested=True, run=view, **extra)
 
 
 def _newest_run_id(deps: Deps, caller: Caller, workflow: str, ref: str) -> int:
@@ -436,24 +571,43 @@ def _refuse_ios_workflow(workflow_file: str, inputs: Mapping[str, str]) -> None:
 
 
 def dispatch_workflow(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    if body.get("io_word") is not None:
-        raise _fail(400, "INVALID_INPUT", "io_word does not apply to a dispatch; a dispatch never takes io's word. " + IO_WORD_RULE_RUN)
-    caller = check_caller(deps, project_id, task_id, body)
+    on_word, asked = _dw._io_word_args(body)  # io_word true with head_sha together, or neither
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_word)
     workflow = _workflow(body)
     ref = _ref(body)
     inputs = _inputs(body)
-    _refuse_ios_workflow(_workflow_file(deps, caller, workflow), inputs)
+    workflow_file = _workflow_file(deps, caller, workflow)
+    _refuse_ios_workflow(workflow_file, inputs)  # step 1 of the order: the deny-list
     production = _production_branch_name(deps, caller)
+    decision: Optional[Dict[str, Any]] = None
     if production is not None and ref == production:
-        raise _fail(
-            403, "PRODUCTION_IS_IOS",
-            f"{ref} is the production branch of {caller.repo}; the desk does not dispatch a workflow on it. " + PRODUCTION_RUN_RULE,
-            production_branch=production,
+        if not on_word:
+            raise _fail(
+                403, "PRODUCTION_IS_IOS",
+                f"{ref} is the production branch of {caller.repo}; the desk dispatches a workflow on it only on io's word: call again with io_word true "
+                "and the head_sha of the branch you read. " + PRODUCTION_RUN_RULE,
+                production_branch=production,
+            )
+        tip_data = _dw._expect_ok(
+            *_gh(deps, caller, "GET", f"/repos/{caller.repo}/branches/{urllib.parse.quote(production, safe='/')}"), f"the branch {production}",
         )
+        tip = str((((tip_data or {}).get("commit") or {}) if isinstance((tip_data or {}).get("commit"), dict) else {}).get("sha") or "")
+        if not _SHA_RE.match(tip):
+            raise _fail(502, "UPSTREAM_GITHUB", f"GitHub did not name the tip of {production}")
+        if tip != asked:
+            raise _fail(
+                409, "HEAD_MOVED",
+                f"{production} is at {tip[:12]}, not at the head_sha you gave ({asked[:12]}); nothing was dispatched. Read the branch again.", head_sha=tip,
+            )
+        default = _dw._repo_default_branch(deps, caller, RUN_WRITE_PERMISSIONS)
+        decision = _gates.decide_production_run(deps, caller, workflow_file, production, default, inputs, "workflow_dispatch")
+    elif on_word:
+        raise _fail(400, "INVALID_INPUT", "io_word applies to a dispatch on the production branch only. " + IO_WORD_RULE_RUN)
     before = _newest_run_id(deps, caller, workflow, ref)
     _write_audit(
         deps, project_id, task_id, body, caller, "RUN-DISPATCH",
-        f"dispatch of workflow {workflow} on {ref} with {len(inputs)} input(s)",
+        f"dispatch of workflow {workflow} on {ref} with {len(inputs)} input(s)"
+        + (f", on the production branch on io's word as the session stated it (io_word true), allowed by rule {decision['rule']}: {decision['text']}" if decision else ""),
     )
     payload: Dict[str, Any] = {"ref": ref}
     if inputs:
@@ -480,6 +634,8 @@ def dispatch_workflow(deps: Deps, project_id: str, task_id: str, body: Mapping[s
                 started = _run_view(max(fresh, key=lambda r: int(r.get("id") or 0)))
                 break
     extra: Dict[str, Any] = {"workflow": workflow, "ref": ref, "inputs_sent": len(inputs), "dispatched": True, "run": started}
+    if decision:
+        extra.update(on_io_word=True, production_rule=decision["rule"], environments=decision["environments"])
     if started is None:
         extra["note"] = (
             "GitHub accepted the dispatch but the run was not listed yet; read github.run.list with the ref and the workflow "
@@ -492,7 +648,7 @@ def dispatch_workflow(deps: Deps, project_id: str, task_id: str, body: Mapping[s
 # The route entry
 # ---------------------------------------------------------------------------
 
-VERBS = {"run_rerun": rerun_run, "run_start": start_run, "run_dispatch": dispatch_workflow}
+VERBS = {"run_rerun": rerun_run, "run_start": start_run, "run_dispatch": dispatch_workflow, "run_cancel": cancel_run}
 
 
 def run(verb: str, deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
