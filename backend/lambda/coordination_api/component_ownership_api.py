@@ -1250,6 +1250,33 @@ def ownership_read(host: Any, params: Mapping[str, Any]) -> Dict[str, Any]:
         return host._error(500, f"Failed to read ownership: {exc}")
 
 
+def scope_settings_read(host: Any) -> Dict[str, Any]:
+    """GET /components?kind=scope (ENC-TSK-U28-0G): what io's switch card shows. The row for
+    checks without a repository, then every repository of the code registry, and any stored
+    row whose repository has left it, each with the versions a write has to name."""
+    try:
+        registry = known_repos(host)
+        stored = store.load_scope_settings(host._get_ddb(), host.COMPONENTS_TABLE)
+        names = {key: held["repo"] for key, held in stored.items()}
+        names.update({key: (found.get("entry") or {}).get("repo") or key for key, found in registry.items()})
+        names.pop(store.SCOPE_MODE_ALL, None)
+        repos = []
+        for key in [store.SCOPE_MODE_ALL, *sorted(names)]:
+            held = {**store.scope_mode_of(None), **stored.get(key, {})}
+            repos.append({
+                "repo": names.get(key, key), "mode": held["mode"], "stage": held["stage"],
+                "version": held["version"], "updated_at": held.get("updated_at"),
+                "companions": [{"path": e.get("path"), "rule": e.get("rule")} for e in held.get("companions", [])],
+                "companions_version": held.get("companions_version", 0),
+            })
+        return host._response(200, {"success": True, "repos": repos, "count": len(repos)})
+    except Refused as refused:
+        return refused.response(host)
+    except Exception as exc:
+        logger.exception("scope settings read failed")
+        return host._error(500, f"Failed to read the scope settings: {exc}")
+
+
 def write_companion_list(host: Any, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """PATCH /components/companion-list: io replaces one repository's list, and the
     manifest is compiled again in the same transaction."""

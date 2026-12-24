@@ -53,6 +53,7 @@ __all__ = [
     "read_scope_mode",
     "load_scope_mode",
     "scope_mode_transact_items",
+    "load_scope_settings",
 ]
 
 logger = logging.getLogger()
@@ -269,6 +270,39 @@ def load_scope_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 -- contract section 6
         logger.warning("[SCOPE] error=mode read for %s failed: %s", repo, type(exc).__name__)
         return scope_mode_of(None)
+
+
+def load_scope_settings(ddb: Any, table: str) -> Dict[str, Dict[str, Any]]:
+    """Every stored mode row and companion list, by repository in lower case, as
+    ``{mode, stage, version, updated_at, companions, companions_version}``.
+
+    For io's switch card (ENC-TSK-U28-0G). ``version`` is the stored one even when the row
+    holds an unknown value and so reads as observe: a write has to name it. Raises on a read
+    error: a repository that refuses must not be shown as one that observes.
+    """
+    settings: Dict[str, Dict[str, Any]] = {}
+    kwargs: Dict[str, Any] = {
+        "TableName": table, "ConsistentRead": True,
+        "FilterExpression": "record_kind IN (:mode, :companions)",
+        "ExpressionAttributeValues": {":mode": {"S": SCOPE_MODE_RECORD_KIND},
+                                      ":companions": {"S": COMPANION_RECORD_KIND}},
+    }
+    while True:
+        resp = ddb.scan(**kwargs)
+        for row in map(_deserialize, resp.get("Items", [])):
+            kind, repo = row.get("record_kind"), str(row["component_id"]).partition("#")[2]
+            if kind == SCOPE_MODE_RECORD_KIND:
+                settings.setdefault(repo, {}).update({
+                    **scope_mode_of(row), "version": int(row.get("version") or 0),
+                    "repo": row.get("repo") or repo, "updated_at": row.get("updated_at")})
+            elif kind == COMPANION_RECORD_KIND:
+                held = settings.setdefault(repo, {})
+                held.setdefault("repo", row.get("repo") or repo)
+                held.update({"companions": list(row.get("entries") or []),
+                             "companions_version": int(row.get("version") or 0)})
+        if not resp.get("LastEvaluatedKey"):
+            return settings
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
 
 def scope_mode_transact_items(
