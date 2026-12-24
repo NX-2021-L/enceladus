@@ -761,16 +761,66 @@ class VectorTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
-    def _fn(self, health_ok=True, rows=None, raises=False):
-        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("down"))
-                               if (p["op"] == "health" and not health_ok) else {
-                                   "header": [[1, "one"]], "rows": rows if rows is not None else [[1]]})
-        return fn
+    MEM_OK = {"used_memory": 100, "used_memory_rss": 300, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000}
+
+    def _fn(self, health_ok=True, rows=None, raises=False, memory=None):
+        mem = self.MEM_OK if memory is None else memory
+
+        def invoke(p):
+            if p["op"] == "health" and not health_ok:
+                raise RuntimeError("down")
+            if p["op"] == "memory":
+                if mem == "refused":
+                    raise RuntimeError("unknown op: memory")
+                return dict(mem)
+            return {"header": [[1, "one"]], "rows": rows if rows is not None else [[1]]}
+        return ops.GraphFunction("gamma", "scratch", invoke=invoke)
 
     def test_probe_passes(self):
         ev = ops.probe(self._fn(), "abcdef123456")
         self.assertTrue(ev["passed"])
-        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1"])
+        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1", "memory_headroom"])
+        self.assertEqual(ev["memory"]["used_memory_rss"], 300)
+        self.assertEqual(ev["memory"]["share_of_total_after_doubling"], 0.3)
+
+    def test_memory_headroom_rule_two_times_rss_under_seventy_percent_of_total(self):
+        edge = dict(self.MEM_OK, used_memory_rss=700)            # 2 x 700 = 1400 = exactly 70 percent of 2000: not under
+        self.assertFalse(ops.memory_headroom(edge)["ok"])
+        self.assertTrue(ops.memory_headroom(dict(edge, used_memory_rss=699))["ok"])
+        self.assertFalse(ops.memory_headroom(dict(self.MEM_OK, total_system_memory=0))["ok"])    # unknown total is red
+        ev = ops.probe(self._fn(memory=edge), "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertEqual([c for c in ev["checks"] if c["name"] == "memory_headroom"][0]["required"], True)
+
+    def test_a_number_that_was_not_measured_is_red_with_its_name(self):
+        for name in ("used_memory", "used_memory_rss", "total_system_memory"):
+            v = ops.memory_headroom(dict(self.MEM_OK, **{name: 0}))
+            self.assertFalse(v["ok"], name)
+            self.assertEqual(v["error"], "not measured: " + name)
+            ev = ops.probe(self._fn(memory=dict(self.MEM_OK, **{name: 0})), "abcdef123456")
+            c = [c for c in ev["checks"] if c["name"] == "memory_headroom"][0]
+            self.assertFalse(c["ok"])
+            self.assertEqual(c["error"], "not measured: " + name)
+            self.assertFalse(ev["passed"])
+        gone = {k: v for k, v in self.MEM_OK.items() if k != "used_memory_rss"}   # a key missing altogether reads the same
+        self.assertEqual(ops.memory_headroom(gone)["error"], "not measured: used_memory_rss")
+        both = ops.memory_headroom(dict(self.MEM_OK, used_memory=0, used_memory_rss=0))
+        self.assertEqual(both["error"], "not measured: used_memory, used_memory_rss")
+
+    def test_maxmemory_zero_is_allowed_and_said_so(self):
+        v = ops.memory_headroom(self.MEM_OK)               # maxmemory is 0 in MEM_OK
+        self.assertTrue(v["ok"])
+        self.assertIn("no memory limit", v["maxmemory_note"])
+        self.assertEqual(ops.memory_headroom(dict(self.MEM_OK, maxmemory=1000))["maxmemory_note"], "maxmemory is set")
+        ev = ops.probe(self._fn(), "abcdef123456")
+        self.assertIn("maxmemory_note", ev["memory"])
+
+    def test_a_function_without_op_memory_fails_the_check_with_the_reason(self):
+        ev = ops.probe(self._fn(memory="refused"), "abcdef123456")
+        c = [c for c in ev["checks"] if c["name"] == "memory_headroom"][0]
+        self.assertFalse(c["ok"])
+        self.assertIn("unknown op", c["error"])
+        self.assertTrue(ev["checks"][0]["ok"] and ev["checks"][1]["ok"])
 
     def test_probe_reports_a_dead_function_with_evidence_not_a_crash(self):
         ev = ops.probe(self._fn(health_ok=False), "abcdef123456")
@@ -1827,8 +1877,32 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False):
-        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply)
+    def _run(self, eng, s3, apply=False, switch_time=None):
+        if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
+            import datetime as dt
+            switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time)
+
+    def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
+        import datetime as dt
+        eng, s3 = self._build()
+        start = self._start(s3)
+        with self.assertRaises(ops.EmptyRefused) as e:
+            ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True)               # no switch time at all
+        self.assertIn("switch time", str(e.exception))
+        before = (start + dt.timedelta(minutes=1)).strftime("%Y%m%dT%H%M%SZ")                            # the switch came AFTER the export started
+        with self.assertRaises(ops.EmptyRefused) as e2:
+            ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True, switch_time=before)
+        self.assertIn("before dual-write was switched on", str(e2.exception))
+        self.assertEqual(eng.writes if hasattr(eng, "writes") else [], [])                               # nothing was written
+        ok = ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True,
+                                    switch_time=(start - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertTrue(ok["export_starts_after_switch"])
+        dry = ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", switch_time=before)       # a dry run only says so
+        self.assertFalse(dry["export_starts_after_switch"])
+        self.assertEqual(dry["switch_time"], (start + dt.timedelta(minutes=1)).isoformat())
+        with self.assertRaises(ops.EmptyRefused):
+            ops.parse_switch_time("yesterday")
 
     def test_an_identical_graph_has_nothing_to_write(self):
         eng, s3 = self._build()
@@ -1849,6 +1923,32 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(ev["would_write"]["relationships"], 1)
         self.assertEqual(eng.writes, [])
         self.assertIsNone(ev["passed"])
+
+    def test_a_bare_placeholder_is_completed_from_the_export_and_counted_apart(self):
+        """An edge write for a node dual-write never saw makes a bare placeholder (graph_sync _merge_placeholder: is_placeholder true, no
+        updated_at). The repair used to skip it as 'no time property' for ever; now it completes it from the export."""
+        def drift(eng, old, new):
+            eng.nodes[1] = (eng.nodes[1][0], {"record_id": eng.nodes[1][1]["record_id"], "is_placeholder": True,
+                                              "project_id": "enceladus", "placeholder_created_at": new})
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("placeholder_completed"), 1)
+        self.assertNotIn("no_time_property_not_repaired", ev["totals"]["nodes"])
+        self.assertEqual(ev["would_write"]["nodes"], 1)
+        done = self._run(eng, s3, apply=True)
+        self.assertTrue(done["passed"])
+        self.assertEqual(done["written"]["nodes"], 1)
+        self.assertEqual(done["after"]["would_write"], {"nodes": 0, "relationships": 0})
+        self.assertNotIn("is_placeholder", [k for k, v in eng.nodes[1][1].items() if v is True])
+
+    def test_a_node_without_updated_at_that_is_not_a_placeholder_is_still_not_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1].pop("updated_at", None)
+            eng.nodes[1][1]["title"] = "other"
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
 
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
@@ -2250,8 +2350,26 @@ class EmptyGraphTests(unittest.TestCase):
         self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})  # the positive case, so a refusal means something
         self.assertEqual(self._guard("enceladus-trial", "enceladus-trial")["env_stage"], "neo4j")
 
-    def test_the_real_repo_files_pass_while_gamma_is_at_neo4j(self):
-        self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+    def test_the_real_repo_files_follow_the_stage_they_state(self):
+        # ENC-TSK-U60: reads the repo's REAL stage, so the test is true at every stage: at neo4j (in both files) the guard passes,
+        # at anything else it refuses. The two cases are also pinned on copied files below, so both are tested whatever the repo says.
+        with open(ops._repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            manifest_stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+        with open(ops._repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+        env_stage = m.group(1) if m else None
+        if manifest_stage == "neo4j" and env_stage == "neo4j":
+            self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        else:
+            with self.assertRaises(ops.EmptyRefused):
+                ops.empty_graph_guards("g", "g")
+
+    def test_both_stage_cases_on_copied_files(self):
+        self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        for kw in ({"manifest_stage": "dual-write", "env_stage": "dual-write"}, {"manifest_stage": "dual-write"}, {"env_stage": "dual-write"},
+                   {"manifest_stage": "falkordb", "env_stage": "falkordb"}):
+            with self.assertRaises(ops.EmptyRefused, msg=kw):
+                self._guard(**kw)
 
     def test_the_cli_refuses_prod_and_a_missing_confirmation_and_sends_nothing(self):
         with self.assertRaises(SystemExit):
