@@ -459,6 +459,30 @@ Parameters:
     AllowedPattern: '^([A-Za-z][A-Za-z0-9_-]{0,63})?$'
     Description: >-
       FalkorDB graph key for the dual-write replay (GraphSyncFunction, GraphHealthMetricsFunction). Empty is valid only at stage neo4j.
+  GraphQueryApiReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  GraphHealthMetricsReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  ProdHealthMonitorReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  Neo4jBackupReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
   OpenSearchNatGatewaySubnetId:
     Type: AWS::EC2::Subnet::Id
     Default: subnet-21fa106b
@@ -497,6 +521,23 @@ Conditions:
   FalkorDBStageOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+  # ENC-TSK-T87-0G: one reader moves to FalkorDB alone. Each is the plane-and-stage condition ANDed with the reader's own setting.
+  ReadFlipGraphQueryApi: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref GraphQueryApiReadEngine, "falkordb"]
+  ReadFlipGraphHealthMetrics: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref GraphHealthMetricsReadEngine, "falkordb"]
+  ReadFlipProdHealthMonitor: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref ProdHealthMonitorReadEngine, "falkordb"]
+  ReadFlipNeo4jBackup: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref Neo4jBackupReadEngine, "falkordb"]
   # ENC-TSK-T85-0J: the stage is falkordb (FalkorDB is the primary): the second nightly export is then Neo4j's.
   FalkorDBStageIsPrimary: !Equals [!Ref GraphEngineStage, "falkordb"]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
@@ -2682,8 +2723,11 @@ Resources:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
-          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: GraphQueryApiReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipGraphQueryApi, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [ReadFlipGraphQueryApi, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
           COGNITO_CLIENT_ID: !Ref CognitoClientId
@@ -2870,7 +2914,9 @@ Resources:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
-          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: Neo4jBackupReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipNeo4jBackup, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           # ENC-TSK-T85-0J: the graph key the FalkorDB export reads (same form as the two other sites). Absent on production and on gamma at
           # stage neo4j, so the backup function renders exactly as before there.
@@ -3759,8 +3805,11 @@ Resources:
           DYNAMODB_TABLE_NAME: !Sub "devops-project-tracker${EnvironmentSuffix}"
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
-          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: ProdHealthMonitorReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipProdHealthMonitor, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [ReadFlipProdHealthMonitor, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           S3_HEALTH_BUCKET: !Ref S3Bucket
           GRAPH_SYNC_QUEUE_URL: !ImportValue
             Fn::Sub: ${DataStackName}-GraphSyncQueueUrl
@@ -3888,7 +3937,9 @@ Resources:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
-          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: GraphHealthMetricsReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipGraphHealthMetrics, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           CLOUDWATCH_NAMESPACE: Enceladus/GraphHealth

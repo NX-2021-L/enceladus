@@ -514,6 +514,31 @@ jobs:
             GRAPH_DUAL_WRITE_GRAPH=""
           fi
 
+          # ENC-TSK-T87-0G: one reader moves to FalkorDB alone. Gamma reads infrastructure/graph-plane/reader-engines.gamma.yaml (gamma's
+          # values only; the file is NOT a push path of this workflow: a flip is merge, plan-only dispatch, read the change set, apply
+          # dispatch). Production passes all four as "" explicitly (a stored value would otherwise stay: ENC-TSK-H05), whatever the file holds.
+          # Each key must appear exactly once with "" or falkordb; a flip at stage neo4j is refused (it would be inert and look like a change).
+          READER_GRAPH_QUERY_API=""; READER_GRAPH_HEALTH_METRICS=""; READER_PROD_HEALTH_MONITOR=""; READER_NEO4J_BACKUP=""
+          if [ -n "${ENVIRONMENT_SUFFIX}" ]; then
+            READER_FILE="infrastructure/graph-plane/reader-engines.gamma.yaml"
+            [ -f "${READER_FILE}" ] || { echo "::error::${READER_FILE} is missing"; exit 1; }
+            read_reader() {
+              local key="$1" n val
+              n="$(grep -c "^${key}:" "${READER_FILE}" || true)"
+              [ "${n}" = "1" ] || { echo "::error::${READER_FILE} must name ${key} exactly once (found ${n})" >&2; exit 1; }
+              grep -Eq "^${key}:[[:space:]]*(\"(falkordb)?\"|(falkordb)?)[[:space:]]*(#.*)?\$" "${READER_FILE}" || { echo "::error::${READER_FILE} ${key} is not empty or falkordb (line: $(grep "^${key}:" "${READER_FILE}"))" >&2; exit 1; }
+              val="$(sed -n "s/^${key}:[[:space:]]*\"\{0,1\}\([A-Za-z0-9-]*\)\"\{0,1\}[[:space:]]*\(#.*\)\{0,1\}\$/\1/p" "${READER_FILE}" | head -1)"
+              case "${val}" in ""|falkordb) ;; *) echo "::error::${READER_FILE} ${key} is '${val}', not empty or falkordb" >&2; exit 1;; esac
+              if [ "${val}" = "falkordb" ] && [ "${GRAPH_ENGINE_STAGE}" = "neo4j" ]; then echo "::error::${READER_FILE} flips ${key} while envs/gamma.yaml graph_engine_stage is neo4j" >&2; exit 1; fi
+              printf '%s' "${val}"
+            }
+            READER_GRAPH_QUERY_API="$(read_reader graph_query_api)"
+            READER_GRAPH_HEALTH_METRICS="$(read_reader graph_health_metrics)"
+            READER_PROD_HEALTH_MONITOR="$(read_reader prod_health_monitor)"
+            READER_NEO4J_BACKUP="$(read_reader neo4j_backup)"
+            if [ "${READER_GRAPH_QUERY_API}${READER_GRAPH_HEALTH_METRICS}${READER_PROD_HEALTH_MONITOR}${READER_NEO4J_BACKUP}" != "" ] && [ -z "${GRAPH_DUAL_WRITE_GRAPH}" ]; then echo "::error::a reader is flipped but envs/gamma.yaml graph_dual_write_graph is empty"; exit 1; fi
+          fi
+
           aws cloudformation deploy \
             --region "${AWS_REGION}" \
             --stack-name "${{ steps.params.outputs.stack_name }}" \
@@ -544,6 +569,10 @@ jobs:
               RhythmBeatsEnabled="${RHYTHM_BEATS_ENABLED}" \
               GraphEngineStage="${GRAPH_ENGINE_STAGE}" \
               GraphDualWriteGraph="${GRAPH_DUAL_WRITE_GRAPH}" \
+              GraphQueryApiReadEngine="${READER_GRAPH_QUERY_API}" \
+              GraphHealthMetricsReadEngine="${READER_GRAPH_HEALTH_METRICS}" \
+              ProdHealthMonitorReadEngine="${READER_PROD_HEALTH_MONITOR}" \
+              Neo4jBackupReadEngine="${READER_NEO4J_BACKUP}" \
               CursorWebhookSecret="${{ secrets.CURSOR_WEBHOOK_SECRET }}" 2>&1 | tee /tmp/plan-compute.log
               # ADE Component C (ENC-FTR-118): pass the Cursor webhook HMAC secret as a NoEcho
               # param so `aws cloudformation deploy` does not reuse/zero it (same value-strip class

@@ -401,7 +401,8 @@ class TestDeployYmlWiring(unittest.TestCase):
             "for the architecture guard to consume",
         )
         # resolve job's outputs: block must declare it.
-        outputs_match = re.search(r"outputs:\n((?: {6}\S.*\n)+)", self.text)
+        resolve_job = self.text[self.text.index("\n  resolve:\n"):]
+        outputs_match = re.search(r"outputs:\n((?: {6}\S.*\n)+)", resolve_job)
         self.assertIsNotNone(outputs_match, "could not find resolve job's outputs: block")
         self.assertIn("key_prefixes_json", outputs_match.group(1))
         # Existing outputs must be unchanged (spot-check a few names).

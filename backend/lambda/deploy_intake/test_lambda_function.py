@@ -387,5 +387,38 @@ class DeployIntakeRecordOnlyTests(unittest.TestCase):
             self.assertFalse(deploy_intake._coerce_record_only(value), value)
 
 
+class DeployHistoryRecordOnlyTests(unittest.TestCase):
+    """ENC-TSK-T84-0B (ENC-ISS-814): record-only deploys are listed in history."""
+
+    @staticmethod
+    def _row(**kv):
+        def attr(v):
+            return {"L": [{"S": x} for x in v]} if isinstance(v, list) else {"S": v}
+        return {k: attr(v) for k, v in kv.items()}
+
+    def _history(self, limit=10):
+        deploy = self._row(record_id="deploy#DEP-1", deploy_id="DEP-1", deployed_at="2026-12-01T00:00:00Z")
+        recorded = self._row(record_id="request#REQ-2", request_id="REQ-2", status="recorded",
+                             submitted_at="2026-12-02T00:00:00Z", changes=["commit_sha: abc"],
+                             summary="Gen2 Lambda deploy", deployment_type="lambda_update")
+
+        def query(**kw):
+            prefix = kw["ExpressionAttributeValues"][":prefix"]["S"]
+            return {"Items": [deploy] if prefix == "deploy#" else [recorded]}
+
+        with patch.object(deploy_intake, "_get_ddb") as ddb:
+            ddb.return_value.query.side_effect = query
+            resp = deploy_intake._handle_get_history("enceladus", limit)
+        return json.loads(resp["body"])["deployments"]
+
+    def test_record_only_deploy_is_listed_newest_first_with_commit_sha(self):
+        rows = self._history()
+        self.assertEqual([r["deploy_id"] for r in rows], ["REQ-2", "DEP-1"])
+        self.assertIn("commit_sha: abc", rows[0]["changes"])
+
+    def test_limit_applies_to_the_merged_list(self):
+        self.assertEqual([r["deploy_id"] for r in self._history(limit=1)], ["REQ-2"])
+
+
 if __name__ == "__main__":
     unittest.main()

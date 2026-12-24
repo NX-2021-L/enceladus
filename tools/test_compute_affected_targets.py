@@ -70,7 +70,8 @@ class ComputeAffectedTargetsTest(unittest.TestCase):
         self.assertTrue(result["full_scope"])
 
     def test_no_prior_deployment_forces_full_scope(self):
-        with patch.object(cat, "resolve_last_deployed_sha", lambda env, repo: None):
+        nothing = {"base_sha": None, "unfinished_shas": [], "failed_sha": None}
+        with patch.object(cat, "resolve_deploy_history", lambda env, repo: nothing):
             result = cat.compute("gamma", "org/repo", "headsha")
         self.assertTrue(result["full_scope"])
 
