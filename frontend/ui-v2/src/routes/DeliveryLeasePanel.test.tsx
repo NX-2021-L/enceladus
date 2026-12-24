@@ -24,6 +24,7 @@ vi.mock('../api/projects', async () => {
 })
 
 import { EscalationsRoute } from './EscalationsRoute'
+import './DeliveryLeasePanel' // the page loads it on demand; loaded here so a test does not wait for the first import
 import { formatLeaseTime, leaseRepoOf, leaseState } from './deliveryLease'
 import { useFeedBufferStore } from '../store/feedBufferStore'
 
