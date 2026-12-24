@@ -412,7 +412,8 @@ def test_a_gate_that_cannot_be_read_is_unavailable_and_names_io_as_the_next_step
 # ---------------------------------------------------------------------------- the order: deny-list, gate, run_mark, refusal
 
 
-@pytest.mark.parametrize("name", ["iam-deploy-role-patch.yml", "governance-prod-backstop-grant.yml", "cloudformation-github-roles-stack-deploy.yml", "opensearch-failover-drill.yml"])
+@pytest.mark.parametrize("name", ["iam-deploy-role-patch.yml", "governance-prod-backstop-grant.yml", "cloudformation-github-roles-stack-deploy.yml", "opensearch-failover-drill.yml",
+                                  "promote-gamma-to-prod-request.yml", "promote-merged-dispatch.yml", "surgical-fix-request.yml"])
 def test_the_deny_list_comes_first_even_with_a_proven_gate_and_a_run_mark(name):
     env = make(files={name: gated()})
     st, out = dispatch(env, workflow=name)

@@ -11210,7 +11210,7 @@
         },
         "guards": {
           "type": "behavior",
-          "definition": "WORKFLOW_IS_IOS (dispatch of iam-*, governance-prod-backstop-grant.yml, cloudformation-github-roles-stack-deploy.yml, opensearch-failover-drill.yml; shared-layer-build.yml only with dry_run true; numeric ids resolved to the file first), FORK_RUN_IS_IOS (head_repository is not the task's own repo; start and rerun), STALE_RUN (rerun of a push run of the working branch whose head_sha is not the branch tip), io_word (start and rerun, boolean, pull_request runs only: lifts the production-base rule and the delivery lease, audit line says the caller stated io's word, response on_io_word true; never for push or dispatch runs, waiting runs, runs whose own head branch is production, or fork runs; dispatch takes none)."
+          "definition": "WORKFLOW_IS_IOS (dispatch of iam-*, promote-gamma-to-prod-request.yml, promote-merged-dispatch.yml and surgical-fix-request.yml (started by events, ENC-TSK-U07), governance-prod-backstop-grant.yml, cloudformation-github-roles-stack-deploy.yml, opensearch-failover-drill.yml; shared-layer-build.yml only with dry_run true; numeric ids resolved to the file first), FORK_RUN_IS_IOS (head_repository is not the task's own repo; start and rerun), STALE_RUN (rerun of a push run of the working branch whose head_sha is not the branch tip), io_word (start and rerun, boolean, pull_request runs only: lifts the production-base rule and the delivery lease, audit line says the caller stated io's word, response on_io_word true; never for push or dispatch runs, waiting runs, runs whose own head branch is production, or fork runs; dispatch takes none)."
         },
         "run_cancel": {
           "type": "verb",
