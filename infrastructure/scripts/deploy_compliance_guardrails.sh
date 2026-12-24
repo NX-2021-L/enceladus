@@ -109,113 +109,13 @@ JSON
   log "[OK] seeded policy '${DOCUMENT_STORAGE_POLICY_ID}' in ${GOVERNANCE_POLICIES_TABLE}"
 }
 
-deploy_dashboard() {
-  local dashboard_file
-  dashboard_file="$(mktemp /tmp/agent-compliance-dashboard-XXXXXX.json)"
-
-  cat > "${dashboard_file}" <<JSON
-{
-  "widgets": [
-    {
-      "type": "metric",
-      "x": 0,
-      "y": 0,
-      "width": 12,
-      "height": 6,
-      "properties": {
-        "title": "Agent Compliance Table Activity",
-        "view": "timeSeries",
-        "stacked": false,
-        "region": "${REGION}",
-        "metrics": [
-          ["AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${AGENT_COMPLIANCE_TABLE}"],
-          [".", "ConsumedReadCapacityUnits", ".", "."],
-          [".", "SuccessfulRequestLatency", ".", "."],
-          [".", "UserErrors", ".", "."]
-        ],
-        "stat": "Sum",
-        "period": 300
-      }
-    },
-    {
-      "type": "metric",
-      "x": 12,
-      "y": 0,
-      "width": 12,
-      "height": 6,
-      "properties": {
-        "title": "Governance Policies Table Activity",
-        "view": "timeSeries",
-        "stacked": false,
-        "region": "${REGION}",
-        "metrics": [
-          ["AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${GOVERNANCE_POLICIES_TABLE}"],
-          [".", "ConsumedReadCapacityUnits", ".", "."],
-          [".", "SuccessfulRequestLatency", ".", "."],
-          [".", "UserErrors", ".", "."]
-        ],
-        "stat": "Sum",
-        "period": 300
-      }
-    },
-    {
-      "type": "metric",
-      "x": 0,
-      "y": 6,
-      "width": 12,
-      "height": 6,
-      "properties": {
-        "title": "Coordination + Bedrock Action Lambda Health",
-        "view": "timeSeries",
-        "stacked": false,
-        "region": "${REGION}",
-        "metrics": [
-          ["AWS/Lambda", "Errors", "FunctionName", "devops-coordination-api"],
-          [".", "Errors", "FunctionName", "enceladus-bedrock-agent-actions"],
-          [".", "Invocations", "FunctionName", "devops-coordination-api"],
-          [".", "Invocations", "FunctionName", "enceladus-bedrock-agent-actions"]
-        ],
-        "stat": "Sum",
-        "period": 300
-      }
-    },
-    {
-      "type": "metric",
-      "x": 12,
-      "y": 6,
-      "width": 12,
-      "height": 6,
-      "properties": {
-        "title": "Compliance Table Throttle/Failure Signals",
-        "view": "timeSeries",
-        "stacked": false,
-        "region": "${REGION}",
-        "metrics": [
-          ["AWS/DynamoDB", "ThrottledRequests", "TableName", "${AGENT_COMPLIANCE_TABLE}"],
-          [".", "SystemErrors", ".", "."]
-        ],
-        "stat": "Sum",
-        "period": 300
-      }
-    }
-  ]
-}
-JSON
-
-  aws cloudwatch put-dashboard \
-    --region "${REGION}" \
-    --dashboard-name "${DASHBOARD_NAME}" \
-    --dashboard-body "file://${dashboard_file}" >/dev/null
-
-  rm -f "${dashboard_file}"
-  log "[OK] dashboard updated: ${DASHBOARD_NAME}"
-}
+# ENC-TSK-T75-0P: deploy_dashboard removed. The Enceladus-Agent-Compliance dashboard was deleted on io's word (definition kept
+# in DOC-9088F4ADB837); this script no longer recreates it.
 
 main() {
   ensure_governance_policies_table
   ensure_agent_compliance_table
   seed_document_storage_policy
-  deploy_dashboard
   log "[SUCCESS] compliance guardrails infrastructure deployed"
 }
 
