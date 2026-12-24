@@ -24,6 +24,7 @@ import { TaskLane } from './TaskLane'
 import { TimeAxis } from './TimeAxis'
 import { WaveHeader } from './WaveHeader'
 import type { WaveOverrideMap } from './waveOverrides'
+import { RecordId } from '../components/RecordId'
 
 const plural = (n: number, one: string, many: string): string => (n === 1 ? one : many)
 const bodyIdOf = (key: string): string => `pl-body-${key.replace(/[^A-Za-z0-9_-]/g, '-')}`
@@ -66,7 +67,7 @@ export function PlanCard({ plan, overrides, onToggle, heldOpen, desktop = false 
   return (
     <section className="pl-card" id={plan.id} aria-label={plan.id}>
       <div className="pl-card__top">
-        <RecordLink id={plan.id} recordType="plan" className="enc-id" copyable />
+        <RecordLink id={plan.id} recordType="plan" className="enc-id" />
         {plan.project ? <span className="pl-proj">{plan.project}</span> : null}
         {plan.createdAt ? <time dateTime={plan.createdAt}>created {plan.createdText}</time> : null}
       </div>
@@ -92,7 +93,7 @@ export function PlanCard({ plan, overrides, onToggle, heldOpen, desktop = false 
         </p>
         {plan.chips.map((id) => (
           <Tag key={id} code>
-            {id}
+            <RecordId id={id} className="" />
           </Tag>
         ))}
         {plan.missing > 0 ? (

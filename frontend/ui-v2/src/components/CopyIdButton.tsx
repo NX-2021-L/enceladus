@@ -9,8 +9,7 @@ export const COPIED_CONFIRMATION_MS = 1500
 /**
  * ENC-TSK-R80-0H / ENC-FTR-151 — copy-the-bare-ID button.
  *
- * Rendered by RecordLink when `copyable` is set, and directly by RecordCard's
- * feed variant. Click (or Enter/Space) copies `id` without navigating
+ * Rendered by RecordLink and RecordId unless they are told not to. Click (or Enter/Space) copies `id` without navigating
  * (preventDefault + stopPropagation), then shows a "Copied" confirmation.
  *
  * `nested` renders a `span[role=button]` instead of a `<button>` for use inside
@@ -21,7 +20,7 @@ export const COPIED_CONFIRMATION_MS = 1500
  * The hit area is >= 32px (see copyIdButton.css) via negative margins, so it
  * adds no height/width to the row and cannot wrap or shift layout.
  */
-export function CopyIdButton({ id, nested = false }: { id: string; nested?: boolean }) {
+export function CopyIdButton({ id, nested = false }: { id: string | undefined; nested?: boolean }) {
   const [copied, setCopied] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -31,6 +30,9 @@ export function CopyIdButton({ id, nested = false }: { id: string; nested?: bool
     },
     [],
   )
+
+  // No id, nothing to copy: no button. Callers may pass an id the server left out.
+  if (!id) return null
 
   const doCopy = async () => {
     const ok = await copyText(id)

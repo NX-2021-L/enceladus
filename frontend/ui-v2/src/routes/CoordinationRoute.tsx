@@ -45,6 +45,8 @@ import { formatSessionCardDescription } from '../format/agentTypeLabel'
 import type { PropertyFilterQuery } from '../../../design-system-2/v2/components/PropertyFilter/PropertyFilter.jsx'
 import { applyTokens } from './applyCoordinationFilter'
 import './coordination.css'
+import { CopyIdButton } from '../components/CopyIdButton'
+import { RecordId } from '../components/RecordId'
 
 const EMPTY_FILTER: PropertyFilterQuery = { tokens: [], operation: 'and' }
 
@@ -177,9 +179,9 @@ export function CoordinationRoute() {
           columns={2}
           cardDefinition={{
             // ENC-TSK-P59 (obs 7): lesson title opens the lesson record page.
-            header: (row) => <RecordLink id={row.item_id}>{row.title}</RecordLink>,
+            header: (row) => <RecordLink id={row.item_id} noCopy="a title, not an id; the ID line below it has the button">{row.title}</RecordLink>,
             sections: [
-              { id: 'id', header: 'ID', content: (row) => row.item_id },
+              { id: 'id', header: 'ID', content: (row) => <RecordId id={row.item_id} /> },
               { id: 'status', header: 'Status', content: (row) => <StatusPill status={row.status} kind="lesson" /> },
               { id: 'provenance', header: 'Provenance', content: (row) => row.provenance },
             ],
@@ -204,10 +206,10 @@ export function CoordinationRoute() {
           columns={2}
           cardDefinition={{
             // ENC-TSK-P59 (obs 7): escalation cards open the decision cockpit.
-            header: (row) => <Link to="/escalations">{row.item_id ?? row.record_id ?? '(unknown)'}</Link>,
+            header: (row) => <span className="enc-record-link-copyable"><Link to="/escalations">{row.item_id ?? row.record_id ?? '(unknown)'}</Link><CopyIdButton id={row.item_id ?? row.record_id} /></span>,
             sections: [
               { id: 'status', header: 'Status', content: (row) => <StatusPill status={row.status} kind="escalation" /> },
-              { id: 'target', header: 'Target record', content: (row) => row.target_record_id ?? '—' },
+              { id: 'target', header: 'Target record', content: (row) => (row.target_record_id ? <RecordLink id={row.target_record_id} /> : '—') },
               { id: 'created_at', header: 'Created at', content: (row) => row.created_at },
             ],
           }}
@@ -227,7 +229,7 @@ export function CoordinationRoute() {
           cardDefinition={{
             header: (row) => row.initiative_title || row.request_id,
             sections: [
-              { id: 'id', header: 'Request ID', content: (row) => row.request_id },
+              { id: 'id', header: 'Request ID', content: (row) => <RecordId id={row.request_id} /> },
               { id: 'state', header: 'State', content: (row) => <StatusPill status={row.state} kind="coordination_request" /> },
               { id: 'project', header: 'Project', content: (row) => row.project_id },
               { id: 'updated_at', header: 'Updated at', content: (row) => row.updated_at },

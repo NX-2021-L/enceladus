@@ -14,6 +14,7 @@ import { RecipePlanView } from './RecipePlanView'
 import { errMsg, inputRows, parseRecipesSearch, versionOf } from './recipesView'
 import type { InputRow } from './recipesView'
 import './recipes.css'
+import { RecordId } from '../components/RecordId'
 
 const inputColumns: TableColumnDefinition<InputRow>[] = [
   { id: 'name', header: 'Input', cell: (r) => <code>{r.name}</code> },
@@ -98,9 +99,9 @@ export function RecipeDetailRoute() {
   useDocumentTitle(recipeId || 'Recipe')
   const client = createRecipeClient(project)
   const q = useQuery({ queryKey: ['recipes', 'get', project, recipeId, 'detail'], queryFn: () => client.recipes.get({ recipeId }) })
-  if (q.isPending) return <div className="ev2-recipes"><PageHeader title={recipeId} /><p role="status">Loading recipe...</p></div>
+  if (q.isPending) return <div className="ev2-recipes"><PageHeader title={<RecordId id={recipeId} className="" />} /><p role="status">Loading recipe...</p></div>
   if (q.isError || !q.data) {
-    return <div className="ev2-recipes"><PageHeader title={recipeId} /><p role="alert">Failed to load recipe: {errMsg(q.error)}</p></div>
+    return <div className="ev2-recipes"><PageHeader title={<RecordId id={recipeId} className="" />} /><p role="alert">Failed to load recipe: {errMsg(q.error)}</p></div>
   }
   const head = q.data.head as unknown as RecipeHead
   const version = versionOf(q.data)
@@ -114,7 +115,7 @@ export function RecipeDetailRoute() {
         actions={<Link to="/recipes" search={{ project }} className="ev2-recipes__link">All recipes</Link>}
       />
       <dl className="ev2-recipes__facts">
-        <dt>Record</dt><dd><code>{head.recipe_id}</code></dd>
+        <dt>Record</dt><dd><code><RecordId id={head.recipe_id} className="" /></code></dd>
         <dt>Lifecycle</dt><dd><span className="ev2-recipes__state" data-state={version?.status ?? 'draft'}>{version?.status ?? 'draft'}</span> (version {version?.version ?? '-'}, {q.data.resolved})</dd>
         <dt>Owner</dt><dd>{head.owner}</dd>
         <dt>Projects</dt><dd>{head.project_ids.join(', ') || '-'}</dd>

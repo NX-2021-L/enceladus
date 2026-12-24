@@ -7,6 +7,7 @@ import { documentHref } from './recordLink'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import type { Document } from '../types/records'
 import './governance.css'
+import { RecordId } from '../components/RecordId'
 
 /** The governed tracker is single-project today (ENC-TSK-M37): the project
  *  picker this route used to carry was pure redundancy -- a select with one
@@ -43,7 +44,7 @@ export function GovernanceRoute() {
         id: 'documentId',
         header: 'Document',
         content: (doc: Document) => (
-          <span className="governance-route__card-id">{doc.document_id}</span>
+          <RecordId id={doc.document_id} className="governance-route__card-id" />
         ),
       },
       {
