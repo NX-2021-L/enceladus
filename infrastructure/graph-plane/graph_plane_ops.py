@@ -10,6 +10,9 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
   probe           the engine answers from outside its host: op health, then RETURN 1 on a scratch graph
   statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
                   an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
+  empty-graph     the way back from a wrong load: count a graph key's nodes and relationships (the default) or, with --apply,
+                  delete them in bounded batches and read again; refuses unless the key is typed twice and gamma's graph engine
+                  stage is neo4j in the manifest and in envs/gamma.yaml; red unless it ends at 0 nodes and 0 relationships
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -903,6 +906,109 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 
 
 # ------------------------------------------------------------------------------------------------
+# empty-graph (ENC-TSK-T85-0N): the way back from a wrong load. The graph function has no drop operation, so the graph is emptied
+# with ordinary statements in bounded batches; the key itself stays, empty, which is what the load's emptiness check accepts.
+# ------------------------------------------------------------------------------------------------
+EMPTY_BATCH = 5000
+EMPTY_MAX_BATCHES = 2000  # about ten million nodes at the default batch: a runaway stops here, red
+REPO_ROOT_REL = ("..", "..")
+
+
+class EmptyRefused(Exception):
+    """A refusal: nothing was read from or written to the graph."""
+
+
+def _repo_file(*parts: str) -> str:
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    return _os.path.normpath(_os.path.join(here, *REPO_ROOT_REL, *parts))
+
+
+def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None,
+                       env_path: Optional[str] = None) -> Dict[str, Any]:
+    """Every refusal, before any statement: the key typed twice and equal; gamma's engine stage is neo4j in BOTH places that
+    state it (the manifest's expected_graph_engine.gamma and envs/gamma.yaml graph_engine_stage). A stage of dual-write or
+    falkordb means the graph is no longer only a trial copy, so it is never emptied by this command."""
+    if not graph or graph != confirm_graph:
+        raise EmptyRefused("the graph key must be typed twice and match (--graph and --confirm-graph)")
+    if not GRAPH_RE.match(graph):
+        raise EmptyRefused("the graph key is not a valid key")
+    try:
+        with open(manifest_path or _repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read expected_graph_engine from the manifest: {exc}") from exc
+    if stage != "neo4j":
+        raise EmptyRefused(f"the manifest says gamma's graph engine is {stage!r}, not 'neo4j': this graph may be live")
+    try:
+        with open(env_path or _repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read envs/gamma.yaml: {exc}") from exc
+    if not m or m.group(1) != "neo4j":
+        raise EmptyRefused(f"envs/gamma.yaml graph_engine_stage is {m.group(1) if m else 'missing'!r}, not 'neo4j': "
+                           "dual-write may be on")
+    return {"manifest_stage": stage, "env_stage": m.group(1)}
+
+
+def _counts(fn: GraphFunction) -> Tuple[int, int]:
+    n = fn.query("MATCH (n) RETURN count(n) AS c")
+    r = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")
+    return int(n[0]["c"]) if n else -1, int(r[0]["c"]) if r else -1
+
+
+TRIAL_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*-(?:t83-0d|probe)-[0-9a-f]{8}$")  # the keys statement-run and probe leave behind
+TRIAL_NODES = 250
+TRIAL_BATCH = 100
+
+
+def empty_graph_trial(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    """Prove the delete path on the engine without touching a real graph: only on a key statement-run or probe left behind and
+    only while it is empty, create 250 nodes and 249 relationships, then empty it in batches of 100 (three batches) and read
+    0 and 0. Anything else is refused before a statement."""
+    if not TRIAL_KEY_RE.match(fn.graph):
+        raise EmptyRefused("--trial runs only on a scratch key left by statement-run or probe (name ends -t83-0d-<8 hex> or -probe-<8 hex>)")
+    nodes, rels = _counts(fn)
+    if nodes != 0 or rels != 0:
+        raise EmptyRefused(f"--trial runs only on an EMPTY scratch key; this one holds {nodes} nodes and {rels} relationships")
+    fn.query(f"UNWIND range(1, {TRIAL_NODES}) AS i CREATE (:TrialNode {{i: i}})")
+    fn.query("MATCH (a:TrialNode), (b:TrialNode) WHERE b.i = a.i + 1 CREATE (a)-[:TRIAL_NEXT]->(b)")
+    ev = empty_graph(fn, run_id, apply=True, batch=TRIAL_BATCH)
+    ev["trial"] = {"seeded_nodes": TRIAL_NODES, "seeded_relationships": TRIAL_NODES - 1}
+    ev["passed"] = bool(ev["passed"]) and ev["before"] == {"nodes": TRIAL_NODES, "relationships": TRIAL_NODES - 1} \
+        and ev.get("batches") == 3
+    return ev
+
+
+def empty_graph(fn: GraphFunction, run_id: str, apply: bool = False, batch: int = EMPTY_BATCH,
+                max_batches: int = EMPTY_MAX_BATCHES) -> Dict[str, Any]:
+    """Count; with ``apply`` delete in bounded batches, then read again. Red unless it ends at 0 nodes and 0 relationships
+    (an apply), or reports the counts (a dry run, the default)."""
+    ev: Dict[str, Any] = {"command": "empty-graph", "run_id": run_id, "graph": fn.graph, "apply": apply, "batch": batch}
+    nodes, rels = _counts(fn)
+    ev["before"] = {"nodes": nodes, "relationships": rels}
+    if not apply:
+        ev["passed"] = None  # a dry run only counts
+        return ev
+    batches = 0
+    deleted = 0
+    while nodes > 0 and batches < max_batches:
+        fn.query("MATCH (n) WITH n LIMIT $b DETACH DELETE n", {"b": int(batch)})
+        batches += 1
+        left, _ = _counts(fn)
+        deleted += nodes - left if left >= 0 else 0
+        if left < 0 or left >= nodes:  # no progress: stop and report, red
+            nodes = left
+            break
+        nodes = left
+    # relationships between nodes go with the nodes; a relationship count above 0 with no nodes cannot happen, but it is read
+    after_n, after_r = _counts(fn)
+    ev.update({"batches": batches, "nodes_deleted": deleted, "after": {"nodes": after_n, "relationships": after_r}})
+    ev["passed"] = after_n == 0 and after_r == 0
+    return ev
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -915,6 +1021,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"],
                        help="stdout always prints; function sends chunks through op=evidence of the graph function "
                             "(its own log group, prefix GRAPH_EVIDENCE); log-group needs --evidence-log-group")
+    se = sub.add_parser("empty-graph")
+    se.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    se.add_argument("--graph", required=True, help="graph key to empty")
+    se.add_argument("--confirm-graph", default="", help="the same key again; the command refuses unless they match")
+    se.add_argument("--apply", action="store_true", help="delete; without it the command only counts (the default)")
+    se.add_argument("--trial", action="store_true",
+                    help="prove the delete path: on an EMPTY scratch key left by statement-run or probe only, seed 250 nodes, "
+                         "empty them in batches of 100, read 0 and 0")
+    se.add_argument("--evidence-log-group", default="")
+    se.add_argument("--evidence-stream", default="")
+    se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -926,8 +1043,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     run_id = uuid.uuid4().hex
     fn = GraphFunction(a.plane, a.graph)
+    if a.cmd == "empty-graph":
+        try:
+            guards = empty_graph_guards(a.graph, a.confirm_graph)
+            if a.trial and not TRIAL_KEY_RE.match(a.graph):
+                raise EmptyRefused("--trial runs only on a scratch key left by statement-run or probe")
+        except EmptyRefused as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
     try:
-        if a.cmd == "probe":
+        if a.cmd == "empty-graph":
+            fn.health()
+            evidence = empty_graph_trial(fn, run_id) if a.trial else empty_graph(fn, run_id, a.apply)
+            evidence["guards"] = guards
+        elif a.cmd == "probe":
             evidence = probe(fn, run_id)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
@@ -941,6 +1070,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             import boto3
 
             evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors)
+    except EmptyRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
         return 2

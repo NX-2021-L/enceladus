@@ -782,6 +782,208 @@ class EnsureIndexesTests(unittest.TestCase):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
 
 
+class EmptyGraphTests(unittest.TestCase):
+    """ENC-TSK-T85-0N: the guarded way back from a wrong load."""
+
+    def _files(self, manifest_stage="neo4j", env_stage="neo4j"):
+        import os
+        import tempfile
+
+        d = tempfile.mkdtemp()
+        m = os.path.join(d, "manifest.json")
+        e = os.path.join(d, "gamma.yaml")
+        with open(m, "w") as fh:
+            json.dump({"expected_graph_engine": {"gamma": manifest_stage, "prod": "neo4j"}}, fh)
+        with open(e, "w") as fh:
+            fh.write(f'graph_engine_stage: "{env_stage}"  # a comment\ngraph_dual_write_graph: ""\n')
+        return m, e
+
+    def _guard(self, graph="g", confirm="g", **kw):
+        m, e = self._files(**kw)
+        return ops.empty_graph_guards(graph, confirm, m, e)
+
+    # one test per refusal
+    def test_refuses_when_the_key_is_not_typed_twice(self):
+        for graph, confirm in (("g", ""), ("g", "h"), ("", ""), ("enceladus", "enceladus2")):
+            with self.assertRaises(ops.EmptyRefused, msg=(graph, confirm)):
+                self._guard(graph, confirm)
+
+    def test_refuses_an_invalid_key(self):
+        with self.assertRaises(ops.EmptyRefused):
+            self._guard("a b", "a b")
+
+    def test_refuses_when_the_manifest_says_the_engine_is_not_neo4j(self):
+        for stage in ("dual-write", "falkordb", "", "something"):
+            with self.assertRaises(ops.EmptyRefused, msg=stage):
+                self._guard(manifest_stage=stage)
+
+    def test_refuses_when_gamma_env_says_dual_write_is_on(self):
+        for stage in ("dual-write", "falkordb"):
+            with self.assertRaises(ops.EmptyRefused, msg=stage):
+                self._guard(env_stage=stage)
+
+    def test_refuses_when_a_stage_file_cannot_be_read(self):
+        with self.assertRaises(ops.EmptyRefused):
+            ops.empty_graph_guards("g", "g", "/nonexistent/manifest.json", "/nonexistent/gamma.yaml")
+        m, _ = self._files()
+        with self.assertRaises(ops.EmptyRefused):
+            ops.empty_graph_guards("g", "g", m, "/nonexistent/gamma.yaml")
+
+    def test_a_clean_neo4j_stage_passes_and_every_other_stage_is_refused(self):
+        self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})  # the positive case, so a refusal means something
+        self.assertEqual(self._guard("enceladus-trial", "enceladus-trial")["env_stage"], "neo4j")
+
+    def test_the_real_repo_files_pass_while_gamma_is_at_neo4j(self):
+        self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+
+    def test_the_cli_refuses_prod_and_a_missing_confirmation_and_sends_nothing(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["empty-graph", "--plane", "prod", "--graph", "g", "--confirm-graph", "g"])
+        calls = []
+        orig = ops.GraphFunction._boto_invoke
+        ops.GraphFunction._boto_invoke = lambda self, payload: calls.append(payload) or {}
+        try:
+            self.assertEqual(ops.main(["empty-graph", "--plane", "gamma", "--graph", "g"]), 2)
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+        self.assertEqual(calls, [])
+
+    # behaviour
+    class _G(ops.GraphFunction):
+        """A graph that holds n nodes and r relationships and deletes `batch` nodes per delete statement."""
+
+        def __init__(self, n, r, stuck=False):
+            super().__init__("gamma", "g", invoke=lambda p: {})
+            self.n, self.r, self.stuck, self.log = n, r, stuck, []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher == "MATCH (n) RETURN count(n) AS c":
+                return [{"c": self.n}]
+            if cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
+                return [{"c": self.r}]
+            if "DETACH DELETE" in cypher:
+                if not self.stuck:
+                    self.n = max(0, self.n - params["b"])
+                    self.r = 0 if self.n == 0 else self.r
+                return []
+            raise AssertionError(cypher)
+
+    # the trial: proves the delete path on the engine without a real graph
+    class _T(ops.GraphFunction):
+        def __init__(self, graph, n=0, r=0):
+            super().__init__("gamma", graph, invoke=lambda p: {})
+            self.n, self.r, self.log = n, r, []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher == "MATCH (n) RETURN count(n) AS c":
+                return [{"c": self.n}]
+            if cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
+                return [{"c": self.r}]
+            if cypher.startswith("UNWIND range"):
+                self.n = 250
+            elif "CREATE (a)-[:TRIAL_NEXT]->(b)" in cypher:
+                self.r = 249
+            elif "DETACH DELETE" in cypher:
+                self.n = max(0, self.n - params["b"])
+                self.r = 0 if self.n == 0 else self.r
+            return []
+
+    def test_the_trial_seeds_empties_in_three_batches_and_reads_zero(self):
+        g = self._T("seam-stmt-t83-0d-8bf8a61e")
+        ev = ops.empty_graph_trial(g, "r")
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["before"], {"nodes": 250, "relationships": 249})
+        self.assertEqual((ev["batches"], ev["after"]), (3, {"nodes": 0, "relationships": 0}))
+        self.assertEqual(ev["trial"], {"seeded_nodes": 250, "seeded_relationships": 249})
+
+    def test_the_trial_refuses_a_real_key_before_any_statement(self):
+        for key in ("enceladus", "enceladus-trial", "seam-stmt", "x-t83-0d-ZZZZZZZZ", "x-t83-0d-8bf8a61"):
+            g = self._T(key)
+            with self.assertRaises(ops.EmptyRefused, msg=key):
+                ops.empty_graph_trial(g, "r")
+            self.assertEqual(g.log, [], key)
+
+    def test_the_trial_refuses_a_scratch_key_that_holds_anything(self):
+        for n, r in ((1, 0), (0, 1), (500, 40)):
+            g = self._T("seam-stmt-t83-0d-8bf8a61e", n, r)
+            with self.assertRaises(ops.EmptyRefused):
+                ops.empty_graph_trial(g, "r")
+            self.assertFalse([c for c in g.log if "CREATE" in c or "DELETE" in c])
+
+    def test_the_trial_is_red_when_the_delete_does_not_work(self):
+        g = self._T("seam-stmt-probe-8bf8a61e")
+        orig = g.query
+
+        def q(cypher, params=None, graph=None):
+            if "DETACH DELETE" in cypher:
+                g.log.append(cypher)
+                return []  # accepted, removes nothing
+            return orig(cypher, params, graph)
+
+        g.query = q
+        self.assertFalse(ops.empty_graph_trial(g, "r")["passed"])
+
+    def test_the_cli_trial_refuses_a_real_key(self):
+        calls = []
+        orig = ops.GraphFunction._boto_invoke
+        ops.GraphFunction._boto_invoke = lambda self, payload: calls.append(payload) or {}
+        try:
+            self.assertEqual(ops.main(["empty-graph", "--plane", "gamma", "--graph", "enceladus",
+                                       "--confirm-graph", "enceladus", "--trial"]), 2)
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+        self.assertEqual(calls, [])
+
+    def test_a_dry_run_only_counts_and_deletes_nothing(self):
+        g = self._G(12000, 30000)
+        ev = ops.empty_graph(g, "r")
+        self.assertEqual(ev["before"], {"nodes": 12000, "relationships": 30000})
+        self.assertIsNone(ev["passed"])
+        self.assertFalse(any("DELETE" in c for c in g.log))
+
+    def test_apply_deletes_in_bounded_batches_and_ends_at_zero(self):
+        g = self._G(12000, 30000)
+        ev = ops.empty_graph(g, "r", apply=True, batch=5000)
+        self.assertEqual((ev["batches"], ev["nodes_deleted"]), (3, 12000))
+        self.assertEqual(ev["after"], {"nodes": 0, "relationships": 0})
+        self.assertTrue(ev["passed"])
+        self.assertTrue(all("LIMIT $b" in c for c in g.log if "DELETE" in c))  # never one unbounded delete
+
+    def test_apply_on_an_empty_graph_is_green_and_deletes_nothing(self):
+        g = self._G(0, 0)
+        ev = ops.empty_graph(g, "r", apply=True)
+        self.assertTrue(ev["passed"])
+        self.assertFalse(any("DELETE" in c for c in g.log))
+
+    def test_apply_is_red_when_the_graph_does_not_empty(self):
+        g = self._G(100, 50, stuck=True)  # the engine accepts the delete and removes nothing
+        ev = ops.empty_graph(g, "r", apply=True, batch=10)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["after"]["nodes"], 100)
+        self.assertEqual(ev["batches"], 1)  # it stops at the first batch that makes no progress
+
+    def test_apply_is_red_when_relationships_remain(self):
+        g = self._G(10, 5)
+        orig = g.query
+
+        def q(cypher, params=None, graph=None):
+            r = orig(cypher, params, graph)
+            if cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
+                return [{"c": 3}]
+            return r
+
+        g.query = q
+        self.assertFalse(ops.empty_graph(g, "r", apply=True)["passed"])
+
+    def test_a_runaway_stops_at_the_batch_cap(self):
+        g = self._G(1000, 0)
+        ev = ops.empty_graph(g, "r", apply=True, batch=1, max_batches=3)
+        self.assertEqual(ev["batches"], 3)
+        self.assertFalse(ev["passed"])
+
+
 class EmitTests(unittest.TestCase):
     def test_log_events_written_to_stream(self):
         logs = MagicMock()
