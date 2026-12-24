@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.36",
-  "updated_at": "2026-12-24T22:00:00Z",
-  "last_change_summary": "ENC-TSK-T84-0B (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. Read-only merge; nothing new is written and no version is assigned.",
+  "version": "2026-12-24.42",
+  "updated_at": "2026-12-24T22:20:00Z",
+  "last_change_summary": "ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default.",
   "owners": [
     "enceladus-platform"
   ],
