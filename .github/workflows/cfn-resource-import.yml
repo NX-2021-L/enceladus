@@ -289,6 +289,16 @@ jobs:
             --change-set-name "${CSN}" \
             --output json > /tmp/changeset.json
           echo "=== change-set summary ==="
+          # ENC-TSK-T84-0D (ENC-ISS-928): a stack that already matches its template gives a FAILED
+          # change set with no changes. It cannot be executed.
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          d = json.load(open('/tmp/changeset.json'))
+          reason = d.get('StatusReason', '')
+          empty = (d.get('Status') == 'FAILED' and not d.get('Changes')
+                   and ("didn't contain changes" in reason or 'No updates are to be performed' in reason))
+          print(f"empty={'true' if empty else 'false'}")
+          PY
           python3 -c "import json; d=json.load(open('/tmp/changeset.json')); print('Status:',d.get('Status'),'| StatusReason:',d.get('StatusReason','')); [print(' ',c['ResourceChange'].get('Action'), c['ResourceChange'].get('ResourceType'), c['ResourceChange'].get('LogicalResourceId'), 'Replacement=',c['ResourceChange'].get('Replacement')) for c in d.get('Changes',[])]"
 
       - name: "FAIL-CLOSED GATE: assert change-set is Import/no-op only"
@@ -322,8 +332,20 @@ jobs:
             --change-set-name "${CSN}" || true
           echo "PREVIEW PASSED — the next change-set for ${{ inputs.stack_name }} is non-destructive."
 
+      - name: Empty change-set — delete it, nothing to execute
+        if: ${{ !inputs.preview_only && steps.describe.outputs.empty == 'true' }}
+        env:
+          CSN: ${{ steps.op.outputs.change_set_name }}
+        run: |
+          set -euo pipefail
+          aws cloudformation delete-change-set \
+            --region "${AWS_REGION}" \
+            --stack-name "${{ inputs.stack_name }}" \
+            --change-set-name "${CSN}"
+          echo "The stack already matches the template: empty change-set deleted, nothing executed."
+
       - name: Execute change-set
-        if: ${{ !inputs.preview_only }}
+        if: ${{ !inputs.preview_only && steps.describe.outputs.empty != 'true' }}
         env:
           CSN: ${{ steps.op.outputs.change_set_name }}
         run: |
@@ -334,7 +356,7 @@ jobs:
             --change-set-name "${CSN}"
 
       - name: Wait for stack to reach a completed state
-        if: ${{ !inputs.preview_only }}
+        if: ${{ !inputs.preview_only && steps.describe.outputs.empty != 'true' }}
         run: |
           set +e
           # ENC-ISS-688 / ENC-TSK-P35. DO NOT CHAIN `aws cloudformation wait`.
