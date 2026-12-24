@@ -357,8 +357,6 @@ jobs:
       # job, so a stale test (ENC-TSK-T83-0J) and the seam's behaviour went unchecked. graph_sync is on
       # the path because every caller imports graph_repo from it (it ships through .build_extras);
       # shared_layer/python carries enceladus_shared, which the rhythm-stanza tests import.
-      - name: THROWAWAY red proof
-        run: exit 1
       - name: Graph caller unit suites (ENC-ISS-958)
         run: |
           set -euo pipefail
