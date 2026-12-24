@@ -80,6 +80,34 @@ REL_PAGE_CYPHER = (
     "ORDER BY eid LIMIT $page"
 )
 
+# ENC-TSK-T85-0J: the FalkorDB form of the two page queries. FalkorDB has no elementId; id() is its internal integer id, kept in the file as
+# the string 'fk:<id>' so the loader (which only needs a non-empty string and matching start/end eids) reads it unchanged. The relationship
+# query returns the same columns as the Neo4j one (same keys, same labels). With the engine at neo4j NOTHING below is used and the two
+# statements above are byte for byte the pre-existing ones (the no-op snapshot test pins them).
+NODE_PAGE_CYPHER_FALKORDB = (
+    "MATCH (n) WHERE id(n) > $after "
+    "RETURN id(n) AS eid, labels(n) AS labels, properties(n) AS props "
+    "ORDER BY eid LIMIT $page"
+)
+REL_PAGE_CYPHER_FALKORDB = (
+    "MATCH (a)-[r]->(b) WHERE id(r) > $after "
+    "RETURN id(r) AS eid, type(r) AS type, properties(r) AS props, "
+    "id(a) AS start_eid, id(b) AS end_eid, "
+    "labels(a) AS start_labels, labels(b) AS end_labels, "
+    + _COALESCE_A + " AS start_key, " + _COALESCE_B + " AS end_key "
+    "ORDER BY eid LIMIT $page"
+)
+FALKORDB_NODE_PAGE = 200      # nodes carry titles, descriptions and a 256-float embedding: about 5 KB a row
+FALKORDB_REL_PAGE = 1000
+RESPONSE_LIMIT_BYTES = 6291556  # a synchronous Lambda response may not exceed this
+NEAR_LIMIT = 0.8                # an answer above this share of the limit halves the page size for the pages after it
+FALKORDB_SUBDIR = "falkordb/"   # under <prefix><env>/, so the plane's read grant on neo4j-backups/<env>/* covers it and latest.json is its own
+
+
+class PageTooLarge(RuntimeError):
+    """A single row does not fit in one function response: the export cannot be written, and says so (never a cut page)."""
+
+
 # S3 multipart tuning. Concurrency x chunk size bounds the buffered bytes.
 _MULTIPART_BYTES = 8 * 1024 * 1024
 _UPLOAD_CONCURRENCY = 4
@@ -147,6 +175,27 @@ def _get_cloudwatch():
             "cloudwatch", region_name=os.environ.get("AWS_REGION", "us-west-2")
         )
     return _cloudwatch
+
+
+def _source_engine():
+    """Which graph this run exports. Neo4j unless the stage is falkordb or BACKUP_SOURCE_ENGINE says falkordb (the way to export the second
+    engine while Neo4j is still the primary, for the round-trip proof)."""
+    forced = (os.environ.get("BACKUP_SOURCE_ENGINE") or "").strip().lower()
+    if forced in ("neo4j", "falkordb"):
+        return forced
+    return "falkordb" if (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "falkordb" else "neo4j"
+
+
+def _open_falkordb_reader():
+    """A read-only repository over the plane's graph function (op=query) with a budget that covers a whole export; the function's own
+    timeout is 30 s, so one read may take up to 25."""
+    import graph_repo
+
+    fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
+    graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
+    if not fn or not graph:
+        raise BackupError("connect", "falkordb export needs FALKORDB_FUNCTION_NAME and GRAPH_DUAL_WRITE_GRAPH")
+    return graph_repo.FunctionReadRepository(fn, graph, read_timeout_s=25.0, budget_s=float(os.environ.get("BACKUP_READ_BUDGET_S", "780")))
 
 
 def _open_driver(creds):
@@ -282,6 +331,9 @@ def iter_pages(driver, cypher, page_size=PAGE_SIZE, database=None, max_pages=Non
     transaction is issued, so at most one page is resident. Each page is its own
     read transaction; ``eid`` of the last row seeds the next page.
     """
+    if _is_falkordb(driver):
+        yield from _iter_pages_falkordb(driver, cypher, page_size, max_pages)
+        return
     after = ""
     pages = 0
     session_kwargs = {"database": database} if database else {}
@@ -297,11 +349,55 @@ def iter_pages(driver, cypher, page_size=PAGE_SIZE, database=None, max_pages=Non
             after = rows[-1]["eid"]
 
 
+def _is_falkordb(driver):
+    return getattr(driver, "engine_name", "neo4j") == "falkordb"
+
+
+def _eid(value):
+    """The id as the file keeps it: Neo4j's elementId string unchanged; FalkorDB's integer id as 'fk:<id>'."""
+    return "fk:%d" % value if isinstance(value, int) and not isinstance(value, bool) else value
+
+
+def _too_big(exc):
+    text = str(exc)
+    return "ResponseSizeTooLarge" in text or "payload size exceeded" in text.lower()
+
+
+def _iter_pages_falkordb(reader, cypher, page_rows, max_pages=None):
+    """Keyset pages by integer id with a page size that follows the answer size: an answer above NEAR_LIMIT of the 6 MB limit halves
+    the size of the pages after it; an answer REFUSED for size is read again from the same place with half the rows; a single row that
+    is refused raises PageTooLarge. A page is never cut."""
+    after = -1
+    pages = 0
+    size = page_rows
+    while True:
+        try:
+            rows = reader.read(cypher, {"after": after, "page": size})
+        except Exception as exc:
+            if not _too_big(exc):
+                raise
+            if size <= 1:
+                raise PageTooLarge("one row does not fit in a function response (%d bytes limit)" % RESPONSE_LIMIT_BYTES) from exc
+            size = max(1, size // 2)
+            logger.warning("[WARN] page refused for size; repeating the page with %d rows", size)
+            continue
+        if not rows:
+            return
+        pages += 1
+        yield rows
+        if len(rows) < size or (max_pages is not None and pages >= max_pages):
+            return
+        after = rows[-1]["eid"]
+        if getattr(reader, "last_response_bytes", 0) > NEAR_LIMIT * RESPONSE_LIMIT_BYTES and size > 1:
+            size = max(1, size // 2)
+            logger.warning("[WARN] a page came near the response limit; the next pages have %d rows", size)
+
+
 def node_record(row):
     props = row.get("props") or {}
     key_prop, key = stable_key(props)
     return {
-        "eid": row["eid"],
+        "eid": _eid(row["eid"]),
         "labels": list(row.get("labels") or []),
         "key_prop": key_prop,
         "key": key,
@@ -311,10 +407,10 @@ def node_record(row):
 
 def relationship_record(row):
     return {
-        "eid": row["eid"],
+        "eid": _eid(row["eid"]),
         "type": row["type"],
-        "start_eid": row["start_eid"],
-        "end_eid": row["end_eid"],
+        "start_eid": _eid(row["start_eid"]),
+        "end_eid": _eid(row["end_eid"]),
         "start_key": row.get("start_key"),
         "end_key": row.get("end_key"),
         "start_labels": list(row.get("start_labels") or []),
@@ -323,35 +419,72 @@ def relationship_record(row):
     }
 
 
-def export_nodes(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None):
-    """Stream every node into ``sink(record)``. Returns (count, per_label_counts)."""
+def export_nodes(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None):
+    """Stream every node into ``sink(record)``. Returns (count, per_label_counts). ``seen`` (FalkorDB only) collects the distinct ids."""
     per_label = Counter()
     count = 0
-    for page in iter_pages(driver, NODE_PAGE_CYPHER, page_size, database, max_pages):
-        for row in page:
+    fk = _is_falkordb(driver)
+    cypher = NODE_PAGE_CYPHER_FALKORDB if fk else NODE_PAGE_CYPHER
+    page = FALKORDB_NODE_PAGE if fk else page_size
+    for rows in iter_pages(driver, cypher, page, database, max_pages):
+        for row in rows:
             rec = node_record(row)
             sink(rec)
             count += 1
+            if seen is not None:
+                seen.add(rec["eid"])
             for label in rec["labels"]:
                 per_label[label] += 1
     return count, dict(sorted(per_label.items()))
 
 
-def export_relationships(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None):
+def export_relationships(driver, sink, page_size=PAGE_SIZE, database=None, max_pages=None, seen=None):
     """Stream every relationship into ``sink(record)``. Returns (count, per_type_counts)."""
     per_type = Counter()
     count = 0
-    for page in iter_pages(driver, REL_PAGE_CYPHER, page_size, database, max_pages):
-        for row in page:
+    fk = _is_falkordb(driver)
+    cypher = REL_PAGE_CYPHER_FALKORDB if fk else REL_PAGE_CYPHER
+    page = FALKORDB_REL_PAGE if fk else page_size
+    for rows in iter_pages(driver, cypher, page, database, max_pages):
+        for row in rows:
             rec = relationship_record(row)
             sink(rec)
             count += 1
+            if seen is not None:
+                seen.add(rec["eid"])
             per_type[rec["type"]] += 1
     return count, dict(sorted(per_type.items()))
 
 
+def collect_schema_falkordb(reader):
+    """The FalkorDB form of the schema file, in the shape the plane's reader summarises (Neo4j-style index rows): CALL db.indexes() mapped to
+    {name, type, entityType, labelsOrTypes, properties, state}. FalkorDB has no constraint listing the export reads: constraints are []."""
+    rows = reader.read("CALL db.indexes()")
+    indexes = []
+    for r in rows:
+        labels = r.get("label")
+        types = r.get("types") or {}
+        kinds = sorted({t for v in types.values() for t in (v if isinstance(v, list) else [v])}) or ["RANGE"]
+        indexes.append({"name": "fk_%s_%s" % (labels, "_".join(r.get("properties") or [])), "type": kinds[0],
+                        "entityType": str(r.get("entitytype", "NODE")), "labelsOrTypes": [labels] if labels else None,
+                        "properties": list(r.get("properties") or []), "state": r.get("status"), "options": r.get("options")})
+    labels = [r["label"] for r in reader.read("CALL db.labels() YIELD label RETURN label")]
+    rel_types = [r["relationshipType"] for r in reader.read("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")]
+    return {
+        "constraints": [],
+        "indexes": indexes,
+        "vector_indexes": [i for i in indexes if i["type"].upper() == "VECTOR"],
+        "labels": sorted(labels),
+        "relationship_types": sorted(rel_types),
+        "server": {"version": None, "edition": "falkordb", "components": []},
+        "stable_key_order": list(STABLE_KEY_PROPS),
+    }
+
+
 def collect_schema(driver, database=None):
     """SHOW CONSTRAINTS / INDEXES (vector index options included), inventories, version."""
+    if _is_falkordb(driver):
+        return collect_schema_falkordb(driver)
     session_kwargs = {"database": database} if database else {}
     with driver.session(**session_kwargs) as session:
         constraints = [dict(r) for r in session.run("SHOW CONSTRAINTS YIELD *")]
@@ -464,19 +597,49 @@ def _dry_run(driver, database, stage):
     }
 
 
+def _graph_counts(reader):
+    n = reader.read("MATCH (n) RETURN count(n) AS c")
+    r = reader.read("MATCH ()-[r]->() RETURN count(r) AS c")
+    return {"nodes": int(n[0]["c"]) if n else -1, "relationships": int(r[0]["c"]) if r else -1}
+
+
+def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_rels):
+    """Rows move under writes (a row can be read twice or missed at a page boundary). The distinct ids exported must lie inside the range
+    the counts read before and after span, give or take no more than the change between those two counts; a row written twice (rows !=
+    distinct ids) is red at once. Both counts and the verdict go into the manifest."""
+    out = {"ok": True}
+    for kind, distinct, rows in (("nodes", distinct_nodes, rows_nodes), ("relationships", distinct_rels, rows_rels)):
+        b, a = before[kind], after[kind]
+        lo, hi = min(a, b), max(a, b)
+        change = hi - lo
+        gap = lo - distinct if distinct < lo else (distinct - hi if distinct > hi else 0)
+        ok = gap <= change and rows == distinct and b >= 0 and a >= 0
+        out[kind] = {"count_before": b, "count_after": a, "rows_written": rows, "distinct_ids": distinct, "change_between_counts": change,
+                     "gap_outside_range": gap, "ok": ok}
+        out["ok"] = out["ok"] and ok
+    return out
+
+
 def _run_export(driver, cfg, creds, database, stage):
     s3 = _get_s3()
     started = datetime.now(timezone.utc)
     t0 = time.monotonic()
     run_ts = started.strftime("%Y%m%dT%H%M%SZ")
-    run_prefix = "%s%s/%s/%s/" % (cfg["prefix"], cfg["env"], started.strftime("%Y/%m/%d"), run_ts)
+    fk = _is_falkordb(driver)
+    sub = FALKORDB_SUBDIR if fk else ""  # "" for Neo4j: every key below is then exactly what it always was
+    run_prefix = "%s%s/%s%s/%s/" % (cfg["prefix"], cfg["env"], sub, started.strftime("%Y/%m/%d"), run_ts)
     bucket = cfg["bucket"]
     files = {}
+    seen_nodes = seen_rels = None
+    counts_before = None
+    if fk:  # ENC-TSK-T85-0J: rows move under writes, so the counts are read before and after and the distinct ids are counted
+        seen_nodes, seen_rels = set(), set()
+        counts_before = _graph_counts(driver)
 
     stage.set("export_nodes")
     nodes_spool = GzipNdjsonSpool()
     try:
-        node_count, per_label = export_nodes(driver, nodes_spool.write_record, PAGE_SIZE, database)
+        node_count, per_label = export_nodes(driver, nodes_spool.write_record, PAGE_SIZE, database, seen=seen_nodes)
         logger.info("[INFO] streamed %d nodes", node_count)
         stage.set("upload_nodes")
         files["nodes"] = _upload_spool(s3, nodes_spool, bucket, run_prefix + "nodes.ndjson.gz")
@@ -487,7 +650,7 @@ def _run_export(driver, cfg, creds, database, stage):
     rels_spool = GzipNdjsonSpool()
     try:
         rel_count, per_type = export_relationships(
-            driver, rels_spool.write_record, PAGE_SIZE, database
+            driver, rels_spool.write_record, PAGE_SIZE, database, seen=seen_rels
         )
         logger.info("[INFO] streamed %d relationships", rel_count)
         stage.set("upload_relationships")
@@ -496,6 +659,14 @@ def _run_export(driver, cfg, creds, database, stage):
         )
     finally:
         rels_spool.close()
+
+    consistency = None
+    if fk:
+        stage.set("consistency")
+        consistency = _consistency(counts_before, _graph_counts(driver), len(seen_nodes), len(seen_rels), node_count, rel_count)
+        if not consistency["ok"]:
+            # no manifest and no latest.json: the run stays incomplete by the format's own rule
+            raise BackupError("consistency", "rows moved under writes by more than the counts changed: %s" % json.dumps(consistency))
 
     stage.set("schema")
     schema = collect_schema(driver, database)
@@ -523,19 +694,25 @@ def _run_export(driver, cfg, creds, database, stage):
             "host": uri.hostname,
             "scheme": uri.scheme,
             "server_version": schema["server"]["version"],
+        } if not fk else {
+            "engine": "falkordb",
+            "function": driver._fn,
+            "graph": driver._graph,
         },
-        "page_size": PAGE_SIZE,
+        "page_size": PAGE_SIZE if not fk else {"nodes": FALKORDB_NODE_PAGE, "relationships": FALKORDB_REL_PAGE},
         "stable_key_order": list(STABLE_KEY_PROPS),
         "bucket": bucket,
         "prefix": run_prefix,
     }
+    if fk:
+        manifest["consistency"] = consistency
     manifest_key = run_prefix + "manifest.json"
     # The manifest is the commit marker: nothing else may be written after it
     # except the latest.json pointer.
     manifest_info = _put_json(s3, bucket, manifest_key, manifest)
 
     stage.set("latest_pointer")
-    latest_key = "%s%s/latest.json" % (cfg["prefix"], cfg["env"])
+    latest_key = "%s%s/%slatest.json" % (cfg["prefix"], cfg["env"], sub)
     _put_json(
         s3,
         bucket,
@@ -554,7 +731,8 @@ def _run_export(driver, cfg, creds, database, stage):
 
     stage.set("metrics")
     total_bytes = sum(f["bytes"] for f in files.values()) + manifest_info["bytes"]
-    _emit_metrics(cfg["env"], total_bytes, node_count, rel_count)
+    if not fk:  # a FalkorDB export must never satisfy the Neo4j freshness alarm
+        _emit_metrics(cfg["env"], total_bytes, node_count, rel_count)
 
     logger.info(
         "[SUCCESS] snapshot s3://%s/%s (%d nodes, %d rels, %d bytes, %.1fs)",
@@ -586,14 +764,22 @@ def lambda_handler(event, context):
         stage.set("config")
         cfg = _config()
 
-        stage.set("credentials")
-        creds = _get_neo4j_credentials()
-        database = creds.get("NEO4J_DATABASE") or None
+        engine = _source_engine()
+        if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
+            creds, database = {}, None
+            stage.set("connect")
+            driver = _open_falkordb_reader()
+            driver.verify_connectivity()
+            logger.info("[INFO] FalkorDB graph function verified")
+        else:
+            stage.set("credentials")
+            creds = _get_neo4j_credentials()
+            database = creds.get("NEO4J_DATABASE") or None
 
-        stage.set("connect")
-        driver = _open_driver(creds)
-        driver.verify_connectivity()
-        logger.info("[INFO] Neo4j connection verified")
+            stage.set("connect")
+            driver = _open_driver(creds)
+            driver.verify_connectivity()
+            logger.info("[INFO] Neo4j connection verified")
 
         if dry_run:
             return _dry_run(driver, database, stage)
