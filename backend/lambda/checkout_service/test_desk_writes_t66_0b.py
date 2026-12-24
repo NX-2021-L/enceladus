@@ -895,6 +895,35 @@ def test_the_tables_the_desk_reads_are_set_explicitly_never_left_to_the_code_def
     assert variables["PROJECTS_TABLE"] == {"Sub": "projects${EnvironmentSuffix}"}  # production resolves to \"projects\"
 
 
+def test_every_table_the_code_reads_from_a_setting_has_that_setting_in_the_template():
+    """ENC-TSK-U27-0N: the two tests above missed COMPONENTS_TABLE, because an absent setting is neither wrong nor listed.
+
+    This one starts from the code: every `os.environ.get("..._TABLE", ...)` of the function's own modules needs a
+    suffixed setting, or gamma silently asks for production's table.
+    """
+    names = set()
+    for name in sorted(os.listdir(HERE)):
+        if name.endswith(".py") and not name.startswith("test_"):
+            with open(os.path.join(HERE, name)) as f:
+                names |= set(re.findall(r"""environ(?:\.get\(|\[)\s*["']([A-Z0-9_]*_TABLE)["']""", f.read()))
+    assert {"PROJECTS_TABLE", "COMPONENTS_TABLE"} <= names, names  # the search itself works
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    for name in sorted(names):
+        value = variables.get(name)
+        assert value, f"{name} is read by the code but not set: gamma would ask for production's table"
+        assert "${EnvironmentSuffix}" in value["Sub"], (name, value)
+    assert variables["COMPONENTS_TABLE"] == {"Sub": "component-registry${EnvironmentSuffix}"}  # production: unchanged
+
+
+def test_gamma_reads_its_own_component_registry_by_key_only():
+    gamma = _compute_template()["Resources"]["CheckoutServiceRoleAgentSessionsGammaAccess"]
+    assert gamma["Condition"] == "IsGamma"
+    st = [x for x in gamma["Properties"]["PolicyDocument"]["Statement"] if "component-registry" in json.dumps(x["Resource"])]
+    assert len(st) == 1 and st[0]["Effect"] == "Allow" and st[0]["Action"] == ["dynamodb:GetItem"]
+    assert st[0]["Resource"] == {
+        "Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"}
+
+
 def test_gamma_reads_its_own_projects_table_and_nothing_wider_and_production_gains_no_iam():
     resources = _compute_template()["Resources"]
     gamma = resources["CheckoutServiceRoleAgentSessionsGammaAccess"]

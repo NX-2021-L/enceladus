@@ -1085,6 +1085,10 @@ Resources:
           # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
           # to "projects" exactly as before (EnvironmentSuffix is empty there).
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: same fault as PROJECTS_TABLE above. Unset, gamma asked for production's component-registry,
+          # its role is denied there, and every component check on gamma passed without looking. Production resolves
+          # to "component-registry" exactly as before.
+          COMPONENTS_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1214,6 +1218,13 @@ Resources:
               - dynamodb:GetItem
               - dynamodb:Scan
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: the component checks read one registry row by its key. Base table only, gamma's own table;
+          # no Query, no Scan, no write. Production's role already reads its table and this policy is IsGamma.
+          - Sid: ComponentRegistryGammaRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same
