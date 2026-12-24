@@ -85,7 +85,9 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
   const rows = toEscalationRows(feedQuery.data?.cards ?? [])
   const counts = countByBucket(rows)
   const pendingCount = counts.pending
-  useEffect(() => { onPendingCount?.(pendingCount) }, [pendingCount, onPendingCount])
+  // Nothing is reported before the first answer: a list that is still loading is not a list of 0.
+  const loaded = feedQuery.data !== undefined
+  useEffect(() => { if (loaded) onPendingCount?.(pendingCount) }, [loaded, pendingCount, onPendingCount])
   const visibleRows = compact ? filterRows(rows, 'pending').slice(0, COMPACT_LIMIT) : filterRows(rows, bucket)
   const focusRow = focusId ? (rows.find((r) => r.id === focusId) ?? null) : null
   const openRow = openKey ? (rows.find((r) => r.key === openKey) ?? null) : null

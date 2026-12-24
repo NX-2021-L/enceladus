@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { readFileSync } from 'node:fs'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 /** ENC-TSK-U81: Home downloads the escalations list on its own. */
@@ -55,6 +55,8 @@ const until = async (text: string) => {
   }, 4000)
 }
 
+// The first import of the list takes seconds on a busy machine; done here, it does not count against a test.
+beforeAll(async () => { await import('./EscalationsCockpit') }, 30_000)
 beforeEach(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   chunk.missing = false
