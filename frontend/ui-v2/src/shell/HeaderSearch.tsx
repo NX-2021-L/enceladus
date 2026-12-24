@@ -20,6 +20,11 @@ export function buildHeaderSuggestions(text: string, rows: readonly IndexRow[], 
     const href = nav.type === 'document' ? documentHref(nav.id) : nav.projectId ? recordHrefForType(nav.projectId, nav.type, nav.id) : null
     if (href) out.push({ id: `jump:${nav.id}`, title: `Open ${nav.id}`, recordId: nav.id, kind: nav.type, href })
   }
+  // An escalation id opens its page without a project; the corpus seed holds no escalations, so no row would offer it.
+  const escalationId = /^[A-Z]+-ESC-[0-9A-Z]+$/.exec(text.trim().toUpperCase())?.[0]
+  if (escalationId) {
+    out.push({ id: `jump:${escalationId}`, title: `Open ${escalationId}`, recordId: escalationId, kind: 'escalation', href: feedRecordHref('', 'escalation', escalationId)! })
+  }
   for (const row of suggestRows(rows, text, 8)) {
     const project = typeof row.fields.project_id === 'string' ? row.fields.project_id : 'enceladus'
     const href = feedRecordHref(project, row.type, row.id)
