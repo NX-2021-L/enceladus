@@ -315,6 +315,32 @@ class OpsWorkflowTests(unittest.TestCase):
             self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
         self.assertTrue(script.exists())
 
+    def test_op_memory_returns_the_five_numbers_only(self):
+        info = {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000,
+                "mem_fragmentation_ratio": 1.5, "used_memory_human": "100B", "secret_like": "x"}
+        seen = []
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: seen.append(section) or info))
+
+        import types
+        ns = self._ns(falkordb=falkor)
+        with mock.patch.dict("os.environ", self.ENV):
+            out = ns["handler"]({"op": "memory"}, None)
+        self.assertEqual(seen, ["memory"])
+        self.assertEqual(out, {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000})
+
+    def test_a_missing_number_is_zero_not_an_error(self):
+        import types
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: {"used_memory": 5}))
+
+        with mock.patch.dict("os.environ", self.ENV):
+            out = self._ns(falkordb=falkor)["handler"]({"op": "memory"}, None)
+        self.assertEqual(out["used_memory_rss"], 0)
+        self.assertEqual(out["total_system_memory"], 0)
+
     def test_the_imports_and_the_s3_client_are_built_at_start_and_the_connection_stays_lazy(self):
         ns = self._ns()
         names = [c[0] for c in ns["_calls"]]
@@ -470,30 +496,40 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME", "UPDATES_DIGEST"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict"):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
                                                      "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode,
-                                                     "PATH": "/usr/bin:/bin"},
+                                                     "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "PATH": "/usr/bin:/bin"},
                            capture_output=True, text=True)
         return r.returncode
 
-    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict"):
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
         """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
         run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
-                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "GITHUB_RUN_ID": "1",
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "GITHUB_RUN_ID": "1",
                                                      "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
         return r.stdout.split()
+
+    def test_updates_digest_is_a_writing_repair_input_checked_and_passed_on(self):
+        self.assertEqual(self.inputs["updates_digest"]["default"], "")
+        h = "ab" * 32
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest=h), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest="abc"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", switch_time="20261225T001500Z", updates_digest=h), 0)  # a dry run prints it
+        self.assertNotEqual(self._validate("compare-graphs", "enceladus", "true", "none", updates_digest=h), 0)
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z", updates_digest=h)[-5:],
+                         ["--updates-digest", h, "--confirm-graph", "enceladus", "--apply"])
 
     def test_flow_weight_mode_is_a_compare_graphs_option_strict_by_default(self):
         self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")
@@ -526,14 +562,18 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none"), 0)  # a dry run needs no confirmation
         self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none"), 0)  # writing needs the key typed twice
         self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "other"), 0)
-        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus"), 0)  # writing also needs the switch time
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="2026-12-25"), 0)
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none", switch_time="20261225T001500Z"), 0)  # a dry run may state it
+        self.assertNotEqual(self._validate("compare-graphs", "enceladus", "true", "none", switch_time="20261225T001500Z"), 0)  # other commands refuse it
         self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "vecf32"), 0)
         self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", "", "true"), 0)
         base = ["repair-from-export", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
                 "--evidence-stream", "repair-from-export/1"]
         self.assertEqual(self._args("repair-from-export", "enceladus", "true"), base)
-        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus"),
-                         base + ["--confirm-graph", "enceladus", "--apply"])
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z"),
+                         base + ["--switch-time", "20261225T001500Z", "--confirm-graph", "enceladus", "--apply"])
 
     def test_ensure_indexes_inputs_and_arguments(self):
         # dry run (the default) reports; false applies; the other commands' inputs are refused

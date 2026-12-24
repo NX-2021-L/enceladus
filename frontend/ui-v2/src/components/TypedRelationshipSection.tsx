@@ -70,7 +70,6 @@ export function TypedRelationshipSection({
                   <RecordLink
                     id={edge.target_id}
                     recordType={targetType}
-                    copyable
                     className="ev2-rdh__typed-edge-link"
                   />
                   {edge.reason ? (

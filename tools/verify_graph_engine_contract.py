@@ -126,6 +126,86 @@ def evaluate_plane(plane: str, expected: str, functions: Dict[str, Dict[str, Any
     return failures, notes
 
 
+STAGE_ORDER = ("neo4j", "dual-write", "falkordb")
+
+
+def live_stage_of(fn: Dict[str, Any]) -> Optional[str]:
+    """The stage one LIVE function runs at: GRAPH_ENGINE's value; none of the signals = neo4j (the implicit stage). A layer or a connection
+    variable WITHOUT GRAPH_ENGINE, or a value outside the three stages, is None (unknown, never guessed)."""
+    sig = signals(fn.get("env") or {}, fn.get("layers") or [])
+    if sig["engine"] in (None, ""):
+        return IMPLICIT_ENGINE if not (sig["graph_layer"] or sig["connection_vars"]) else None
+    return sig["engine"] if sig["engine"] in STAGE_ORDER else None
+
+
+def caller_function_names(template_path: Path, env_file: Optional[Path] = None) -> List[str]:
+    """The function NAMES of the graph callers: the functions that carry the signal when gamma is rendered at dual-write. Exactly
+    len(GRAPH_CALLERS) of them, or the template no longer matches the pinned set and the gate cannot decide (an error)."""
+    import cfn_env_resolver as R
+
+    template = R.load_template(template_path)
+    params = plane_parameters("gamma", env_file)
+    params["GraphEngineStage"], params["GraphDualWriteGraph"] = "dual-write", "probe"
+    ctx = R.ResolveContext(R.build_params(template, params))
+    ctx._raw_conditions = template.get("Conditions", {}) or {}
+    ctx.conditions = R.evaluate_conditions(template, ctx)
+    names = []
+    for _lid, res in (template.get("Resources") or {}).items():
+        if not isinstance(res, dict) or res.get("Type") != "AWS::Lambda::Function":
+            continue
+        cond = res.get("Condition")
+        if cond and not ctx.conditions.get(cond, True):
+            continue
+        props = res.get("Properties") or {}
+        env = R.resolve(props.get("Environment"), ctx)
+        variables = {k: R._as_scalar(v) for k, v in ((env or {}).get("Variables") or {}).items()} if isinstance(env, dict) else {}
+        layers = R.resolve(props.get("Layers"), ctx) or []
+        if has_signal(signals(variables, [str(x) for x in (layers if isinstance(layers, list) else [layers])])):
+            names.append(R._as_scalar(R.resolve(props.get("FunctionName"), ctx)))
+    if len(names) != len(GRAPH_CALLERS):
+        raise ValueError(f"{len(names)} functions carry the signal at dual-write, the pinned set has {len(GRAPH_CALLERS)}")
+    return sorted(names)
+
+
+def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str, Dict[str, Any]], missing: List[str]) -> Tuple[List[str], str]:
+    """PRE-DEPLOY, live GAMMA only (the compute plan job runs before the change set that moves the stage, so the live plane is allowed to
+    be one step away from the declared stage). Accepted: all graph callers at the declared stage, or all of them at the stage directly
+    before or after it. Fails: a mix of stages, an unknown value, a jump over a stage, a caller that cannot be read, a signal on any
+    other function. Returns (failures, the one TRANSITION line)."""
+    failures: List[str] = []
+    if declared not in STAGE_ORDER:
+        return [f"gamma (live): the declared stage {declared!r} is not one of {', '.join(STAGE_ORDER)}"], f"TRANSITION gamma live=? declared={declared}"
+    stages = {}
+    for name in callers:
+        if name in missing or name not in live:
+            failures.append(f"gamma (live): graph caller {name} cannot be read (not deployed), so the transition cannot be proven")
+            continue
+        stages[name] = live_stage_of(live[name])
+    unknown = sorted(n for n, st in stages.items() if st is None)
+    for n in unknown:
+        failures.append(f"gamma (live): {n} carries an engine signal that is not a stage ({json.dumps(signals(live[n].get('env') or {}, live[n].get('layers') or []), sort_keys=True)})")
+    known = {st for st in stages.values() if st is not None}
+    if not unknown and len(known) > 1:
+        failures.append("gamma (live): the graph callers are at different stages: " + ", ".join(f"{n}={stages[n]}" for n in sorted(stages)))
+    live_label = next(iter(known)) if len(known) == 1 and not unknown else ("mixed" if known else "unknown")
+    if len(known) == 1 and not unknown and abs(STAGE_ORDER.index(live_label) - STAGE_ORDER.index(declared)) > 1:
+        failures.append(f"gamma (live): the callers are at {live_label!r} and the declared stage is {declared!r}: a jump over a stage is never a transition")
+    for name, fn in sorted(live.items()):
+        if name not in callers and has_signal(signals(fn.get("env") or {}, fn.get("layers") or [])):
+            failures.append(f"gamma (live): {name} is not a graph caller but carries {json.dumps(signals(fn.get('env') or {}, fn.get('layers') or []), sort_keys=True)}")
+    return failures, f"TRANSITION gamma live={live_label} declared={declared}"
+
+
+def evaluate_live_plane(plane: str, expected: Dict[str, str], live: Dict[str, Dict[str, Any]], missing: List[str], pre_deploy: bool,
+                        template_path: Path = COMPUTE_TEMPLATE, env_file: Optional[Path] = None) -> Tuple[List[str], str]:
+    """The ONE place that judges a live plane. Production is judged by evaluate_plane in EVERY mode (--pre-deploy changes nothing for
+    it); gamma is judged by evaluate_plane too unless --pre-deploy, which allows the one-stage transition."""
+    if pre_deploy and plane == "gamma":
+        return evaluate_gamma_transition(expected["gamma"], caller_function_names(template_path, env_file), live, missing)
+    f, notes = evaluate_plane(plane, expected[plane], live)
+    return [x.replace(f"{plane}:", f"{plane} (live):", 1) for x in f], f"live   {notes[0]} not_deployed={len(missing)}"
+
+
 def load_expected(manifest_path: Path = MANIFEST_PATH) -> Dict[str, str]:
     manifest = json.loads(manifest_path.read_text())
     exp = manifest.get("expected_graph_engine")
@@ -134,11 +214,43 @@ def load_expected(manifest_path: Path = MANIFEST_PATH) -> Dict[str, str]:
     return {p: exp[p] for p in PLANES}
 
 
-def render_plane(template_path: Path, plane: str) -> Dict[str, Dict[str, Any]]:
+def read_gamma_declaration(env_file: Path) -> Tuple[str, str]:
+    """(graph_engine_stage, graph_dual_write_graph) exactly as the compute workflow reads them from envs/gamma.yaml. An unreadable
+    file, a missing line or a stage the workflow would refuse is an error, NEVER a default: a default would render the plane at
+    neo4j and let a manifest that says dual-write look consistent (or the reverse)."""
+    import re
+
+    try:
+        text = Path(env_file).read_text()
+    except OSError as exc:
+        raise ValueError(f"cannot read {env_file}: {exc}") from exc
+    m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9-]+)[\"']?\s*(?:#.*)?$", text, re.M)
+    if not m:
+        raise ValueError(f"{Path(env_file).name} declares no readable graph_engine_stage")
+    k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z][A-Za-z0-9_-]{0,63}|)[\"']?\s*(?:#.*)?$", text, re.M)
+    if not k:
+        raise ValueError(f"{Path(env_file).name} declares no readable graph_dual_write_graph")
+    if m.group(1) not in ("neo4j", "dual-write", "falkordb"):
+        raise ValueError(f"{Path(env_file).name} graph_engine_stage {m.group(1)!r} is not neo4j, dual-write or falkordb")
+    return m.group(1), k.group(1)
+
+
+def plane_parameters(plane: str, env_file: Optional[Path] = None) -> Dict[str, str]:
+    """The parameters the compute workflow passes for a plane. Gamma carries the stage and the dual-write key read from
+    envs/gamma.yaml (GraphEngineStage, GraphDualWriteGraph); production never does (the template ignores them there)."""
+    params = dict(PLANES[plane])
+    if plane == "gamma":
+        stage, key = read_gamma_declaration(env_file or GAMMA_ENV_FILE)
+        params["GraphEngineStage"] = stage
+        params["GraphDualWriteGraph"] = key
+    return params
+
+
+def render_plane(template_path: Path, plane: str, env_file: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     import cfn_env_resolver as R  # reuse the per-plane renderer
 
     template = R.load_template(template_path)
-    ctx = R.ResolveContext(R.build_params(template, dict(PLANES[plane])))
+    ctx = R.ResolveContext(R.build_params(template, plane_parameters(plane, env_file)))
     ctx._raw_conditions = template.get("Conditions", {}) or {}
     ctx.conditions = R.evaluate_conditions(template, ctx)
     out: Dict[str, Dict[str, Any]] = {}
@@ -294,12 +406,39 @@ def negative_control(expected: Dict[str, str], rendered_prod: Dict[str, Dict[str
     return problems
 
 
+def negative_control_live(expected: Dict[str, str], rendered_prod: Dict[str, Dict[str, Any]]) -> List[str]:
+    """The same three poisons on a LIVE production plane, judged the way main() judges it under --pre-deploy (the mode that relaxes
+    gamma): production must still fail every one of them."""
+    if expected.get("prod") != IMPLICIT_ENGINE:
+        return []
+    problems: List[str] = []
+    victims = sorted(rendered_prod)
+    if not victims:
+        return ["live negative control: the production render has no functions to poison"]
+    for label, mutate in (
+        ("GRAPH_ENGINE=dual-write", lambda f: f["env"].__setitem__(ENGINE_VAR, "dual-write")),
+        ("io-kit-graph layer", lambda f: f["layers"].append("arn:aws:lambda:us-west-2:000000000000:layer:io-kit-graph:7")),
+        ("FALKORDB_HOST", lambda f: f["env"].__setitem__("FALKORDB_HOST", "x.internal")),
+    ):
+        poisoned = copy.deepcopy(rendered_prod)
+        mutate(poisoned[victims[0]])
+        failures, _ = evaluate_live_plane("prod", expected, poisoned, [], True)
+        if not failures:
+            problems.append(f"live negative control: --pre-deploy did NOT fail a LIVE production function carrying {label}")
+    return problems
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--plane", action="append", choices=sorted(PLANES), help="plane(s) to check (default: both)")
     ap.add_argument("--template", default=str(COMPUTE_TEMPLATE))
     ap.add_argument("--manifest", default=str(MANIFEST_PATH))
+    ap.add_argument("--env-file", default=str(GAMMA_ENV_FILE), help="envs/gamma.yaml (tests pass a copy)")
     ap.add_argument("--live", action="store_true", help="also read the live functions (needs AWS credentials)")
+    ap.add_argument("--pre-deploy", action="store_true",
+                    help="PRE-DEPLOY mode (the health gate of the compute plan job): the live GAMMA plane may be one stage away from the declared "
+                         "stage (all callers at the declared stage, or all at the stage before or after it). Production stays strict, live and "
+                         "rendered, in every mode. Without this flag both planes are strict (the proof after the apply)")
     ap.add_argument("--negative-control", action="store_true", help="prove the gate fails on a poisoned production render")
     args = ap.parse_args(argv)
     planes = args.plane or sorted(PLANES)
@@ -309,10 +448,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         import cfn_env_resolver as _R
 
         failures += check_template_shape(_R.load_template(Path(args.template)))
-        failures += check_stage_declaration(GAMMA_ENV_FILE, expected)
+        failures += check_stage_declaration(Path(args.env_file), expected)
         rendered_prod = None
         for plane in planes:
-            rendered = render_plane(Path(args.template), plane)
+            rendered = render_plane(Path(args.template), plane, Path(args.env_file))
             if plane == "prod":
                 rendered_prod = rendered
             f, notes = evaluate_plane(plane, expected[plane], rendered)
@@ -320,16 +459,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"[INFO] render {notes[0]}")
             if args.live:
                 live, missing = live_plane(rendered)
-                f2, notes2 = evaluate_plane(plane, expected[plane], live)
-                failures += [x.replace(f"{plane}:", f"{plane} (live):", 1) for x in f2]
-                print(f"[INFO] live   {notes2[0]} not_deployed={len(missing)}")
+                f2, line = evaluate_live_plane(plane, expected, live, missing, args.pre_deploy, Path(args.template), Path(args.env_file))
+                failures += f2
+                print(f"[INFO] {line}")
         if args.negative_control:
             if rendered_prod is None:
                 rendered_prod = render_plane(Path(args.template), "prod")
-            problems = negative_control(expected, rendered_prod)
+            problems = negative_control(expected, rendered_prod) + negative_control_live(expected, rendered_prod)
             failures += problems
             if not problems:
-                print("[INFO] negative control: the gate fails a poisoned production render (3 of 3)")
+                print("[INFO] negative control: the gate fails a poisoned production render (3 of 3) and a poisoned live production plane under --pre-deploy (3 of 3)")
     except Exception as exc:  # noqa: BLE001
         print(f"[ERROR] graph engine contract gate could not run: {exc}", file=sys.stderr)
         return 2

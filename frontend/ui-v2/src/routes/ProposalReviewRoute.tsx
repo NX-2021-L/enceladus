@@ -16,6 +16,8 @@ import { floorClass } from './componentRegistry'
 import './componentRegistry.css'
 import { OwnershipNotices, OwnershipSummary } from './OwnershipReview'
 import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
+import { RecordId } from '../components/RecordId'
+import { TextWithIds } from '../components/TextWithIds'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
 
@@ -69,12 +71,12 @@ export function ProposalReviewRoute() {
       <PageHeader title={p?.component_name ?? 'Proposal review'} description={ref} />
       {q.loadError && <Alert type="error" header="Could not load the proposal">{q.loadError}</Alert>}
       {last && last.state === 'ok' && (
-        <Alert type="success" header={last.verdict !== 'approve' ? 'Rejected. No component was created.'
+        <Alert type="success" header={<TextWithIds text={last.verdict !== 'approve' ? 'Rejected. No component was created.'
           : last.outcome?.components
             ? `Approved. Applied to ${plural(last.outcome.components.length, 'component')}.`
-            : `Approved. Minted component ID ${last.outcome?.component_id ?? '(see registry)'}`}
+            : `Approved. Minted component ID ${last.outcome?.component_id ?? '(see registry)'}`} />}
         >
-          {last.outcome?.components && <ul className="ev2-own__paths">{last.outcome.components.map((c) => <li key={c.component_id}>{c.component_id} ({c.action === 'create' ? 'created' : 'claims changed'})</li>)}</ul>}
+          {last.outcome?.components && <ul className="ev2-own__paths">{last.outcome.components.map((c) => <li key={c.component_id}><RecordId id={c.component_id} className="" /> ({c.action === 'create' ? 'created' : 'claims changed'})</li>)}</ul>}
         </Alert>
       )}
       {last && last.state !== 'ok' && (
@@ -98,10 +100,10 @@ export function ProposalReviewRoute() {
       {p && <OwnershipSummary key={`${p.component_id}@${p.version}`} p={p} />}
       {p && (
         <section className="ev2-reg__section">
-          {!manifest && <p>Suggested ID: <code>{p.suggested_component_id ?? 'none'}</code> (suggestion, not yet minted)</p>}
+          {!manifest && <p>Suggested ID: <code><TextWithIds text={p.suggested_component_id ?? 'none'} /></code> (suggestion, not yet minted)</p>}
           <p><Tag code>{p.project_id}</Tag>{manifest ? <> <Tag>repository manifest</Tag></> : <> <Tag>{p.category}</Tag> <Tag>{floorClass(p.requested_minimum_transition_type ?? '') || 'no floor'}</Tag></>}</p>
           {!manifest && <p className="ev2-queue__paths">Source paths: {Object.values(p.source_paths ?? {}).join(', ') || 'none'}</p>}
-          <p>Proposed by {p.proposing_agent_session_id ?? 'unknown'} at {(p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'unknown'}</p>
+          <p>Proposed by <TextWithIds text={p.proposing_agent_session_id ?? 'unknown'} /> at {(p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'unknown'}</p>
         </section>
       )}
       <Link to="/component-registry" className="ev2-reg__back">Back to the registry</Link>

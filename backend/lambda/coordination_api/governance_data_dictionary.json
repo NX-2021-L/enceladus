@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.26",
-  "updated_at": "2026-12-24T12:00:00Z",
-  "last_change_summary": "ENC-TSK-T85-0S: the FalkorDB export pages by id with a parameter named min_id and never sends a negative id (the first page starts at id >= 0 and resumes at the last id + 1): statement run 51592622819 showed the engine matching nothing for id(n) > -1, so the node file would have been empty. neo4j_backup function code only; no new environment key, no schema or response change. The Neo4j statements and the export manifest are unchanged.",
+  "version": "2026-12-24.29",
+  "updated_at": "2026-12-24T14:18:00Z",
+  "last_change_summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict.",
   "owners": [
     "enceladus-platform"
   ],
@@ -609,6 +609,25 @@
           "max_length": 64,
           "definition": "ENC-PLN-108 W1.6 (ENC-TSK-S96-0F) / DOC-5E1E205FA664 ruling D-20 and sections 5.3 and 5.4: the optional short label naming the plan wave a task belongs to (for example W1.6). It is AUTHORED, set by whoever writes the plan with tracker.create or tracker.set; it is NOT server-stamped and is the opposite of first_checked_out_at and closed_at. It is the highest-precedence input to the Plans wave resolver under ruling D-20: when present it wins over the parent-pointer derivation and over any W-number in a title, which the resolver never parses. Task records only. It reaches the client as the corpus and delta row attribute wave (feed_query lens_attrs, ENC-TSK-S97-0A) and as the optional live-event field recordWave (appsync_feed_publisher, ENC-TSK-S97-0B); both are omitted when the task carries no wave. It is a plain string carried through without interpretation, so it must never become a number, enum or map.",
           "usage_guidance": "Set it at create (tracker.create ... wave) or later (tracker.set field=wave). The value is trimmed; it must be a string of at most 64 characters after trimming with no control characters or line breaks; anything else is HTTP 400. On any record type other than task, both create and set reject it with HTTP 400. An empty or whitespace-only value means no wave: tracker.create omits the attribute and tracker.set stores an empty string, which every consumer treats as absent. tracker.create returns the stored label in its receipt when one was set. It is writable by ordinary callers and is not in _W11_SERVER_STAMPED_TIMESTAMPS, _F41_RESERVED_COUNTER_FIELDS or _RESERVED_OVERRIDE_PATHS."
+        },
+        "checkout_components": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "definition": "The component ids pinned at checkout.task. The scope check judges a change against this list, not against components, which the holder can still edit (ENC-TSK-U27-0C). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_evidence": {
+          "type": "object",
+          "definition": "The last scope verdict per repository and point, keyed {owner/repo in lower case}|{committed or merged-main} (ENC-TSK-U27-0E). Holds ids, counts, codes and hashes, never a file name. Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_latch": {
+          "type": "object",
+          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service; checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_corrections": {
+          "type": "integer",
+          "definition": "How often a later checkout pinned another component list than the one before (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
         }
       }
     },
@@ -3107,7 +3126,7 @@
         "validate_endpoint": {
           "type": "string",
           "definition": "Endpoint to validate a CCI token. Used by GitHub Actions PR Commit Gate workflow.",
-          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure."
+          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure. With the query fields repo, head and base of a pull request, the answer for a valid id also has scope, the scope verdict on that head (checkout_service.component_scope pr_gate)."
         }
       }
     },
@@ -3697,7 +3716,7 @@
       }
     },
     "component_registry.ownership": {
-      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. Nothing here gates a task yet: the checkout verdict is stage S3.",
+      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. The scope check of a task (stage S3, ENC-TSK-U27, contract DOC-BAB9E188BDBD) reads the manifest, the companion list and the scope mode; it refuses only where the scope mode says enforce.",
       "fields": {
         "claim": {
           "type": "string",
@@ -3748,7 +3767,34 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+        },
+        "scope_mode": {
+          "type": "object",
+          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
+          "properties": {
+            "mode": {
+              "type": "enum",
+              "enum": [
+                "off",
+                "observe",
+                "enforce"
+              ],
+              "definition": "off: nothing is checked. observe (the default): the check runs, logs one [SCOPE] line and refuses nothing. enforce: a failing check refuses."
+            },
+            "stage": {
+              "type": "enum",
+              "enum": [
+                "A",
+                "B"
+              ],
+              "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
+            }
+          }
+        },
+        "scope_mode_route": {
+          "type": "string",
+          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
         }
       }
     },
@@ -11601,6 +11647,90 @@
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
         }
       }
+    },
+    "tracker_mutation.component_scope": {
+      "description": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD sections 6, 7, 8, 10): the tracker's side of the component scope check, in tracker_mutation/component_scope.py. It reads component rows and scope mode rows of the component registry table and writes neither. In observe and off nothing that depends on the mode refuses, and a failed read never refuses.",
+      "fields": {
+        "components_check": {
+          "type": "rule",
+          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "COMPONENT_NOT_REGISTERED",
+            "DOCUMENTATION_COMPONENT_FOREIGN",
+            "INVALID_INPUT",
+            "RESERVED_FIELD",
+            "SCOPE_LATCHED"
+          ],
+          "definition": "400 COMPONENT_NOT_REGISTERED (an id is not a live component), 400 DOCUMENTATION_COMPONENT_FOREIGN (a documentation component of another project), 400 INVALID_INPUT (components is not a list of ids): these three only in enforce. 400 RESERVED_FIELD (one of the four scope fields, in every mode). 409 SCOPE_LATCHED (see tracker.task scope_latch)."
+        },
+        "internal_caller": {
+          "type": "string",
+          "enum": [
+            "checkout_service"
+          ],
+          "definition": "Top-level key enceladus_internal_caller of the event of a direct Lambda invoke. It names the checkout service as the caller for the four scope fields and for a latched task. API Gateway builds the event of an HTTP request, so its caller can never set a top-level key; the same name in a header, body or query counts for nothing, and so does the shared internal key."
+        },
+        "COMPONENTS_TABLE": {
+          "type": "string",
+          "definition": "Environment variable of the tracker function: the component registry table. Its role may GetItem and BatchGetItem there, nothing else."
+        }
+      }
+    },
+    "checkout_service.component_scope": {
+      "description": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD): a task changes only files its pinned components own. checkout_service/scope_verdict.py holds the rules, scope_store.py the reads, scope_gate.py the points. The mode is the repository's row (component_registry.ownership scope_mode). In observe, the default, a verdict is logged, stored and added to the answer as scope; nothing is refused and no other part of an answer changes. In enforce a failing verdict refuses. One verdict takes at most 5 seconds in observe.",
+      "fields": {
+        "point": {
+          "type": "enum",
+          "enum": [
+            "checkout.task",
+            "github.commit.create",
+            "github.pr",
+            "committed",
+            "pr-commit-gate",
+            "merged-main",
+            "closed"
+          ],
+          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned. closed checks documentation components under the mode of ownership-mode#*."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "SCOPE_OUTSIDE",
+            "SCOPE_UNOWNED",
+            "SCOPE_COMPONENT_IDLE",
+            "SCOPE_NO_CLAIMS",
+            "SCOPE_NOT_PINNED",
+            "SCOPE_LATCHED",
+            "SCOPE_CLAIM_REQUIRED",
+            "SCOPE_CHANGE_SET_UNAVAILABLE",
+            "DOCUMENTATION_COMPONENT_FOREIGN"
+          ],
+          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
+        },
+        "checkout_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], and in enforce not_stored (scope fields the tracker did not take)."
+        },
+        "advance_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, and in enforce not_stored."
+        },
+        "pr_gate": {
+          "type": "object",
+          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message. The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
+        },
+        "SCOPE_REGISTRY_TABLE": {
+          "type": "string",
+          "definition": "Environment variable of the checkout function: the component registry table as the scope check reads it. Without it production uses COMPONENTS_TABLE; gamma has no default, and every read is logged as unreadable. Its own setting (ENC-TSK-U27-0N), because on gamma COMPONENTS_TABLE is unset on purpose: the older component gates would refuse checkouts there until 27 incomplete rows are filled (ENC-ISS-947)."
+        },
+        "log_line": {
+          "type": "string",
+          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
@@ -13207,6 +13337,21 @@
       "version": "2026-12-24.26",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0S: the FalkorDB export pages by id with a parameter named min_id and never sends a negative id (the first page starts at id >= 0 and resumes at the last id + 1): statement run 51592622819 showed the engine matching nothing for id(n) > -1, so the node file would have been empty. neo4j_backup function code only; no new environment key, no schema or response change. The Neo4j statements and the export manifest are unchanged."
+    },
+    {
+      "version": "2026-12-24.27",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the registry and tracker side of the component scope check, in observe mode unless io sets another. New: the scope mode row of a repository and its route, scope_mode in the ownership read, the four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no mode row nothing is refused except a write of the four new fields."
+    },
+    {
+      "version": "2026-12-24.28",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
+    },
+    {
+      "version": "2026-12-24.29",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict."
     }
   ]
 }

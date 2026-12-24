@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom'
 import { ArrowLeft, Search, X } from 'lucide-react'
 import { readClipboard, usePhoneShellStore } from './phoneShell'
 import './bubble.css'
+import { RecordId } from '../components/RecordId'
 
 /**
  * ENC-TSK-U41 (io, direction DOC-F85D2E86889F): the phone's one control surface, a glass bubble at the bottom.
@@ -118,7 +119,7 @@ export function BubbleMenu(props: BubbleMenuProps) {
                   <button type="button" className="ev2-dock__row" onClick={() => go(row.href)}>
                     <span className="ev2-dock__title">{row.title}</span>
                     <span className="ev2-dock__meta">
-                      {row.recordId ? <span className="ev2-dock__id">{row.recordId}</span> : null}
+                      {row.recordId ? <RecordId id={row.recordId} className="ev2-dock__id" nested /> : null}
                       {row.kind ? <span>{row.kind}</span> : null}
                     </span>
                   </button>

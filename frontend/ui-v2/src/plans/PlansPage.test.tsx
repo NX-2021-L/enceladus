@@ -162,7 +162,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect([...row.children].map((c) => c.className)).toEqual(['pl-lab', 'pl-track', 'pl-dur'])
     const lab = q('.pl-lab', row)
     // ENC-TSK-T53 (P-5): no pill inside a row; the tally is mono text, shown in the label until the 880 px column shows it.
-    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'pl-tally pl-tally--lab', 'enc-id', 'pl-ttl'])
+    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'pl-tally pl-tally--lab', 'enc-record-link-copyable', 'pl-ttl'])
     expect(row.querySelector('.enc-pill')).toBeNull()
     const button = q<HTMLButtonElement>('button.pl-toggle', lab)
     expect(button.type).toBe('button')
@@ -184,7 +184,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     const lane = (id: string) => qa('.pl-task', card).find((r) => r.querySelector('.pl-lab .enc-id')?.textContent === id) as HTMLElement
     const closed = lane('FIN-TSK-259')
     expect([...closed.children].map((c) => c.className)).toEqual(['pl-lab', 'pl-track', 'pl-dur'])
-    expect([...q('.pl-lab', closed).children].map((c) => c.className)).toEqual(['enc-id', 'pl-ttl'])
+    expect([...q('.pl-lab', closed).children].map((c) => c.className)).toEqual(['enc-record-link-copyable', 'pl-ttl'])
     expect([...q('.pl-track', closed).children].map((c) => c.className)).toEqual(['pl-wait', 'pl-work', 'pl-c', 'pl-z'])
     expect(q('.pl-work', closed).dataset.role).toBe('done')
     expect(q('.pl-work', closed).dataset.open).toBeUndefined()
@@ -208,7 +208,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     ]
     show(rows, createWaveOverrideStore(() => null))
     const lane = q('.pl-task')
-    expect([...q('.pl-lab', lane).children].map((c) => c.className)).toEqual(['enc-id', 'pl-ttl', 'enc-pill'])
+    expect([...q('.pl-lab', lane).children].map((c) => c.className)).toEqual(['enc-record-link-copyable', 'pl-ttl', 'enc-pill'])
     expect([q('.pl-lab .enc-pill', lane).dataset.role, q('.pl-lab .enc-pill', lane).textContent]).toEqual(['active', 'in progress'])
     expect([...q('.pl-track', lane).children].map((c) => c.className)).toEqual(['pl-c'])
     expect(q('.pl-wave').dataset.state).toBe('active')
@@ -295,7 +295,7 @@ describe('the wave toggle (acceptance criterion 3)', () => {
     const link = q<HTMLAnchorElement>('a.enc-id', row)
     const button = toggleOf(card, 'W0')
     expect(button.contains(link)).toBe(false)
-    expect(link.parentElement).toBe(button.parentElement)
+    expect(link.parentElement!.parentElement).toBe(button.parentElement)
     click(link)
     expect(button.getAttribute('aria-expanded')).toBe('false')
     expect(bodyOf(card, 'W0').dataset.open).toBe('false')

@@ -8,6 +8,7 @@ import {
   type ComponentEdge, type ComponentFloor, type LifecycleAction, type RegistryComponent,
 } from '../api/components'
 import { LIFECYCLE_TRACK, OFF_TRACK, actionPlan, isGoverned } from './componentRegistry'
+import { RecordId } from '../components/RecordId'
 
 /** Same gate as the queue: no component.approve ActionId exists in the manifest vocabulary. */
 const GATE = 'component.advance'
@@ -46,7 +47,7 @@ export function EdgeList({ edges }: { edges: ComponentEdge[] | undefined }) {
           const type = e.edge_type ?? 'edge'
           return (
             <li key={`${type}-${e.task_id ?? i}`} className="ev2-edges__row">
-              <span className="ev2-edges__type">{type}</span> <code>{e.task_id ?? 'unknown'}</code>
+              <span className="ev2-edges__type">{type}</span> <code>{e.task_id ? <RecordId id={e.task_id} className="" /> : 'unknown'}</code>
               {e.locked !== undefined && <span className="ev2-edges__lock" data-locked={e.locked ? 'true' : 'false'}>{e.locked ? 'locked' : 'unlocked'}{e.lock_trigger ? `: ${e.lock_trigger}` : ''}</span>}
             </li>
           )

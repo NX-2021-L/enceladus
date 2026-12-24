@@ -11,6 +11,8 @@ import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import { RecipePlanView } from './RecipePlanView'
 import { ACTIVE_RUN_STATUSES, errMsg, parseRecipesSearch, versionOf } from './recipesView'
 import './recipes.css'
+import { CopyIdButton } from '../components/CopyIdButton'
+import { RecordId } from '../components/RecordId'
 
 /** The gate a run opened is a hub escalation: deep link to the escalations surface, decide in GateForm. */
 function GateSection({ run, project, onDecided }: { run: RecipeRun; project: string; onDecided: () => void }) {
@@ -26,7 +28,7 @@ function GateSection({ run, project, onDecided }: { run: RecipeRun; project: str
     <section className="ev2-recipes__panel" aria-label="Open gate">
       <Header variant="h2">Open gate: {gate.step_id}</Header>
       <p>
-        This gate is escalation <Link to="/escalations" search={{ focus: gate.escalation_id } as never} className="ev2-recipes__link" data-testid="gate-deeplink">{gate.escalation_id}</Link>
+        This gate is escalation <Link to="/escalations" search={{ focus: gate.escalation_id } as never} className="ev2-recipes__link" data-testid="gate-deeplink">{gate.escalation_id}</Link> <CopyIdButton id={gate.escalation_id} />
         {' '}(expires {gate.expires_at}). Decide it below or on the escalations surface, then resume.
       </p>
       {card.isPending ? <p role="status">Loading gate...</p> : null}
@@ -53,8 +55,8 @@ export function RecipeRunRoute() {
   const [plan, setPlan] = useState<DryRunPlan | undefined>()
   const recipeDefinition = versionOf(def.data)?.definition
 
-  if (loading && !run) return <div className="ev2-recipes"><PageHeader title={runId} /><p role="status">Loading run...</p></div>
-  if (!run) return <div className="ev2-recipes"><PageHeader title={runId} /><p role="alert">{error ? `Failed to load run: ${errMsg(error)}` : 'Run not found.'}</p></div>
+  if (loading && !run) return <div className="ev2-recipes"><PageHeader title={<RecordId id={runId} className="" />} /><p role="status">Loading run...</p></div>
+  if (!run) return <div className="ev2-recipes"><PageHeader title={<RecordId id={runId} className="" />} /><p role="alert">{error ? `Failed to load run: ${errMsg(error)}` : 'Run not found.'}</p></div>
 
   const active = ACTIVE_RUN_STATUSES.includes(run.status)
   async function doResume() {
@@ -85,9 +87,9 @@ export function RecipeRunRoute() {
   return (
     <div className="ev2-recipes">
       <PageHeader
-        title={`Run ${run.run_id}`}
+        title={<>Run <RecordId id={run.run_id} className="" /></>}
         description={<>
-          <span className="ev2-recipes__state" data-state={run.status}>{run.status}</span> - {run.recipe_ref.recipe_id} {run.recipe_ref.version}
+          <span className="ev2-recipes__state" data-state={run.status}>{run.status}</span> - <RecordId id={run.recipe_ref.recipe_id} className="" /> {run.recipe_ref.version}
           {active ? ` - live, refreshing every ${RUN_POLL_MS / 1000}s` : ''}
         </>}
         actions={<Link to="/recipes/$recipeId" params={{ recipeId: run.recipe_ref.recipe_id }} search={{ project }} className="ev2-recipes__link">Recipe</Link>}

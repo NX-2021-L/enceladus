@@ -63,7 +63,7 @@ function outlineEntry(overrides: Partial<DocumentOutlineEntry>): DocumentOutline
   return {
     heading_path: ['First'],
     level: 2,
-    ordinal: 0,
+    ordinal: 1,
     block_id: null,
     line_start: 0,
     line_end: 0,
@@ -72,8 +72,10 @@ function outlineEntry(overrides: Partial<DocumentOutlineEntry>): DocumentOutline
   }
 }
 
-const FIRST_ENTRY = outlineEntry({ heading_path: ['First'], ordinal: 0 })
-const SECOND_ENTRY = outlineEntry({ heading_path: ['Second'], ordinal: 1 })
+// As the server sends it: the H1 first (no path), ordinals from 1 per title.
+const H1_ENTRY = outlineEntry({ heading_path: [], level: 1 })
+const FIRST_ENTRY = outlineEntry({ heading_path: ['First'] })
+const SECOND_ENTRY = outlineEntry({ heading_path: ['Second'] })
 
 function makeManifest(overrides: Partial<DocumentManifest> = {}): DocumentManifest {
   return {
@@ -84,12 +86,7 @@ function makeManifest(overrides: Partial<DocumentManifest> = {}): DocumentManife
     content_hash: 'hash-v1',
     size_bytes: BODY.length,
     updated_at: '2026-09-01T00:00:00Z',
-    // Matches BODY's two real headings — an outline entry list shorter than
-    // the body's actual headings makes the last declared entry's slice run
-    // to end-of-document (no next-entry bound), which is exactly what the
-    // AC-4 test below exploits intentionally; every other test wants both
-    // sections cleanly bounded, so the default lists both.
-    outline: [FIRST_ENTRY, SECOND_ENTRY],
+    outline: [H1_ENTRY, FIRST_ENTRY, SECOND_ENTRY],
     ...overrides,
   }
 }
@@ -140,6 +137,9 @@ describe('DocumentSectionsView', () => {
     root = createRoot(container)
     liveCallback = null
     vi.clearAllMocks()
+    vi.mocked(fetchDocumentRecord).mockReset().mockResolvedValue({ content: BODY, content_hash: 'hash-v1' })
+    vi.mocked(patchSection).mockReset()
+    vi.mocked(fetchDocumentManifest).mockReset()
   })
 
   afterEach(() => {
@@ -177,7 +177,7 @@ describe('DocumentSectionsView', () => {
 
     expect(container.querySelector('nav[aria-label="Document outline"]')).toBeTruthy()
     expect(container.textContent).toContain('First')
-    expect(document.getElementById('first-0')).toBeTruthy()
+    expect(document.getElementById('first-1')).toBeTruthy()
     expect(container.textContent).toContain('First body.')
   })
 
@@ -222,7 +222,7 @@ describe('DocumentSectionsView', () => {
       content_hash: 'hash-v2',
       size_bytes: 10,
       event_id: 'evt-save',
-      anchor_resolved: { heading_path: ['First'], level: 2, ordinal: 0, block_id: null },
+      anchor_resolved: { heading_path: ['First'], level: 2, ordinal: 1, block_id: null },
       bytes_changed: 5,
       outline: [FIRST_ENTRY],
     })
@@ -238,7 +238,7 @@ describe('DocumentSectionsView', () => {
       expect.objectContaining({
         document_id: DOC_ID,
         project_id: PROJECT_ID,
-        anchor: { heading_path: ['First'], ordinal: 0 },
+        anchor: { heading_path: ['First'], ordinal: 1 },
         op: 'replace',
         body: 'Updated first body.',
         if_match: 'hash-v1',
@@ -251,12 +251,14 @@ describe('DocumentSectionsView', () => {
   })
 
   it('opens a side-by-side conflict view on 412 CONTENT_HASH_MISMATCH, with re-apply/discard and no automatic write (AC-3)', async () => {
-    vi.mocked(fetchDocumentManifest)
-      .mockResolvedValueOnce(makeManifest())
-      .mockResolvedValueOnce(makeManifest({ content_hash: 'hash-v2' }))
-    vi.mocked(fetchDocumentRecord).mockResolvedValue({
-      content: BODY.replace('First body.', 'First body EDITED remotely.'),
-    })
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    // The document changes between the check before Save and the write itself.
+    vi.mocked(fetchDocumentRecord)
+      .mockResolvedValueOnce({ content: BODY, content_hash: 'hash-v1' })
+      .mockResolvedValue({
+        content: BODY.replace('First body.', 'First body EDITED remotely.'),
+        content_hash: 'hash-v2',
+      })
     vi.mocked(patchSection).mockRejectedValue(
       new SectionPatchError(412, 'CONTENT_HASH_MISMATCH', 'stale', {
         current_hash: 'hash-v2',
@@ -290,16 +292,18 @@ describe('DocumentSectionsView', () => {
     // Back to the plain editor — draft preserved, if_match rebased, still no write.
     expect(container.querySelector('textarea')?.value).toBe('First body.')
     expect(patchSection).toHaveBeenCalledTimes(1)
+
+    // Saving now replaces the version the user was just shown.
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).toHaveBeenLastCalledWith(DOC_ID, expect.objectContaining({ if_match: 'hash-v2' }))
   })
 
   it('discards the draft and closes the editor via the conflict view Discard action (AC-3)', async () => {
-    vi.mocked(fetchDocumentManifest)
-      .mockResolvedValueOnce(makeManifest())
-      .mockResolvedValueOnce(makeManifest({ content_hash: 'hash-v2' }))
-    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: BODY })
-    vi.mocked(patchSection).mockRejectedValue(
-      new SectionPatchError(412, 'CONTENT_HASH_MISMATCH', 'stale', { current_hash: 'hash-v2' }),
-    )
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: BODY, content_hash: 'hash-v2' })
 
     await renderView()
     act(() => {
@@ -319,7 +323,8 @@ describe('DocumentSectionsView', () => {
       discardBtn?.click()
     })
     expect(container.querySelector('[role="dialog"]')).toBeFalsy()
-    expect(patchSection).toHaveBeenCalledTimes(1)
+    // The check before Save saw the newer version, so nothing was sent.
+    expect(patchSection).not.toHaveBeenCalled()
   })
 
   it('marks a newly-surfaced section changed after a live mutation refetches the manifest, and keeps an open editor\'s if_match untouched (AC-4)', async () => {
@@ -328,10 +333,8 @@ describe('DocumentSectionsView', () => {
       .mockResolvedValueOnce(makeManifest({ outline: [FIRST_ENTRY, SECOND_ENTRY], content_hash: 'hash-v2' }))
 
     await renderView()
-    // Only one outline entry exists yet, so Second has no section card of
-    // its own — its raw text is present (swallowed into First's unbounded
-    // tail slice, since there's no next entry to stop at), so the assertion
-    // targets the section CARD, not substring text.
+    // Second is not in this outline: it has no card, and its text is readable in the full document.
+    expect(container.querySelector('[data-testid="document-full-text"]')?.textContent).toContain('Second body.')
     expect(container.querySelector('[data-testid="document-section-second-1"]')).toBeFalsy()
 
     // Open the editor on First BEFORE the live event lands.
@@ -362,7 +365,7 @@ describe('DocumentSectionsView', () => {
       content_hash: 'hash-v3',
       size_bytes: 10,
       event_id: 'evt-save-2',
-      anchor_resolved: { heading_path: ['First'], level: 2, ordinal: 0, block_id: null },
+      anchor_resolved: { heading_path: ['First'], level: 2, ordinal: 1, block_id: null },
       bytes_changed: 1,
       outline: [FIRST_ENTRY, SECOND_ENTRY],
     })
@@ -375,5 +378,135 @@ describe('DocumentSectionsView', () => {
     // The save still went out with the ORIGINALLY captured if_match, not the
     // refreshed hash-v2 — the live refresh never silently replaced it.
     expect(patchSection).toHaveBeenCalledWith(DOC_ID, expect.objectContaining({ if_match: 'hash-v1' }))
+  })
+
+  async function save(title: string) {
+    act(() => container.querySelector<HTMLButtonElement>(`[aria-label="Edit section ${title}"]`)?.click())
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+  }
+
+  it('shows and saves each title with its own text (ENC-ISS-A04)', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    vi.mocked(patchSection).mockReturnValue(new Promise(() => {}))
+    await renderView()
+
+    const card = (key: string) => container.querySelector(`[data-testid="document-section-${key}"]`)?.textContent
+    expect(card('first-1')).toContain('First body.')
+    expect(card('second-1')).toContain('Second body.')
+    expect(card('second-1')).not.toContain('First body.')
+
+    await save('Second')
+    expect(patchSection).toHaveBeenCalledWith(
+      DOC_ID,
+      expect.objectContaining({ anchor: { heading_path: ['Second'], ordinal: 1 }, body: 'Second body.' }),
+    )
+  })
+
+  it('saves the shown one of two sections with the same title', async () => {
+    const body = '# Doc Title\n\n## Notes\n\nFirst notes.\n\n## Notes\n\nSecond notes.\n'
+    const notes = (ordinal: number) => outlineEntry({ heading_path: ['Notes'], ordinal })
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest({ outline: [H1_ENTRY, notes(1), notes(2)] }))
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: body, content_hash: 'hash-v1' })
+    vi.mocked(patchSection).mockReturnValue(new Promise(() => {}))
+    await renderView({ ...RECORD, content: body })
+
+    const card = container.querySelector('[data-testid="document-section-notes-2"]')!
+    expect(card.textContent).toContain('Second notes.')
+    act(() => card.querySelector<HTMLButtonElement>('[aria-label="Edit section Notes"]')?.click())
+    expect(container.querySelector('textarea')?.value).toBe('Second notes.')
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).toHaveBeenCalledTimes(1)
+    expect(patchSection).toHaveBeenCalledWith(
+      DOC_ID,
+      expect.objectContaining({ anchor: { heading_path: ['Notes'], ordinal: 2 }, body: 'Second notes.' }),
+    )
+  })
+
+  it('keeps the open editor and its draft when another write gives the section a block id', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    await renderView()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Edit section Second"]')?.click())
+    const area = () => container.querySelector<HTMLTextAreaElement>('textarea')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(), 'My draft.')
+      area()!.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    const body = BODY.replace('## Second\n', '## Second\n<!-- enc:block:B2 -->\n').replace('Second body.', 'Changed elsewhere.')
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(
+      makeManifest({
+        content_hash: 'hash-v2',
+        outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Second'], block_id: 'B2' })],
+      }),
+    )
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: body, content_hash: 'hash-v2' })
+    act(() => liveCallback?.(makeEvent()))
+    await flush()
+    await renderView({ ...RECORD, content: body, content_hash: 'hash-v2' })
+    expect(area()?.value).toBe('My draft.')
+
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('My draft.')
+    expect(container.textContent).toContain('Changed elsewhere.')
+  })
+
+  it('does not carry an open editor and its draft over to another document', async () => {
+    vi.mocked(fetchDocumentManifest).mockImplementation(async (id) => makeManifest({ document_id: id }))
+    await renderView()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Edit section Second"]')?.click())
+    const area = () => container.querySelector<HTMLTextAreaElement>('textarea')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(), 'Draft for the first document.')
+      area()!.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(area()?.value).toBe('Draft for the first document.')
+
+    await renderView({ ...RECORD, document_id: 'DOC-TEST02' })
+    expect(container.querySelector('[aria-label="Edit section Second"]')).not.toBeNull()
+    expect(area()).toBeNull()
+    expect(patchSection).not.toHaveBeenCalled()
+  })
+
+  it('has no Edit button for a section without a match, and shows the full text', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(
+      makeManifest({ outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Gone'] }), SECOND_ENTRY] }),
+    )
+    await renderView()
+    expect(container.querySelector('[aria-label="Edit section Gone"]')).toBeFalsy()
+    expect(container.querySelector('[aria-label="Edit section Second"]')).toBeTruthy()
+    expect(container.textContent).toContain('could not be matched')
+    expect(container.querySelector('[data-testid="document-full-text"]')?.textContent).toContain('Second body.')
+  })
+
+  it('sends nothing when the opened text is not the stored text of that section', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    // Same hash, but this anchor holds other text than the editor was opened with.
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({
+      content: '# Doc Title\n\n## First\n\nSecond body.\n\n## Second\n\nFirst body.\n',
+      content_hash: 'hash-v1',
+    })
+    await renderView()
+    await save('First')
+    expect(patchSection).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('Nothing was saved')
+    expect(container.querySelector('textarea')).toBeTruthy()
+  })
+
+  it('sends nothing when the stored text cannot be read', async () => {
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest())
+    vi.mocked(fetchDocumentRecord).mockRejectedValue(new Error('offline'))
+    await renderView()
+    await save('First')
+    expect(patchSection).not.toHaveBeenCalled()
   })
 })

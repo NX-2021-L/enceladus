@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import collections
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -53,6 +54,29 @@ IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 BATCH = 500
 BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); keep a batch well under it
 EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
+
+
+MEMORY_KEYS = ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")
+MEMORY_RSS_FACTOR = 2.0       # a background save can double the resident memory for a moment (copy on write)
+MEMORY_LIMIT_SHARE = 0.70     # twice used_memory_rss must stay under this share of total_system_memory
+
+
+def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
+    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. used_memory, used_memory_rss
+    and total_system_memory must each be measured (above 0): a number the engine did not give reads 0 and would make 2 x 0 pass every
+    limit, so it is red with the reason 'not measured: <name>'. maxmemory 0 is allowed (the engine's word for no limit) and is said so."""
+    nums = {k: int(numbers.get(k) or 0) for k in MEMORY_KEYS}
+    missing = [k for k in ("used_memory", "used_memory_rss", "total_system_memory") if nums[k] <= 0]
+    rss, total = nums["used_memory_rss"], nums["total_system_memory"]
+    need = MEMORY_RSS_FACTOR * rss
+    ok = not missing and need < MEMORY_LIMIT_SHARE * total
+    out: Dict[str, Any] = {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
+                           "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total > 0 else None,
+                           "share_of_total_after_doubling": round(need / total, 4) if total > 0 else None,
+                           "maxmemory_note": "maxmemory 0 means the engine has no memory limit of its own" if nums["maxmemory"] == 0 else "maxmemory is set"}
+    if missing:
+        out["error"] = "not measured: " + ", ".join(missing)
+    return out
 
 
 class GraphFunction:
@@ -85,6 +109,11 @@ class GraphFunction:
 
     def health(self) -> None:
         self._invoke({"op": "health"})
+
+    def memory(self) -> Dict[str, int]:
+        """The engine's own INFO memory numbers through op=memory of the graph function (numbers only)."""
+        body = self._invoke({"op": "memory"})
+        return {k: int(body.get(k) or 0) for k in MEMORY_KEYS}
 
 
 EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
@@ -653,6 +682,16 @@ def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
     except Exception as exc:  # noqa: BLE001
         ev["cleanup_error"] = str(exc)[:200]
+    try:  # ENC-TSK-T85-0U: the host's memory headroom, numbers only (a function without op=memory fails this check, which is the signal to deploy it)
+        numbers = fn.memory()
+        verdict = memory_headroom(numbers)
+        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k not in ("ok", "error")}}
+        chk = {"name": "memory_headroom", "ok": verdict["ok"], "required": True}
+        if verdict.get("error"):
+            chk["error"] = verdict["error"]
+        ev["checks"].append(chk)
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "memory_headroom", "ok": False, "required": True, "error": str(exc)[:300]})
     ev["passed"] = all(c["ok"] for c in ev["checks"])
     return ev
 
@@ -1764,6 +1803,28 @@ def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str
     return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
 
 
+REL_UPDATE_LIST_MAX = 200  # raised from 50: the evidence is chunked (200 KB per log event), 200 entries are about 100 KB
+
+
+def rel_updates_digest(rel_updates: List[Dict[str, Any]]) -> str:
+    """ENC-TSK-T85-0W: sha256 over the FULL sorted list of planned property updates (type, both ends, the export's values that would be set AND
+    FalkorDB's present values of the same properties, in canonical form: an edge dual-write changes after the dry run changes the digest). A person checks the listed updates against the log; the writing run proves it has the same plan by this digest."""
+    rows = sorted(json.dumps([list(u["rk"]), {k: canonical_value(v) for k, v in sorted(u["props"].items())},
+                              {k: canonical_value(v) for k, v in sorted(u.get("fk", {}).items())}], sort_keys=True, default=str)
+                  for u in rel_updates)
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
+
+
+def repair_rel_update_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
+    """ENC-TSK-T85-0W: the properties of the ONE existing edge of a type between two ends are set from the export (SET x += r.props, never a
+    removal), only while both ends are older than $start (or without updated_at), as in the other repair writes."""
+    return (f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}})-[x:{_ident(rtype)}]->"
+            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+            f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
+            f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) "
+            f"SET x += r.props RETURN count(x) AS w")
+
+
 REPAIR_PROPERTIES_READ = "MATCH (n:`RepairA` {record_id: $rid}) RETURN properties(n) AS pr"
 REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`]->(:`RepairA` {record_id: $b}) RETURN properties(r) AS pr"
 
@@ -1831,6 +1892,20 @@ def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:
         return [{"edges": counts()[1]}]
 
     checks.append(_check("repair_several_edges_create", many_q, many_check, lambda r: r[0]["edges"] == 2))
+
+    upd_q = repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO")
+
+    def update_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(one_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 1, "reason": "a"}}], "start": start})
+        w1 = fn.query(upd_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 9}}], "start": start})
+        held = fn.query(upd_q, {"rows": [{"s": "R1", "e": "R2", "props": {"weight": 9}}], "start": start})  # R2 is newer than start
+        r = fn.query(REPAIR_REL_PROPERTIES_READ, {"a": "R1", "b": "R4"})
+        return [{"w": w1[0]["w"] if w1 else None, "held": held[0]["w"] if held else 0, "rel": r[0]["pr"] if r else None, "edges": counts()[1]}]
+
+    checks.append(_check("repair_relationship_property_update_keeps_other_properties", upd_q, update_check,
+                         lambda r: r[0]["w"] == 1 and r[0]["held"] == 0 and r[0]["edges"] == 1 and isinstance(r[0]["rel"], dict)
+                         and r[0]["rel"].get("weight") == 9 and r[0]["rel"].get("reason") == "a"))
 
     def props_check() -> List[Dict[str, Any]]:
         seed()
@@ -1910,6 +1985,11 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
 
     def after_start(props: Dict[str, Any], name: str) -> Optional[bool]:
         t = _parse_ts(props.get(name))
+        if t is None and name == "updated_at" and props.get("is_placeholder") is True:
+            # A placeholder (graph_sync _merge_placeholder: is_placeholder true, no updated_at) is a bare node an edge write made for an end that was not
+            # projected yet. Its real projection after the export start would have set updated_at >= start (the 'changed since export' branch then wins
+            # first), so a placeholder still bare here is older than the export: repairable, counted as placeholder_completed.
+            return False
         return None if t is None else t >= start
 
     cls: Dict[str, Any] = {"nodes": collections.defaultdict(lambda: collections.defaultdict(int)),
@@ -1935,7 +2015,10 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             if any(v is None for v in flags):
                 c["no_time_property_not_repaired"] += 1
                 continue
-            c["different"] += 1
+            if fk is not None and fk["props"].get("is_placeholder") is True and not fk["props"].get("updated_at"):
+                c["placeholder_completed"] += 1  # counted apart: a bare placeholder gets the export's real properties
+            else:
+                c["different"] += 1
             node_repairs.append({"nk": nk, "ex": ex})
         elif ex is not None:
             if any(v is None for v in flags):
@@ -1946,6 +2029,8 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
         else:
             c["extra_counted_not_deleted"] += 1
     rel_creates: List[Dict[str, Any]] = []
+    rel_updates: List[Dict[str, Any]] = []
+    rel_prop_only_fk: List[Dict[str, Any]] = []
     for rk in sorted(set(ex_rels) | set(fk_rels)):
         rtype, sl, sk, el, ek = rk
         c = cls["relationships"][rtype]
@@ -1971,9 +2056,28 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
                     missing_digests[d] -= 1
                     c["missing"] += 1
             c["extra_counted_not_deleted"] += max(len(f) - len(e), 0)
+        elif len(e) == 1 and len(f) == 1:
+            # ENC-TSK-T85-0W: one edge on each side, other properties differ (weight, confidence, reason, provenance, is_inverse): the export's
+            # values are set on it (the left-out flow-weight properties are not sent), only while both ends are older than the export start.
+            # graph_sync projects NO updated time on a relationship edge (only weight, confidence, reason, provenance, is_inverse, created_at),
+            # so an edge whose weight or confidence changed after the export start cannot be told from an old one: every planned update is
+            # listed in the evidence, so each can be checked against the log before the real run.
+            ex_p = {k: v for k, v in e[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
+            fk_p = {k: v for k, v in f[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
+            only_fk = sorted(k for k in fk_p if k not in ex_p)
+            if only_fk:
+                # SET x += never removes a property: planning a write would leave the second pass red. Counted apart, with the names.
+                c["property_only_in_falkordb_not_planned"] += 1
+                rel_prop_only_fk.append({"type": rtype, "start": [sl, sk], "end": [el, ek], "properties": only_fk})
+            else:
+                names = sorted(k for k in ex_p if canonical_value(ex_p[k]) != canonical_value(fk_p.get(k)))
+                rel_updates.append({"rk": rk, "props": ex_p, "names": names, "fk": {k: fk_p[k] for k in fk_p if k in ex_p},
+                                    "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
+                                    "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
+                c["property_updated_from_export"] += 1
         else:
-            c["property_differences_counted_not_repaired"] += n_missing  # same number of edges, other properties
-    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "timing": timing,
+            c["property_differences_counted_not_repaired"] += n_missing  # several edges of the type between the ends: counted only
+    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "rel_updates": rel_updates, "rel_prop_only_fk": rel_prop_only_fk, "timing": timing,
             "changed_since_export": {"nodes": len(changed_nodes)}}
 
 
@@ -1989,19 +2093,57 @@ def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
 
 
 def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
-                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
+                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None,
+                       updates_digest: Optional[str] = None) -> Dict[str, Any]:
+    """updates_digest (ENC-TSK-T85-0W): the digest a dry run printed for its planned property updates. Empty: a writing run writes NO property
+    update (reports them as not confirmed) and does the rest. Given: it must equal this run's own digest, checked before the first write of any
+    kind, and it is refused when the plan holds more updates than the evidence lists (nobody can have checked the whole list).
+    switch_time: when dual-write was switched on. A REAL run needs it and refuses an export that STARTED earlier: that export does not
+    hold what dual-write carried, so repairing from it would write old values over new ones the repair cannot see."""
+    if apply and not switch_time:
+        raise EmptyRefused("a repair that writes needs the switch time (when dual-write was switched on): --switch-time")
+    switch = parse_switch_time(switch_time) if switch_time else None
     plan = _plan_repair(fn, s3, bucket, prefix, node_page, page)
+    if apply and plan["start"] < switch:
+        raise EmptyRefused(f"the export started {plan['start'].isoformat()}, before dual-write was switched on ({switch.isoformat()}): "
+                           "a repair from it is refused; use the first export that starts after the switch")
+    own_digest = rel_updates_digest(plan["rel_updates"])
+    if apply and updates_digest:
+        if len(plan["rel_updates"]) > REL_UPDATE_LIST_MAX:
+            raise EmptyRefused(f"the plan holds {len(plan['rel_updates'])} property updates, more than the {REL_UPDATE_LIST_MAX} the evidence lists: "
+                               "nobody can have checked the whole list, so a digest is refused; nothing was written")
+        if updates_digest.strip().lower() != own_digest:
+            raise EmptyRefused("the property updates planned now are not the ones the dry run's digest stands for "
+                               f"(dry run {updates_digest.strip().lower()[:16]}..., now {own_digest[:16]}...); nothing was written, run the dry run again")
     ev: Dict[str, Any] = {"command": "repair-from-export", "run_id": run_id, "graph": fn.graph, "apply": apply,
                           "export_started": plan["start"].isoformat(), "export_latest": plan["block"].get("latest"),
+                          "switch_time": switch.isoformat() if switch else None,
+                          "export_starts_after_switch": (plan["start"] >= switch) if switch else None,
                           "per_label": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["nodes"].items())},
                           "per_type": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["relationships"].items())},
                           "totals": _repair_totals(plan["cls"]), "would_write": {"nodes": len(plan["node_repairs"]),
                                                                                   "relationships": len(plan["rel_creates"])},
+                          "relationship_property_updates": {
+                              "would_write": len(plan["rel_updates"]),
+                              "planned": [{"type": u["rk"][0], "start": [u["rk"][1], u["rk"][2]], "end": [u["rk"][3], u["rk"][4]], "differing_properties": u["names"],
+                                           "values": {k: {"export": u["props"].get(k), "falkordb": u["fk"].get(k)} for k in u["names"]
+                                                      if isinstance(u["props"].get(k), (int, float, bool)) and (u["fk"].get(k) is None or isinstance(u["fk"].get(k), (int, float, bool)))}}
+                                          for u in plan["rel_updates"][:REL_UPDATE_LIST_MAX]],
+                              "planned_total": len(plan["rel_updates"]), "listed_max": REL_UPDATE_LIST_MAX,
+                              "digest": own_digest, "digest_usable": len(plan["rel_updates"]) <= REL_UPDATE_LIST_MAX,
+                              "confirmed": bool(apply and updates_digest),
+                              "property_only_in_falkordb_not_planned": {"total": len(plan["rel_prop_only_fk"]),
+                                                                        "listed": plan["rel_prop_only_fk"][:REL_UPDATE_LIST_MAX]}},
+                          "known_open_differences": {"edges_with_a_property_only_in_falkordb": len(plan["rel_prop_only_fk"])},
                           "deletes": 0, "timing": plan["timing"],
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
                                    "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
                                    "(flow_weight, last_watermark_epoch_ms, last_refresh) never make a node 'different' (the comparison counts them apart), "
-                                   "an existing relationship is never rewritten (flow_weight untouched), a relationship created because it was MISSING "
+                                   "the digest covers the export's values and FalkorDB's present values for every planned update, but the seconds between this run's plan and its "
+                                   "write stay open (the time condition on both end nodes in the write is the only check there), "
+                                   "an existing relationship is never rewritten EXCEPT a single edge whose non-flow properties differ (relationship_property_updates, "
+                                   "listed with its differing property names; graph_sync projects no updated time on an edge, so an edge changed after the "
+                                   "export start looks old: check the list against the log), a relationship created because it was MISSING "
                                    "carries the export's flow_weight, and a node repaired for another reason is written with ALL the export's properties, "
                                    "those three included"}
     if not apply:
@@ -2037,12 +2179,28 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
             else:
                 written_rels += w
             held_rels += len(chunk) - w
+    ugroups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for item in (plan["rel_updates"] if updates_digest else []):  # no confirmed digest: no property update is written
+        rtype, sl, sk, el, ek = item["rk"]
+        ugroups[(rtype, sl, item["skp"], el, item["ekp"])].append({"s": sk, "e": ek, "props": item["props"]})
+    updated_rels = held_updates = 0
+    for (rtype, sl, skp, el, ekp), rows in ugroups.items():
+        for chunk in _batches(rows, REPAIR_BATCH):
+            res = fn.query(repair_rel_update_cypher(sl, skp, el, ekp, rtype), {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            updated_rels += w
+            held_updates += len(chunk) - w
+    if not updates_digest:
+        ev["relationship_property_updates"]["not_confirmed"] = len(plan["rel_updates"])
+    ev["relationship_property_updates"]["written"] = updated_rels
+    ev["relationship_property_updates"]["held_back"] = held_updates
     ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels}
     ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
     after = _plan_repair(fn, s3, bucket, prefix, node_page, page)
     ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),
                                                                            "relationships": len(after["rel_creates"])}}
-    ev["passed"] = not after["node_repairs"] and not after["rel_creates"]
+    ev["after"]["relationship_property_updates"] = len(after["rel_updates"])
+    ev["passed"] = not after["node_repairs"] and not after["rel_creates"] and not after["rel_updates"]
     return ev
 
 
@@ -2232,6 +2390,21 @@ class EmptyRefused(Exception):
     """A refusal: nothing was read from or written to the graph."""
 
 
+SWITCH_TIME_FORMATS = ("%Y%m%dT%H%M%SZ", "%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_switch_time(text: str) -> Any:
+    """The moment dual-write was switched on, UTC, as YYYYMMDDTHHMMSSZ (the form of an export's run_ts) or YYYY-MM-DDTHH:MM:SSZ."""
+    import datetime as _dt
+
+    for fmt in SWITCH_TIME_FORMATS:
+        try:
+            return _dt.datetime.strptime(str(text), fmt).replace(tzinfo=_dt.timezone.utc)
+        except ValueError:
+            continue
+    raise EmptyRefused(f"switch time {text!r} is not a UTC time (YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ)")
+
+
 def _repo_file(*parts: str) -> str:
     import os as _os
 
@@ -2388,6 +2561,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
     sr.add_argument("--graph", required=True)
     sr.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
+    sr.add_argument("--switch-time", default="", help="when dual-write was switched on, UTC (YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ). With --apply it "
+                    "is required and the run is refused when the export STARTED earlier; a dry run with it prints whether the export starts after the switch")
+    sr.add_argument("--updates-digest", default="", help="with --apply: the digest of the relationship property updates a dry run printed "
+                    "(relationship_property_updates.digest). Empty: no property update is written (reported as not_confirmed); given: it must equal "
+                    "this run's own plan, checked before any write, and is refused above the number of updates the evidence lists")
     sr.add_argument("--apply", action="store_true",
                     help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
                          "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
@@ -2455,7 +2633,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply)
+            try:
+                evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply,
+                                              switch_time=a.switch_time or None, updates_digest=a.updates_digest or None)
+            except EmptyRefused as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 2
             if a.apply:
                 evidence["guards"] = evidence_guards
         elif a.cmd == "compare-graphs":
