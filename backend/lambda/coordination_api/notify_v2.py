@@ -485,10 +485,24 @@ def _notify_delete_native(item: Dict[str, Any]) -> None:
     d._get_ddb().delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
 
 
+def _native_subject_version(escalation: Dict[str, Any], project_id: str) -> str:
+    """The target's version as the decide path reads it, or "-" when the card has none."""
+    target_id = str(escalation.get("target_record_id") or "")
+    target = d._read_escalation_target(project_id, target_id) if target_id else None
+    version = (target or {}).get("sync_version", (target or {}).get("version"))
+    text = "" if version is None else str(version)
+    return text if native_push.SUBJECT_VERSION_RE.match(text) else "-"
+
+
 def _native_escalation_payload(escalation: Dict[str, Any], escalation_id: str, project_id: str,
                                etag: str, level: int) -> Optional[Dict[str, Any]]:
     space = native_push.space_id()
-    notification_id = native_push.escalation_notification_id(project_id, escalation_id, etag)
+    try:
+        subject_version = _native_subject_version(escalation, project_id)
+    except Exception as exc:  # noqa: BLE001 -- never send a button that would skip the version check
+        d.logger.warning("native push skipped: target read failed: %s", native_push.error_code(exc))
+        return None
+    notification_id = native_push.escalation_notification_id(project_id, escalation_id, etag, subject_version)
     if not space or not notification_id:
         d.logger.warning("native push skipped: no space id or notification id too long")
         return None

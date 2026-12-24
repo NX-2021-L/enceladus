@@ -10,7 +10,7 @@ from botocore.exceptions import ClientError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_notifications_v2_q83 import Base as _NotifyBase, lf  # noqa: E402
-from test_escalation_decision_j70 import _escalation_item  # noqa: E402
+from test_escalation_decision_j70 import _escalation_item, _target_item  # noqa: E402
 import native_push  # noqa: E402
 import notify_v2  # noqa: E402
 
@@ -175,10 +175,12 @@ class TestEscalationFanout(NativeBase):
     def setUp(self):
         super().setUp()
         self.item = _escalation_item()
+        self.target = _target_item()
         self.web_bytes = []
         for patch in (
             mock.patch.object(lf, "_read_escalation_item", side_effect=lambda p, e: dict(self.item)),
             mock.patch.object(notify_v2, "_notify_pending_count", return_value=2),
+            mock.patch.object(lf, "_read_escalation_target", side_effect=lambda p, t: self.target),
             mock.patch.object(lf._webpush, "encrypt_aes128gcm",
                               side_effect=lambda data, *a: self.web_bytes.append(data) or b"x"),
         ):
@@ -210,7 +212,7 @@ class TestEscalationFanout(NativeBase):
         self.assertEqual({"default", "APNS_SANDBOX"}, set(message))
         apns = json.loads(message["APNS_SANDBOX"])
         self.assertEqual({"space": "space-test", "category": "escalation",
-                          "notification_id": f"escalation:enceladus:ENC-ESC-001:{etag}",
+                          "notification_id": f"escalation:enceladus:ENC-ESC-001:{etag}:4",
                           "open": "/escalations/ENC-ESC-001"}, apns["spaces"])
         self.assertEqual("space-test.escalation", apns["aps"]["category"])
         self.assertEqual("enceladus", apns["aps"]["thread-id"])
@@ -219,6 +221,28 @@ class TestEscalationFanout(NativeBase):
         attrs = sent["MessageAttributes"]
         self.assertEqual("alert", attrs["AWS.SNS.MOBILE.APNS.PUSH_TYPE"]["StringValue"])
         self.assertEqual("10", attrs["AWS.SNS.MOBILE.APNS.PRIORITY"]["StringValue"])
+
+    def _sent_id(self):
+        message = json.loads(self.sns.published[-1]["Message"])
+        return json.loads(message["APNS_SANDBOX"])["spaces"]["notification_id"]
+
+    def test_card_without_a_target_version_sends_a_dash(self):
+        self.target = None
+        self.native_device()
+        self.push()
+        self.assertTrue(self._sent_id().endswith(":-"), self._sent_id())
+
+    def test_failed_target_read_sends_no_native_push(self):
+        self.native_device()
+        with mock.patch.object(lf, "_read_escalation_target", side_effect=_err("InternalError")):
+            self.assertEqual(0, self.push())
+        self.assertEqual([], self.sns.published)
+
+    def test_missing_application_is_quiet(self):
+        self.sns.create_error = _err("NotFound", "PlatformApplication does not exist")
+        self.assertEqual(503, self.call("POST", "subscribe", self.native_body())[0])
+        self.assertEqual(0, self.push())
+        self.assertEqual([], self.sns.published)
 
     def test_production_device_uses_apns_key(self):
         self.native_device(environment="production")

@@ -205,7 +205,7 @@
       ],
       "arn": "arn:aws:iam::{account}:policy/{name}",
       "name_property": "ManagedPolicyName",
-      "notes": "ENC-TSK-U10-0B. The deploy role may create and version only the policy names listed in 04-github-roles.yaml (CoordinationNativePushManagedPolicy). That grant is applied by io; the resource's condition keeps it uncreated until a platform application ARN is set."
+      "notes": "ENC-TSK-U10-0B. The deploy role may create and version only the policy names listed in 04-github-roles.yaml (CoordinationNativePushManagedPolicy). That grant is applied by io and must be live before 02-compute applies the policy."
     },
     "AWS::IAM::Role": {
       "reach": "verified",

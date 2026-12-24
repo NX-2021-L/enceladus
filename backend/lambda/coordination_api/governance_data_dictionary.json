@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.43",
+  "version": "2026-12-23.44",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'.",
+  "last_change_summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11492,7 +11492,7 @@
         },
         "notification_id": {
           "type": "string",
-          "definition": "escalation:<project id>:<escalation id>:<card etag, unquoted> at send time; at most 512 chars; opaque to the app."
+          "definition": "escalation:<project id>:<escalation id>:<card etag, unquoted>:<target version or -> at send time; at most 512 chars; opaque to the app."
         },
         "category": {
           "type": "string",
@@ -11546,7 +11546,7 @@
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'.",
+  "change_summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13010,6 +13010,11 @@
       "version": "2026-12-23.43",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'."
+    },
+    {
+      "version": "2026-12-23.44",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints."
     }
   ]
 }

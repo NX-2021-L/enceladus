@@ -21,6 +21,7 @@ ENVIRONMENTS = {
 _DEAD_ENDPOINT_CODES = frozenset({"EndpointDisabled", "EndpointDisabledException",
                                   "NotFound", "NotFoundException"})
 _NOTIFICATION_ID_MAX = 512
+SUBJECT_VERSION_RE = re.compile(r"\A[0-9A-Za-z._\-]{1,40}\Z")
 _EXISTING_ARN_RE = re.compile(r"Endpoint (arn:[^\s]+) already exists")
 
 
@@ -81,9 +82,10 @@ def is_dead_endpoint(exc: Exception) -> bool:
         code == "InvalidParameter" and "No endpoint found" in str(exc))
 
 
-def escalation_notification_id(project_id: str, escalation_id: str, etag: str) -> str:
-    """Contract section 2.2; "" when it would pass the 512 character limit."""
-    value = f"escalation:{project_id}:{escalation_id}:{etag}"
+def escalation_notification_id(project_id: str, escalation_id: str, etag: str,
+                               subject_version: str) -> str:
+    """Contract section 2.2 plus the target's version ("-" for none); "" past 512 characters."""
+    value = f"escalation:{project_id}:{escalation_id}:{etag}:{subject_version}"
     return value if len(value) <= _NOTIFICATION_ID_MAX else ""
 
 

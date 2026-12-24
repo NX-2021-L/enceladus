@@ -716,7 +716,7 @@ Resources:
               - !Sub "arn:aws:lambda:us-west-2:${AWS::AccountId}:function:enceladus-mcp-code-gamma:*"
           # ENC-TSK-U10-0B: 02-compute's CoordinationApiNativePushPolicy (the first managed policy that stack
           # declares). Added to this policy because the deploy role is at its managed-policy quota. io applies
-          # this before setting a NotifyApnsPlatformAppArn* parameter; until then the resource is not created.
+          # this stack BEFORE the compute stack that declares the policy, or that apply rolls back.
           - Sid: CoordinationNativePushManagedPolicy
             Effect: Allow
             Action:

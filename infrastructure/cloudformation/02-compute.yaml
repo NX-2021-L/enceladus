@@ -443,12 +443,6 @@ Parameters:
       before the HCE runs a full cycle on a scheduled fire.
 
 Conditions:
-  # ENC-TSK-U10-0B: the native push policy exists only once a platform application ARN is set.
-  HasApnsSandboxApp: !Not [!Equals [!Ref NotifyApnsPlatformAppArnSandbox, ""]]
-  HasApnsProductionApp: !Not [!Equals [!Ref NotifyApnsPlatformAppArnProduction, ""]]
-  HasNativePush: !Or
-    - !Not [!Equals [!Ref NotifyApnsPlatformAppArnSandbox, ""]]
-    - !Not [!Equals [!Ref NotifyApnsPlatformAppArnProduction, ""]]
   HasRecipeMcpSecret: !Not [!Equals [!Ref RecipeMcpApiKeySecretArn, ""]]
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
@@ -5318,11 +5312,11 @@ Resources:
   # ---------------------------------------------------------------------------
 
   # ENC-TSK-U10-0B (ENC-PLN-115): native iPhone push. A managed policy because CoordinationApiRole's
-  # inline policies are at IAM's 10240 byte aggregate limit. Endpoint ARNs are derived from the
-  # application ARN (app/<platform>/<name> -> endpoint/<platform>/<name>/*).
+  # inline policies are at IAM's 10240 byte aggregate limit. Scoped to this plane's two platform
+  # applications (enceladus-notify<suffix>) and their endpoints. The deploy role needs
+  # CoordinationNativePushManagedPolicy (04-github-roles.yaml) BEFORE this stack applies.
   CoordinationApiNativePushPolicy:
     Type: AWS::IAM::ManagedPolicy
-    Condition: HasNativePush
     Properties:
       ManagedPolicyName: !Sub "enceladus-coordination-native-push${EnvironmentSuffix}"
       Roles:
@@ -5334,8 +5328,8 @@ Resources:
             Effect: Allow
             Action: sns:CreatePlatformEndpoint
             Resource:
-              - !If [HasApnsSandboxApp, !Ref NotifyApnsPlatformAppArnSandbox, !Ref "AWS::NoValue"]
-              - !If [HasApnsProductionApp, !Ref NotifyApnsPlatformAppArnProduction, !Ref "AWS::NoValue"]
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}"
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS/enceladus-notify${EnvironmentSuffix}"
           - Sid: NativePushEndpoints
             Effect: Allow
             Action:
@@ -5344,20 +5338,8 @@ Resources:
               - sns:SetEndpointAttributes
               - sns:DeleteEndpoint
             Resource:
-              - !If
-                - HasApnsSandboxApp
-                - !Join
-                  - ""
-                  - - !Join [":endpoint/", !Split [":app/", !Ref NotifyApnsPlatformAppArnSandbox]]
-                    - "/*"
-                - !Ref "AWS::NoValue"
-              - !If
-                - HasApnsProductionApp
-                - !Join
-                  - ""
-                  - - !Join [":endpoint/", !Split [":app/", !Ref NotifyApnsPlatformAppArnProduction]]
-                    - "/*"
-                - !Ref "AWS::NoValue"
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}/*"
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS/enceladus-notify${EnvironmentSuffix}/*"
 
   CoordinationApiRole:
     Type: AWS::IAM::Role
