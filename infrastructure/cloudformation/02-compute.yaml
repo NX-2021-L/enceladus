@@ -1761,8 +1761,10 @@ Resources:
       Role: !GetAtt AuthRefreshRole.Arn
       # ENC-TSK-T63-0F: auth_refresh mints no GitHub credential (ENC-TSK-T62 removed
       # the browser token route) and imports nothing from enceladus_shared, so the
-      # shared layer, the GITHUB_* variables and the App-key grant are gone.
-      Layers:
+      # shared layer, the GITHUB_* variables and the App-key grant are gone. It reads
+      # no flag either (ENC-TSK-T77-0B): the list is empty on purpose, so an update
+      # detaches the live layer; CloudFormation refuses a key without a value.
+      Layers: []
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
