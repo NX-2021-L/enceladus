@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T00:00:03Z",
+  "generatedAt": "2026-12-24T02:34:42Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -3677,7 +3677,7 @@
           },
           "record_id": {
             "type": "string",
-            "description": "The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit."
+            "description": "The task you are delivering (for example ENC-TSK-T66-0C). It must be committed with a validated commit. Needs no delivery lease: the pull request is the task's own and its base is the working branch."
           },
           "provider": {
             "type": "string",

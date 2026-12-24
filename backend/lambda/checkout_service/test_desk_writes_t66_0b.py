@@ -284,7 +284,8 @@ def test_every_verb_refuses_every_caller_case_before_touching_github(verb):
     env = Env(task=task(active_agent_session=False, active_agent_session_id=""))
     assert call(verb, env)[1]["code"] == "CHECKOUT_REQUIRED"
     # no lease: never, revoked, expired, retired, another holder, and a declared delivery type counts for nothing
-    for reason in ("no_lease", "revoked", "expired", "session_retired", "session_not_holder", "session_unknown"):
+    # (G7: pr_open and pr_update need no lease for the task's own pull request; test_desk_writes_no_lease_g7.py covers them)
+    for reason in () if verb in ("pr_open", "pr_update") else ("no_lease", "revoked", "expired", "session_retired", "session_not_holder", "session_unknown"):
         env = Env(lease_body={"allowed": False, "reason": reason, "lease": None, "rule": "ask for the lease: file delivery_lease"})
         st, out = call(verb, env, agent_type="delivery")
         assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED" and out["lease_reason"] == reason, reason
@@ -292,7 +293,8 @@ def test_every_verb_refuses_every_caller_case_before_touching_github(verb):
     # the lease route down or slow: refused
     env = Env(lease_exc=TimeoutError("slow"))
     st, out = call(verb, env)
-    assert st == 503 and out["code"] == "LEASE_CHECK_FAILED" and env.calls == []
+    if verb != "pr_open":
+        assert st == 503 and out["code"] == "LEASE_CHECK_FAILED" and env.calls == []
 
 
 def test_the_strict_claim_gate_has_no_pass_for_old_sessions_missing_or_foreign_claims():
@@ -359,7 +361,7 @@ def test_the_lease_is_asked_for_only_on_the_repos_that_need_it():
     env = Env(task=task(github_repo="NX-2021-L/finance"), lease_body={"allowed": False}, default_branch="main")
     st, out = dw.run("pr_open", env.deps(lease_repos=frozenset({REPO.lower()})), PROJECT, TASK, body())
     assert st == 200  # finance needs no lease
-    st, out = call("pr_open", Env(lease_body={"allowed": False, "reason": "no_lease", "lease": None}))
+    st, out = call("pr_close", Env(task=task(status="pr"), lease_body={"allowed": False, "reason": "no_lease", "lease": None}))
     assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED" and "delivery lease" in out["message"].lower()
 
 
