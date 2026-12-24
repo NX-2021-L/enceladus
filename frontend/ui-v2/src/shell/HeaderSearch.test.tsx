@@ -80,4 +80,26 @@ describe('HeaderSearch (kit SearchLauncher)', () => {
     })
     expect(onNavigate).toHaveBeenCalledWith('/feed?q=feed%20engine')
   })
+  it('ENC-TSK-U73: a result has a copy button for its id; pressing it copies and does not open the record', async () => {
+    const onNavigate = vi.fn()
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    await act(async () => {
+      root.render(<HeaderSearch rows={rows} projects={[]} onNavigate={onNavigate} />)
+    })
+    await act(async () => (container.querySelector('button[aria-label="Search"]') as HTMLButtonElement).click())
+    const input = document.querySelector('input') as HTMLInputElement
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      set.call(input, 'pager')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise((r) => setTimeout(r, 200))
+    })
+    const copies = document.querySelectorAll<HTMLElement>('.io-search__option [data-copy-id]')
+    expect([...copies].map((c) => c.dataset.copyId)).toEqual(['ENC-TSK-12'])
+    await act(async () => copies[0]!.click())
+    expect(writeText).toHaveBeenCalledWith('ENC-TSK-12')
+    expect(onNavigate).not.toHaveBeenCalled()
+    expect(document.querySelector('.io-search')).not.toBeNull()
+  })
 })
