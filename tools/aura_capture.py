@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Record Aura's answers so parity and latency can be re-scored after Aura is gone.
 
-ENC-TSK-T80 (ENC-PLN-110, BRD requirement V5-FR-9). Read-only: every session is
-opened in READ mode, so the server refuses a write.
+ENC-TSK-T80 (ENC-PLN-110, BRD requirement V5-FR-9). Read-only, three ways: every
+session is opened in READ mode; the tool itself refuses any statement with a write
+clause or an unlisted procedure; and before capturing it sends a write that matches
+no node and stops unless the server refuses it.
 
-  capture   for each anchor: vector top 50, keyword top 20, neighbours, shortest
-            paths, and the pathway walk that hybrid telemetry records, with ids,
-            order, scores and timings.
+  capture   for each anchor: vector top 50, keyword top 20, neighbours and shortest
+            paths, with ids, order, scores and timings.
   rescore   compare a candidate capture (same shape, any engine) with a stored
             one. Needs no database.
 
@@ -15,8 +16,11 @@ Anchors file: {"drawn": "<how they were drawn>", "ids": ["ENC-TSK-009", ...]}.
 Connection: NEO4J_URI, NEO4J_USERNAME and NEO4J_PASSWORD from the environment, or
 --secret-id <name> (same three keys) read at run time and never printed.
 
-The index names and the pathway edge union mirror
-backend/lambda/graph_query_api/lambda_function.py.
+Index names, vector filter and keyword query mirror
+backend/lambda/graph_query_api/lambda_function.py. Shortest paths follow every edge
+type to depth 4; they are not the production pathway walk.
+
+Load on the database: at most 14 read statements an anchor (561 for 40 anchors).
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Callable, Dict, List, Optional
@@ -42,6 +47,13 @@ KEYWORD_TOP = 20
 PATH_TARGETS = 5
 _LUCENE_SPECIAL = set('+-&|!(){}[]^"~*?:\\/')
 
+FIELD_BOOSTS = (("title", 3), ("intent", 2), ("description", 1))
+_WRITE_CLAUSE = re.compile(r"\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|FOREACH|LOAD\s+CSV)\b", re.IGNORECASE)
+_PROCEDURE = re.compile(r"\bCALL\s+([A-Za-z0-9_.]+|\{)", re.IGNORECASE)
+_READ_PROCEDURES = {"db.index.vector.queryNodes", "db.index.fulltext.queryNodes"}
+# Matches nothing, so it changes nothing even on a server that wrongly accepts it.
+WRITE_PROBE = "MATCH (n:__AuraCaptureProbe__) SET n.record_id = n.record_id"
+
 Run = Callable[[str, Dict[str, Any]], List[Dict[str, Any]]]
 
 
@@ -53,9 +65,19 @@ def project_of(record_id: str) -> str:
     }.get(record_id.split("-", 1)[0], "")
 
 
+def assert_read_only(cypher: str) -> None:
+    if _WRITE_CLAUSE.search(cypher):
+        raise ValueError("refused: the statement has a write clause")
+    unlisted = [p for p in _PROCEDURE.findall(cypher) if p not in _READ_PROCEDURES]
+    if unlisted:
+        raise ValueError("refused: procedure not on the read list: " + ", ".join(unlisted))
+
+
 def lucene_query(text: str) -> str:
-    tokens = [t for t in text.split() if t]
-    return " OR ".join("".join("\\" + c if c in _LUCENE_SPECIAL else c for c in t).lower() for t in tokens)
+    """The production keyword query: tokens of two or more characters, boosted per field."""
+    tokens = list(dict.fromkeys(t for t in text.lower().split() if len(t) >= 2))
+    plain = " OR ".join("".join("\\" + c if c in _LUCENE_SPECIAL else c for c in t) for t in tokens)
+    return " OR ".join(f"{field}:({plain})^{boost}" for field, boost in FIELD_BOOSTS) if plain else ""
 
 
 def _timed(run: Run, cypher: str, params: Dict[str, Any], clock=time.perf_counter):
@@ -83,12 +105,14 @@ def capture_anchor(run: Run, record_id: str) -> Dict[str, Any]:
     rows, ms, err = _timed(
         run,
         "MATCH (n {record_id: $rid, project_id: $pid}) "
-        "RETURN n.title AS title, n.embedding AS embedding LIMIT 1",
+        "RETURN n.title AS title, n.intent AS intent, n.embedding AS embedding LIMIT 1",
         base,
     )
     if not rows:
         return {"anchor": record_id, "project_id": pid, "found": False, "error": err, "ms": ms}
     title, embedding = rows[0].get("title") or "", rows[0].get("embedding")
+    intent = rows[0].get("intent")
+    title = " ".join(f"{title} {intent if isinstance(intent, str) else ''}".split())[:300].strip()
     out: Dict[str, Any] = {"anchor": record_id, "project_id": pid, "found": True, "query_text": title}
 
     vec_rows: List[Dict[str, Any]] = []
@@ -199,14 +223,29 @@ def _credentials(secret_id: Optional[str]) -> Dict[str, str]:
         "NEO4J_USERNAME": os.environ.get("NEO4J_USERNAME", "neo4j")}
 
 
-def _driver_run(driver) -> Run:
-    import neo4j
+def _read_session(driver, cypher: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    with driver.session(default_access_mode="READ") as session:  # neo4j.READ_ACCESS
+        return [dict(r) for r in session.run(cypher, **params)]
 
+
+def _driver_run(driver) -> Run:
     def run(cypher: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
-        with driver.session(default_access_mode=neo4j.READ_ACCESS) as session:
-            return [dict(r) for r in session.run(cypher, **params)]
+        assert_read_only(cypher)
+        return _read_session(driver, cypher, params)
 
     return run
+
+
+def require_server_refuses_writes(driver) -> str:
+    """Send the write probe in a READ session; go on only if the server refuses it for that."""
+    try:
+        _read_session(driver, WRITE_PROBE, {})
+    except Exception as exc:
+        code = str(getattr(exc, "code", ""))
+        if "AccessMode" in code:
+            return code
+        raise
+    raise SystemExit("stopped: the server accepted a write statement in a READ session; nothing was captured")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -237,7 +276,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         creds["NEO4J_URI"], auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"])
     ) as driver:
         driver.verify_connectivity()
+        refusal = require_server_refuses_writes(driver)
         result = capture(_driver_run(driver), anchors, args.export_id, args.engine)
+        result["write_refused_with"] = refusal
     with open(args.out, "w") as fh:
         json.dump(result, fh, indent=1, default=str)
     print(json.dumps({"out": args.out, "found": result["found"], "anchors": len(result["anchors"]),

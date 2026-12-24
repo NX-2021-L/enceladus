@@ -1,6 +1,9 @@
 """Offline tests for tools/aura_capture.py: a fake run function, no database."""
+import json
 import os
 import sys
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -56,4 +59,69 @@ def test_rescore_needs_no_database():
 
 
 def test_lucene_query_escapes():
-    assert ac.lucene_query("Fix (the) a/b") == "fix OR \\(the\\) OR a\\/b"
+    plain = "fix OR \\(the\\) OR a\\/b"
+    assert ac.lucene_query("Fix (the) a/b x fix") == f"title:({plain})^3 OR intent:({plain})^2 OR description:({plain})^1"
+
+
+class _Refused(Exception):
+    code = "Neo.ClientError.Statement.AccessMode"
+
+
+class StubDriver:
+    """Answers the capture queries and, like a server, refuses a write in a READ session."""
+
+    def __init__(self, accepts_writes=False):
+        self.accepts_writes, self.modes, self.statements = accepts_writes, [], []
+
+    def session(self, **kwargs):
+        driver = self
+
+        class Session:
+            def __enter__(self):
+                driver.modes.append(kwargs.get("default_access_mode"))
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def run(self, cypher, **params):
+                driver.statements.append(cypher)
+                if cypher == ac.WRITE_PROBE:
+                    if kwargs.get("default_access_mode") == "READ" and not driver.accepts_writes:
+                        raise _Refused()
+                    return []
+                return fake_run(cypher, params)
+
+        return Session()
+
+
+def test_every_session_is_read_and_no_statement_writes():
+    driver = StubDriver()
+    ac.capture(ac._driver_run(driver), {"ids": ["ENC-TSK-009"]}, "e", "stub")
+    assert driver.statements and set(driver.modes) == {"READ"}
+    for statement in driver.statements:
+        ac.assert_read_only(statement)
+
+
+@pytest.mark.parametrize("statement", [
+    "CREATE (n) RETURN n", "MATCH (n) SET n.x = 1", "MATCH (n) detach delete n",
+    "MERGE (n:Task {record_id: 'x'})", "CALL db.createLabel('x')", "CALL { MATCH (n) RETURN n }",
+    ac.WRITE_PROBE,
+])
+def test_a_write_statement_is_refused_before_it_is_sent(statement):
+    driver = StubDriver()
+    with pytest.raises(ValueError):
+        ac._driver_run(driver)(statement, {})
+    assert driver.statements == []
+
+
+def test_the_probe_passes_only_when_the_server_refuses():
+    assert "AccessMode" in ac.require_server_refuses_writes(StubDriver())
+    with pytest.raises(SystemExit):
+        ac.require_server_refuses_writes(StubDriver(accepts_writes=True))
+
+
+def test_stored_anchor_set_is_forty_ids_with_known_projects():
+    with open(os.path.join(os.path.dirname(__file__), "aura_capture_anchors.json")) as fh:
+        anchors = json.load(fh)
+    assert len(set(anchors["ids"])) == 40 and all(ac.project_of(i) for i in anchors["ids"])
