@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.07",
-  "updated_at": "2026-12-24T03:22:16Z",
-  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed.",
+  "version": "2026-12-24.08",
+  "updated_at": "2026-12-24T04:45:00Z",
+  "last_change_summary": "ENC-TSK-U22 (ENC-ISS-976): PUT /api/v1/governance/{file_name} and the MCP action governance.update take if_match, the SHA256 of the live content the writer started from. An update of an existing file without it is refused 428 PRECONDITION_REQUIRED and one whose value is not the live version's is refused 412 PRECONDITION_FAILED; a refusal archives and writes nothing. A new file needs none. The read route returns content_hash, the value to send. governance.resource gains if_match and content_hash.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2147,6 +2147,14 @@
         "uri": {
           "type": "string",
           "usage_guidance": "Resolved as governance://{file_name}. Registered file_names are pre-validated; arbitrary 'agents/' paths are accepted by the API and resolve if the S3 object exists."
+        },
+        "content_hash": {
+          "type": "string",
+          "definition": "ENC-ISS-976: SHA256 hex digest of the file's live bytes. Returned by GET /api/v1/governance/{file_name} (governance.get) and by a successful update."
+        },
+        "if_match": {
+          "type": "string",
+          "definition": "ENC-ISS-976: update argument. The content_hash of the live version the writer edited, because an update replaces the whole file. Required when the file exists: missing is refused 428 PRECONDITION_REQUIRED, any other value than the live one 412 PRECONDITION_FAILED; both name live_content_hash and nothing is archived or written. Not needed for a file that does not exist yet. There is no wildcard."
         }
       }
     },
