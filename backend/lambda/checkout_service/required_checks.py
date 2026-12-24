@@ -10,6 +10,12 @@ files, never the task's current ``components``.
 
 This check has its own switch, REQUIRED_CHECKS_MODE: off, observe (the default, logs only) or enforce. It does
 not follow the scope check's mode row. Reads only; lambda_function writes the log line.
+
+PRECONDITION FOR ENFORCE: the scope check produces a verdict for every code task. Enforce refuses a merged-main
+with no verdict, so without that every code task stops. Nobody sets enforce without io's word.
+
+A no_code task never reaches merged-main, so under the same switch it may not use a component that lists
+``required_checks``, whatever that component's required_transition_type (``judge_no_code``).
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -30,6 +37,8 @@ BUDGET_SECONDS = 6.0
 REQUEST_SECONDS = 3.0
 PAGE = 100
 MAX_PAGES = 5
+#: how long the no_code check may wait for the component rows; observe only logs, so it waits less
+NO_CODE_SECONDS = {"observe": 0.5, "enforce": 3.0}
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ENTRY_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+):(\.github/workflows/[^/*]+\.ya?ml)$")
@@ -37,6 +46,7 @@ _ENTRY_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+):(\.github/workflows/
 REFUSED = "REQUIRED_CHECKS_NOT_PASSED"
 UNREADABLE = "REQUIRED_CHECKS_UNREADABLE"
 NO_VERDICT = "REQUIRED_CHECKS_NO_SCOPE_VERDICT"
+NO_CODE = "REQUIRED_CHECKS_NO_CODE"
 
 
 class Unreadable(Exception):
@@ -192,6 +202,61 @@ def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, An
                    "Nothing was written.",
         "details": record,
     }, record
+
+
+def judge_no_code(deps: Deps, components: List[str]) -> Optional[Dict[str, Any]]:
+    """The refusal of a no_code task that uses a component listing required_checks. Set only in enforce."""
+    current = mode()
+    if current == OFF:
+        return None
+    listed: List[str] = []
+    code = why = ""
+    try:
+        for component_id in sorted(set(_ids(components))):
+            try:
+                row = deps.component(component_id)
+            except Exception as exc:  # noqa: BLE001
+                raise Unreadable(f"component {component_id}: {type(exc).__name__}") from exc
+            if (row or {}).get(FIELD):
+                listed.append(component_id)
+        if listed:
+            code = NO_CODE
+            why = (f"{', '.join(listed)} lists required_checks, which only a pull request can pass; "
+                   "use a transition_type that reaches merged-main")
+    except Unreadable as exc:
+        code, why = UNREADABLE, str(exc)
+    if not code:
+        return None
+    logger.info("[REQUIRED-CHECKS] mode=%s result=fail code=%s arc=no_code", current, code)
+    if current != ENFORCE:
+        return None
+    return {
+        "status": 503 if code == UNREADABLE else 409,
+        "code": code,
+        "message": f"no_code refused: {why}. Nothing was written.",
+        "details": {"mode": current, "components": listed},
+    }
+
+
+def bounded(work: Callable[[], Any], seconds: float) -> Any:
+    """work()'s answer, or Unreadable when it has not answered in time. What it raises is raised here."""
+    box: List[Tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            box.append((True, work()))
+        except BaseException as exc:  # noqa: BLE001 - raised again in the caller
+            box.append((False, exc))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not box:
+        raise Unreadable("the component registry did not answer in time")
+    ok, value = box[0]
+    if not ok:
+        raise value
+    return value
 
 
 def note(record: Mapping[str, Any]) -> str:

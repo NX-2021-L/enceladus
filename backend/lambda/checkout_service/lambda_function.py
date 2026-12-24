@@ -2059,6 +2059,33 @@ def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -
         }, None
 
 
+def _required_checks_no_code(components: list) -> Optional[dict]:
+    """ENC-TSK-U76: the answer that refuses a no_code task on a component with required_checks, or None."""
+    mode = _required_checks.mode()
+    if mode == _required_checks.OFF:
+        return None
+    try:
+        deps = _required_checks_deps()
+        refusal = _required_checks.bounded(
+            lambda: _required_checks.judge_no_code(deps, components), _required_checks.NO_CODE_SECONDS[mode],
+        )
+    except BaseException as exc:  # noqa: BLE001 - as in _required_checks_call
+        logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
+        if mode != _required_checks.ENFORCE:
+            return None
+        refusal = {
+            "status": 503, "code": _required_checks.UNREADABLE, "details": {},
+            "message": f"no_code refused: the required checks could not be judged ({type(exc).__name__}). "
+                       "Nothing was written.",
+        }
+    if not refusal:
+        return None
+    return _error(
+        refusal["status"], refusal["message"], code=refusal["code"], retryable=refusal["status"] == 503,
+        details=refusal["details"],
+    )
+
+
 def _scope_error(refusal: Dict[str, Any]) -> dict:
     return _error(
         refusal["status"], refusal["message"], code=refusal["code"], details=refusal["details"],
@@ -2156,6 +2183,11 @@ def _handle_checkout(
         )
         if unknown_err:
             return unknown_err
+
+    if pre_components and (pre_task.get("transition_type") or "").strip().lower() == "no_code":
+        no_code_refusal = _required_checks_no_code(pre_components)  # ENC-TSK-U76
+        if no_code_refusal:
+            return no_code_refusal
 
     if pre_components:
         pre_transition_type = (pre_task.get("transition_type") or "github_pr_deploy").strip().lower()
@@ -4087,6 +4119,14 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             )
 
     uses_github_pr = transition_type in _GITHUB_PR_TYPES
+
+    # ENC-TSK-U76: no_code never reaches merged-main, where the required checks are judged.
+    if transition_type == "no_code":
+        no_code_refusal = _required_checks_no_code(
+            list(_task_components(task)) + list(task.get("checkout_components") or [])
+        )
+        if no_code_refusal:
+            return no_code_refusal
 
     # --- ENC-FTR-041: Component registry enforcement ---
     # A task with no components cannot advance here. A person closes a legacy task through

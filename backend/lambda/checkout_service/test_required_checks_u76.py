@@ -8,6 +8,9 @@ Run: python3 -m pytest test_required_checks_u76.py -q
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 import required_checks as rc
@@ -193,3 +196,79 @@ def test_a_check_that_crashes_refuses_only_in_enforce(world, monkeypatch, enforc
     monkeypatch.setenv(rc.MODE_ENV, "observe")
     status, body = w.merged_main(7)
     assert status == 200 and "required_checks" not in body
+
+
+# A no_code task (never reaches merged-main)
+# ---------------------------------------------------------------------------
+
+
+def listed(w, kind):
+    """comp-a as a row of ``kind`` that lists the workflow, read by the service's own reader."""
+    w.tables.put("component-registry", "comp-a", {
+        "component_id": "comp-a", "lifecycle_status": "active", "category": "x", "required_transition_type": kind,
+        "project_id": "enceladus", "required_checks": [ENTRY]})
+    return w
+
+
+@pytest.mark.parametrize("kind", ["documentation", "code", "external_deploy"])
+def test_no_code_is_refused_at_checkout_whatever_the_component_requires(world, enforce, kind):
+    w = listed(world(transition_type="no_code"), kind)
+    status, code, _ = envelope(w.checkout("comp-a"))
+    assert (status, code) == (409, rc.NO_CODE) and w.task["status"] == "open" and w.patches == []
+
+
+def test_no_code_checked_out_before_enforce_cannot_advance(world, monkeypatch):
+    monkeypatch.delenv(rc.MODE_ENV, raising=False)
+    w = listed(world(transition_type="no_code"), "documentation")
+    w.ready("comp-a")  # observe moves it
+    monkeypatch.setenv(rc.MODE_ENV, "enforce")
+    before = len(w.patches)
+    assert envelope(w.close())[:2] == (409, rc.NO_CODE)
+    w.task["components"] = ["comp-b"]  # the pinned list still counts
+    assert envelope(w.close())[:2] == (409, rc.NO_CODE)
+    assert len(w.patches) == before and w.task["status"] == "coding-complete"
+
+
+@pytest.mark.parametrize("setting", [None, "observe", "off"])
+def test_no_code_moves_unless_enforced(world, monkeypatch, setting):
+    monkeypatch.delenv(rc.MODE_ENV, raising=False)
+    if setting:
+        monkeypatch.setenv(rc.MODE_ENV, setting)
+    w = listed(world(transition_type="no_code"), "documentation")
+    w.ready("comp-a")
+    assert w.close()[0] == 200
+
+
+def test_enforce_leaves_other_arcs_and_unlisted_components_alone(world, enforce):
+    assert listed(world(), "code").checkout("comp-a")[0] == 200
+    w = world(transition_type="no_code")
+    w.tables.put("component-registry", "comp-a", {
+        "component_id": "comp-a", "lifecycle_status": "active", "category": "x",
+        "required_transition_type": "documentation", "project_id": "enceladus"})
+    w.ready("comp-a")
+    assert w.close()[0] == 200
+
+
+def test_no_code_with_an_unreadable_row_refuses_only_in_enforce(monkeypatch, enforce):
+    broken = deps(component_error=RuntimeError("down"))
+    assert rc.judge_no_code(broken, ["comp-ui"])["code"] == rc.UNREADABLE
+    monkeypatch.setenv(rc.MODE_ENV, "observe")
+    assert rc.judge_no_code(broken, ["comp-ui"]) is None
+
+
+@pytest.mark.parametrize("setting,refused_as", [("enforce", (503, rc.UNREADABLE)), ("observe", None)])
+def test_no_code_does_not_wait_out_a_hanging_read(world, monkeypatch, setting, refused_as):
+    monkeypatch.setenv(rc.MODE_ENV, setting)
+    monkeypatch.setitem(rc.NO_CODE_SECONDS, setting, 0.1)
+    never = threading.Event()
+    monkeypatch.setattr(lf, "_required_checks_deps", lambda: rc.Deps(
+        component=lambda cid: never.wait(5), github=None))
+    w = world(transition_type="no_code")
+    started = time.monotonic()
+    answer = w.checkout("comp-a")
+    never.set()
+    assert time.monotonic() - started < 2
+    if refused_as:
+        assert envelope(answer)[:2] == refused_as
+    else:
+        assert answer[0] != 503
