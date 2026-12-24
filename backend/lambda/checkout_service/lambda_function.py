@@ -68,8 +68,8 @@ the intended component policy if safe to do so.
 ENC-ISS-106: Added subtask lifecycle gate. Parent tasks (those with non-empty
 subtask_ids) cannot advance from coding-complete onward unless all direct children
 have reached at least the target status. Children at 'closed' satisfy any stage.
-The gate only applies to agent-initiated advances through the checkout service;
-PWA user_initiated transitions bypass this gate (same as component enforcement).
+The gate applies to every advance through the checkout service. A person's advance
+in the PWA goes through tracker_mutation, not through this service (ENC-ISS-977).
 
 ENC-ISS-172 / ENC-TSK-C15: Added component registry pre-validation to checkout.task.
 _handle_checkout() now validates task.transition_type against the component registry
@@ -3940,19 +3940,18 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     uses_github_pr = transition_type in _GITHUB_PR_TYPES
 
     # --- ENC-FTR-041: Component registry enforcement ---
-    # If task has no components and this is an agent-initiated request, block the advance.
-    # Human operators via the PWA UI (user_initiated=true) bypass this check to allow
-    # closing legacy tasks that pre-date the component registry.
+    # A task with no components cannot advance here. A person closes a legacy task through
+    # tracker_mutation, which checks for a signed-in person; no field of this request's body
+    # may switch a component check off (ENC-ISS-977).
     components = _task_components(task)
     component_required_policies: set[str] = set()
-    is_user_initiated = bool(body.get("user_initiated", False))
-    if not components and not is_user_initiated:
+    if not components:
         return _validation_error(
             400,
             (
-                "task.components is required for agent-initiated advances (ENC-FTR-041). "
+                "task.components is required to advance a task through the checkout service (ENC-FTR-041). "
                 "Set task.components via tracker_set before checkout, or use the PWA UI "
-                "to advance this task (Cognito user_initiated=true path bypasses this check)."
+                "to advance this task as a signed-in person."
             ),
             task_id=task_id,
             current_status=current_status,
@@ -3963,14 +3962,12 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             example_fix=_example_checkout_fix(task_id),
         )
     # --- ENC-FTR-076 / ENC-TSK-E10: Component lifecycle_status gate ---
-    # Block agent-initiated advances when any task component is in
-    # `proposed` or `rejected` state. PWA users (user_initiated=true) bypass
-    # this gate so io can still close legacy tasks against unapproved
-    # components if needed. `approved` is a transient state that should not
+    # Block the advance when any task component is in `proposed` or
+    # `rejected` state. `approved` is a transient state that should not
     # be observed at advance time (it flips to `active` atomically inside
     # the same DynamoDB transaction in coordination_api E09); if observed,
     # we treat it as `active` and log a warning for ops visibility.
-    if components and not is_user_initiated:
+    if components:
         adv_unknown: list = []
         lifecycle_map = _get_components_lifecycle(components, unknown_out=adv_unknown)
         # ENC-TSK-S83: component ids absent from the registry (observe logs, enforce rejects).
