@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T04:37:53Z",
+  "generatedAt": "2026-12-24T09:26:58Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -2974,17 +2974,17 @@
           },
           "target_record_id": {
             "type": "string",
-            "description": "Record the escalation targets. For delivery_lease: the TASK you are delivering (its id, for example ENC-TSK-123); the card is filed against that task, and a record that is not a task is refused.",
+            "description": "Record the escalation targets. For delivery_lease and repo_add: the TASK you are delivering (its id, for example ENC-TSK-123); the card is filed against that task, and a record that is not a task is refused.",
             "x-io-required-by": "backend"
           },
           "mutation_type": {
             "type": "string",
-            "description": "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease (the live registry; any other value is refused with the allowed list).",
+            "description": "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease, repo_add (the live registry; any other value is refused with the allowed list).",
             "x-io-required-by": "backend"
           },
           "payload": {
             "type": "object",
-            "description": "Mutation payload, validated by the backend mutation-handler registry at request time. deploy_arc_change: {new_deploy_arc_type}. direct_state_override: {target_status, field_values?}. delivery_lease (a request for the repo's delivery lease, which io approves in his queue): {repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. Filing writes a card, never a lease.",
+            "description": "Mutation payload, validated by the backend mutation-handler registry at request time. deploy_arc_change: {new_deploy_arc_type}. direct_state_override: {target_status, field_values?}. delivery_lease (a request for the repo's delivery lease, which io approves in his queue): {repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. Filing writes a card, never a lease. repo_add (a new GitHub repository, or one that exists and is not registered; io's approval creates it and registers it on the project of project_id): {repo: 'owner/name' in the App's organization, private?: boolean (default true), description?: one line, tied_to_other_people?: boolean (default false; true keeps its code unreadable)}; no other field is accepted.",
             "x-io-required-by": "backend"
           },
           "justification": {

@@ -146,6 +146,9 @@ class Deps:
     # cci -> the checkout service's own token record ({token_type, task_id, project_id, ...}) or None when it has none.
     # The only thing that says which task a CCI was issued for (ENC-TSK-T66-0Q). None means no older CCI is ever accepted.
     lookup_cci: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
+    # project_id -> the ``repo`` field of that one project record, as stored ("" when it has none). Read only when the project
+    # lists several writable repos and the task names none (ENC-TSK-U43). None means the desk never picks one of several.
+    main_repo: Optional[Callable[[str], str]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -173,11 +176,17 @@ def _split(repo: str) -> Tuple[str, str]:
     return owner, name
 
 
-def _resolve_repo(task: Mapping[str, Any], project_id: str, registry: Mapping[str, Any]) -> str:
+def _resolve_repo(
+    task: Mapping[str, Any],
+    project_id: str,
+    registry: Mapping[str, Any],
+    main_repo: Optional[Callable[[str], str]] = None,
+) -> str:
     """The task's repo, from the task's own override or the project's own registry entries.
 
-    A task's github_repo must name a registered repo (D-18). With no override the project must list
-    exactly one writable repo itself: nothing is inherited from a parent or a child.
+    A task's github_repo must name a registered repo (D-18). With no override the project's one writable
+    repo is used; when it lists several, the one its own record's ``repo`` field names (ENC-TSK-U43), and
+    only if that is one of them. Nothing is inherited from a parent or a child.
     """
     override = str(task.get("github_repo") or "").strip()
     if override:
@@ -199,10 +208,21 @@ def _resolve_repo(task: Mapping[str, Any], project_id: str, registry: Mapping[st
             "REPO_NOT_REGISTERED",
             f"project {project_id} lists no writable repo and the task has no github_repo; set one on the task",
         )
+    try:
+        main = _code_repos.normalize_repo(main_repo(project_id)) if main_repo else None
+    except Exception as exc:  # noqa: BLE001 - an unread record is not an unnamed main repo: say so, and guess nothing
+        raise _fail(
+            503, "REGISTRY_UNAVAILABLE",
+            "the project's main repo could not be read; nothing was done", error_type=type(exc).__name__,
+        )
+    for name in own:
+        if main and name.lower() == main.lower():
+            return name
     raise _fail(
         422,
         "REPO_AMBIGUOUS",
-        f"project {project_id} lists {len(own)} writable repos; set github_repo on the task to pick one",
+        f"project {project_id} lists {len(own)} writable repos and its record's repo field names none of them; "
+        "set github_repo on the task to pick one",
     )
 
 
@@ -262,7 +282,7 @@ def check_caller(
             503, "REGISTRY_UNAVAILABLE",
             "the repo registry could not be read; nothing was done", error_type=type(exc).__name__,
         )
-    repo = _resolve_repo(task, project_id, registry)
+    repo = _resolve_repo(task, project_id, registry, deps.main_repo)
     found = _code_repos.lookup(registry, repo)
     if not found:
         raise _fail(404, "REPO_NOT_REGISTERED", _code_repos.unclassified_refusal(repo))

@@ -490,12 +490,12 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
         {
             "project_id": _PROJECT,
             "target_record_id": _str(
-                "Record the escalation targets. For delivery_lease: the TASK you are delivering (its id, for example ENC-TSK-123); "
+                "Record the escalation targets. For delivery_lease and repo_add: the TASK you are delivering (its id, for example ENC-TSK-123); "
                 "the card is filed against that task, and a record that is not a task is refused.",
                 backend=True,
             ),
             "mutation_type": _str(
-                "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease "
+                "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease, repo_add "
                 "(the live registry; any other value is refused with the allowed list).",
                 backend=True,
             ),
@@ -505,7 +505,11 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "delivery_lease (a request for the repo's delivery lease, which io approves in his queue): "
                 "{repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), "
                 "ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. "
-                "Filing writes a card, never a lease.",
+                "Filing writes a card, never a lease. "
+                "repo_add (a new GitHub repository, or one that exists and is not registered; io's approval creates it and "
+                "registers it on the project of project_id): {repo: 'owner/name' in the App's organization, private?: boolean "
+                "(default true), description?: one line, tied_to_other_people?: boolean (default false; true keeps its code "
+                "unreadable)}; no other field is accepted.",
                 backend=True,
             ),
             "justification": _str("Why io should approve.", backend=True),

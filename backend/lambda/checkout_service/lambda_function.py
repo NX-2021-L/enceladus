@@ -5351,6 +5351,17 @@ def _desk_lookup_cci(cci: str) -> Optional[Dict[str, Any]]:
     return _lookup_token(cci)
 
 
+def _desk_main_repo(project_id: str) -> str:
+    """The ``repo`` field of this one project record, "" when it has none (ENC-TSK-U43). Unlike _resolve_github_repo it asks
+    no parent or child (D-18), and a failed read raises instead of looking like a project with no main repo."""
+    resp = _ddb.get_item(
+        TableName=PROJECTS_TABLE,
+        Key={"project_id": {"S": project_id}},
+        ProjectionExpression="repo",
+    )
+    return str((resp.get("Item") or {}).get("repo", {}).get("S", ""))
+
+
 def _desk_deps() -> "_desk_writes.Deps":
     return _desk_writes.Deps(
         get_task=_get_task,
@@ -5363,6 +5374,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         lease_api_base=DELIVERY_LEASE_API_BASE,
         log=_desk_log,
         lookup_cci=_desk_lookup_cci,
+        main_repo=_desk_main_repo,
     )
 
 
