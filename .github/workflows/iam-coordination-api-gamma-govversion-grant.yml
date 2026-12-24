@@ -23,6 +23,8 @@ permissions:
 jobs:
   grant:
     name: Grant governance-version-gamma GetItem to coordination-api-gamma role
+    # ENC-TSK-U07-0K (G5): takes cloud credentials, so it waits at Environment prod like the other IAM patch workflows.
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
