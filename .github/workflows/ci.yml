@@ -439,6 +439,16 @@ jobs:
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_one_mint_t63_0c.py -q -p no:cacheprovider
 
+      # ENC-ISS-972: no step named coordination_api/test_sci_never_leaves_t66_0z.py, so a change to
+      # session retirement (ENC-TSK-T76-0E) broke 3 of its tests on v4/main with CI green. These tests
+      # hold that a session token never leaves the coordination API (answers, logs, errors).
+      - name: Session tokens never leave the coordination API (ENC-ISS-972)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 moto pyjwt cryptography pytest
+          cd backend/lambda/coordination_api
+          PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_sci_never_leaves_t66_0z.py test_agent_id_alloc.py -q -p no:cacheprovider
+
       # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. The module, the
       # delivery_lease card in the ENC-FTR-121 queue (request writes a card, only io's approved card
       # writes a lease), and coordination_api's read, check and io-only revoke. No AWS, no network.
