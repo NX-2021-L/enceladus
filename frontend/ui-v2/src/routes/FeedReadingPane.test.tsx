@@ -41,9 +41,16 @@ const CARD = {
   subject: { record_id: 'ENC-TSK-7', project: 'enceladus', version: '3' }, etag: '"e900"', requiredAuth: 'interactive_human',
   justification: 'The old key is due.', why: undefined, decision: undefined, candidates: undefined, proposedCalls: undefined, diff: undefined, evidence: [{ label: 'Target record', ref: 'ENC-TSK-7' }],
 }
-const respond = (cards: unknown[]) => {
-  const body: Record<string, unknown> = { ...FX.response, escalations: cards }
-  for (const k of Object.keys(body)) if (/cursor/i.test(k)) delete body[k]
+/** Like the hub (coordination_api `_handle_escalations_feed`): the flat `escalations` list only for the all-projects scope. */
+const hub = (cards: Record<string, unknown>[]) => async (url: string) => {
+  const q = new URL(url, 'https://x.invalid').searchParams
+  const states = q.get('state')?.split(',')
+  const served = cards.filter((c) => !states || states.includes(c.state as string))
+  const body = {
+    success: true, project_id: q.get('project_id'), pending: served.filter((c) => c.state === 'pending'),
+    terminal: served.filter((c) => c.state !== 'pending'), count: served.length,
+    ...(q.get('project_id') === '*' ? { scope: 'all_projects', escalations: served } : {}),
+  }
   return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
 }
 const hit = (recordType: string, recordId: string): SearchResultHit =>
@@ -74,7 +81,7 @@ const feedStays = () => expect(container.querySelector('[data-testid="feed"]')).
 beforeEach(() => {
   ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
   taskBody.fail = false
-  authFetch.mockReset().mockImplementation(async () => respond([CARD]))
+  authFetch.mockReset().mockImplementation(hub([CARD]))
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -100,8 +107,19 @@ describe('FeedReadingPane', () => {
     feedStays()
   }, 30_000)
 
+  it('opens a decided escalation too, and one that is newer than the list already held', async () => {
+    const decided = { ...CARD, id: 'ENC-ESC-902', state: 'decided', title: 'Already decided' }
+    authFetch.mockImplementation(hub([CARD, decided]))
+    await show(hit('escalation', 'ENC-ESC-902'))
+    expect(container.querySelector('[data-testid="escalation-pane"]')!.textContent).toContain('Already decided')
+    expect(link()!.textContent).toBe('Open its page')
+    authFetch.mockImplementation(hub([CARD, decided, { ...CARD, id: 'ENC-ESC-903', title: 'Just arrived' }]))
+    await show(hit('escalation', 'ENC-ESC-903'))
+    expect(container.querySelector('[data-testid="escalation-pane"]')!.textContent).toContain('Just arrived')
+  }, 30_000)
+
   it('says so when the escalation cannot be read, and keeps the link', async () => {
-    authFetch.mockImplementation(async () => respond([]))
+    authFetch.mockImplementation(hub([CARD]))
     await show(hit('escalation', 'ENC-ESC-901'))
     expect(container.textContent).toContain('This escalation could not be loaded here.')
     expect(link()!.getAttribute('href')).toBe('/escalations/ENC-ESC-901')
