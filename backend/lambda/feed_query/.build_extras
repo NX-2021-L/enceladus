@@ -2,3 +2,7 @@
 # the published enceladus-shared:10 Lambda layer. Vendor into the function zip
 # until the layer is bumped (see governance_data_dictionary enceladus_shared.record_extensions).
 backend/lambda/shared_layer/python/enceladus_shared/record_extensions.py
+
+# ENC-TSK-U19: the cookie-authenticated write rule, vendored to the function root by
+# .github/workflows/_build.yml from its one source beside coordination_api.
+backend/lambda/coordination_api/cookie_write_guard.py
