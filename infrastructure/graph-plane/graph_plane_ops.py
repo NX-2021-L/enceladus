@@ -37,6 +37,7 @@ import collections
 import gzip
 import io
 import json
+import os
 import re
 import sys
 import time
@@ -45,7 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -710,6 +711,30 @@ def summarize_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "server": schema.get("server", {}).get("version")}
 
 
+def read_source_schema(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Dict[str, Any]:
+    """Only latest.json -> manifest -> schema.json, each verified against what the writer recorded (no data file is downloaded)."""
+    import hashlib
+
+    latest_raw = s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read()
+    latest = json.loads(latest_raw)
+    _need(latest, LATEST_KEYS, "latest.json")
+    if latest["export_version"] != EXPORT_VERSION or latest["env"] != plane:
+        raise ExportFormatError(f"latest.json is export_version {latest['export_version']!r} env {latest['env']!r}, not {EXPORT_VERSION}/{plane!r}")
+    manifest_raw = s3.get_object(Bucket=bucket, Key=latest["manifest_key"])["Body"].read()
+    if hashlib.sha256(manifest_raw).hexdigest() != latest["manifest_sha256"]:
+        raise ExportFormatError("the manifest's sha256 does not match latest.json's manifest_sha256")
+    manifest = json.loads(manifest_raw)
+    _need(manifest, MANIFEST_KEYS, "manifest.json")
+    meta = (manifest["files"] or {}).get("schema")
+    if not meta:
+        raise ExportFormatError(f"manifest.files has no 'schema' (has {sorted(manifest['files'])})")
+    _need(meta, ("key", "bytes", "sha256"), "manifest.files.schema")
+    raw = s3.get_object(Bucket=bucket, Key=meta["key"])["Body"].read()
+    if len(raw) != meta["bytes"] or hashlib.sha256(raw).hexdigest() != meta["sha256"]:
+        raise ExportFormatError(f"schema file {meta['key']} does not match the manifest: not reading it")
+    return summarize_schema(json.loads(raw))
+
+
 def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
     """latest.json -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
     manifest's sha256 against latest.json's, each file's size and sha256 against manifest.files. Returns the evidence block,
@@ -1035,6 +1060,171 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 
 
 # ------------------------------------------------------------------------------------------------
+# ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
+# MERGE or MATCH by record_id scans a whole label. Derived, never typed by hand: the union of (a) the lookup keys of the pre-seam
+# statements (the golden capture: a node pattern {prop: $param} or a WHERE var.prop = $param on a labelled node) and (b) the keys
+# the SOURCE graph indexes or makes unique (the export's schema.json, ordinary_lookup_keys). Vector indexes are ensure-vector-indexes.
+# ------------------------------------------------------------------------------------------------
+_NODE_RE = re.compile(r"\((\w*)\s*(?::\s*`?(\w+)`?)?\s*(\{[^{}]*\})?\s*\)")
+_MAPKEY_RE = re.compile(r"(\w+)\s*:\s*(?:\$\w+|__row\.\w+)")
+_WHERE_EQ_RE = re.compile(r"\b(\w+)\.(\w+)\s*=\s*(?:\$\w+|__row\.\w+)")
+_CLAUSE_END_RE = re.compile(r"\b(?:SET|RETURN|WITH|MERGE|CREATE|DELETE|DETACH|OPTIONAL|MATCH|ORDER|LIMIT|ON|REMOVE|UNWIND|CALL)\b")
+
+
+def derived_lookup_keys(shapes: List[Dict[str, Any]]) -> Tuple[Dict[Tuple[str, str], List[str]], List[Dict[str, Any]]]:
+    """((label, property) -> callers) for every equality lookup of a LABELLED node in a MATCH or MERGE, and the lookups that name no
+    label (a label index cannot serve them: reported, never indexed). SET clauses are not lookups and are cut away."""
+    keys: Dict[Tuple[str, str], List[str]] = collections.defaultdict(list)
+    unlabelled: List[Dict[str, Any]] = []
+
+    def add(label: str, prop: str, caller: str) -> None:
+        if caller not in keys[(label, prop)]:
+            keys[(label, prop)].append(caller)
+
+    for sh in shapes:
+        text = sh["text"]
+        if any(tok in text for tok in NEO4J_ONLY):
+            continue
+        caller = str(sh["callers"][0])
+        var: Dict[str, str] = {}
+        for m in _NODE_RE.finditer(text):
+            v, label, mp = m.group(1), m.group(2), m.group(3)
+            if v and label:
+                var[v] = label
+            if mp:
+                for prop in _MAPKEY_RE.findall(mp):
+                    if label:
+                        add(label, prop, caller)
+                    else:
+                        unlabelled.append({"property": prop, "caller": caller, "statement": " ".join(text.split())[:140]})
+        # WHERE ... only: from the word WHERE to the next clause keyword
+        for wm in re.finditer(r"\bWHERE\b", text):
+            tail = text[wm.end():]
+            end = _CLAUSE_END_RE.search(tail)
+            for v, prop in _WHERE_EQ_RE.findall(tail[: end.start()] if end else tail):
+                if v in var:
+                    add(var[v], prop, caller)
+    return dict(keys), unlabelled
+
+
+def source_lookup_keys(summary: Dict[str, Any]) -> Dict[Tuple[str, str], str]:
+    """(label, property) pairs the source graph covers with a uniqueness constraint or a range index (single-property only: a
+    composite key becomes one index per property, which is more than the source has but never less)."""
+    out: Dict[Tuple[str, str], str] = {}
+    for k in (summary or {}).get("ordinary_lookup_keys", []):
+        for label in k["labels"]:
+            for prop in k["properties"]:
+                out[(label, prop)] = "export schema"
+    return out
+
+
+def _ensure_index_cypher(label: str, prop: str) -> str:
+    return f"CREATE INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)})"
+
+
+def _index_rows(fn: "GraphFunction") -> List[Dict[str, Any]]:
+    """The engine's own list: CALL db.indexes() -> rows with label, properties, types, status (field names as the engine returns)."""
+    return fn.query("CALL db.indexes()")
+
+
+def _is_operational(row: Dict[str, Any]) -> bool:
+    return str(row.get("status", "")).upper() in ("OPERATIONAL", "")  # an engine that reports no status is read as operational
+
+
+def _covers(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or r.get("fields") or []
+        props = props if isinstance(props, list) else [props]
+        types = r.get("types") or {}
+        kind = json.dumps(types).lower() if types else ""
+        if label in labels and prop in props and "vector" not in kind and "fulltext" not in kind:
+            return r
+    return None
+
+
+def _timed_lookup(fn: "GraphFunction", label: str, prop: str, value: Any, repeats: int = 5) -> Dict[str, Any]:
+    """Wall-clock milliseconds of one lookup by the key, measured from the script (it includes the invoke); the function also logs
+    its own [GRAPH-OP] ms for the same calls, readable from its log group. The graph function returns no engine statistics and gets
+    none added, so this is the evidence available; a small graph shows little difference."""
+    cypher = f"MATCH (n:{_ident(label)} {{{_ident(prop)}: $v}}) RETURN count(n) AS c"
+    times: List[float] = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        fn.query(cypher, {"v": value})
+        times.append(round((time.perf_counter() - t0) * 1000.0, 1))
+    return {"cypher": cypher, "ms_each": times, "ms_min": min(times), "ms_median": sorted(times)[len(times) // 2]}
+
+
+def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_summary: Optional[Dict[str, Any]] = None,
+                   apply: bool = False, wait_s: float = 60.0, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
+    """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
+    exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
+    timed before and after, when the graph holds data."""
+    golden, unlabelled = derived_lookup_keys(shapes)
+    wanted: Dict[Tuple[str, str], List[str]] = {k: list(v) for k, v in golden.items()}
+    for k, src in source_lookup_keys(source_summary or {}).items():
+        wanted.setdefault(k, [])
+        if src not in wanted[k]:
+            wanted[k].append(src)
+    ev: Dict[str, Any] = {"command": "ensure-indexes", "graph": fn.graph, "apply": apply,
+                          "wanted": [{"label": k[0], "property": k[1], "from": v} for k, v in sorted(wanted.items())],
+                          "lookups_without_a_label": unlabelled,
+                          "source_schema_used": bool((source_summary or {}).get("available"))}
+    nodes = fn.query("MATCH (n) RETURN count(n) AS c")
+    ev["nodes_in_graph"] = int(nodes[0]["c"]) if nodes else -1
+    before_rows = _index_rows(fn)
+    ev["indexes_before"] = before_rows
+    probe_key, probe_value = None, None
+    if ev["nodes_in_graph"] > 0:
+        for (label, prop) in (("Task", "record_id"),) + tuple(sorted(wanted)):
+            vals = fn.query(f"MATCH (n:{_ident(label)}) WHERE n.{_ident(prop)} IS NOT NULL RETURN n.{_ident(prop)} AS v LIMIT 1")
+            if vals:
+                probe_key, probe_value = (label, prop), vals[0]["v"]
+                break
+    if probe_key:
+        ev["timing_before"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
+    else:
+        ev["timing_before"] = None
+    missing = [k for k in sorted(wanted) if _covers(before_rows, k[0], k[1]) is None]
+    ev["missing_before"] = [{"label": k[0], "property": k[1]} for k in missing]
+    if not apply:
+        ev["passed"] = None  # a dry run reports
+        return ev
+    results: List[Dict[str, Any]] = []
+    for label, prop in missing:
+        row: Dict[str, Any] = {"label": label, "property": prop}
+        try:
+            fn.query(_ensure_index_cypher(label, prop))
+            row["outcome"] = "created"
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            if row["outcome"] == "error":
+                row["error"] = msg[:300]
+        results.append(row)
+    ev["created"] = results
+    waited = 0.0
+    after_rows: List[Dict[str, Any]] = []
+    while True:
+        after_rows = _index_rows(fn)
+        pending = [k for k in sorted(wanted) if (_covers(after_rows, k[0], k[1]) is None
+                                                 or not _is_operational(_covers(after_rows, k[0], k[1]) or {}))]
+        if not pending or waited >= wait_s:
+            break
+        sleep(2.0)
+        waited += 2.0
+    ev["indexes_after"] = after_rows
+    ev["not_operational_after_wait"] = [{"label": k[0], "property": k[1]} for k in pending]
+    ev["waited_s"] = waited
+    if probe_key:
+        ev["timing_after"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
+    ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted))
+    return ev
+
+
+# ------------------------------------------------------------------------------------------------
 # empty-graph (ENC-TSK-T85-0N): the way back from a wrong load. The graph function has no drop operation, so the graph is emptied
 # with ordinary statements in bounded batches; the key itself stays, empty, which is what the load's emptiness check accepts.
 # ------------------------------------------------------------------------------------------------
@@ -1161,6 +1351,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     se.add_argument("--evidence-log-group", default="")
     se.add_argument("--evidence-stream", default="")
     se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    si = sub.add_parser("ensure-indexes")
+    si.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    si.add_argument("--graph", required=True, help="graph key whose ordinary indexes are ensured")
+    si.add_argument("--apply", action="store_true", help="create the missing indexes; without it the command only reports (the default)")
+    si.add_argument("--golden-only", action="store_true",
+                    help="do not read the export's schema.json: only the lookup keys of the pre-seam statements (an explicit choice)")
+    si.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    si.add_argument("--prefix", default="neo4j-backups/gamma/")
+    si.add_argument("--evidence-log-group", default="")
+    si.add_argument("--evidence-stream", default="")
+    si.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -1187,6 +1388,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             evidence["guards"] = guards
         elif a.cmd == "probe":
             evidence = probe(fn, run_id)
+        elif a.cmd == "ensure-indexes":
+            fn.health()
+            golden = os.path.join(os.path.dirname(os.path.abspath(__file__)), GOLDEN_REL)
+            summary = None
+            if not a.golden_only:
+                import boto3
+
+                summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
+            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply)
+            evidence["run_id"] = run_id
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
             evidence = ensure_vector_indexes(fn)

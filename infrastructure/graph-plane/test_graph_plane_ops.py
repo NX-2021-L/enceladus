@@ -979,6 +979,181 @@ class EnsureIndexesTests(unittest.TestCase):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
 
 
+class EnsureIndexesTests(unittest.TestCase):
+    """ENC-TSK-T85-0O: ordinary indexes on FalkorDB, derived from the seam's own statements and the source schema."""
+
+    def _golden(self):
+        import os
+        return ops.load_shapes(os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL))
+
+    def test_lookup_keys_are_derived_from_node_patterns_and_where_equalities_only(self):
+        shapes = [
+            {"text": "MERGE (n:Task {record_id: $rid}) SET n.status = $s, n.embedding = $e ON CREATE SET n.placeholder_created_at = $now",
+             "params": [], "callers": ["a.one"]},
+            {"text": "MATCH (a:Task) WHERE a.record_id = $x AND a.is_placeholder = false MATCH (b:Issue) WHERE b.record_id = $y "
+                     "SET b.title = $t RETURN a", "params": [], "callers": ["a.two"]},
+            {"text": "MATCH (s {record_id: $a}), (t {record_id: $b}) MERGE (s)-[r:X]->(t)", "params": [], "callers": ["a.edge"]},
+            {"text": "MATCH (p:Project {project_id: $pid}) RETURN p", "params": [], "callers": ["a.three"]},
+            {"text": "CALL gds.graph.exists($name) YIELD exists", "params": [], "callers": ["a.gds"]},
+        ]
+        keys, unlabelled = ops.derived_lookup_keys(shapes)
+        self.assertEqual(sorted(keys), [("Issue", "record_id"), ("Project", "project_id"), ("Task", "record_id")])
+        self.assertEqual(keys[("Task", "record_id")], ["a.one", "a.two"])
+        # a SET target is not a lookup, and neither is an equality with a literal
+        for k in (("Task", "status"), ("Task", "embedding"), ("Task", "placeholder_created_at"), ("Issue", "title"),
+                  ("Task", "is_placeholder")):
+            self.assertNotIn(k, keys, k)
+        # a label-less lookup cannot be served by a label index: reported, never indexed
+        self.assertEqual([u["property"] for u in unlabelled], ["record_id", "record_id"])
+        self.assertEqual({u["caller"] for u in unlabelled}, {"a.edge"})
+
+    def test_the_real_golden_statements_give_the_keys_the_seam_looks_nodes_up_by(self):
+        keys, unlabelled = ops.derived_lookup_keys(self._golden())
+        for must in (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                     ("Lesson", "record_id"), ("Document", "record_id"), ("Recipe", "record_id"), ("RecipeRun", "record_id"),
+                     ("AgentSession", "record_id"), ("Project", "project_id")):
+            self.assertIn(must, keys, must)
+        for never in (("Task", "status"), ("Task", "embedding"), ("Task", "embedding_text_hash"), ("Task", "placeholder_created_at"),
+                      ("RecipeRun", "gate_step_id")):
+            self.assertNotIn(never, keys, never)
+        self.assertTrue(unlabelled)  # e.g. the relationship upsert's (s {record_id: $source_id}): scans every node
+
+    def test_the_source_schema_adds_its_keys(self):
+        summary = ops.summarize_schema(SOURCE_SCHEMA)
+        self.assertEqual(ops.source_lookup_keys(summary), {("Task", "record_id"): "export schema", ("Issue", "status"): "export schema"})
+
+    class _E(ops.GraphFunction):
+        """An engine with a label index list, `indexing` polls before an index turns operational."""
+
+        def __init__(self, nodes=5, existing=(), indexing_polls=0, fail=None):
+            super().__init__("gamma", "g", invoke=lambda p: {})
+            self.nodes, self.indexes, self.polls, self.fail, self.log = nodes, [dict(i) for i in existing], indexing_polls, fail, []
+            self._left = {}
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher == "MATCH (n) RETURN count(n) AS c":
+                return [{"c": self.nodes}]
+            if cypher == "CALL db.indexes()":
+                for i in self.indexes:
+                    key = (i["label"], tuple(i["properties"]))
+                    if i.get("status") == "UNDER CONSTRUCTION":
+                        self._left[key] = self._left.get(key, self.polls) - 1
+                        if self._left[key] < 0:
+                            i["status"] = "OPERATIONAL"
+                return [dict(i) for i in self.indexes]
+            if cypher.startswith("CREATE INDEX FOR"):
+                import re as _re
+                label, prop = _re.search(r"\(n:`(\w+)`\) ON \(n\.`(\w+)`\)", cypher).groups()
+                if self.fail and (label, prop) in self.fail:
+                    raise RuntimeError(self.fail[(label, prop)])
+                if any(i["label"] == label and prop in i["properties"] for i in self.indexes):
+                    raise RuntimeError("Attribute '" + prop + "' is already indexed")
+                self.indexes.append({"label": label, "properties": [prop], "types": {prop: ["RANGE"]},
+                                     "status": "UNDER CONSTRUCTION" if self.polls else "OPERATIONAL"})
+                return []
+            if cypher.startswith("MATCH (n:") and "IS NOT NULL" in cypher:
+                return [{"v": "T1"}]
+            if cypher.startswith("MATCH (n:") and "RETURN count(n) AS c" in cypher:
+                return [{"c": 1}]
+            raise AssertionError(cypher)
+
+    SHAPES = [{"text": "MERGE (n:Task {record_id: $rid}) SET n.x = $x", "params": [], "callers": ["gs.a"]},
+              {"text": "MATCH (p:Project {project_id: $p}) RETURN p", "params": [], "callers": ["gs.b"]}]
+
+    def test_a_dry_run_reports_and_creates_nothing(self):
+        e = self._E()
+        ev = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIsNone(ev["passed"])
+        self.assertEqual([m["label"] for m in ev["missing_before"]], ["Project", "Task"])
+        self.assertFalse([c for c in e.log if c.startswith("CREATE")])
+        self.assertIsNotNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_apply_creates_the_missing_ones_waits_until_operational_and_times_before_and_after(self):
+        e = self._E(indexing_polls=2)
+        waits = []
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=waits.append)
+        self.assertTrue(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "created"])
+        self.assertTrue(waits)  # it polled db.indexes() until the indexes were operational
+        self.assertEqual(ev["not_operational_after_wait"], [])
+        self.assertIn("ms_min", ev["timing_before"])
+        self.assertIn("ms_min", ev["timing_after"])
+        self.assertEqual(ev["timing_before"]["key"], ev["timing_after"]["key"])
+
+    def test_apply_is_idempotent_and_finds_what_the_adapter_made(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["RANGE"]}, "status": "OPERATIONAL"}]
+        e = self._E(existing=existing)
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True)
+        self.assertEqual([c["label"] for c in ev["created"]], ["Project"])  # Task was present: not touched
+        self.assertTrue(ev["passed"])
+        again = ops.ensure_indexes(e, self.SHAPES, apply=True)
+        self.assertEqual(again["created"], [])
+        self.assertTrue(again["passed"])
+
+    def test_an_error_or_an_index_that_never_turns_operational_is_red(self):
+        e = self._E(fail={("Task", "record_id"): "boom"})
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, wait_s=2.0, sleep=lambda s: None)
+        self.assertFalse(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "error"])
+        slow = self._E(indexing_polls=10 ** 6)
+        ev2 = ops.ensure_indexes(slow, self.SHAPES, apply=True, wait_s=6.0, sleep=lambda s: None)
+        self.assertFalse(ev2["passed"])
+        self.assertEqual(len(ev2["not_operational_after_wait"]), 2)
+
+    def test_a_vector_or_fulltext_index_does_not_count_as_a_lookup_index(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["VECTOR"]}, "status": "OPERATIONAL"}]
+        ev = ops.ensure_indexes(self._E(existing=existing), self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in ev["missing_before"]])
+
+    def test_an_empty_graph_has_no_timing(self):
+        ev = ops.ensure_indexes(self._E(nodes=0), self.SHAPES, apply=True)
+        self.assertIsNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_the_source_schema_is_read_with_the_same_integrity_checks(self):
+        s3 = _export()
+        summary = ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+        self.assertTrue(summary["available"])
+        key = _run_prefix(s3) + "schema.json"
+        s3.files[key] = s3.files[key] + b" "
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+
+    def test_the_cli_is_gamma_only_and_ensure_indexes_is_an_evidence_command(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["ensure-indexes", "--plane", "prod", "--graph", "g"])
+        self.assertIn("ensure-indexes", ops.EVIDENCE_COMMANDS)
+
+    def test_the_cli_reads_the_export_unless_told_not_to(self):
+        sent = []
+        orig = ops.GraphFunction._boto_invoke
+
+        def invoke(self, payload):
+            sent.append(payload)
+            return {"header": [], "rows": []}
+
+        ops.GraphFunction._boto_invoke = invoke
+        try:
+            import types
+            reads = []
+
+            class _S3Gone:
+                def get_object(self, **kw):
+                    reads.append(kw["Key"])
+                    raise RuntimeError("AccessDenied")
+
+            sys.modules["boto3"] = types.SimpleNamespace(client=lambda n: _S3Gone())
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus"]), 2)  # reads latest.json: refused
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--golden-only"]), 0)
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])  # --golden-only reads nothing from S3
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+            sys.modules.pop("boto3", None)
+
+
 class CouldNotRunTests(unittest.TestCase):
     """A failure before any evidence used to be visible only in the job log, which no session can read."""
 
