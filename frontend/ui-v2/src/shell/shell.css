@@ -150,6 +150,11 @@
     padding-bottom: var(--ev2-bubble-clear);
     padding-inline: var(--space-4);
   }
+  /* Without the top bar to meet it, Home's moon ended in a hard edge: it fades in at the top as it fades out below. */
+  .ev2-shell .home-route__hero-image {
+    -webkit-mask-image: linear-gradient(to bottom, transparent, var(--enc-void) 40%, transparent);
+    mask-image: linear-gradient(to bottom, transparent, var(--enc-void) 40%, transparent);
+  }
   .ev2-shell .ev2-shell__bar {
     margin-bottom: calc(-1 * var(--io-safe-top));
     background: transparent;
@@ -393,6 +398,21 @@
   font-size: var(--text-2xl);
   line-height: var(--lh-tight);
   color: var(--text-display);
+}
+
+/* In the bubble's place when its file could not be loaded; bubble.css comes with that file, so this stands alone. */
+@media (max-width: 48rem) {
+  .ev2-shell__reload {
+    position: fixed;
+    left: max(var(--ev2-bubble-inset), var(--io-safe-left));
+    right: max(var(--ev2-bubble-inset), var(--io-safe-right));
+    bottom: max(var(--ev2-bubble-inset), var(--io-safe-bottom));
+    z-index: var(--z-sticky);
+    height: var(--ev2-bubble-h);
+    border-radius: calc(var(--ev2-bubble-h) / 2);
+    color: var(--text);
+    font: inherit;
+  }
 }
 
 @media (max-width: 48rem) and (prefers-reduced-motion: reduce) {

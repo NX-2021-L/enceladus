@@ -75,6 +75,18 @@ export const usePhoneShellStore = create<PhoneShellState>((set) => ({
   setMenuIcons: (menuIcons) => set({ menuIcons }),
 }))
 
+/**
+ * The bubble is its own download and the phone's only menu. A failed download is tried once more, then `fallback`
+ * stands in: an import that rejects would otherwise take the whole page down with it.
+ */
+export async function loadOrFallback<T>(load: () => Promise<T>, fallback: T): Promise<{ default: T }> {
+  try {
+    return { default: await load().catch(load) }
+  } catch {
+    return { default: fallback }
+  }
+}
+
 interface PasteBridge {
   webkit?: { messageHandlers?: { shellPaste?: { postMessage: (body: null) => Promise<unknown> } } }
 }
