@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.23",
-  "updated_at": "2026-12-24T11:57:23Z",
-  "last_change_summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J.",
+  "version": "2026-12-24.24",
+  "updated_at": "2026-12-24T12:00:00Z",
+  "last_change_summary": "ENC-TSK-T85-0R (ENC-PLN-111 W2.3): graph_sync dual-write time guard: before each call to the second engine the repository compares the time the invocation has left (context.get_remaining_time_in_millis) with 2 x the wait + 2 s connect + 3 s margin (15 s at a wait of 5.0 s); with less left the second engine is skipped and the record carries the failed secondary marker with the reason 'skipped, no time left' (secondary_projection_error). The primary outcome and the Neo4j statements are unchanged; a context without a clock changes nothing. No new action, setting or field.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13192,6 +13192,11 @@
       "version": "2026-12-24.23",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J."
+    },
+    {
+      "version": "2026-12-24.24",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0R (ENC-PLN-111 W2.3): graph_sync dual-write time guard: before each call to the second engine the repository compares the time the invocation has left (context.get_remaining_time_in_millis) with 2 x the wait + 2 s connect + 3 s margin (15 s at a wait of 5.0 s); with less left the second engine is skipped and the record carries the failed secondary marker with the reason 'skipped, no time left' (secondary_projection_error). The primary outcome and the Neo4j statements are unchanged; a context without a clock changes nothing. No new action, setting or field."
     }
   ]
 }

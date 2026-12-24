@@ -46,7 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -564,6 +564,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(watermark_check(fn, forms))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        checks.extend(repair_shape_checks(fn))  # ENC-TSK-T85-0R: the repair's write shapes, proven on the engine before any apply
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
@@ -1287,6 +1288,54 @@ def _node_key(labels: Any, record_id: Any, project_id: Any) -> Tuple[str, Option
     return lk, None
 
 
+def canonical_value(v: Any) -> Any:
+    """The rule that makes the two engines' values equal (ENC-TSK-T85-0R): bool stays bool; a number that is integral is the int (1 and 1.0
+    are one value) and any other number is the float rounded to 12 significant digits; a string is exact; a list is element by element in
+    order; null is the same as absent (FalkorDB keeps a null key, Neo4j drops it); a vector is compared as float32 (vector_digest):
+    FalkorDB stores float32, Neo4j's export holds doubles, so both sides are rounded to float32 first."""
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return str(v)
+        return int(v) if v == int(v) else float(f"{v:.12g}")
+    if isinstance(v, list):
+        return [canonical_value(x) for x in v]
+    if isinstance(v, dict):
+        return {k: canonical_value(x) for k, x in sorted(v.items()) if x is not None}
+    return str(v)
+
+
+def vector_digest(vec: List[float]) -> str:
+    """sha256 over the vector as float32 (little endian): FalkorDB stores vecf32, Neo4j's export holds doubles, so both are rounded to
+    float32 before they are compared. Two FalkorDB exports of one graph give the same digest exactly; a FalkorDB export against a Neo4j
+    export is equal at float32 precision (and says so in the evidence)."""
+    import hashlib
+    import struct
+
+    h = hashlib.sha256()
+    h.update(struct.pack("<%df" % len(vec), *[float(x) for x in vec]))
+    return h.hexdigest()
+
+
+def property_digest(props: Optional[Dict[str, Any]]) -> str:
+    import hashlib
+
+    out: Dict[str, Any] = {}
+    for k, v in sorted((props or {}).items()):
+        if v is None:
+            continue
+        if _is_vector(v):
+            out[k] = {"vector_float32": vector_digest(v), "dim": len(v)}
+        elif k == "embedding":
+            out[k] = "<vector>"  # not a list of numbers (an engine's own vector type): presence only
+        else:
+            out[k] = canonical_value(v)
+    return hashlib.sha256(json.dumps(out, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: Dict[str, int], fk_none: Dict[str, int]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for name in sorted(set(ex) | set(fk) | set(ex_none) | set(fk_none)):
@@ -1294,6 +1343,16 @@ def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: D
         out[name] = {"export": sum(e.values()) + ex_none.get(name, 0), "falkordb": sum(f.values()) + fk_none.get(name, 0),
                      "missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
+                     "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+    return out
+
+
+def _values_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]]) -> Dict[str, Any]:
+    """Per label set or type: entries 'key|digest of its properties'; a node whose properties differ is one missing and one extra."""
+    out: Dict[str, Any] = {}
+    for name in sorted(set(ex) | set(fk)):
+        e, f = collections.Counter(ex.get(name, [])), collections.Counter(fk.get(name, []))
+        out[name] = {"missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
     return out
 
@@ -1320,62 +1379,408 @@ def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], 
         skip += page
 
 
-def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE) -> Dict[str, Any]:
+COMPARE_NODE_PAGE = 250  # nodes come back WITH their properties (titles, descriptions, a 256-float vector): a smaller page keeps a response far under 6 MB
+
+
+def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE,
+                   node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
     ex_no_key: Dict[str, int] = collections.defaultdict(int)
     eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
+    ex_vals: Dict[str, List[str]] = collections.defaultdict(list)
     for row in _read_ndjson_gz(nodes_raw):
         eid, labels, props = _node_fields(row)
         lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
         eid_key[eid] = (lk, key)
         if key is not None:
             ex_keys[lk].append(key)
+            ex_vals[lk].append(f"{key}|{property_digest(props)}")
         else:
             ex_no_key[lk] += 1
     # a relationship is identified by (type, start label set and key, end label set and key); a repeat is a repeat
     ex_rels: Dict[str, List[str]] = collections.defaultdict(list)
     ex_rel_no_key: Dict[str, int] = collections.defaultdict(int)
+    ex_rel_vals: Dict[str, List[str]] = collections.defaultdict(list)
     for row in _read_ndjson_gz(rels_raw):
-        rtype, start, end, _props = _rel_fields(row)
+        rtype, start, end, rprops = _rel_fields(row)
         (sl, sk), (el, ek) = eid_key.get(start, ("(missing node)", None)), eid_key.get(end, ("(missing node)", None))
         if sk is None or ek is None:
             ex_rel_no_key[rtype] += 1
         else:
             ex_rels[rtype].append(f"{sl}|{sk}|{el}|{ek}")
+            ex_rel_vals[rtype].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(rprops)}")
 
     timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
     fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
     fk_no_key: Dict[str, int] = collections.defaultdict(int)
-    for row in _paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
-                      page, timing, "nodes"):
+    fk_vals: Dict[str, List[str]] = collections.defaultdict(list)
+    values_error: Optional[str] = None
+    try:
+        node_rows = list(_paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p, properties(n) AS pr "
+                                    "ORDER BY id(n) SKIP $skip LIMIT $n", node_page, timing, "nodes"))
+    except Exception as exc:  # noqa: BLE001 - the engine cannot give properties: say so, never pass without the values
+        values_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        node_rows = list(_paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p "
+                                    "ORDER BY id(n) SKIP $skip LIMIT $n", page, timing, "nodes (keys only)"))
+    for row in node_rows:
         lk, key = _node_key(row.get("l"), row.get("r"), row.get("p"))
         if key is not None:
             fk_keys[lk].append(key)
+            if values_error is None:
+                fk_vals[lk].append(f"{key}|{property_digest(row.get('pr'))}")
         else:
             fk_no_key[lk] += 1
     fk_rels: Dict[str, List[str]] = collections.defaultdict(list)
     fk_rel_no_key: Dict[str, int] = collections.defaultdict(int)
-    for row in _paged(fn, "MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
-                          "labels(b) AS bl, b.record_id AS br, b.project_id AS bp ORDER BY id(r) SKIP $skip LIMIT $n",
-                      page, timing, "relationships"):
+    fk_rel_vals: Dict[str, List[str]] = collections.defaultdict(list)
+    rel_cypher = ("MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                  "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, properties(r) AS pr ORDER BY id(r) SKIP $skip LIMIT $n")
+    if values_error is not None:
+        rel_cypher = rel_cypher.replace(", properties(r) AS pr", "")
+    for row in _paged(fn, rel_cypher, page, timing, "relationships"):
         (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
         if sk is None or ek is None:
             fk_rel_no_key[row["t"]] += 1
         else:
             fk_rels[row["t"]].append(f"{sl}|{sk}|{el}|{ek}")
+            if values_error is None:
+                fk_rel_vals[row["t"]].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(row.get('pr'))}")
 
     per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
     per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
+    values: Dict[str, Any] = {"rule": canonical_value.__doc__, "compared": values_error is None, "vector_precision": "float32",
+                              "vectors": "compared as float32 (each float rounded to float32, dimension kept); equal exactly between "
+                                         "two FalkorDB exports, equal at float32 precision against a Neo4j export"}
+    if values_error is None:
+        values["per_label"] = _values_summary(ex_vals, fk_vals)
+        values["per_type"] = _values_summary(ex_rel_vals, fk_rel_vals)
+        values_ok = all(v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
+                        for part in ("per_label", "per_type") for v in values[part].values())
+    else:
+        values["could_not_compare_values"] = values_error
+        values_ok = False
     nodes_ok, rels_ok = _side_ok(per_label), _side_ok(per_type)
     return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
             "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
-            "per_label": per_label, "per_type": per_type, "timing": timing,
+            "per_label": per_label, "per_type": per_type, "values": values, "values_agree": values_ok, "timing": timing,
             "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values()),
                                  "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
                        "relationships": {"export": sum(v["export"] for v in per_type.values()), "falkordb": sum(v["falkordb"] for v in per_type.values()),
                                          "missing": sum(v["missing"] for v in per_type.values()), "extra": sum(v["extra"] for v in per_type.values())}},
-            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok)}
+            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok and values_ok)}
+
+
+# ------------------------------------------------------------------------------------------------
+# repair-from-export (ENC-TSK-T85-0R): the last VERIFIED export is the truth; nodes and relationships that are missing from, or differ
+# in, the loaded graph are written from it. Only what is missing or different is written. "Extra" is counted, never deleted (a delete
+# is not in this command; it needs the lead's word per run and its own change). Anything that changed after the START of the export is
+# not repaired and not counted as a difference: it is reported as "changed since export".
+#   Nodes carry updated_at (graph_sync projects it: NODE_PROPERTIES); a node without a readable updated_at (Project, placeholders, ...)
+#   cannot be told old from new and is reported separately, never repaired. Relationships carry NO reliable time (a typed relationship
+#   record has created_at, a field edge has none): a relationship is "changed since export" when either end node is, or when its own
+#   created_at is after the start; nothing else is assumed.
+# ------------------------------------------------------------------------------------------------
+REPAIR_BATCH = 200
+
+
+def repair_node_cypher(label_expr: str, kp: str, vec_keys: Iterable[str] = ()) -> str:
+    """The node write: MERGE by key, then only where the node is new to the graph or older than $start (the time condition is IN the write)."""
+    vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
+    return (f"UNWIND $rows AS r MERGE (n:{label_expr} {{{_ident(kp)}: r.k}}) "
+            f"WITH n, r WHERE n.updated_at IS NULL OR substring(n.updated_at, 0, 19) < $start "
+            f"SET n = r.props{vec_sets} RETURN count(n) AS w")
+
+
+def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str) -> str:
+    """The relationship write: both ends older than $start (or without updated_at); 'merge' (a single missing edge: only if there is still
+    none of the type between the ends) or 'create' (pairs with several edges of the type)."""
+    head = (f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
+            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+            f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
+            f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) ")
+    if how == "merge":
+        return head + f"MERGE (a)-[x:{_ident(rtype)}]->(b) ON CREATE SET x = r.props RETURN count(x) AS w"
+    return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
+
+
+REPAIR_PROPERTIES_READ = "MATCH (n:`RepairA` {record_id: $rid}) RETURN properties(n) AS pr"
+REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`]->(:`RepairA` {record_id: $b}) RETURN properties(r) AS pr"
+
+
+def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:
+    """The repair's write shapes, each run on the scratch graph with a read-back (ENC-TSK-T85-0R): the node MERGE with the time condition,
+    the vector set, the single-edge MERGE ... ON CREATE SET with the condition on both ends, several edges with CREATE, and the
+    properties(n) / properties(r) reads that compare-graphs and the repair depend on. The first statement run proves them on the engine
+    BEFORE any apply."""
+    start = "2026-06-01T00:00:00"
+    old, new = "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
+    checks: List[Dict[str, Any]] = []
+    node_q = repair_node_cypher("`RepairA`", "record_id")
+    vec_q = repair_node_cypher("`RepairA`", "record_id", ["embedding"])
+    one_q = repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge")
+    many_q = repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")
+
+    def seed() -> List[Dict[str, Any]]:
+        fn.query("MATCH (n:`RepairA`) DETACH DELETE n")
+        fn.query("CREATE (:`RepairA` {record_id: 'R1', title: 'old', updated_at: $o}), (:`RepairA` {record_id: 'R2', title: 'newer', updated_at: $n}), "
+                 "(:`RepairA` {record_id: 'R4', title: 'end', updated_at: $o})", {"o": old, "n": new})
+        return []
+
+    def counts() -> Tuple[int, int]:
+        return (int(fn.query("MATCH (n:`RepairA`) RETURN count(n) AS c")[0]["c"]),
+                int(fn.query("MATCH (:`RepairA`)-[r]->(:`RepairA`) RETURN count(r) AS c")[0]["c"]))
+
+    def node_check() -> List[Dict[str, Any]]:
+        seed()
+        rows = [{"k": "R1", "props": {"record_id": "R1", "title": "from export", "updated_at": old}},
+                {"k": "R2", "props": {"record_id": "R2", "title": "OLD OVER NEWER", "updated_at": old}},
+                {"k": "R3", "props": {"record_id": "R3", "title": "created", "updated_at": old}}]
+        w = fn.query(node_q, {"rows": rows, "start": start})
+        got = {r["k"]: r["t"] for r in fn.query("MATCH (n:`RepairA`) RETURN n.record_id AS k, n.title AS t")}
+        return [{"w": w[0]["w"] if w else None, "got": got}]
+
+    checks.append(_check("repair_node_merge_with_time_condition", node_q, node_check,
+                         lambda r: r[0]["w"] == 2 and r[0]["got"] == {"R1": "from export", "R2": "newer", "R3": "created", "R4": "end"}))
+
+    def vec_check() -> List[Dict[str, Any]]:
+        seed()
+        w = fn.query(vec_q, {"rows": [{"k": "R1", "props": {"record_id": "R1", "updated_at": old}, "vecs": {"embedding": [0.5] * 8}}],
+                             "start": start})
+        got = fn.query("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.embedding IS NOT NULL AS has")
+        return [{"w": w[0]["w"] if w else None, "has": got[0]["has"] if got else None}]
+
+    checks.append(_check("repair_node_vector_set", vec_q, vec_check, lambda r: r[0]["w"] == 1 and r[0]["has"] is True))
+
+    def single_check() -> List[Dict[str, Any]]:
+        seed()
+        rows = [{"s": "R1", "e": "R4", "props": {"weight": 1}}]
+        first = fn.query(one_q, {"rows": rows, "start": start})
+        second = fn.query(one_q, {"rows": rows, "start": start})  # still one edge afterwards
+        held = fn.query(one_q, {"rows": [{"s": "R1", "e": "R2", "props": {"weight": 1}}], "start": start})  # R2 is newer than start
+        c = counts()
+        w = fn.query("MATCH (:`RepairA` {record_id: 'R1'})-[r:`RELATED_TO`]->(:`RepairA` {record_id: 'R4'}) RETURN r.weight AS w")
+        return [{"first": first[0]["w"], "second": second[0]["w"], "held": held[0]["w"] if held else 0, "edges": c[1], "weight": w[0]["w"] if w else None}]
+
+    checks.append(_check("repair_single_edge_merge_on_create_with_both_end_conditions", one_q, single_check,
+                         lambda r: r[0]["first"] == 1 and r[0]["held"] == 0 and r[0]["edges"] == 1 and r[0]["weight"] == 1))
+
+    def many_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(many_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 1}}, {"s": "R1", "e": "R4", "props": {"weight": 2}}], "start": start})
+        return [{"edges": counts()[1]}]
+
+    checks.append(_check("repair_several_edges_create", many_q, many_check, lambda r: r[0]["edges"] == 2))
+
+    def props_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(one_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 7}}], "start": start})
+        n = fn.query(REPAIR_PROPERTIES_READ, {"rid": "R1"})
+        r = fn.query(REPAIR_REL_PROPERTIES_READ, {"a": "R1", "b": "R4"})
+        return [{"node": n[0]["pr"] if n else None, "rel": r[0]["pr"] if r else None}]
+
+    checks.append(_check("properties_function_on_a_node_and_a_relationship", REPAIR_PROPERTIES_READ, props_check,
+                         lambda r: isinstance(r[0]["node"], dict) and r[0]["node"].get("title") == "old" and isinstance(r[0]["rel"], dict)
+                         and r[0]["rel"].get("weight") == 7))
+    try:
+        fn.query("MATCH (n:`RepairA`) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return checks
+
+
+
+
+def _parse_ts(value: Any) -> Optional[Any]:
+    import datetime as _dt
+
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        t = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=_dt.timezone.utc)
+
+
+def _export_start(latest: Dict[str, Any]) -> Any:
+    import datetime as _dt
+
+    ts = latest.get("run_ts")
+    try:
+        return _dt.datetime.strptime(str(ts), "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+    except ValueError as exc:
+        raise ExportFormatError(f"latest.json run_ts {ts!r} is not a start time (YYYYMMDDTHHMMSSZ)") from exc
+
+
+def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_page: int, page: int) -> Dict[str, Any]:
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    start = _export_start(block["latest"])
+    # --- the export (truth) ---
+    ex_nodes: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
+    for row in _read_ndjson_gz(nodes_raw):
+        eid, labels, props = _node_fields(row)
+        lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
+        eid_key[eid] = (lk, key)
+        if key is not None:
+            ex_nodes[(lk, key)].append({"labels": sorted(labels), "props": props,
+                                         "kp": "record_id" if props.get("record_id") else "project_id"})
+    ex_rels: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, a, b, rprops = _rel_fields(row)
+        (sl, sk), (el, ek) = eid_key.get(a, ("", None)), eid_key.get(b, ("", None))
+        if sk is not None and ek is not None:
+            ex_rels[(rtype, sl, sk, el, ek)].append({"props": rprops})
+    # --- the loaded graph ---
+    timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
+    fk_nodes: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for row in _paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p, properties(n) AS pr "
+                          "ORDER BY id(n) SKIP $skip LIMIT $n", node_page, timing, "nodes"):
+        lk, key = _node_key(row.get("l"), row.get("r"), row.get("p"))
+        if key is not None:
+            fk_nodes[(lk, key)].append({"props": row.get("pr") or {}})
+    fk_rels: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for row in _paged(fn, "MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                          "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, properties(r) AS pr ORDER BY id(r) SKIP $skip LIMIT $n",
+                      page, timing, "relationships"):
+        (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
+        if sk is not None and ek is not None:
+            fk_rels[(row["t"], sl, sk, el, ek)].append({"props": row.get("pr") or {}})
+
+    def after_start(props: Dict[str, Any], name: str) -> Optional[bool]:
+        t = _parse_ts(props.get(name))
+        return None if t is None else t >= start
+
+    cls: Dict[str, Any] = {"nodes": collections.defaultdict(lambda: collections.defaultdict(int)),
+                           "relationships": collections.defaultdict(lambda: collections.defaultdict(int))}
+    changed_nodes: set = set()
+    node_repairs: List[Dict[str, Any]] = []
+    for nk in sorted(set(ex_nodes) | set(fk_nodes)):
+        e, f = ex_nodes.get(nk, []), fk_nodes.get(nk, [])
+        c = cls["nodes"][nk[0]]
+        if len(e) > 1 or len(f) > 1:
+            c["ambiguous_duplicate_key"] += 1
+            continue
+        ex, fk = (e[0] if e else None), (f[0] if f else None)
+        flags = [after_start(x["props"], "updated_at") for x in (ex, fk) if x is not None]
+        if any(v is True for v in flags):
+            c["changed_since_export"] += 1
+            changed_nodes.add(nk)
+            continue
+        if ex is not None and fk is not None:
+            if property_digest(ex["props"]) == property_digest(fk["props"]):
+                c["same"] += 1
+                continue
+            if any(v is None for v in flags):
+                c["no_time_property_not_repaired"] += 1
+                continue
+            c["different"] += 1
+            node_repairs.append({"nk": nk, "ex": ex})
+        elif ex is not None:
+            if any(v is None for v in flags):
+                c["no_time_property_not_repaired"] += 1
+                continue
+            c["missing"] += 1
+            node_repairs.append({"nk": nk, "ex": ex})
+        else:
+            c["extra_counted_not_deleted"] += 1
+    rel_creates: List[Dict[str, Any]] = []
+    for rk in sorted(set(ex_rels) | set(fk_rels)):
+        rtype, sl, sk, el, ek = rk
+        c = cls["relationships"][rtype]
+        e, f = ex_rels.get(rk, []), fk_rels.get(rk, [])
+        ends_changed = (sl, sk) in changed_nodes or (el, ek) in changed_nodes
+        ec, fc = collections.Counter(property_digest(x["props"]) for x in e), collections.Counter(property_digest(x["props"]) for x in f)
+        missing_digests, extra_digests = ec - fc, fc - ec
+        n_missing, n_extra = sum(missing_digests.values()), sum(extra_digests.values())
+        if not n_missing and not n_extra:
+            c["same"] += len(e)
+            continue
+        own_new = any(after_start(x["props"], "created_at") is True for x in e + f)
+        if ends_changed or own_new:
+            c["changed_since_export"] += max(n_missing, n_extra)
+            continue
+        if len(e) != len(f):
+            # a count difference: create what is missing from the export; what is extra is counted only
+            for x in e:
+                d = property_digest(x["props"])
+                if missing_digests.get(d, 0) > 0:
+                    rel_creates.append({"rk": rk, "props": x["props"], "single": len(e) == 1 and len(f) == 0, "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
+                                        "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
+                    missing_digests[d] -= 1
+                    c["missing"] += 1
+            c["extra_counted_not_deleted"] += max(len(f) - len(e), 0)
+        else:
+            c["property_differences_counted_not_repaired"] += n_missing  # same number of edges, other properties
+    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "timing": timing,
+            "changed_since_export": {"nodes": len(changed_nodes)}}
+
+
+def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
+    out: Dict[str, Dict[str, int]] = {}
+    for part in ("nodes", "relationships"):
+        t: Dict[str, int] = collections.defaultdict(int)
+        for v in cls[part].values():
+            for k, n in v.items():
+                t[k] += n
+        out[part] = dict(sorted(t.items()))
+    return out
+
+
+def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
+                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
+    plan = _plan_repair(fn, s3, bucket, prefix, node_page, page)
+    ev: Dict[str, Any] = {"command": "repair-from-export", "run_id": run_id, "graph": fn.graph, "apply": apply,
+                          "export_started": plan["start"].isoformat(), "export_latest": plan["block"].get("latest"),
+                          "per_label": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["nodes"].items())},
+                          "per_type": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["relationships"].items())},
+                          "totals": _repair_totals(plan["cls"]), "would_write": {"nodes": len(plan["node_repairs"]),
+                                                                                  "relationships": len(plan["rel_creates"])},
+                          "deletes": 0, "timing": plan["timing"],
+                          "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
+                                   "is reported, not repaired; extra is counted, never deleted; no time property = not repaired"}
+    if not apply:
+        ev["passed"] = None
+        return ev
+    # nodes first (MERGE by key, properties replaced by the export's), then the relationships that are missing
+    groups: Dict[Tuple[Tuple[str, ...], str, Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for item in plan["node_repairs"]:
+        ex = item["ex"]
+        plain, vecs = _split_vectors(ex["props"])
+        groups[(tuple(ex["labels"]), ex["kp"], tuple(sorted(vecs)))].append({"k": ex["props"].get(ex["kp"]), "props": plain, "vecs": vecs})
+    written_nodes = held_nodes = held_rels = written_rels = merged_rels = 0
+    start19 = plan["start"].strftime("%Y-%m-%dT%H:%M:%S")  # seconds, UTC: graph_sync stamps updated_at in UTC
+    for (labels, kp, vec_keys), rows in groups.items():
+        label_expr = ":".join(_ident(x) for x in labels)
+        for chunk in _batches(rows, REPAIR_BATCH):
+            # the time condition is IN the write: a node that dual-write made newer between the read and now keeps its values
+            res = fn.query(repair_node_cypher(label_expr, kp, vec_keys), {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            written_nodes += w
+            held_nodes += len(chunk) - w
+    rgroups: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for item in plan["rel_creates"]:
+        rtype, sl, sk, el, ek = item["rk"]
+        rgroups[(rtype, sl, item["skp"], el, item["ekp"], "merge" if item["single"] else "create")].append(
+            {"s": sk, "e": ek, "props": item["props"]})
+    for (rtype, sl, skp, el, ekp, how), rows in rgroups.items():
+        for chunk in _batches(rows, REPAIR_BATCH):
+            res = fn.query(repair_rel_cypher(sl, skp, el, ekp, rtype, how), {"rows": chunk, "start": start19})
+            w = int(res[0]["w"]) if res else 0
+            if how == "merge":
+                merged_rels += w  # the statement cannot tell a matched edge from a created one
+            else:
+                written_rels += w
+            held_rels += len(chunk) - w
+    ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels}
+    ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
+    after = _plan_repair(fn, s3, bucket, prefix, node_page, page)
+    ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),
+                                                                           "relationships": len(after["rel_creates"])}}
+    ev["passed"] = not after["node_repairs"] and not after["rel_creates"]
+    return ev
+
 
 
 # ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
@@ -1597,6 +2002,31 @@ def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[s
     return {"manifest_stage": stage, "env_stage": m.group(1)}
 
 
+def repair_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None, env_path: Optional[str] = None) -> Dict[str, Any]:
+    """For a WRITING repair: the key typed twice; gamma's stage, read in BOTH places that state it, is neo4j or dual-write (the export is
+    the truth only while Neo4j is the primary). A stage of falkordb is refused: then the loaded graph is the primary and an old export
+    must never overwrite it."""
+    if not graph or graph != confirm_graph:
+        raise EmptyRefused("the graph key must be typed twice and match (--graph and --confirm-graph)")
+    if not GRAPH_RE.match(graph):
+        raise EmptyRefused("the graph key is not a valid key")
+    try:
+        with open(manifest_path or _repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read expected_graph_engine from the manifest: {exc}") from exc
+    try:
+        with open(env_path or _repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read envs/gamma.yaml: {exc}") from exc
+    env_stage = m.group(1) if m else None
+    for where, value in (("the manifest's expected_graph_engine.gamma", stage), ("envs/gamma.yaml graph_engine_stage", env_stage)):
+        if value not in ("neo4j", "dual-write"):
+            raise EmptyRefused(f"{where} is {value!r}: a repair from a Neo4j export runs only while Neo4j is the primary (neo4j or dual-write)")
+    return {"manifest_stage": stage, "env_stage": env_stage}
+
+
 def _counts(fn: GraphFunction) -> Tuple[int, int]:
     n = fn.query("MATCH (n) RETURN count(n) AS c")
     r = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")
@@ -1690,6 +2120,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     si.add_argument("--evidence-log-group", default="")
     si.add_argument("--evidence-stream", default="")
     si.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    sr = sub.add_parser("repair-from-export")
+    sr.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    sr.add_argument("--graph", required=True)
+    sr.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
+    sr.add_argument("--apply", action="store_true",
+                    help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
+                         "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
+                         "two unchanged nodes would come back). The write itself holds back any node or end node newer than the export start")
+    sr.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sr.add_argument("--prefix", default="neo4j-backups/gamma/")
+    sr.add_argument("--evidence-log-group", default="")
+    sr.add_argument("--evidence-stream", default="")
+    sr.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sc = sub.add_parser("compare-graphs")
     sc.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
     sc.add_argument("--graph", required=True, help="graph key compared with the export (read only on both sides)")
@@ -1734,6 +2177,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
             evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply)
             evidence["run_id"] = run_id
+        elif a.cmd == "repair-from-export":
+            if a.apply:
+                try:
+                    evidence_guards = repair_guards(a.graph, a.confirm_graph)
+                except EmptyRefused as exc:
+                    print(f"refused: {exc}", file=sys.stderr)
+                    return 2
+            fn.health()
+            import boto3
+
+            evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply)
+            if a.apply:
+                evidence["guards"] = evidence_guards
         elif a.cmd == "compare-graphs":
             fn.health()
             import boto3

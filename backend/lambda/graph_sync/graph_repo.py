@@ -636,6 +636,10 @@ def to_secondary_dialect(query: str) -> str:
     return _EMBEDDING_SET_RE.sub(r"\1vecf32($\2)", query)
 
 
+SECONDARY_TIME_MARGIN_S = 3.0
+SKIPPED_NO_TIME = "skipped, no time left"  # the reason a record carries when the second engine was not tried (ENC-TSK-T85-0R)
+
+
 class SecondaryBudgetExceeded(RuntimeError):
     """The sink stopped before the next statement because the time budget was used up."""
 
@@ -846,18 +850,30 @@ class DualWriteNeo4jRepository(Neo4jRepository):
 
     def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[..., None]] = None,
                  on_secondary: Callable[[List[SecondaryOutcome]], None] = lambda outs: None,
-                 wait_s: float = 2.0, **kwargs: Any) -> None:
+                 wait_s: float = 2.0, time_left_ms: Optional[Callable[[], float]] = None, **kwargs: Any) -> None:
         super().__init__(driver, **kwargs)
         self._sink = secondary_sink
         self._on_secondary = on_secondary
         self._wait_s = float(wait_s)
         self._spent = 0.0
+        # ENC-TSK-T85-0R: the time the invocation has left (Lambda context.get_remaining_time_in_millis). Before every sink call it is
+        # compared with the worst case of the secondary (budget + one call of read timeout + connect, 2*wait + 2 s) plus a margin of
+        # 3 s; with less left the secondary is skipped, so a slow primary run can never run out of time because of the second engine.
+        self._time_left_ms = time_left_ms
+        self.secondary_guard_ms = (2.0 * self._wait_s + 2.0 + SECONDARY_TIME_MARGIN_S) * 1000.0
         self.secondary_outcomes: List[SecondaryOutcome] = []
 
     # ---- budget ------------------------------------------------------------------------
     def _call_sink(self, statements: Statements) -> Tuple[bool, Optional[str], float]:
         if self._spent >= self._wait_s:
             return False, "secondary wait exceeded", 0.0
+        if self._time_left_ms is not None:
+            try:
+                left = float(self._time_left_ms())
+            except Exception:  # noqa: BLE001 - a context that cannot say how much is left must not stop the primary
+                left = None
+            if left is not None and left < self.secondary_guard_ms:
+                return False, SKIPPED_NO_TIME, 0.0
         t0 = time.perf_counter()
         try:
             self._sink(statements, t0 + (self._wait_s - self._spent))  # type: ignore[misc]
@@ -914,12 +930,15 @@ def _neo4j_repo(handle: Any, repo_options: Dict[str, Any], stage: Optional[str] 
     """Neo4j repository, dual-writing when the stage is dual-write or GRAPH_DUAL_WRITE=on and a sink is configured."""
     on_secondary = repo_options.pop("on_secondary", None)
     sink = repo_options.pop("secondary_sink", None)
+    time_left_ms = repo_options.pop("time_left_ms", None)  # only the dual-write repository uses it
     if dual_write_enabled(stage):
         sink = sink or sink_from_env()
         if sink is not None:
             extra: Dict[str, Any] = {}
             if on_secondary is not None:
                 extra["on_secondary"] = on_secondary
+            if time_left_ms is not None:
+                extra["time_left_ms"] = time_left_ms
             return DualWriteNeo4jRepository(handle, secondary_sink=sink,
                                             wait_s=float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0")),
                                             **extra, **repo_options)
@@ -973,6 +992,7 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
         return _neo4j_repo(handle, repo_options, which)
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
+        repo_options.pop("time_left_ms", None)
         return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
@@ -1009,6 +1029,7 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
         return _neo4j_repo(driver, repo_options, which)
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
+        repo_options.pop("time_left_ms", None)
         return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
                                                  **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")
