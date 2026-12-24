@@ -118,6 +118,12 @@ on:
         required: false
         default: "none"
         options: [none, vecf32, plain, skip]
+      flow_weight_mode:
+        description: "ops, compare-graphs only: strict (default) = the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences (a load against the export it was loaded from); info = the count is printed and does not decide (the nightly comparison during dual-write). Any other command refuses a value other than strict"
+        type: choice
+        required: false
+        default: "strict"
+        options: [strict, info]
       confirm_graph:
         description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
         type: string
@@ -590,6 +596,7 @@ jobs:
       DRY_RUN: ${{ github.event.inputs.dry_run }}
       VECTORS: ${{ github.event.inputs.vectors }}
       CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
+      FLOW_WEIGHT_MODE: ${{ github.event.inputs.flow_weight_mode }}
       TRIAL: ${{ github.event.inputs.trial }}
     steps:
       - name: Refuse refs other than v4/main
@@ -614,6 +621,9 @@ jobs:
           fi
           if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
             echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
+          fi
+          if [ "${COMMAND}" != "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ]; then
+            echo "::error::flow_weight_mode applies to compare-graphs only; it would be ignored for ${COMMAND}, so a value other than strict is refused"; exit 1
           fi
           if [ "${COMMAND}" != "empty-graph" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${CONFIRM_GRAPH}" ]; then
             echo "::error::confirm_graph applies to empty-graph and repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
@@ -645,6 +655,9 @@ jobs:
           if [ "${COMMAND}" = "export-load" ]; then
             [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
             [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          if [ "${COMMAND}" = "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ]; then
+            args+=(--flow-weight-mode "${FLOW_WEIGHT_MODE:-}")
           fi
           if [ "${COMMAND}" = "ensure-indexes" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--apply)

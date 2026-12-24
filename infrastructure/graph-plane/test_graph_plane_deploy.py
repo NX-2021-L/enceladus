@@ -470,29 +470,40 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false"):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict"):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
-                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "PATH": "/usr/bin:/bin"},
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode,
+                                                     "PATH": "/usr/bin:/bin"},
                            capture_output=True, text=True)
         return r.returncode
 
-    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false"):
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict"):
         """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
         run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
-                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "GITHUB_RUN_ID": "1",
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "GITHUB_RUN_ID": "1",
                                                      "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
         return r.stdout.split()
+
+    def test_flow_weight_mode_is_a_compare_graphs_option_strict_by_default(self):
+        self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")
+        self.assertEqual(self.inputs["flow_weight_mode"]["options"], ["strict", "info"])
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="info"), 0)
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="strict"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="info"), 0)  # refused elsewhere
+        self.assertIn("--flow-weight-mode", self._args("compare-graphs", "enceladus", "true", flow_weight_mode="info"))
+        self.assertEqual(self._args("compare-graphs", "enceladus", "true", flow_weight_mode="info")[-1], "info")
+        self.assertNotIn("--flow-weight-mode", self._args("probe", "ops-scratch", "true"))
 
     def test_empty_graph_inputs(self):
         # dry run (the default) counts; the key must be typed twice
@@ -535,7 +546,7 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none"), 0)
         self.assertEqual(self._args("compare-graphs", "enceladus", "true"),
                          ["compare-graphs", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
-                          "--evidence-stream", "compare-graphs/1"])
+                          "--evidence-stream", "compare-graphs/1", "--flow-weight-mode", "strict"])  # strict is the input's default
         self.assertEqual(self._args("compare-graphs", "enceladus", "false"), self._args("compare-graphs", "enceladus", "true"))  # read only: no --apply
         base = ["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
                 "--evidence-stream", "ensure-indexes/1"]
