@@ -65,16 +65,14 @@ request." This is a structural protection \u2014 we rely on it.
 
 ## Verification
 
-After install, run from an admin shell:
+After install, io reads the result in the browser, signed in as the organization's owner:
+https://github.com/organizations/NX-2021-L/settings/installations
 
-```bash
-curl -H "Accept: application/vnd.github+json" \
-     -H "Authorization: Bearer $(gh auth token)" \
-     https://api.github.com/repos/NX-2021-L/enceladus/installation
-```
+The list should include the App name `enceladus-release-bot`. Its Configure page should show
+`NX-2021-L/enceladus` as the only repository and the permissions of the scope above.
 
-The response should include the App name `enceladus-release-bot` and the permissions
-matching the scope above.
+No agent runs this step. A `gh` login and a personal token are not used on any host
+(`agents.md` section github).
 
 ## Related
 

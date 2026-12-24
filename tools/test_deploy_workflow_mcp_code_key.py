@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """ENC-TSK-Q04 (ENC-ISS-778) regression test: mcp_code must resolve and build
-under the arm64-py3.12 S3 key prefix -- matching its actual live v3-prod
+under the arm64-py3.12 S3 key prefix -- matching its actual live prod
 Lambda runtime -- not the retired x86_64-py3.11 pin (ENC-ISS-494) that shipped
 an x86_64 artifact to the arm64-only enceladus-mcp-code function and caused
 the mcp.jreese.net prod 502 outage.
 
 mcp_code's per-function override is intentional and expected to remain: its
-runtime genuinely diverges from the v3-prod environment-wide arch/py declared
-in envs/v3-prod.yaml (x86_64-py3.11, predating the ARM64 cutover). The ENC-
+runtime genuinely diverges from the prod environment-wide arch/py declared
+in envs/prod.yaml (x86_64-py3.11, predating the ARM64 cutover). The ENC-
 ISS-778 defect was the hardcoded x86_64-py3.11 *value*, not the existence of
 a per-function branch.
 
@@ -55,7 +55,7 @@ class TestDeployWorkflowMcpCodeKey(unittest.TestCase):
         )
 
     def test_deploy_yml_resolve_step_mcp_code_branch_uses_arm64_py312(self):
-        # mcp_code's live v3-prod runtime (arm64/python3.12) genuinely diverges
+        # mcp_code's live prod runtime (arm64/python3.12) genuinely diverges
         # from the environment-wide arch/py, so a per-function override is
         # expected to remain in both the probe step and the deploy python
         # step -- it must resolve to arm64-py3.12, not the retired
@@ -79,7 +79,7 @@ class TestDeployWorkflowMcpCodeKey(unittest.TestCase):
             match.group(1),
             "arm64-py3.12",
             "_deploy.yml's MCP_CODE_KEY_PREFIX must resolve to arm64-py3.12, "
-            "matching mcp_code's actual live v3-prod runtime (ENC-ISS-778)",
+            "matching mcp_code's actual live prod runtime (ENC-ISS-778)",
         )
 
         deploy_match = re.search(
@@ -95,7 +95,7 @@ class TestDeployWorkflowMcpCodeKey(unittest.TestCase):
             deploy_match.group(1),
             "arm64-py3.12",
             "_deploy.yml's mcp_code_prefix must resolve to arm64-py3.12, "
-            "matching mcp_code's actual live v3-prod runtime (ENC-ISS-778)",
+            "matching mcp_code's actual live prod runtime (ENC-ISS-778)",
         )
         self.assertIn(
             "fn_prefix = mcp_code_prefix if fn == 'mcp_code' else prefix",

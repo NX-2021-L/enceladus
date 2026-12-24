@@ -14,6 +14,7 @@ from mcp_server.meta_support import (
     meta_tool_success,
     raw_call_summary,
 )
+from mcp_server.code_read import CODE_NEXT_STEP
 from mcp_server.runtime import RUNTIME
 
 logger = logging.getLogger(__name__)
@@ -160,7 +161,7 @@ async def get_compact_context_meta(args: dict) -> list[TextContent]:
                 {"project_id": project_id, **({"domain": args.get("domain")} if args.get("domain") else {})},
                 underlying_calls=underlying_calls,
                 warnings=warnings,
-                warning_label="code map unavailable",
+                warning_label=f"code map unavailable ({CODE_NEXT_STEP})",
             )
             if code_map_payload is not None:
                 context["code_map"] = code_map_payload
@@ -238,7 +239,7 @@ async def get_compact_context_meta(args: dict) -> list[TextContent]:
                 {"project_id": project_id, **({"domain": args.get("domain")} if args.get("domain") else {})},
                 underlying_calls=underlying_calls,
                 warnings=warnings,
-                warning_label="code map unavailable",
+                warning_label=f"code map unavailable ({CODE_NEXT_STEP})",
             )
             if code_map_payload is not None:
                 context["code_map"] = code_map_payload
@@ -327,7 +328,7 @@ async def get_compact_context_meta(args: dict) -> list[TextContent]:
                 {"project_id": project_id, **({"domain": args.get("domain")} if args.get("domain") else {})},
                 underlying_calls=underlying_calls,
                 warnings=warnings,
-                warning_label="code map unavailable",
+                warning_label=f"code map unavailable ({CODE_NEXT_STEP})",
             )
             if code_map_payload is not None:
                 context["code_map"] = code_map_payload
@@ -402,7 +403,7 @@ async def get_compact_context_meta(args: dict) -> list[TextContent]:
                 {"project_id": project_id, **({"domain": args.get("domain")} if args.get("domain") else {})},
                 underlying_calls=underlying_calls,
                 warnings=warnings,
-                warning_label="code map unavailable",
+                warning_label=f"code map unavailable ({CODE_NEXT_STEP})",
             )
             if code_map_payload is not None:
                 context["code_map"] = code_map_payload

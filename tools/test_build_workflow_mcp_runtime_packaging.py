@@ -7,7 +7,7 @@ mcp_code: every OTHER function whose real handler is server.* (mcp_streamable,
 mcp_streaming_gateway) or that v4/main packages the runtime for anyway
 (coordination_api) fell through to the matrix job's generic per-function
 build path -- source dir + pip deps only, no tools/enceladus-mcp-server/
-copy. A v3-prod promote checks out a PROMOTED (v4/main) tree, which HAS
+copy. A prod promote checks out a PROMOTED (v4/main) tree, which HAS
 backend/lambda/mcp_streamable/ (a "from server import lambda_handler" build-
 discovery shim) even though main's own tree does not -- so the matrix job's
 `find backend/lambda -maxdepth 2 -name lambda_function.py` discovery step

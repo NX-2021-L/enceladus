@@ -1,0 +1,101 @@
+name: Surgical fix request
+
+# ENC-TSK-T84-0X (DOC-40D13241DF46 section 5, Channel X): the first step of the one-fix path to frozen production.
+# A push to a branch surgical/<TASK-ID>-<slug> opens (or updates) the pull request into main, the way
+# promote-gamma-to-prod-request.yml opens its own, and starts the PR Commit Gate on it. That is ALL this workflow does.
+#
+#   * It deploys nothing, holds no AWS credentials, has no id-token permission and no environment. It cannot
+#     reach production. The only way a merged surgical pull request deploys is promote-merged-dispatch.yml starting
+#     _deploy.yml for target prod, whose deploy job stops at the prod Environment until io approves it in the
+#     GitHub UI with his own login.
+#   * The pre-check runs MAIN's copy of tools/surgical_fix.py (the branch cannot change the rule that judges it) and
+#     the PR Commit Gate runs it again as a required check. A failed pre-check opens nothing.
+#   * The pull request body is the head commit message, so the commit message must carry the task id, the governing
+#     document id (read from .github/surgical-fix.json on main), a line "gamma_commit: <40 hex>" and the task's CCI.
+#
+# Known limit: a push event runs the workflow file of the pushed commit, so a branch that edits THIS file runs its
+# own edited copy, with only the three permissions below. The tool refuses any change under .github/workflows
+# (judged by main's copy in the PR Commit Gate), and merging into main is io's.
+
+on:
+  push:
+    branches:
+      - 'surgical/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: write   # start pr-commit-gate.yml on the pull request this workflow opens
+
+concurrency:
+  group: surgical-fix-request-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  request:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pre-check with main's copy of tools/surgical_fix.py
+        id: precheck
+        env:
+          HEAD_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/surgical"
+          git fetch origin main v4/main --quiet
+          git log -1 --format=%B "$HEAD_SHA" > "$RUNNER_TEMP/surgical/body.txt"
+          git log -1 --format=%s "$HEAD_SHA" > "$RUNNER_TEMP/surgical/title.txt"
+          if ! git cat-file -e "origin/main:tools/surgical_fix.py" 2>/dev/null; then
+            # Bootstrap: the pull request that installs the surgical path is the only one that can meet a main without the tool.
+            echo "::notice::main has no surgical tool yet: nothing to check, this pull request installs it"
+            exit 0
+          fi
+          git show "origin/main:tools/surgical_fix.py" > "$RUNNER_TEMP/surgical/surgical_fix.py"
+          python3 "$RUNNER_TEMP/surgical/surgical_fix.py" check --head-ref "$BRANCH" --base-ref main \
+            --head-rev "$HEAD_SHA" --main-rev origin/main --v4-rev origin/v4/main \
+            --body-file "$RUNNER_TEMP/surgical/body.txt"
+
+      - name: Open or update the pull request into main
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OWNER="${REPO%%/*}"
+          TITLE="$(cat "$RUNNER_TEMP/surgical/title.txt")"
+          PR_NUMBER=$(gh api "/repos/$REPO/pulls?state=open&base=main&head=${OWNER}:${BRANCH}" --jq '.[0].number // empty' 2>/dev/null || true)
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr edit "$PR_NUMBER" --repo "$REPO" --title "$TITLE" --body-file "$RUNNER_TEMP/surgical/body.txt"
+            echo "Updated pull request #$PR_NUMBER from the head commit message."
+          else
+            PR_URL=$(gh pr create --repo "$REPO" --base main --head "$BRANCH" --title "$TITLE" --body-file "$RUNNER_TEMP/surgical/body.txt")
+            PR_NUMBER="${PR_URL##*/}"
+            echo "Opened pull request #$PR_NUMBER: $PR_URL"
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+
+      # A pull request opened with GITHUB_TOKEN never fires pull_request workflows, so the required "PR Commit Gate"
+      # check would never report. Start it directly, as the promote relay does for its own pull request.
+      - name: Start the PR Commit Gate on the pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "/repos/$REPO/actions/workflows/pr-commit-gate.yml/dispatches" \
+            -f ref="$BRANCH" \
+            -f "inputs[pr_number]=$PR_NUMBER"
+          echo "Dispatched PR Commit Gate for #$PR_NUMBER (ref=$BRANCH). Merge is io's; the production deploy it starts waits at the prod Environment."

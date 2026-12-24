@@ -2,3 +2,9 @@
 # the published enceladus-shared:10 Lambda layer. Vendor into the function zip
 # until the layer is bumped (see governance_data_dictionary enceladus_shared.record_extensions).
 backend/lambda/shared_layer/python/enceladus_shared/record_extensions.py
+
+# ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5): the delivery lease module and the repo registry's one resolver it
+# reads, vendored to the function root from their one source in the shared layer. Imported as `delivery_lease`
+# and `code_repos`, with a fallback to enceladus_shared for the source tree and a layer that carries them.
+backend/lambda/shared_layer/python/enceladus_shared/delivery_lease.py
+backend/lambda/shared_layer/python/enceladus_shared/code_repos.py

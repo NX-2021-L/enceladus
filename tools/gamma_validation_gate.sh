@@ -4,7 +4,7 @@
 # Fail-closed RUNTIME validation of the live gamma pre-prod environment, run AFTER
 # a gamma deploy and BEFORE prod promotion. A green run makes prod promotion
 # AVAILABLE (the caller dispatches promote-gamma-to-prod-request.yml, which then
-# pauses on the v3-prod required-reviewer gate for a HUMAN to approve). A red run
+# pauses on the prod required-reviewer gate for a HUMAN to approve). A red run
 # blocks promotion. This is the gamma analog of tools/pre-deploy-health-gate.sh,
 # but it probes the LIVE deployed environment instead of a template.
 #
@@ -210,7 +210,7 @@ echo ""
 echo "============================================================"
 if [[ "$ERRORS" -eq 0 ]]; then
     echo "  GAMMA GATE: GREEN (${PASSES}/3 checks passed) — prod promotion AVAILABLE."
-    echo "  (Promotion still pauses on the v3-prod required-reviewer gate — human approves.)"
+    echo "  (Promotion still pauses on the prod required-reviewer gate — human approves.)"
     echo "============================================================"
     exit 0
 else

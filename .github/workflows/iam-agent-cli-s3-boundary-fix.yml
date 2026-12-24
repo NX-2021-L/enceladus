@@ -80,9 +80,9 @@ permissions:
 jobs:
   correct-boundary:
     name: Remove cross-project s3:* and un-shadow the intended read
-    # Live IAM mutation on the shared agent identity — pauses on the v3-prod
+    # Live IAM mutation on the shared agent identity — pauses on the prod
     # required-reviewer rule (ENC-TSK-J64 / ENC-FTR-120).
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

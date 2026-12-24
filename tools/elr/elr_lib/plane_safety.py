@@ -101,7 +101,7 @@ def _sentinel_probe(
     exact InternalClient/document-API surface about to be written.
 
     ENC-TSK-P79: the sentinel id comes from the active environment profile
-    (prod DOC-87EC08ECF51A, v4-gamma DOC-EF02AE82AD3A); when no profile is
+    (prod DOC-87EC08ECF51A, gamma DOC-EF02AE82AD3A); when no profile is
     supplied the historical prod constant is used, byte-for-byte unchanged.
     """
     sentinel_id = sentinel_document_id or SENTINEL_DOCUMENT_ID

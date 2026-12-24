@@ -79,16 +79,16 @@ class RelationalSeam(unittest.TestCase):
                     found.update(g.split("|"))
         self.assertTrue(found <= set(graph_repo.PROJECT_EDGE_TYPES) | {"BELONGS_TO"}, found)
 
-    def test_pathway_statement_is_engine_neutral(self):
+    def test_pathway_statement_neo4j_is_pre_seam_and_other_engines_use_triples(self):
         sink = []
         lf._reconstruct_pathway_edges(_Repo("neo4j", sink), "enceladus", "A", ["A", "B"])
         self.assertTrue(sink)
-        for q in sink:
-            self.assertNotIn("elementId", q)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn("MATCH path = shortestPath(", sink[0])
+        self.assertIn("elementId(rel) AS edge_id", sink[0])
+        other = []
+        lf._reconstruct_pathway_edges(_Repo("falkordb", other), "enceladus", "A", ["A", "B"])
+        self.assertIn("WITH anchor, target,", other[0])
+        self.assertNotIn("elementId", other[0])
 
 
 class GdsRefusal(unittest.TestCase):

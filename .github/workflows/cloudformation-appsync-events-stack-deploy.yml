@@ -10,9 +10,9 @@ name: CloudFormation AppSync Events Stack Deploy
 # DVP-TSK-928 (io ruling E41-R2): the stack now deploys to BOTH planes, the same
 # shape as the other CFN lanes (cloudformation-monitoring-stack-deploy.yml):
 #   * v4/** push (or target_environment=gamma)  -> stack enceladus-appsync-events-gamma,
-#     apply in the v4-gamma Environment (no reviewer).
+#     apply in the gamma Environment (no reviewer).
 #   * main push (or target_environment=production) -> stack enceladus-appsync-events,
-#     apply in the v3-prod Environment (required reviewer: io). A prod-targeted run
+#     apply in the prod Environment (required reviewer: io). A prod-targeted run
 #     therefore PAUSES at the apply job as a reviewable, rejectable request.
 # The production plane is Cognito-only: it has no ApiKey resource, so the key
 # renewal below is gamma-only and the monthly schedule is pinned to gamma.
@@ -46,9 +46,9 @@ on:
         default: "enceladus-appsync-events"
       # Same P40/P54 pattern as the monitoring lane: empty keeps the ref-derived
       # routing (push and schedule events never supply it); 'production' targets the
-      # prod stack from a trusted v4 ref, with the apply still pausing at the v3-prod gate.
+      # prod stack from a trusted v4 ref, with the apply still pausing at the prod gate.
       target_environment:
-        description: "Override the target plane (empty = derive from ref). 'production' pauses at the v3-prod required-reviewer gate before applying."
+        description: "Override the target plane (empty = derive from ref). 'production' pauses at the prod required-reviewer gate before applying."
         type: choice
         required: false
         default: ""
@@ -208,10 +208,10 @@ jobs:
     if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # ENC-FTR-120: v3-prod carries a required-reviewer rule (io); v4-gamma has none. A prod-targeted
+    # ENC-FTR-120: prod carries a required-reviewer rule (io); gamma has none. A prod-targeted
     # run therefore pauses here as a rejectable request. Gate on the RESOLVED plane (same expression
     # as ENVIRONMENT_SUFFIX above; the environment key cannot read env.*).
-    environment: ${{ (github.event_name == 'schedule' || github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && startsWith(github.ref, 'refs/heads/v4/'))) && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ (github.event_name == 'schedule' || github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && startsWith(github.ref, 'refs/heads/v4/'))) && 'gamma' || 'prod' }}
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

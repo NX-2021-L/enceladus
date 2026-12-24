@@ -937,7 +937,7 @@ class UnclaimAndRevocationSweepTest(unittest.TestCase):
         summary = alloc.sweep_idle_sessions(idle_threshold_seconds=3600, now=self._future)
         self.assertIn(minted["session_id"], summary["retired"])
         self.assertEqual(summary["revoked_sci_count"], 1)
-        self.assertIn(sci["token_id"], summary["revoked_scis"])
+        self.assertNotIn("revoked_scis", summary)  # ENC-ISS-953: counts only
         item = self._get_token(sci["token_id"])
         self.assertTrue(item["revoked"]["BOOL"])
         self.assertEqual(item["revocation_reason"]["S"], "idle_ttl_exceeded")
@@ -952,7 +952,7 @@ class UnclaimAndRevocationSweepTest(unittest.TestCase):
 
         self.assertEqual(summary["retired_count"], 1)
         self.assertEqual(summary["revoked_sci_count"], 1)
-        self.assertIn(sci["token_id"], summary["revoked_scis"])
+        self.assertNotIn("revoked_scis", summary)  # ENC-ISS-953: counts only
         self.assertEqual(summary["released_task_count"], 1)
         self.assertIn("ENC-TSK-IDLE", summary["released_tasks"])
         task = self._get_task("ENC-TSK-IDLE")
@@ -965,7 +965,7 @@ class UnclaimAndRevocationSweepTest(unittest.TestCase):
         summary = alloc.sweep_unclaimed_sessions(unclaim_ttl_minutes=10, now=self._future)
         self.assertEqual(summary["retired_count"], 1)
         self.assertEqual(summary["revoked_sci_count"], 0)
-        self.assertEqual(summary["revoked_scis"], [])
+        self.assertNotIn("revoked_scis", summary)
 
     def test_unclaim_sweep_releases_checked_out_task(self):
         minted = self._mint(status="allocated")

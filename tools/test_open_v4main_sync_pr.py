@@ -94,10 +94,11 @@ class OpenSyncPrTest(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", "promote", "v4/main")
         self.assertEqual(self.run_script(), "")
 
-    def test_fast_forward_opens_draft_at_main_and_never_merges(self):
+    def test_fast_forward_opens_a_ready_pr_at_main_and_never_merges(self):
         self.commit(LAMBDA, "v2\n", "main")
         log = self.run_script()
-        self.assertIn("pr create --repo o/r --draft --base v4/main", log)
+        self.assertIn("pr create --repo o/r --base v4/main", log)
+        self.assertNotIn("--draft", log)  # ENC-TSK-U07-0F: ready, so the desk can merge it
         self.assertIn("pr-commit-gate.yml/dispatches", log)
         self.assertNotIn("pr merge", log)
         self.assertEqual(self.git("rev-parse", self.sync_branch()), self.git("rev-parse", "main"))

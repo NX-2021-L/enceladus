@@ -4,6 +4,5 @@ planes:
   prod: {arch: arm64, runtime: python3.12, runner: ubuntu-24.04-arm}
   gamma: {arch: arm64, runtime: python3.12, runner: ubuntu-24.04-arm}
 env_plane:
-  v3-prod: prod
-  v4-prod: prod
-  v4-gamma: gamma
+  prod: prod
+  gamma: gamma

@@ -1,5 +1,8 @@
 # Cursor Cloud Agent — Enceladus MCP Setup
 
+Code and GitHub: use the Enceladus connector and follow its instructions and agents.md
+§github. Read code before describing it. Never use a GitHub app, a gh login or a token.
+
 ## Architecture
 
 Cursor Cloud Agents connect to the Enceladus MCP server via the **remote HTTP gateway** (not stdio). The gateway URL is `https://jreese.net/api/v1/coordination/mcp`. Auth is passed as the `X-Coordination-Internal-Key` request header.
