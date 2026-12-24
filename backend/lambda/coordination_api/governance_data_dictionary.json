@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.19",
+  "version": "2026-12-24.20",
   "updated_at": "2026-12-24T07:42:04Z",
-  "last_change_summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on.",
+  "last_change_summary": "ENC-TSK-T85-0L and ENC-TSK-T85-0I (ENC-PLN-111 W2.3): two FalkorDB forms in graph_query_api, both behind the seam and only for an engine other than neo4j; with the engine at neo4j the statements are the pre-seam ones byte for byte. (1) The neighbours query (_query_neighbors) names its path (MATCH p = ..., relationships(p), min(length(p))) because FalkorDB rejected the pre-seam form (a path value inside collect); same rows, same nearest-first order, same cap of 8 path variants, same direction, type and weight filters. (2) The flow-weight watermark write (flow_weight_refresh._set_watermark) stores the epoch-ms it already holds instead of datetime(), which FalkorDB does not know. New stdlib module falkordb_forms.py holds both texts so the plane script runs the same text against gamma. No new action, no setting, no response field changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13162,6 +13162,11 @@
       "version": "2026-12-24.19",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on."
+    },
+    {
+      "version": "2026-12-24.20",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0L and ENC-TSK-T85-0I (ENC-PLN-111 W2.3): two FalkorDB forms in graph_query_api, both behind the seam and only for an engine other than neo4j; with the engine at neo4j the statements are the pre-seam ones byte for byte. (1) The neighbours query (_query_neighbors) names its path (MATCH p = ..., relationships(p), min(length(p))) because FalkorDB rejected the pre-seam form (a path value inside collect); same rows, same nearest-first order, same cap of 8 path variants, same direction, type and weight filters. (2) The flow-weight watermark write (flow_weight_refresh._set_watermark) stores the epoch-ms it already holds instead of datetime(), which FalkorDB does not know. New stdlib module falkordb_forms.py holds both texts so the plane script runs the same text against gamma. No new action, no setting, no response field changes."
     }
   ]
 }

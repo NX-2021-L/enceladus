@@ -150,10 +150,15 @@ def _get_watermark(driver) -> int:
 def _set_watermark(driver, epoch_ms: int) -> None:
     try:
         with _graph_repo.as_repository(driver).session() as session:
+            if _is_neo4j(driver):
+                set_clause = ("SET m.last_watermark_epoch_ms = $epoch_ms, "
+                              "m.last_refresh = datetime()")
+            else:  # ENC-TSK-T85-0I: datetime() is unknown to FalkorDB, so the watermark could never advance there
+                import falkordb_forms as _fforms
+
+                set_clause = _fforms.WATERMARK_FALKORDB_SET
             session.run(
-                f"MERGE (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) "
-                "SET m.last_watermark_epoch_ms = $epoch_ms, "
-                "m.last_refresh = datetime()",
+                f"MERGE (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) " + set_clause,
                 name=FLOW_WEIGHT_META_NAME,
                 epoch_ms=int(epoch_ms),
             ).consume()

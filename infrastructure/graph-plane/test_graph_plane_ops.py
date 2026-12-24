@@ -121,9 +121,24 @@ class ExportLoadTests(unittest.TestCase):
 
 
 class StatementRunTests(unittest.TestCase):
+    watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
+    neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
+
+    def neighbor_rows(self, cypher):
+        """What FalkorDB should answer for the neighbours form: the reference semantics, nearest first."""
+        forms = ops._falkordb_forms()
+        direction = "outgoing" if "]->(neighbor)" in cypher else ("incoming" if "(start)<-" in cypher else "both")
+        types = ["RELATES_TO", "PARENT_OF"] if "[:RELATES_TO|PARENT_OF*" in cypher else None
+        want = forms.reference_neighbors(ops.fixture_edges(), "A", 2, direction, types)
+        rows = [{"nid": k, "sid": "A", "path_lists": [[{"type": t, "start": a, "end": b} for t, a, b in p]
+                                                      for p in sorted(v["paths"])]}
+                for k, v in sorted(want.items(), key=lambda kv: (kv[1]["dist"], kv[0]))]
+        return self.neighbor_tamper(rows) if self.neighbor_tamper else rows
+
     def _fn(self, path_rows, walk_rows, probe=None, fail_probe=False):
         fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
         seen = []
+        outer = self
 
         def q(cypher, params=None, graph=None):
             seen.append(cypher)
@@ -131,6 +146,10 @@ class StatementRunTests(unittest.TestCase):
                 return path_rows
             if cypher == ops.WALK_STATEMENT:
                 return walk_rows
+            if cypher.startswith("MATCH p = (start)"):
+                return outer.neighbor_rows(cypher)
+            if "RETURN m.last_watermark_epoch_ms AS wm" in cypher:
+                return outer.watermark_rows
             if "queryNodes" in cypher:
                 return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
             if cypher == ops.ID_PROBE:
@@ -150,6 +169,43 @@ class StatementRunTests(unittest.TestCase):
         self.assertTrue(ev["passed"])
         self.assertEqual(fn.seen[-1], "MATCH (n) DETACH DELETE n")
         self.assertIn("t83-0d", ev["graph"])
+
+    def test_neighbours_and_watermark_checks_pass_on_the_reference_answer(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                      [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}])
+        ev = ops.statement_run(fn, "abcdef123456")
+        names = {c["name"]: c["ok"] for c in ev["checks"]}
+        for n in ("neighbors_falkordb_both", "neighbors_falkordb_outgoing_typed", "watermark_write_without_datetime"):
+            self.assertTrue(names[n], n)
+
+    def test_a_wrong_neighbours_answer_fails_the_run(self):
+        def extra_path(rows):
+            rows[-1]["path_lists"].append([{"type": "RELATES_TO", "start": "A", "end": "E"}])
+            return rows
+
+        def wrong_start(rows):
+            rows[0]["sid"] = "B"
+            return rows
+
+        tampers = (lambda rows: rows[:-1],               # a neighbour missing
+                   lambda rows: list(reversed(rows)),    # farthest first: breaks the nearest-first rule
+                   extra_path, wrong_start, lambda rows: [])
+        for tamper in tampers:
+            self.neighbor_tamper = tamper
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                          [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}])
+            ev = ops.statement_run(fn, "abcdef123456")
+            self.assertFalse(ev["passed"])
+            self.assertFalse([c for c in ev["checks"] if c["name"] == "neighbors_falkordb_both"][0]["ok"])
+        self.neighbor_tamper = None
+
+    def test_a_watermark_that_did_not_advance_fails_the_run(self):
+        for rows in ([{"wm": None, "lr": None}], [{"wm": 1, "lr": 1234567890123}], []):
+            self.watermark_rows = rows
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                          [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}])
+            self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"])
+        self.watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
 
     def test_path_through_the_project_hub_fails(self):
         fn = self._fn([{"hops": 2, "ids": ["A", "P", "C"]}], [])

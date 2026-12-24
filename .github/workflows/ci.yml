@@ -329,6 +329,9 @@ jobs:
             echo "== $d"
             (cd "backend/lambda/$d" && python3 -m pytest -q -p no:cacheprovider)
           done
+          # ENC-TSK-T85-0L: the plane scripts' own tests (statement-run, export-load, the FalkorDB form checks) ran in no job.
+          echo "== infrastructure/graph-plane (plane scripts)"
+          python3 -m pytest -q -p no:cacheprovider infrastructure/graph-plane/test_graph_plane_ops.py
 
       - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
         run: |
