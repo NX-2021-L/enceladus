@@ -54,8 +54,44 @@ class Neo4jPath:
         self.nodes, self.relationships = nodes, rels
 
 
-def rows_for(stmt_id, params):
+def _gnode(i, key):
+    return {"$graph": "node", "id": i, "labels": ["Task"], "properties": {"record_id": key, "status": "open", "title": "t"}}
+
+
+EXPORT_NODES = [{"n": i, "props": {"record_id": "N%d" % i, "title": "x"}, "labels": ["Task"]} for i in range(1, 8)]
+EXPORT_RELS = [{"n": i, "type": "R", "start": "N%d" % i, "end": "N%d" % (i + 1)} for i in range(1, 7)]
+
+
+def dialect_rows(stmt_id, params, engine):
+    """The rows of a DIALECT statement on one engine: the same graph, the engine's own ids and column shapes."""
+    rule = canon.rule_of(LISTED[stmt_id])
+    a = params.get("record_id") or params.get("rid") or params.get("from_id") or "A"
+    if rule == "neighbors":
+        return ["neighbor", "start", "path_lists"], [{"neighbor": _gnode(2, "B-" + a), "start": _gnode(1, a),
+                                                      "path_lists": [[{"type": "R", "start": a, "end": "B-" + a}]]}]
+    if rule == "path":
+        p = {"$graph": "path", "nodes": [_gnode(1, a), _gnode(2, params["to_id"])],
+             "relationships": [{"$graph": "relationship", "id": 9, "type": "R", "start": 1, "end": 2, "properties": {}}]}
+        return ["path"], [{"path": p}]
+    if rule == "pathway":
+        cols = ["edge_id", "etype", "s", "e"] if engine == "neo4j" else ["etype", "s", "e"]
+        return cols, [dict({"edge_id": "5:x:1", "etype": "R", "s": a, "e": "T1"} if engine == "neo4j" else {"etype": "R", "s": a, "e": "T1"})]
+    # export pages: Neo4j walks by elementId strings, FalkorDB by integer ids
+    eid = (lambda n: "4:db:%03d" % n) if engine == "neo4j" else (lambda n: n + 100)
+    cursor = params.get("after") if engine == "neo4j" else params.get("min_id")
+    items = EXPORT_NODES if rule == "export_nodes" else EXPORT_RELS
+    rows = [i for i in items if (eid(i["n"]) > cursor if engine == "neo4j" else eid(i["n"]) >= cursor)][: params["page"]]
+    if rule == "export_nodes":
+        return ["eid", "labels", "props"], [{"eid": eid(i["n"]), "labels": i["labels"], "props": i["props"]} for i in rows]
+    return ["eid", "type", "props", "start_eid", "end_eid", "start_labels", "end_labels", "start_key", "end_key"], [
+        {"eid": eid(i["n"]), "type": i["type"], "props": {}, "start_eid": 0, "end_eid": 1, "start_labels": ["Task"], "end_labels": ["Task"],
+         "start_key": i["start"], "end_key": i["end"]} for i in rows]
+
+
+def rows_for(stmt_id, params, engine="neo4j"):
     """The same rows on both engines, deterministic from the statement id and its parameters."""
+    if LISTED[stmt_id]["class"] == "DIALECT":
+        return dialect_rows(stmt_id, params, engine)
     anchor = params.get("record_id") or params.get("rid") or "ALL"
     rule = LISTED[stmt_id]["rule"]
     if rule == "ranked":
@@ -74,6 +110,9 @@ def rows_for(stmt_id, params):
 def to_neo4j_cell(v):
     if isinstance(v, dict) and v.get("$graph") == "node":
         return Neo4jNode(dict(v["properties"]), "4:x:%d" % v["id"])
+    if isinstance(v, dict) and v.get("$graph") == "path":
+        nodes = [to_neo4j_cell(n) for n in v["nodes"]]
+        return Neo4jPath(nodes, [Neo4jRel(r["type"], nodes[i], nodes[i + 1]) for i, r in enumerate(v["relationships"])])
     return v
 
 
@@ -270,10 +309,21 @@ def test_the_mode_runs_listed_statements_in_read_transactions_and_writes_digests
 
 # ---- the whole command: both sides, both reads ---------------------------------------------------------------------------------
 
+def _fake_form_exec(text, params):
+    if text == ops.ALL_TYPES_QUERY:
+        return ["t"], [{"t": "R"}, {"t": "CHILD_OF"}, {"t": "BELONGS_TO"}]
+    return ["t"], [{"t": "BELONGS_TO"}]   # the types that touch a Project node
+
+
+FORMS = ops.FalkorForms(_fake_form_exec, canon)
+TEXT_TO_ID = {FORMS.text(LISTED[i]): i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT")}
+ALL_IDS = sorted(i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT"))
+
+
 class FakeFunction:
     """The in-network function as ops.GraphFunction._invoke sees it: op health and op query."""
 
-    ENGINE_REFUSAL = "graph function error: {'errorMessage': \"Unknown function elementId\", 'errorType': \"ResponseError\"}"
+    ENGINE_REFUSAL = "graph function error: {'errorMessage': \"Unknown function 'elementId'\", 'errorType': \"ResponseError\"}"
 
     def __init__(self, tamper=None, cap=None, too_large=None, dialect_error=None):
         self.tamper, self.cap, self.too_large, self.calls = tamper, cap, too_large, 0
@@ -284,12 +334,17 @@ class FakeFunction:
             return {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": self.cap or 10000, "TIMEOUT_DEFAULT": 10000}}
         self.calls += 1
         assert payload.get("read_only") is True
-        sid = next(i for i, s in LISTED.items() if s["statement"] == payload["cypher"])
-        if LISTED[sid]["class"] == "DIALECT":
+        cypher = payload["cypher"]
+        if cypher in (ops.ALL_TYPES_QUERY, ops.PROJECT_TYPES_QUERY):
+            cols, rows = _fake_form_exec(cypher, payload["params"])
+            return {"header": [[1, c] for c in cols], "rows": [[r[c] for c in cols] for r in rows], "counters": {}}
+        listed_dialect = [i for i, s in LISTED.items() if s["class"] == "DIALECT" and s["statement"] == cypher]
+        if listed_dialect:  # the Neo4j text of a DIALECT statement: the engine refuses it
             raise RuntimeError(self.dialect_error)
+        sid = TEXT_TO_ID[cypher]
         if self.too_large == sid:
             return {"error": "reply_too_large", "bytes": 7_000_000}
-        cols, rows = rows_for(sid, payload["params"])
+        cols, rows = rows_for(sid, payload["params"], "falkordb")
         if self.tamper:
             rows = self.tamper(sid, payload["params"], rows)
         return {"header": [[1, c] for c in cols], "rows": [[r[c] for c in cols] for r in rows], "counters": {}}
@@ -318,9 +373,10 @@ def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=N
 def test_equal_engines_pass_and_every_statement_is_accounted_for():
     ev, lam = run_command()
     assert ev["passed"] is True and ev["differing_statements"] == []
-    assert [s["id"] for s in ev["statements"]] == RUN_IDS and len(RUN_IDS) == 43
+    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 43 and len(ALL_IDS) == 49
     assert len(ev["refused_by_design"]) == 12 and all(not r["sent_to_engine"] for r in ev["refused_by_design"])
-    assert len(ev["dialect"]) == 6 and ev["dialect_forms_compared"] is False
+    assert len(ev["dialect"]) == 6 and ev["dialect_forms_compared"] is True
+    assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R16", "R26", "R51", "R52"}
     assert len(lam.events) == 1 and set(lam.events[0]) == {"mode", "run_id"}                  # nothing but the mode and a run id goes to the function
     assert ev["no_row_contents"] is True and "Fix the" not in json.dumps(ev)
 
@@ -384,7 +440,13 @@ def test_only_an_engine_refusal_of_the_text_counts_as_a_rejection_anything_else_
                  "TooManyRequestsException: Rate exceeded", "OSError: host unreachable"):
         ev, _ = run_command(dialect_error=text)
         assert {d["result"] for d in ev["dialect"]} == {"not_an_engine_refusal"} and ev["passed"] is False, text
-    assert ops.is_engine_refusal('ResponseError Invalid input "x": expected a') and not ops.is_engine_refusal("Type mismatch")  # no engine error class, no refusal
+    # the three refusals 6.0.3 really gave, and nothing wider
+    assert ops.is_engine_refusal("ResponseError Type mismatch: expected List, String, or Null but was Path")
+    assert ops.is_engine_refusal("ResponseError FalkorDB currently only supports shortestPaths in WITH or RETURN clauses, errCtx: ...")
+    assert ops.is_engine_refusal("ResponseError Unknown function 'elementId'")
+    assert not ops.is_engine_refusal("Unknown function 'elementId'")              # no engine error class
+    assert not ops.is_engine_refusal("ResponseError Invalid input 'x': expected a")   # a syntax error is not what 6.0.3 said about these texts
+    assert not ops.is_engine_refusal("ResponseError Unknown function 'foo'")
 
 
 def test_the_backup_function_client_never_retries_and_waits_longer_than_the_function_runs():
@@ -410,3 +472,54 @@ def test_the_shipped_list_and_the_seam_list_are_one_file_once_both_are_on_the_tr
     if not seam.exists():
         pytest.skip("the seam lane's copy is not on this tree yet")
     assert shipped.read_bytes() == seam.read_bytes(), "the list exists twice and the two copies differ: change both in the same commit"
+
+
+# ---- the DIALECT forms ----------------------------------------------------------------------------------------------------------
+
+def test_the_falkordb_forms_are_the_engines_own_text_and_the_listed_text_elsewhere():
+    assert "size(n.embedding)" in LISTED["R12"]["statement"] and "$embedding_dim" in FORMS.text(LISTED["R12"])
+    assert "[:CHILD_OF|R*..2]" in FORMS.text(LISTED["R03"]) and "[:CHILD_OF|R*..5]" in FORMS.text(LISTED["R16"])   # the types minus the Project ones
+    assert "BELONGS_TO" not in FORMS.text(LISTED["R03"]).split("shortestPath", 1)[1].split("]", 1)[0]
+    assert "id(n) >= $min_id" in FORMS.text(LISTED["R51"]) and "id(r) >= $min_id" in FORMS.text(LISTED["R52"])
+    assert "shortestPath((anchor)-[:IMPLEMENTS" in FORMS.text(LISTED["R26"]) and "edge_id" not in FORMS.text(LISTED["R26"])
+    assert FORMS.text(LISTED["R01"]) == LISTED["R01"]["statement"]
+
+
+def test_the_embedding_dimension_goes_with_the_text_that_needs_it():
+    seen = []
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=lambda p: seen.append(p) or {"header": [], "rows": [], "counters": {}})
+    ops._falkordb_execute(fn, {"bytes": 0})("RETURN $embedding_dim AS d", {})
+    ops._falkordb_execute(fn, {"bytes": 0})("RETURN 1", {})
+    assert seen[0]["params"] == {"embedding_dim": 256} and seen[1]["params"] == {}
+
+
+def test_a_path_that_is_longer_on_one_engine_is_reported_by_pair_and_a_missing_export_row_by_key():
+    def tamper(sid, params, rows):
+        if sid == "R03" and params["from_id"] == canon.ANCHORS[0]:
+            return [{"path": dict(rows[0]["path"], relationships=rows[0]["path"]["relationships"] * 2)}]
+        if sid == "R51":
+            return rows[:-1]
+        return rows
+
+    ev, _ = run_command(fal_tamper=tamper)
+    bad = {s["id"]: s for s in ev["statements"] if s["result"] not in ("equal", "expected_difference")}
+    assert set(bad) == {"R03", "R51"} and ev["passed"] is False
+    assert bad["R03"]["differing"][0]["run"] == "%s>%s" % canon.ANCHORS[:2]
+    assert bad["R51"]["differing"] == [{"run": "export", "key": "N7", "fields": [], "side": "neo4j_only"}]
+    assert bad["R03"]["read_twice"] == "differs on both reads"
+
+
+def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkeypatch):
+    monkeypatch.setitem(canon.EXPORT_PAGES["neo4j"], "export_nodes", 3)
+    monkeypatch.setitem(canon.EXPORT_PAGES["falkordb"], "export_nodes", 2)
+    ev, lam = run_command()
+    r51 = next(s for s in ev["statements"] if s["id"] == "R51")
+    assert r51["result"] == "equal" and r51["neo4j"]["rows"] == r51["falkordb"]["rows"] == 7
+    assert canon.paging_for("falkordb", "export_nodes")["next"](41) == 42 and canon.paging_for("neo4j", "export_rels")["start"] == ""
+    assert canon.paging_for("falkordb", "export_rels")["start"] == 0 and canon.paging_for("neo4j", "ranked") is None
+
+
+def test_the_evidence_names_where_each_falkordb_form_came_from():
+    ev, _ = run_command()
+    src = {s["id"]: s["falkordb_form_from"] for s in ev["statements"] if "falkordb_form_from" in s}
+    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]

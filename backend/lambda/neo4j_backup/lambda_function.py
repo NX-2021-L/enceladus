@@ -884,9 +884,9 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
     canon, listed = _load_read_statements()
     wanted = event.get("statements")
     if wanted is None:
-        wanted = sorted(i for i, s in listed.items() if s["class"] == "RUN")
-    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] != "RUN" for i in wanted):
-        raise ReadCompareRefused("statements must name ids of RUN statements of the shipped list")
+        wanted = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT"))
+    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] not in ("RUN", "DIALECT") for i in wanted):
+        raise ReadCompareRefused("statements must name ids of RUN or DIALECT statements of the shipped list")
     session_kwargs = {"database": database} if database else {}
     started = time.time()
     docs = {}
@@ -905,7 +905,7 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
                     titles[anchor] = rows[0].get("title")
         for i in wanted:
             t0 = time.time()
-            docs[i] = canon.run_statement(listed[i], execute, titles)
+            docs[i] = canon.run_statement(listed[i], execute, titles, paging=canon.paging_for("neo4j", canon.rule_of(listed[i])))
             docs[i]["ms"] = int((time.time() - t0) * 1000)
     document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "env": cfg["env"], "statements": docs}
     key = "%sread-compare/%s/neo4j.json" % (cfg["prefix"], run_id)

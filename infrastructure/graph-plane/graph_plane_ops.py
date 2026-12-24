@@ -2654,8 +2654,66 @@ def read_statements() -> Dict[str, Dict[str, Any]]:
         return {s["id"]: s for s in json.load(fh)["statements"]}
 
 
+EMBEDDING_DIM = 256  # graph_sync/embedding.py EMBEDDING_DIMENSIONS, the length the pipeline enforces
+
+# The FalkorDB forms of the DIALECT statements as DOC-6605B603BA99 writes them (R03/R16 paths, R26 pathway edges). R02 and the export pages are
+# imported from the code that uses them (falkordb_forms.py, the exporter). These two sit in the seam lane's reader branch, which is not on this
+# tree: when it lands, import them from there and delete these copies (the evidence names where each form came from).
+PATH_FORM = ("MATCH (a), (b) WHERE a.record_id = $from_id AND a.project_id = $project_id AND b.record_id = $to_id AND b.project_id = $project_id "
+             "WITH a, b, shortestPath((a)-[{types}*..{depth}]-(b)) AS path WHERE path IS NOT NULL RETURN path")
+PATHWAY_FORM = ("MATCH (anchor {{record_id: $rid, project_id: $pid}}) MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+                "AND target.record_id <> $rid WITH anchor, target, shortestPath((anchor)-[:{union}*1..3]-(target)) AS path UNWIND relationships(path) AS rel "
+                "WITH DISTINCT type(rel) AS etype, startNode(rel).record_id AS s, endNode(rel).record_id AS e RETURN etype, s, e")
+PROJECT_TYPES_QUERY = "MATCH (:Project)-[r]-() RETURN DISTINCT type(r) AS t"
+ALL_TYPES_QUERY = "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType AS t"
+
+
+class FalkorForms:
+    """The text the FalkorDB side runs for a listed statement: its own form for the DIALECT ids and R12, else the listed text unchanged."""
+
+    def __init__(self, execute: Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]], canon: Any):
+        self.execute, self.canon = execute, canon
+        self._types: Optional[List[str]] = None
+        self.source: Dict[str, str] = {}
+
+    def path_types(self) -> List[str]:
+        """Every relationship type of the graph except those that touch a Project node (read once per run), as _path_edge_allowlist does."""
+        if self._types is None:
+            _, allrows = self.execute(ALL_TYPES_QUERY, {})
+            _, projrows = self.execute(PROJECT_TYPES_QUERY, {})
+            skip = {r["t"] for r in projrows}
+            self._types = sorted(r["t"] for r in allrows if r["t"] not in skip)
+        return self._types
+
+    def text(self, stmt: Dict[str, Any]) -> str:
+        i, listed = stmt["id"], stmt["statement"]
+        if i == "R02":
+            self.source[i] = "graph_query_api/falkordb_forms.py neighbors_cypher"
+            return _falkordb_forms().neighbors_cypher("-", "-", None, 2, returns="neighbor, start, path_lists")
+        if i in ("R03", "R16"):
+            self.source[i] = "DOC-6605B603BA99 (reader branch of the seam lane)"
+            depth = re.search(r"\*\.\.(\d+)\]", listed).group(1)
+            types = self.path_types()
+            return PATH_FORM.replace("[{types}*", ("[:" + "|".join(types) + "*") if types else "[*").format(depth=depth)
+        if i == "R26":
+            self.source[i] = "DOC-6605B603BA99 (reader branch of the seam lane)"
+            return PATHWAY_FORM.format(union=re.search(r"\[:([A-Za-z_|]+)\*1\.\.3\]", listed).group(1))
+        if i == "R51":
+            self.source[i] = "neo4j_backup NODE_PAGE_CYPHER_FALKORDB"
+            return _backup_module().NODE_PAGE_CYPHER_FALKORDB
+        if i == "R52":
+            self.source[i] = "neo4j_backup REL_PAGE_CYPHER_FALKORDB"
+            return _backup_module().REL_PAGE_CYPHER_FALKORDB
+        if "size(n.embedding)" in listed:  # R12: size() is refused on a vecf32 value; the column is the stored dimension (DOC-6605B603BA99)
+            self.source[i] = "DOC-6605B603BA99 (size(n.embedding) -> $embedding_dim)"
+            return listed.replace("size(n.embedding)", "$embedding_dim")
+        return listed
+
+
 def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]]:
     def execute(text: str, params: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, Any]]]:
+        if "$embedding_dim" in text:
+            params = dict(params, embedding_dim=EMBEDDING_DIM)
         body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": text, "params": params, "read_only": True})
         if not isinstance(body, dict) or "rows" not in body:
             if isinstance(body, dict) and body.get("error") == "reply_too_large":
@@ -2668,10 +2726,12 @@ def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str
     return execute
 
 
-def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, Any]], ids: List[str], row_cap: Optional[int]) -> Dict[str, Any]:
+def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, Any]], ids: List[str], row_cap: Optional[int],
+                   forms: Optional[Any] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     stats = {"bytes": 0}
     execute = _falkordb_execute(fn, stats)
+    forms = forms or FalkorForms(execute, canon)
     titles: Dict[str, Any] = {}
     if any(set(listed[i]["params"]) & {"search_query", "tokens"} for i in ids):
         for anchor in canon.ANCHORS:
@@ -2682,13 +2742,16 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
         t0 = time.perf_counter()
         before = stats["bytes"]
         try:
-            doc = canon.run_statement(listed[i], execute, titles, row_cap)
+            doc = canon.run_statement(listed[i], execute, titles, row_cap, text=forms.text(listed[i]),
+                                      paging=canon.paging_for("falkordb", canon.rule_of(listed[i])))
         except ReplyTooLarge as exc:
-            doc = {"id": i, "rule": listed[i]["rule"], "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
+            doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
         except Exception as exc:  # noqa: BLE001 - an engine refusal of a RUN statement is a result, not a crash
-            doc = {"id": i, "rule": listed[i]["rule"], "runs": [], "n": 0, "d": "", "error": str(exc)[:300]}
+            doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc)[:300]}
         doc["ms"] = int((time.perf_counter() - t0) * 1000)
         doc["bytes"] = stats["bytes"] - before
+        if i in forms.source:
+            doc["form_from"] = forms.source[i]
         out[i] = doc
     return out
 
@@ -2726,7 +2789,7 @@ def _neo4j_doc(s3: Any, reply: Dict[str, Any]) -> Dict[str, Any]:
 def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) -> Dict[str, Any]:
     canon = _canon_module()
     listed = read_statements()
-    run_ids = sorted(i for i, s in listed.items() if s["class"] == "RUN")
+    run_ids = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT"))  # a DIALECT statement runs its Neo4j text on Neo4j, its FalkorDB form on FalkorDB
     health = fn._invoke({"op": "health"})
     cap = (health.get("config") or {}).get("RESULTSET_SIZE")
     row_cap = cap if isinstance(cap, int) and cap > 0 else None
@@ -2739,7 +2802,7 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
     full: Dict[str, Any] = {}
 
     def verdict(i: str, neo_doc: Dict[str, Any], fal_doc: Dict[str, Any], detail: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        rule = listed[i]["rule"]
+        rule = canon.rule_of(listed[i])
         if fal_doc.get("too_large") or fal_doc.get("capped") or neo_doc.get("capped"):
             return {"result": "fails_cap_or_size", "n_neo4j": neo_doc["n"], "n_falkordb": fal_doc["n"], "differing": []}
         if fal_doc.get("error"):
@@ -2783,7 +2846,8 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
             res = dict(second_pass[i], read_twice="differed once, equal on the second read (writes in flight)")
         elif i in persistent:
             res = dict(second_pass[i], read_twice="differs on both reads")
-        evidence["statements"].append({"id": i, "rule": listed[i]["rule"], "callers": listed[i]["callers"],
+        evidence["statements"].append({"id": i, "class": listed[i]["class"], "rule": canon.rule_of(listed[i]), "callers": listed[i]["callers"],
+                                       **({"falkordb_form_from": fal[i]["form_from"]} if fal[i].get("form_from") else {}),
                                        "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms")},
                                        "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes")},
                                        "runs": len(fal[i]["runs"]), **res})
@@ -2796,13 +2860,15 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
     bad = canon.decide(evidence["statements"])
     unexpected = [d["id"] for d in evidence["dialect"] if d["result"] != "rejected_as_expected"]
     evidence.update({"differing_statements": bad["differing_statements"], "detail_unavailable": detail_error or None,
-                     "dialect_forms_compared": False, "dialect_unexpected": unexpected,
+                     "dialect_forms_compared": True, "dialect_unexpected": unexpected,
                      "passed": bool(bad["passed"] and not unexpected)})
     return evidence
 
 
-ENGINE_REFUSAL_MARKERS = ("Invalid input", "Unknown function", "Unknown procedure", "Type mismatch", "not defined", "Unknown", "not supported",
-                          "Unsupported", "expected")
+# The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the six DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
+ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
+                          "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
+                          "Unknown function 'elementId'")                                                      # R51 R52
 NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOADING", "Connection", "connect", "throttl", "Throttl", "Rate exceeded",
                          "Task timed out", "ECONN", "Broken pipe")
 

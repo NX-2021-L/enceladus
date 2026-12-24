@@ -31,6 +31,24 @@ RANKED_TIE_FIELD = "score"
 INFORMATIVE_COLUMNS = ("fw",)  # rules edges and flow: the flow weight is equal only after a strict reload
 PAGE_SIZES = {"ids_limit": 500, "ranked_limit": 20, "adjacency_limit": 5000}
 RESULT_ORDERED = ("ranked",)
+# The six statements FalkorDB rejects in their Neo4j text (class DIALECT in the list have no rule of their own): the Neo4j text runs on Neo4j, the
+# FalkorDB form (DOC-6605B603BA99) runs on FalkorDB, and the two are compared by these rules.
+DIALECT_RULES = {"R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels"}
+SPECIAL_RULES = ("neighbors", "path", "pathway", "export_nodes", "export_rels")
+EXPORT_PAGES = {"neo4j": {"export_nodes": 500, "export_rels": 500}, "falkordb": {"export_nodes": 200, "export_rels": 1000}}
+
+
+def rule_of(stmt):
+    return stmt.get("rule") or DIALECT_RULES[stmt["id"]]
+
+
+def paging_for(engine, rule):
+    """How an export page statement walks the graph on one engine: the cursor parameter, its first value, the page size and the next cursor."""
+    if rule not in ("export_nodes", "export_rels"):
+        return None
+    if engine == "neo4j":
+        return {"cursor": "after", "start": "", "page": EXPORT_PAGES["neo4j"][rule], "next": lambda eid: eid}
+    return {"cursor": "min_id", "start": 0, "page": EXPORT_PAGES["falkordb"][rule], "next": lambda eid: eid + 1}  # never negative, then last + 1
 
 
 def _round(x):
@@ -129,8 +147,36 @@ def _row_key(columns, canon_row, index):
     return "|".join(ids) if ids else "#%d" % index
 
 
+def _special_row(rule, row):
+    """(key, cells) of one row of a DIALECT statement, engine-independent: sets of record ids, path length and ends, stable triples."""
+    if rule == "neighbors":
+        n, s = canon(row["neighbor"]), canon(row["start"])
+        paths = sorted({_dump(canon(p)) for p in row["path_lists"]})
+        return n[1], [n[1], s[1], paths]
+    if rule == "path":
+        p = canon(row["path"])
+        nodes = p[1]
+        no_project = not any("Project" in n[2] for n in nodes)
+        return "%s|%s" % (nodes[0][1], nodes[-1][1]), [len(p[2]), nodes[0][1], nodes[-1][1], no_project]
+    if rule == "pathway":
+        return "%s|%s|%s" % (row["s"], row["etype"], row["e"]), [row["etype"], row["s"], row["e"]]
+    if rule == "export_nodes":
+        key = stable_key(row["props"])
+        return key or "#", ["N", key, sorted(row["labels"])]
+    key = "%s|%s|%s" % (row["start_key"], row["type"], row["end_key"])
+    return key, ["R", row["type"], row["start_key"], row["end_key"]]
+
+
+def _digest_special(rule, rows):
+    cooked = sorted((_special_row(rule, r) for r in rows), key=lambda kc: _dump(kc[1]))
+    entries = [[key, _h(cells, 12), {}] for key, cells in cooked]
+    return {"n": len(entries), "d": _h([e[1] for e in entries]), "entries": entries}
+
+
 def digest_run(rule, columns, rows):
     """One run (one parameter set) of one statement -> {"n", "d", "entries": [[key, rowhash, {field: hash}]]}. Hashes only."""
+    if rule in SPECIAL_RULES:
+        return _digest_special(rule, rows)
     cooked = []
     for i, row in enumerate(rows):
         cells = [canon(row[c]) for c in columns]
@@ -190,13 +236,21 @@ def bind_runs(stmt, titles=None):
     """The parameter sets one statement runs with, as [(label, params)]. Anchor statements run once per anchor, rids and ids statements with
     all anchors, the adjacency page at offset 0 and 5000. ``titles`` maps anchor -> title for the statements that take search words."""
     names = set(stmt["params"])
+    rule = rule_of(stmt) if (stmt.get("rule") or stmt.get("id") in DIALECT_RULES) else None
     base = {}
+    if rule in ("export_nodes", "export_rels"):
+        return [("export", {})]
+    if "from_id" in names and "to_id" in names:
+        pairs = list(zip(ANCHORS, ANCHORS[1:]))
+        return [("%s>%s" % p, {"from_id": p[0], "to_id": p[1], "project_id": PROJECT_ID}) for p in pairs]
     if "project_id" in names:
         base["project_id"] = PROJECT_ID
+    if "pid" in names:
+        base["pid"] = PROJECT_ID
     if "name" in names:
         base["name"] = META_NAME
     if "limit" in names:
-        base["limit"] = PAGE_SIZES["ranked_limit"] if stmt.get("rule") == "ranked" else (
+        base["limit"] = PAGE_SIZES["ranked_limit"] if rule in ("ranked", "neighbors") else (
             PAGE_SIZES["adjacency_limit"] if "offset" in names else PAGE_SIZES["ids_limit"])
     if "rids" in names:
         base["rids"] = list(ANCHORS)
@@ -226,18 +280,35 @@ def tokens_of(title):
     return [t for t in re.findall(r"[a-z0-9]+", str(title).lower()) if len(t) > 2][:6]
 
 
-def run_statement(stmt, execute, titles=None, row_cap=None):
+def run_statement(stmt, execute, titles=None, row_cap=None, text=None, paging=None):
     """Run one listed statement on one engine through ``execute(text, params) -> (columns, rows)`` and return its digest document.
+    ``text`` is the engine's own form of a DIALECT statement; ``paging`` (see paging_for) walks an export page statement to its end.
     A run that reaches ``row_cap`` rows (the engine's result cap) is marked capped: the caller fails the whole run on it."""
+    rule = rule_of(stmt)
+    text = text or stmt["statement"]
     runs, capped = [], []
-    for label, params in bind_runs(stmt, titles):
-        columns, rows = execute(stmt["statement"], params)
-        run = digest_run(stmt["rule"], columns, rows)
-        run["label"] = label
-        if row_cap and len(rows) >= row_cap:
-            capped.append(label)
+    if paging:
+        rows, cursor = [], paging["start"]
+        while True:
+            columns, page = execute(text, {paging["cursor"]: cursor, "page": paging["page"]})
+            rows.extend(page)
+            if row_cap and len(page) >= row_cap:
+                capped.append("export")
+            if len(page) < paging["page"]:
+                break
+            cursor = paging["next"](page[-1]["eid"])
+        run = digest_run(rule, columns, rows)
+        run["label"] = "export"
         runs.append(run)
-    doc = {"id": stmt["id"], "rule": stmt["rule"], "runs": runs, "n": sum(r["n"] for r in runs), "d": _h([r["d"] for r in runs])}
+    else:
+        for label, params in bind_runs(stmt, titles):
+            columns, rows = execute(text, params)
+            run = digest_run(rule, columns, rows)
+            run["label"] = label
+            if row_cap and len(rows) >= row_cap:
+                capped.append(label)
+            runs.append(run)
+    doc = {"id": stmt["id"], "rule": rule, "runs": runs, "n": sum(r["n"] for r in runs), "d": _h([r["d"] for r in runs])}
     if capped:
         doc["capped"] = capped
     return doc
