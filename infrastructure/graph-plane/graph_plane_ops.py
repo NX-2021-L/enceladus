@@ -10,6 +10,9 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
   probe           the engine answers from outside its host: op health, then RETURN 1 on a scratch graph
   statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
                   an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
+  empty-graph     the way back from a wrong load: count a graph key's nodes and relationships (the default) or, with --apply,
+                  delete them in bounded batches and read again; refuses unless the key is typed twice and gamma's graph engine
+                  stage is neo4j in the manifest and in envs/gamma.yaml; red unless it ends at 0 nodes and 0 relationships
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -40,6 +43,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+# The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
+# compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -550,6 +556,11 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(_check(
             "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
+        forms = _falkordb_forms()
+        checks.append(neighbors_check(fn, forms, "both", None, 2, "neighbors_falkordb_both"))
+        checks.append(neighbors_check(fn, forms, "outgoing", ["RELATES_TO", "PARENT_OF"], 2,
+                                      "neighbors_falkordb_outgoing_typed"))
+        checks.append(watermark_check(fn, forms))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
         try:
@@ -638,20 +649,125 @@ def _ident(value: str) -> str:
     return f"`{value}`"
 
 
+# The format is the WRITER's (backend/lambda/neo4j_backup/lambda_function.py: node_record, relationship_record, _run_export), read
+# exactly. An unknown format fails with a clear message and is never guessed (the first dry run, 51563622623, failed because this
+# loader guessed names the writer does not use). The tests build their files with the writer's own functions.
+EXPORT_VERSION = 1
+NODE_KEYS = ("eid", "labels", "properties")
+REL_KEYS = ("eid", "type", "start_eid", "end_eid", "properties")
+LATEST_KEYS = ("export_version", "env", "manifest_key", "manifest_sha256")
+MANIFEST_KEYS = ("export_version", "env", "node_count", "rel_count", "per_label_counts", "per_type_counts", "files", "bucket", "prefix")
+FILE_KEYS = ("key", "bytes", "sha256", "lines")
+
+
+class ExportFormatError(ValueError):
+    """The export is not in the format the writer produces; nothing was read past the point of the mismatch."""
+
+
 def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
-    nid = row.get("id", row.get("element_id", row.get("elementId")))
-    labels = row.get("labels") or []
-    if nid in (None, "None", ""):
-        raise ValueError(f"export node row has no id (keys: {sorted(row)})")
-    return str(nid), list(labels), dict(row.get("properties") or row.get("props") or {})
+    missing = [k for k in NODE_KEYS if k not in row]
+    if missing:
+        raise ExportFormatError(f"export node row lacks {missing} (the writer's node_record has {list(NODE_KEYS)}; row keys: {sorted(row)})")
+    if not isinstance(row["eid"], str) or not row["eid"]:
+        raise ExportFormatError(f"export node row has no eid (row keys: {sorted(row)})")
+    return row["eid"], list(row["labels"] or []), dict(row["properties"] or {})
 
 
 def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
-    start = row.get("start", row.get("start_id", row.get("startNode")))
-    end = row.get("end", row.get("end_id", row.get("endNode")))
-    if row.get("type") is None or start is None or end is None:
-        raise ValueError(f"export relationship row lacks type or endpoints (keys: {sorted(row)})")
-    return str(row.get("type")), str(start), str(end), dict(row.get("properties") or row.get("props") or {})
+    missing = [k for k in REL_KEYS if k not in row]
+    if missing:
+        raise ExportFormatError(
+            f"export relationship row lacks {missing} (the writer's relationship_record has {list(REL_KEYS)}; row keys: {sorted(row)})")
+    if not row["type"] or not row["start_eid"] or not row["end_eid"]:
+        raise ExportFormatError(f"export relationship row has an empty type or endpoint (row keys: {sorted(row)})")
+    return str(row["type"]), str(row["start_eid"]), str(row["end_eid"]), dict(row["properties"] or {})
+
+
+def _need(doc: Dict[str, Any], keys: Tuple[str, ...], what: str) -> None:
+    missing = [k for k in keys if k not in doc]
+    if missing:
+        raise ExportFormatError(f"{what} lacks {missing} (the writer writes {list(keys)}; keys present: {sorted(doc)})")
+
+
+def summarize_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the SOURCE graph has besides data, in the shape the engine side needs: constraints and indexes by name, type, label(s)
+    and properties. ``ordinary_lookup_keys`` are the (label, properties) that a constraint or a range index covers on the source:
+    the keys the second engine needs ordinary indexes on (the seam's MERGE and MATCH statements look nodes up by them)."""
+    if not schema:
+        return {"available": False}
+
+    def pick(rows: Any) -> List[Dict[str, Any]]:
+        out = []
+        for r in rows or []:
+            out.append({"name": r.get("name"), "type": r.get("type"), "entity": r.get("entityType"),
+                        "labels_or_types": r.get("labelsOrTypes"), "properties": r.get("properties")})
+        return out
+
+    constraints, indexes = pick(schema.get("constraints")), pick(schema.get("indexes"))
+    keys = sorted({(tuple(r["labels_or_types"] or []), tuple(r["properties"] or []))
+                   for r in constraints + indexes
+                   if str(r["type"] or "").upper() in ("UNIQUENESS", "NODE_KEY", "RANGE", "BTREE", "UNIQUE")
+                   and r["labels_or_types"] and r["properties"]})
+    return {"available": True, "constraints": constraints, "indexes": indexes,
+            "ordinary_lookup_keys": [{"labels": list(k[0]), "properties": list(k[1])} for k in keys],
+            "vector_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "VECTOR"),
+            "fulltext_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "FULLTEXT"),
+            "server": schema.get("server", {}).get("version")}
+
+
+def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
+    """latest.json -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
+    manifest's sha256 against latest.json's, each file's size and sha256 against manifest.files. Returns the evidence block,
+    the nodes bytes and the relationships bytes."""
+    import hashlib
+
+    latest_raw = s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read()
+    latest = json.loads(latest_raw)
+    _need(latest, LATEST_KEYS, "latest.json")
+    if latest["export_version"] != EXPORT_VERSION:
+        raise ExportFormatError(f"latest.json export_version is {latest['export_version']!r}, this loader reads {EXPORT_VERSION}")
+    if latest["env"] != plane:
+        raise ExportFormatError(f"latest.json is for env {latest['env']!r}, not {plane!r}")
+    manifest_raw = s3.get_object(Bucket=bucket, Key=latest["manifest_key"])["Body"].read()
+    manifest_ok = hashlib.sha256(manifest_raw).hexdigest() == latest["manifest_sha256"]
+    if not manifest_ok:
+        raise ExportFormatError("the manifest's sha256 does not match latest.json's manifest_sha256 (the run changed or is torn)")
+    manifest = json.loads(manifest_raw)
+    _need(manifest, MANIFEST_KEYS, "manifest.json")
+    if manifest["export_version"] != EXPORT_VERSION or manifest["env"] != plane:
+        raise ExportFormatError(f"manifest export_version {manifest['export_version']!r} env {manifest['env']!r} is not {EXPORT_VERSION}/{plane!r}")
+    if manifest["bucket"] != bucket:
+        raise ExportFormatError(f"manifest names bucket {manifest['bucket']!r}, the loader reads {bucket!r}")
+    files = manifest["files"]
+    for name in ("nodes", "relationships"):
+        if name not in files:
+            raise ExportFormatError(f"manifest.files has no {name!r} (has {sorted(files)})")
+        _need(files[name], FILE_KEYS, f"manifest.files.{name}")
+    blobs: Dict[str, bytes] = {}
+    integrity: Dict[str, Any] = {"manifest_sha256_matches_latest": manifest_ok}
+    for name in ("nodes", "relationships"):
+        meta = files[name]
+        raw = s3.get_object(Bucket=bucket, Key=meta["key"])["Body"].read()
+        ok_size = len(raw) == meta["bytes"]
+        ok_sha = hashlib.sha256(raw).hexdigest() == meta["sha256"]
+        integrity[name] = {"key": meta["key"], "bytes": len(raw), "size_matches": ok_size, "sha256_matches": ok_sha,
+                           "lines_in_manifest": meta["lines"]}
+        if not (ok_size and ok_sha):
+            raise ExportFormatError(f"{name} file {meta['key']} does not match the manifest (bytes {len(raw)} vs {meta['bytes']}, "
+                                    f"sha256 match {ok_sha}): not counting any row")
+        blobs[name] = raw
+    schema = None
+    if "schema" in files:  # the writer records the source's constraints and indexes: read, verified, and reported (never loaded)
+        _need(files["schema"], ("key", "bytes", "sha256"), "manifest.files.schema")
+        sraw = s3.get_object(Bucket=bucket, Key=files["schema"]["key"])["Body"].read()
+        s_ok = len(sraw) == files["schema"]["bytes"] and hashlib.sha256(sraw).hexdigest() == files["schema"]["sha256"]
+        integrity["schema"] = {"key": files["schema"]["key"], "bytes": len(sraw), "size_and_sha256_match": s_ok}
+        if not s_ok:
+            raise ExportFormatError(f"schema file {files['schema']['key']} does not match the manifest: not reading it")
+        schema = json.loads(sraw)
+    block = {"schema": schema, "latest": {k: latest.get(k) for k in ("run_ts", "finished_at", "node_count", "rel_count", "manifest_key")},
+             "integrity": integrity, "manifest": manifest}
+    return block, blobs["nodes"], blobs["relationships"]
 
 
 VECTOR_MIN_DIM = 32  # a list of at least this many numbers is treated as an embedding
@@ -670,6 +786,63 @@ def _seam_modules() -> Tuple[Any, Any]:
     import graph_repo  # type: ignore[import-not-found]
 
     return graph_repo, embedding
+
+
+def _falkordb_forms() -> Any:
+    """graph_query_api/falkordb_forms.py (stdlib only), loaded by path so the check runs the SAME statement text the
+    function sends, without putting that folder on sys.path (it holds a lambda_function.py of its own)."""
+    import importlib.util
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "falkordb_forms.py"))
+    spec = importlib.util.spec_from_file_location("falkordb_forms", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+FIXTURE_EDGE_RE = re.compile(r"\((\w)\)-\[:(\w+)\]->\((\w)\)")
+
+
+def fixture_edges() -> List[Tuple[str, str, str]]:
+    return [(t, a.upper(), b.upper()) for a, t, b in FIXTURE_EDGE_RE.findall(FIXTURE)]
+
+
+def neighbors_check(fn: GraphFunction, forms: Any, direction: str, types: Optional[List[str]], depth: int,
+                    name: str) -> Dict[str, Any]:
+    """Run the FalkorDB neighbours form on the fixture and compare it with the reference semantics: the same neighbours, the
+    same path variants per neighbour, nearest first."""
+    left, right = {"outgoing": ("-", "->"), "incoming": ("<-", "-")}.get(direction, ("-", "-"))
+    cypher = forms.neighbors_cypher(left, right, "|".join(types) if types else None, depth,
+                                    returns="neighbor.record_id AS nid, start.record_id AS sid, path_lists")
+    want = forms.reference_neighbors(fixture_edges(), "A", depth, direction, types)
+
+    def expect(rows: List[Dict[str, Any]]) -> bool:
+        got: Dict[str, Dict[str, Any]] = {}
+        dists: List[int] = []
+        for r in rows:
+            paths = {tuple((m["type"], m["start"], m["end"]) for m in pl) for pl in (r.get("path_lists") or [])}
+            if r.get("sid") != "A" or r.get("nid") in got or not paths:
+                return False
+            got[r["nid"]] = {"dist": min(len(p) for p in paths), "paths": paths}
+            dists.append(got[r["nid"]]["dist"])
+        return (got == want and dists == sorted(dists)  # nearest first
+                and len(rows) == len(want))
+
+    return _check(name, cypher, lambda: fn.query(cypher, {"record_id": "A", "project_id": "x", "limit": 100}), expect)
+
+
+def watermark_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    stmt = "MERGE (m:GdsProjectionMeta {name: $name}) " + forms.WATERMARK_FALKORDB_SET
+    read = "MATCH (m:GdsProjectionMeta {name: 'fwr-probe'}) RETURN m.last_watermark_epoch_ms AS wm, m.last_refresh AS lr"
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query(stmt, {"name": "fwr-probe", "epoch_ms": 1234567890123})
+        return fn.query(read)
+
+    return _check("watermark_write_without_datetime", stmt, run,
+                  lambda rows: len(rows) == 1 and rows[0].get("wm") == 1234567890123 and rows[0].get("lr") == 1234567890123)
 
 
 def derived_index_spec() -> List[Tuple[str, str, int]]:
@@ -719,6 +892,24 @@ def _is_vector(value: Any) -> bool:
             and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value))
 
 
+def _non_primitive(value: Any) -> bool:
+    """A value neither engine can store as a property (ENC-TSK-T85-0N): a map, or a list that holds a map or a list. FalkorDB
+    refuses them (statement run 51562078443: a nested map failed every upsert); Neo4j refuses them too, so a Neo4j export
+    should hold none, and the dry run counts them to prove it."""
+    if isinstance(value, dict):
+        return True
+    return isinstance(value, list) and any(isinstance(x, (dict, list)) for x in value)
+
+
+def _count_non_primitive(counts: Dict[str, int], examples: List[Dict[str, Any]], owner: str, ident: str,
+                         props: Dict[str, Any]) -> None:
+    for k, v in props.items():
+        if _non_primitive(v) and not _is_vector(v):
+            counts[f"{owner}.{k}"] = counts.get(f"{owner}.{k}", 0) + 1
+            if len(examples) < 5:
+                examples.append({"where": f"{owner}.{k}", "id": ident})
+
+
 def _split_vectors(props: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
     plain = {k: v for k, v in props.items() if not _is_vector(v)}
     vecs = {k: v for k, v in props.items() if _is_vector(v)}
@@ -748,27 +939,32 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     if vectors not in ("", "vecf32", "plain", "skip"):
         raise ValueError(f"unknown --vectors mode {vectors!r}")
     prefix = prefix.rstrip("/") + "/"
-    latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
-    run_prefix = (latest.get("prefix") or latest.get("run_prefix") or latest.get("key") or "").rstrip("/") + "/"
-    if run_prefix == "/":
-        raise RuntimeError(f"latest.json names no run prefix (keys: {sorted(latest)})")
-    manifest = json.loads(s3.get_object(Bucket=bucket, Key=run_prefix + "manifest.json")["Body"].read())
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma")
+    manifest = block["manifest"]
+    run_prefix = manifest["prefix"]
     evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
-                                "run_prefix": run_prefix, "manifest_counts": {
+                                "run_prefix": run_prefix, "latest": block["latest"], "integrity": block["integrity"],
+                                "source": manifest.get("source"),
+                                "source_schema": summarize_schema(block["schema"]),
+                                "manifest_counts": {
                                     "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
                                     "per_label": manifest.get("per_label_counts"),
                                     "per_type": manifest.get("per_type_counts")}}
-    nodes_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "nodes.ndjson.gz")["Body"].read()
-    rels_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "relationships.ndjson.gz")["Body"].read()
 
     by_labels: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
     first_label: Dict[str, str] = {}
     unlabeled: List[Dict[str, Any]] = []
     vector_fields: Dict[str, Dict[str, Any]] = {}
     n_total = 0
+    node_labels: Dict[str, List[str]] = {}
+    label_mismatch = {"count": 0, "examples": []}
+    np_nodes: Dict[str, int] = {}
+    np_rels: Dict[str, int] = {}
+    np_examples: List[Dict[str, Any]] = []
     for row in _read_ndjson_gz(nodes_raw):
         nid, labels, props = _node_fields(row)
         key = tuple(sorted(labels))
+        _count_non_primitive(np_nodes, np_examples, ":".join(key) or "(no label)", nid, props)
         plain, vecs = _split_vectors(props)
         for vk, vv in vecs.items():
             f = vector_fields.setdefault(f"{':'.join(key)}.{vk}", {"nodes": 0, "dimensions": set()})
@@ -779,6 +975,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         elif vectors == "skip":
             vecs = {}
         n_total += 1
+        node_labels[nid] = list(key)
         first_label[nid] = key[0] if key else ""
         if not key:  # "CREATE (n:)" is a syntax error; list the node with its reason instead
             unlabeled.append({"id": nid, "reason": "node has no label"})
@@ -790,7 +987,15 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     r_total = 0
     for row in _read_ndjson_gz(rels_raw):
         rtype, start, end, props = _rel_fields(row)
+        _count_non_primitive(np_rels, np_examples, rtype, f"{start}->{end}", props)
         r_total += 1
+        # the writer also records each end's labels on the relationship row: a disagreement with the node rows is a torn export
+        for end_name, eid, recorded in (("start", start, row.get("start_labels")), ("end", end, row.get("end_labels"))):
+            if eid in node_labels and sorted(recorded or []) != node_labels[eid]:
+                label_mismatch["count"] += 1
+                if len(label_mismatch["examples"]) < 3:
+                    label_mismatch["examples"].append({"relationship": f"{start}->{end}", "end": end_name,
+                                                       "node_rows_say": node_labels[eid], "relationship_row_says": recorded})
         if start not in first_label:
             not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "start node missing from export"})
         elif end not in first_label:
@@ -800,6 +1005,18 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         else:
             by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
     evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    # the export agrees with itself: rows read = lines the writer counted = counts it wrote into the manifest and latest.json
+    consistency = {
+        "nodes": [n_total, block["integrity"]["nodes"]["lines_in_manifest"], manifest.get("node_count"), block["latest"].get("node_count")],
+        "relationships": [r_total, block["integrity"]["relationships"]["lines_in_manifest"], manifest.get("rel_count"),
+                          block["latest"].get("rel_count")]}
+    evidence["export_consistent"] = (len(set(consistency["nodes"])) == 1 and len(set(consistency["relationships"])) == 1
+                                     and label_mismatch["count"] == 0)
+    evidence["consistency_rows_lines_manifest_latest"] = consistency
+    evidence["endpoint_label_mismatches"] = label_mismatch
+    evidence["non_primitive_properties"] = {"nodes": np_nodes, "relationships": np_rels,
+                                            "total": sum(np_nodes.values()) + sum(np_rels.values()),
+                                            "examples": np_examples}
     evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
                                  for k, v in sorted(vector_fields.items())}
     evidence["vectors_mode"] = vectors or "(not chosen)"
@@ -812,6 +1029,13 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         existing = None
         evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
         evidence["target_is_empty"] = None
+    if not evidence["export_consistent"] and not dry_run:
+        raise ExportFormatError("the export does not agree with itself (rows, lines, manifest counts, latest.json counts, endpoint "
+                                "labels); nothing is loaded; the dry run lists the numbers")
+    if evidence["non_primitive_properties"]["total"] and not dry_run:
+        raise ValueError("the export carries " + str(evidence["non_primitive_properties"]["total"])
+                         + " map or nested-list property value(s) that the second engine refuses (the dry run lists them); "
+                         "a batch holding one would fail mid-load, so nothing is loaded")
     if vector_fields and not vectors and not dry_run:
         raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
                          + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")
@@ -873,6 +1097,109 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 
 
 # ------------------------------------------------------------------------------------------------
+# empty-graph (ENC-TSK-T85-0N): the way back from a wrong load. The graph function has no drop operation, so the graph is emptied
+# with ordinary statements in bounded batches; the key itself stays, empty, which is what the load's emptiness check accepts.
+# ------------------------------------------------------------------------------------------------
+EMPTY_BATCH = 5000
+EMPTY_MAX_BATCHES = 2000  # about ten million nodes at the default batch: a runaway stops here, red
+REPO_ROOT_REL = ("..", "..")
+
+
+class EmptyRefused(Exception):
+    """A refusal: nothing was read from or written to the graph."""
+
+
+def _repo_file(*parts: str) -> str:
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    return _os.path.normpath(_os.path.join(here, *REPO_ROOT_REL, *parts))
+
+
+def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None,
+                       env_path: Optional[str] = None) -> Dict[str, Any]:
+    """Every refusal, before any statement: the key typed twice and equal; gamma's engine stage is neo4j in BOTH places that
+    state it (the manifest's expected_graph_engine.gamma and envs/gamma.yaml graph_engine_stage). A stage of dual-write or
+    falkordb means the graph is no longer only a trial copy, so it is never emptied by this command."""
+    if not graph or graph != confirm_graph:
+        raise EmptyRefused("the graph key must be typed twice and match (--graph and --confirm-graph)")
+    if not GRAPH_RE.match(graph):
+        raise EmptyRefused("the graph key is not a valid key")
+    try:
+        with open(manifest_path or _repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read expected_graph_engine from the manifest: {exc}") from exc
+    if stage != "neo4j":
+        raise EmptyRefused(f"the manifest says gamma's graph engine is {stage!r}, not 'neo4j': this graph may be live")
+    try:
+        with open(env_path or _repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+    except Exception as exc:  # noqa: BLE001
+        raise EmptyRefused(f"cannot read envs/gamma.yaml: {exc}") from exc
+    if not m or m.group(1) != "neo4j":
+        raise EmptyRefused(f"envs/gamma.yaml graph_engine_stage is {m.group(1) if m else 'missing'!r}, not 'neo4j': "
+                           "dual-write may be on")
+    return {"manifest_stage": stage, "env_stage": m.group(1)}
+
+
+def _counts(fn: GraphFunction) -> Tuple[int, int]:
+    n = fn.query("MATCH (n) RETURN count(n) AS c")
+    r = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")
+    return int(n[0]["c"]) if n else -1, int(r[0]["c"]) if r else -1
+
+
+TRIAL_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*-(?:t83-0d|probe)-[0-9a-f]{8}$")  # the keys statement-run and probe leave behind
+TRIAL_NODES = 250
+TRIAL_BATCH = 100
+
+
+def empty_graph_trial(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    """Prove the delete path on the engine without touching a real graph: only on a key statement-run or probe left behind and
+    only while it is empty, create 250 nodes and 249 relationships, then empty it in batches of 100 (three batches) and read
+    0 and 0. Anything else is refused before a statement."""
+    if not TRIAL_KEY_RE.match(fn.graph):
+        raise EmptyRefused("--trial runs only on a scratch key left by statement-run or probe (name ends -t83-0d-<8 hex> or -probe-<8 hex>)")
+    nodes, rels = _counts(fn)
+    if nodes != 0 or rels != 0:
+        raise EmptyRefused(f"--trial runs only on an EMPTY scratch key; this one holds {nodes} nodes and {rels} relationships")
+    fn.query(f"UNWIND range(1, {TRIAL_NODES}) AS i CREATE (:TrialNode {{i: i}})")
+    fn.query("MATCH (a:TrialNode), (b:TrialNode) WHERE b.i = a.i + 1 CREATE (a)-[:TRIAL_NEXT]->(b)")
+    ev = empty_graph(fn, run_id, apply=True, batch=TRIAL_BATCH)
+    ev["trial"] = {"seeded_nodes": TRIAL_NODES, "seeded_relationships": TRIAL_NODES - 1}
+    ev["passed"] = bool(ev["passed"]) and ev["before"] == {"nodes": TRIAL_NODES, "relationships": TRIAL_NODES - 1} \
+        and ev.get("batches") == 3
+    return ev
+
+
+def empty_graph(fn: GraphFunction, run_id: str, apply: bool = False, batch: int = EMPTY_BATCH,
+                max_batches: int = EMPTY_MAX_BATCHES) -> Dict[str, Any]:
+    """Count; with ``apply`` delete in bounded batches, then read again. Red unless it ends at 0 nodes and 0 relationships
+    (an apply), or reports the counts (a dry run, the default)."""
+    ev: Dict[str, Any] = {"command": "empty-graph", "run_id": run_id, "graph": fn.graph, "apply": apply, "batch": batch}
+    nodes, rels = _counts(fn)
+    ev["before"] = {"nodes": nodes, "relationships": rels}
+    if not apply:
+        ev["passed"] = None  # a dry run only counts
+        return ev
+    batches = 0
+    deleted = 0
+    while nodes > 0 and batches < max_batches:
+        fn.query("MATCH (n) WITH n LIMIT $b DETACH DELETE n", {"b": int(batch)})
+        batches += 1
+        left, _ = _counts(fn)
+        deleted += nodes - left if left >= 0 else 0
+        if left < 0 or left >= nodes:  # no progress: stop and report, red
+            nodes = left
+            break
+        nodes = left
+    # relationships between nodes go with the nodes; a relationship count above 0 with no nodes cannot happen, but it is read
+    after_n, after_r = _counts(fn)
+    ev.update({"batches": batches, "nodes_deleted": deleted, "after": {"nodes": after_n, "relationships": after_r}})
+    ev["passed"] = after_n == 0 and after_r == 0
+    return ev
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -885,6 +1212,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"],
                        help="stdout always prints; function sends chunks through op=evidence of the graph function "
                             "(its own log group, prefix GRAPH_EVIDENCE); log-group needs --evidence-log-group")
+    se = sub.add_parser("empty-graph")
+    se.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    se.add_argument("--graph", required=True, help="graph key to empty")
+    se.add_argument("--confirm-graph", default="", help="the same key again; the command refuses unless they match")
+    se.add_argument("--apply", action="store_true", help="delete; without it the command only counts (the default)")
+    se.add_argument("--trial", action="store_true",
+                    help="prove the delete path: on an EMPTY scratch key left by statement-run or probe only, seed 250 nodes, "
+                         "empty them in batches of 100, read 0 and 0")
+    se.add_argument("--evidence-log-group", default="")
+    se.add_argument("--evidence-stream", default="")
+    se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -896,8 +1234,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     run_id = uuid.uuid4().hex
     fn = GraphFunction(a.plane, a.graph)
+    if a.cmd == "empty-graph":
+        try:
+            guards = empty_graph_guards(a.graph, a.confirm_graph)
+            if a.trial and not TRIAL_KEY_RE.match(a.graph):
+                raise EmptyRefused("--trial runs only on a scratch key left by statement-run or probe")
+        except EmptyRefused as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
     try:
-        if a.cmd == "probe":
+        if a.cmd == "empty-graph":
+            fn.health()
+            evidence = empty_graph_trial(fn, run_id) if a.trial else empty_graph(fn, run_id, a.apply)
+            evidence["guards"] = guards
+        elif a.cmd == "probe":
             evidence = probe(fn, run_id)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
@@ -911,8 +1261,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             import boto3
 
             evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors)
+    except EmptyRefused as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
+        # A failure before any evidence (an S3 read denied, a missing file, a bad argument) was invisible to every session: the job
+        # log is not readable by one. Send the error through the same evidence sink so it can be read from the function log.
+        try:
+            emit(a.cmd, run_id, {"command": a.cmd, "run_id": run_id, "graph": a.graph, "passed": False, "could_not_run": True,
+                                 "error_type": type(exc).__name__, "error": str(exc)[:800]},
+                 a.evidence_log_group or None, stream=a.evidence_stream or None, sink=a.evidence_sink, fn=fn)
+        except Exception as exc2:  # noqa: BLE001
+            print(f"evidence sink failed too: {exc2}", file=sys.stderr)
         return 2
     try:
         emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,

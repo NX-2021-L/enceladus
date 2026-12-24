@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.21",
-  "updated_at": "2026-12-24T10:50:00Z",
+  "version": "2026-12-24.26",
+  "updated_at": "2026-12-24T12:00:00Z",
   "last_change_summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id).",
   "owners": [
     "enceladus-platform"
@@ -13170,6 +13170,11 @@
     },
     {
       "version": "2026-12-24.21",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0L and ENC-TSK-T85-0I (ENC-PLN-111 W2.3): two FalkorDB forms in graph_query_api, both behind the seam and only for an engine other than neo4j; with the engine at neo4j the statements are the pre-seam ones byte for byte. (1) The neighbours query (_query_neighbors) names its path (MATCH p = ..., relationships(p), min(length(p))) because FalkorDB rejected the pre-seam form (a path value inside collect); same rows, same nearest-first order, same cap of 8 path variants, same direction, type and weight filters. (2) The flow-weight watermark write (flow_weight_refresh._set_watermark) stores the epoch-ms it already holds instead of datetime(), which FalkorDB does not know. New stdlib module falkordb_forms.py holds both texts so the plane script runs the same text against gamma. No new action, no setting, no response field changes."
+    },
+    {
+      "version": "2026-12-24.26",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
     }

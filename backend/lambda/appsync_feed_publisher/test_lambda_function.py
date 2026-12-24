@@ -14,6 +14,7 @@ import os
 import sys
 import urllib.error
 from unittest.mock import MagicMock, patch
+import pytest
 
 # Set env BEFORE importing so module-level config resolves for DRY_RUN unit runs.
 os.environ.setdefault("APPSYNC_EVENTS_HTTP_ENDPOINT", "example.appsync-api.us-west-2.amazonaws.com")
@@ -713,6 +714,7 @@ def test_is_real_project_id_rejects_dunder_sentinels_and_empty():
     assert mod._is_real_project_id("_enceladus") is True
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 def test_build_event_payload_returns_none_for_sentinel_project_id():
     rec = _stream_record(
         event_name="MODIFY",
