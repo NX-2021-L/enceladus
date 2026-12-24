@@ -4,7 +4,7 @@
  * The bubble is the ONE control surface on phones, so a page never stacks a second bar: a search page registers its
  * own field here (the bubble's magnifier opens it), and a record page renders its actions into the bubble's slots.
  */
-import { useSyncExternalStore } from 'react'
+import { useSyncExternalStore, type ReactNode } from 'react'
 import { create } from 'zustand'
 
 /** The shell's phone rules (shell.css) and the desktop query AppShell reads. */
@@ -47,8 +47,17 @@ interface PhoneShellState {
   /** Filters and typed text in force on the current search page; 0 elsewhere. */
   activeFilters: number
   setActiveFilters: (count: number) => void
+  /** How many records the current search page shows. */
+  resultCount: number
+  setResultCount: (count: number) => void
+  /** The bubble holds this page's actions, also while its search covers them: the page must not show its own. */
+  actionsInBubble: boolean
+  setActionsInBubble: (held: boolean) => void
   detailSlots: DetailSlots | null
   setDetailSlots: (slots: DetailSlots | null) => void
+  /** The menu's icons by address; empty until the bubble has loaded. */
+  menuIcons: Record<string, ReactNode>
+  setMenuIcons: (icons: Record<string, ReactNode>) => void
 }
 
 export const usePhoneShellStore = create<PhoneShellState>((set) => ({
@@ -56,8 +65,14 @@ export const usePhoneShellStore = create<PhoneShellState>((set) => ({
   setPageSearch: (pageSearch) => set({ pageSearch }),
   activeFilters: 0,
   setActiveFilters: (activeFilters) => set({ activeFilters }),
+  resultCount: 0,
+  setResultCount: (resultCount) => set({ resultCount }),
+  actionsInBubble: false,
+  setActionsInBubble: (actionsInBubble) => set({ actionsInBubble }),
   detailSlots: null,
   setDetailSlots: (detailSlots) => set({ detailSlots }),
+  menuIcons: {},
+  setMenuIcons: (menuIcons) => set({ menuIcons }),
 }))
 
 interface PasteBridge {

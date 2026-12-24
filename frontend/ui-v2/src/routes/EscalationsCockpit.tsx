@@ -7,6 +7,8 @@
  * row key, bucket, draft note, chosen candidate).
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { Check, Copy } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { allowedVerdicts, approve, cardFromConflict, deny, type DecideReceipt, type Verdict } from '@io-kit/gates'
 import { DiffView, ProposedCallPreview } from '@io-kit/gates/react'
@@ -28,6 +30,9 @@ import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, typ
 import { DeliveryLeasePanel } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
 import { notifyApi } from '../notifications/notifyApi'
+import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { PhoneSheet } from '../shell/PhoneSheet'
+import { copyText } from '../utils/copyText'
 import './escalations.css'
 
 const POLL_INTERVAL_MS = 30_000
@@ -244,6 +249,9 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
 
   const focusVerdicts = focusRow ? allowedVerdicts(focusRow.card) : []
   const focusCanAct = Boolean(focusRow?.decidable && canDecide)
+  // ENC-TSK-U41: on phones the decision sits in the bottom bubble; false and null everywhere else.
+  const inBubble = usePhoneShellStore((s) => s.actionsInBubble)
+  const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
 
   const noticeAlert = notice && (
     <div className="ev2-esc__notice">
@@ -270,7 +278,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
           <div className="ev2-esc__prose">{focusRow.title}</div>
           {focusCanAct ? (
             <>
-              {focusRow.card.family === 'decision' && (
+              {!inBubble && focusRow.card.family === 'decision' && (
                 <textarea
                   className="ev2-esc__textarea" rows={1} value={note} disabled={deciding}
                   placeholder="Guidance note (required to deny)" aria-label="Guidance note"
@@ -278,13 +286,13 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
                 />
               )}
               <div className="ev2-esc__actions">
-                {focusVerdicts.includes('deny') && (
+                {!inBubble && focusVerdicts.includes('deny') && (
                   <Button variant="normal" disabled={deciding || note.trim() === ''} onClick={() => void submit(focusRow, deny(note))}>Deny</Button>
                 )}
-                {focusVerdicts.includes('approve') && (
+                {!inBubble && focusVerdicts.includes('approve') && (
                   <Button variant="primary" disabled={deciding || Boolean(focusRow.card.candidates)} onClick={() => void submit(focusRow, approve(undefined))}>Approve</Button>
                 )}
-                {!focusVerdicts.includes('approve') && focusVerdicts.includes('ack') && (
+                {!inBubble && !focusVerdicts.includes('approve') && focusVerdicts.includes('ack') && (
                   <Button variant="primary" disabled={deciding} onClick={() => void submit(focusRow, { type: 'ack' })}>Acknowledge</Button>
                 )}
                 <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button>
@@ -296,6 +304,18 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
           {/* ENC-TSK-T66-0G: an approved delivery_lease card shows its lease and io's one way to end it. */}
           <DeliveryLeasePanel card={focusRow.card} />
         </div>
+      )}
+      {phoneSlots && focusRow && (
+        <BubbleDecision
+          slots={phoneSlots} id={focusRow.id} note={note} onNote={setNote} deciding={deciding}
+          onDeny={focusCanAct && focusVerdicts.includes('deny') ? () => submit(focusRow, deny(note)) : undefined}
+          main={
+            !focusCanAct ? undefined
+              : focusVerdicts.includes('approve') ? { label: 'Approve', disabled: Boolean(focusRow.card.candidates), run: () => void submit(focusRow, approve(undefined)) }
+              : focusVerdicts.includes('ack') ? { label: 'Acknowledge', disabled: false, run: () => void submit(focusRow, { type: 'ack' }) }
+              : undefined
+          }
+        />
       )}
       {/* With a card open the notice renders inside the modal (a 412 keeps it open), else here. */}
       {openRow === null && noticeAlert}
@@ -407,6 +427,67 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
             ))}
           </div>
         </Modal>
+      )}
+    </>
+  )
+}
+
+/** ENC-TSK-U41: one escalation's decision inside the phone bubble. Deny asks for its note in a sheet of its own. */
+function BubbleDecision({ slots, id, note, onNote, deciding, onDeny, main }: {
+  slots: DetailSlots
+  id: string
+  note: string
+  onNote: (v: string) => void
+  deciding: boolean
+  onDeny: (() => Promise<void>) | undefined
+  main: { label: string; disabled: boolean; run: () => void } | undefined
+}) {
+  const [asking, setAsking] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const copy = async () => {
+    if (!(await copyText(id))) return
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+  const sendDeny = async () => {
+    await onDeny?.()
+    setAsking(false)
+  }
+  return (
+    <>
+      {createPortal(
+        <>
+          <button type="button" className="ev2-bubble__btn" aria-label="Copy escalation id" onClick={() => void copy()}>
+            {copied ? <Check className="ev2-bubble__small" aria-hidden="true" /> : <Copy className="ev2-bubble__small" aria-hidden="true" />}
+          </button>
+          <span className="ev2-bubble__space" />
+          {onDeny && (
+            <button type="button" className="ev2-bubble__btn ev2-bubble__pill" disabled={deciding} aria-haspopup="dialog" onClick={() => setAsking(true)}>Deny</button>
+          )}
+          {main && (
+            <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" disabled={deciding || main.disabled} onClick={main.run}>{main.label}</button>
+          )}
+        </>,
+        slots.bar,
+      )}
+      {asking && onDeny && (
+        <PhoneSheet
+          title="Why not, and what to do instead"
+          className="ev2-esc__notesheet"
+          onClose={() => setAsking(false)}
+          footer={(
+            <>
+              <Button variant="normal" disabled={deciding} onClick={() => setAsking(false)}>Cancel</Button>
+              <Button variant="danger" disabled={deciding || note.trim() === ''} onClick={() => void sendDeny()}>Deny</Button>
+            </>
+          )}
+        >
+          <textarea
+            className="ev2-esc__textarea" rows={3} value={note} disabled={deciding} autoFocus
+            aria-label="Guidance note" aria-describedby="ev2-esc-notehint" onChange={(event) => onNote(event.target.value)}
+          />
+          <p className="ev2-esc__notehint" id="ev2-esc-notehint">The asker reads this note. You need one to deny.</p>
+        </PhoneSheet>
       )}
     </>
   )

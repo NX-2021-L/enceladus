@@ -12,7 +12,7 @@ import { refreshApp } from '../offline/swUpdate'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { useEnceladusCorpus } from '../search/CorpusProvider'
 import { HeaderSearch } from './HeaderSearch'
-import { usePhoneShell } from './phoneShell'
+import { usePhoneShell, usePhoneShellStore } from './phoneShell'
 import { ConflictMergeModal, MutationErrorFlashbar, OfflinePendingFlashbar } from '../components/OfflineLayer'
 import enceladusMarkUrl from '../../../design-system-2/assets/logos/enceladus-mark.svg'
 import './shell.css'
@@ -59,8 +59,17 @@ const SIDEBAR_ITEMS = [
   { type: 'link' as const, text: 'Log out', href: LOGOUT_HREF },
 ]
 
-// ENC-TSK-U41: on phones the wordmark (the link home) is gone with the top bar, so the menu carries Home.
-const PHONE_ITEMS = [{ type: 'link' as const, text: 'Home', href: '/' }, ...SIDEBAR_ITEMS]
+// ENC-TSK-U41: on phones the wordmark (the link home) is gone with the top bar, so the menu carries Home. The places in
+// the bubble are not repeated, and what concerns the app itself sits below the line.
+const BUBBLE_PLACES = ['/feed', '/plans', '/escalations']
+const APP_ITEMS = ['/settings', REFRESH_APP_HREF, LOGOUT_HREF]
+const isPlaceless = (item: (typeof SIDEBAR_ITEMS)[number]) => item.type === 'link' && !BUBBLE_PLACES.includes(item.href)
+const PHONE_ITEMS = [
+  { type: 'link' as const, text: 'Home', href: '/' },
+  ...SIDEBAR_ITEMS.filter((item) => isPlaceless(item) && !APP_ITEMS.includes(item.href ?? '')),
+  { type: 'divider' as const },
+  ...SIDEBAR_ITEMS.filter((item) => isPlaceless(item) && APP_ITEMS.includes(item.href ?? '')),
+]
 
 function resolveActiveHref(pathname: string): string {
   if (pathname === '/') return '/'
@@ -100,6 +109,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const activeHref = resolveActiveHref(pathname)
   const phone = usePhoneShell()
+  const menuIcons = usePhoneShellStore((s) => s.menuIcons)
 
   // DVP-TSK-956: the ds2 frame scrolls ONE inner element (.ev2-al__content,
   // owned by AppLayout), not the window. Find it once, mark it as the kit's
@@ -228,7 +238,11 @@ export function AppShell({ children }: { children: ReactNode }) {
           // the drawer was pure duplication.
           <ScrollRegion className="ev2-shell__nav">
             <SideNavigation
-              items={phone ? PHONE_ITEMS : SIDEBAR_ITEMS}
+              items={
+                phone
+                  ? PHONE_ITEMS.map((item) => ('icon' in item || !('href' in item) ? item : { ...item, icon: menuIcons[item.href ?? ''] }))
+                  : SIDEBAR_ITEMS
+              }
               activeHref={activeHref}
               onFollow={followNav}
             />

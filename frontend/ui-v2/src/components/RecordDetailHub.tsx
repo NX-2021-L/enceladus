@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Copy, Ellipsis } from 'lucide-react'
+import { Check, Copy, Ellipsis } from 'lucide-react'
 import { RecordId } from './RecordId'
 import { StatusPill } from './StatusPill'
 import { statusRole } from '../status/statusRole'
@@ -137,6 +137,7 @@ export function RecordDetailHub({
 }) {
   const [copied, setCopied] = useState(false)
   const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
+  const inBubble = usePhoneShellStore((s) => s.actionsInBubble)
   const [activeTabId, setActiveTabId] = useState(initialTabId ?? 'overview')
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
@@ -314,6 +315,16 @@ export function RecordDetailHub({
     )
   }
 
+  // The phone bubble shows one action by name: giving the checkout back, else the step forward.
+  const next = primaryActions.find((a) => a.kind === 'check-in') ?? primaryActions.find((a) => a.kind === 'advance' && !a.disabled)
+  const mainAction = next
+    ? {
+        label: next.label,
+        disabled: recordMutation.isPending,
+        run: () => (next.kind === 'check-in' ? runCheckIn() : openTransition(next)),
+      }
+    : null
+
   return (
     <RecordHubTabJumpContext.Provider value={setActiveTabId}>
     <div className="ev2-rdh">
@@ -366,10 +377,10 @@ export function RecordDetailHub({
 
       {/* ENC-TSK-U41: with the phone bubble on screen the actions live in it; a second bar is never stacked on it. */}
       {phoneSlots ? (
-        <BubbleActions slots={phoneSlots} copied={copied} onCopy={copyId}>
+        <BubbleActions slots={phoneSlots} copied={copied} onCopy={copyId} main={mainAction}>
           {renderActionButtons()}
         </BubbleActions>
-      ) : (
+      ) : inBubble ? null : (
         <div
           className="ev2-rdh__actionbar ev2-rdh__actionbar--sticky"
           role="toolbar"
@@ -575,16 +586,18 @@ function ActionButtons({
   )
 }
 
-/** The record's actions inside the phone bubble: copy id at once, everything else in a panel right above it. */
+/** The record's actions inside the phone bubble: copy id and the main action at once, all of them in a panel above it. */
 function BubbleActions({
   slots,
   copied,
   onCopy,
+  main,
   children,
 }: {
   slots: DetailSlots
   copied: boolean
   onCopy: () => void
+  main: { label: string; disabled: boolean; run: () => void } | null
   children: ReactNode
 }) {
   const [open, setOpen] = useState(false)
@@ -611,19 +624,24 @@ function BubbleActions({
       {createPortal(
         <>
           <button type="button" className="ev2-bubble__btn" onClick={onCopy} aria-label="Copy record id">
-            <Copy aria-hidden="true" />
-            {copied ? <span className="ev2-bubble__name">Copied</span> : null}
+            {copied ? <Check className="ev2-bubble__small" aria-hidden="true" /> : <Copy className="ev2-bubble__small" aria-hidden="true" />}
           </button>
+          <span className="ev2-bubble__space" />
           <button
             ref={buttonRef}
             type="button"
             className="ev2-bubble__btn"
+            aria-label="Actions"
             aria-expanded={open}
             onClick={() => setOpen(!open)}
           >
             <Ellipsis aria-hidden="true" />
-            <span className="ev2-bubble__name">Actions</span>
           </button>
+          {main ? (
+            <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" disabled={main.disabled} onClick={main.run}>
+              <span className="ev2-bubble__pilltext">{main.label}</span>
+            </button>
+          ) : null}
         </>,
         slots.bar,
       )}

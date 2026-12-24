@@ -5,6 +5,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { BubbleMenu, type BubbleMenuProps } from './BubbleMenu'
 import { usePhoneShellStore } from './phoneShell'
+import { PhoneSearchBar, chosenFor, withChosen } from '../search/PhoneSearchBar'
+import type { Query } from '@io-kit/search'
 import { isDetailPath } from './PhoneBubble'
 
 /** ENC-TSK-U41: the phone's bottom bubble. */
@@ -105,12 +107,78 @@ describe('detail form', () => {
     click(button('Back'))
     expect(spies.onBack).toHaveBeenCalledTimes(1)
     expect(usePhoneShellStore.getState().detailSlots?.bar).toBe(host.querySelector('.ev2-bubble__slot'))
+    // While search covers the bubble the page still knows its actions live there, so it never shows its own bar behind.
+    click(button('Search'))
+    expect(usePhoneShellStore.getState()).toMatchObject({ detailSlots: null, actionsInBubble: true })
     show()
-    expect(usePhoneShellStore.getState().detailSlots).toBeNull()
+    expect(usePhoneShellStore.getState()).toMatchObject({ detailSlots: null, actionsInBubble: false })
   })
   it('is one level below a place', () => {
     for (const path of ['/enceladus/task/ENC-TSK-1', '/document/DOC-1', '/escalations/ENC-ESC-1']) expect(isDetailPath(path)).toBe(true)
     for (const path of ['/', '/feed', '/settings', '/settings/notifications']) expect(isDetailPath(path)).toBe(false)
+  })
+})
+
+describe('filters and sort on a search page', () => {
+  const rows = ['task', 'task', 'issue'].map((type, i) => ({
+    id: `R-${i}`, type, title: `Row ${i}`, fields: { record_type: type, project_id: 'alpha', priority: `P${i}` },
+  }))
+  const properties = [
+    { key: 'record_type', label: 'Record type', type: 'enum' as const },
+    { key: 'project_id', label: 'Project', type: 'enum' as const },
+    { key: 'status', label: 'Status', type: 'enum' as const },
+    { key: 'priority', label: 'Priority', type: 'enum' as const },
+  ]
+  const onQueryChange = vi.fn()
+  const onSortChange = vi.fn()
+  const bar = (query: Query) =>
+    act(() =>
+      root.render(
+        <PhoneSearchBar
+          search={{ close: vi.fn(), rows, sortOptions: [{ id: 'updated', label: 'Updated' }, { id: 'title', label: 'Title' }], sortId: 'updated', onSortChange }}
+          field={<input />}
+          filter={{ properties, query, onQueryChange }}
+        />,
+      ),
+    )
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  const inDialog = (text: string) => [...dialog().querySelectorAll('button')].find((b) => b.textContent === text)!
+  const none: Query = { operation: 'and', tokens: [] }
+  beforeEach(() => {
+    onQueryChange.mockReset()
+    onSortChange.mockReset()
+  })
+
+  it('changes one property and keeps everything else in the query', () => {
+    const kept = [{ operator: ':' as const, value: 'tide' }, { propertyKey: 'status', operator: '!=' as const, value: 'closed' }]
+    const one = withChosen({ operation: 'and', tokens: kept }, 'status', ['open'])
+    expect(one.tokens).toEqual([...kept, { propertyKey: 'status', operator: '=', value: 'open' }])
+    const two = withChosen(one, 'status', ['open', 'blocked'])
+    expect(chosenFor(two, 'status')).toEqual(['open', 'blocked'])
+    expect(withChosen(two, 'status', []).tokens).toEqual(kept)
+    // a link carries several values as one comma list
+    expect(chosenFor({ operation: 'and', tokens: [{ propertyKey: 'status', operator: '=', value: 'open,blocked' }] }, 'status')).toEqual(['open', 'blocked'])
+  })
+  it('offers what the collection holds, leaves out what it lacks, and sorts from the same sheet', () => {
+    bar(none)
+    click(button('Filters and sort'))
+    expect([...dialog().querySelectorAll('[role="group"]')].map((el) => el.getAttribute('aria-label'))).toEqual(['Record type', 'Project', 'Priority', 'Sort by'])
+    click(inDialog('Task'))
+    expect(onQueryChange).toHaveBeenLastCalledWith({ operation: 'and', tokens: [{ propertyKey: 'record_type', operator: '=', value: 'task' }] })
+    act(() => {
+      const sort = dialog().querySelector<HTMLSelectElement>('select[aria-label="Sort by"]')!
+      sort.value = 'title'
+      sort.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(onSortChange).toHaveBeenCalledWith('title')
+  })
+  it('says how many filters are on and how many records are left', () => {
+    usePhoneShellStore.setState({ resultCount: 24 })
+    bar(withChosen(withChosen(none, 'record_type', ['task', 'issue']), 'priority', ['P1']))
+    expect(host.textContent).toContain('2 filters on')
+    expect(host.textContent).toContain('24 results')
+    bar({ operation: 'and', tokens: [{ operator: ':', value: 'tide table' }] })
+    expect(host.textContent).toContain('“tide table”')
   })
 })
 
@@ -129,7 +197,7 @@ describe('desktop is untouched (io, 2026-12-24)', () => {
     }
   })
   it('the shared stylesheets use the glass tokens only inside a phone block', () => {
-    for (const file of ['shell.css', '../search/searchSplit.css', '../components/recordDetailHub.css']) {
+    for (const file of ['shell.css', '../search/searchSplit.css', '../components/recordDetailHub.css', '../components/recordCard.css', '../routes/escalations.css']) {
       expect(outsidePhones(read(file)), file).not.toMatch(/--ev2-(glass|bubble|sheet|field)-/)
     }
   })

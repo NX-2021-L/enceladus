@@ -1,6 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import { ClipboardPaste, Search, X } from 'lucide-react'
 import { SplitPage } from '@io-kit/shell/react'
 import {
   CollectionSearch,
@@ -14,7 +13,8 @@ import {
 } from '@io-kit/search-ui'
 import { cloudscapeUi, useColorMode } from '@io-kit/search-ui/cloudscape'
 import { PageHeader } from '../components/PageHeader'
-import { readClipboard, typeInto, usePhoneShell, usePhoneShellStore } from '../shell/phoneShell'
+import { usePhoneShell, usePhoneShellStore } from '../shell/phoneShell'
+import { PhoneSearchBar, type PhoneSearch } from './PhoneSearchBar'
 import './searchSplit.css'
 
 // DVP-TSK-A09 (R16): /feed and /docs on the kit SplitPage. The page header spans every column and is the shared
@@ -34,6 +34,8 @@ const HeaderSlotContext = createContext<HeaderSlotValue>({ slot: null, toggle: n
 
 function PortalCollectionHeader({ title, count, refining, actions }: CollectionHeaderProps) {
   const { slot, toggle } = useContext(HeaderSlotContext)
+  const setResultCount = usePhoneShellStore((s) => s.setResultCount)
+  useEffect(() => setResultCount(count ?? 0), [count, setResultCount])
   if (!slot) return null
   const shown = count === undefined ? undefined : `${count.toLocaleString('en-US')}${refining ? ' · refining…' : ''}`
   return createPortal(
@@ -47,14 +49,13 @@ function PortalCollectionHeader({ title, count, refining, actions }: CollectionH
 }
 
 // ENC-TSK-U41 (io): on phones the same control block is the bottom bubble. It is hidden until the bubble's magnifier
-// opens it; the field then sits where the bubble was, with paste and close, and Filter / Sort / Clear directly above.
-const PhoneSearchContext = createContext<{ close: () => void } | null>(null)
+// opens it; the field then sits where the bubble was (PhoneSearchBar), and filters and sort open in one sheet.
+const PhoneSearchContext = createContext<PhoneSearch | null>(null)
 
 function PageFilterInput(props: FilterInputProps) {
   const phoneSearch = useContext(PhoneSearchContext)
   const setActiveFilters = usePhoneShellStore((s) => s.setActiveFilters)
   const [hasText, setHasText] = useState(false)
-  const rootRef = useRef<HTMLDivElement>(null)
   const inline = props.variant !== 'editor'
   const active = props.query.tokens.length + (hasText ? 1 : 0)
   useEffect(() => {
@@ -73,26 +74,7 @@ function PageFilterInput(props: FilterInputProps) {
       }}
     />
   )
-  if (!phoneSearch) return field
-  const paste = async () => {
-    const input = rootRef.current?.querySelector('input')
-    const text = await readClipboard()
-    if (!input) return
-    if (text) typeInto(input, text)
-    input.focus({ preventScroll: true })
-  }
-  return (
-    <div className="ev2-phone-search" ref={rootRef}>
-      <Search className="ev2-bubble__lead" aria-hidden="true" />
-      {field}
-      <button type="button" className="ev2-bubble__btn" aria-label="Paste" onClick={() => void paste()}>
-        <ClipboardPaste aria-hidden="true" />
-      </button>
-      <button type="button" className="ev2-bubble__btn" aria-label="Close search" onClick={phoneSearch.close}>
-        <X aria-hidden="true" />
-      </button>
-    </div>
-  )
+  return phoneSearch ? <PhoneSearchBar search={phoneSearch} field={field} filter={props} /> : field
 }
 
 const PAGE_UI: SearchUi = { ...cloudscapeUi, CollectionHeader: PortalCollectionHeader, FilterInput: PageFilterInput }
@@ -134,6 +116,15 @@ export function SearchSplitPage({ search, actions, secondary, above, single, cla
     })
     return () => setPageSearch(null)
   }, [phone, phoneOpen, setPageSearch])
+  const phoneSearch: PhoneSearch | null = phone
+    ? {
+        close: () => setPhoneOpen(false),
+        rows: search.rows,
+        sortOptions: search.sortOptions ?? [],
+        sortId: search.sortId ?? '',
+        onSortChange: (id) => search.onSortChange?.(id),
+      }
+    : null
   return (
     <div
       ref={rootRef}
@@ -142,7 +133,7 @@ export function SearchSplitPage({ search, actions, secondary, above, single, cla
       {...(phone && phoneOpen ? { 'data-phone-search': 'open' } : {})}
     >
       {above}
-      <PhoneSearchContext.Provider value={phone ? { close: () => setPhoneOpen(false) } : null}>
+      <PhoneSearchContext.Provider value={phoneSearch}>
       <HeaderSlotContext.Provider value={{ slot, toggle: phone ? null : controls.toggleProps }}>
         <SplitPage
           {...(single ? { className: 'ev2-split--single' } : {})}

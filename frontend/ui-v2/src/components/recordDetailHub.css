@@ -136,6 +136,10 @@
 .ev2-rdh__bubble-actions .ev2-rdh__action {
   flex: none;
 }
+/* Copy is on the bubble itself. */
+.ev2-rdh__bubble-actions .ev2-rdh__action--copy {
+  display: none;
+}
 /* The shell already leaves room for the bubble. */
 @media (max-width: 48rem) {
   .ev2-shell .ev2-rdh {

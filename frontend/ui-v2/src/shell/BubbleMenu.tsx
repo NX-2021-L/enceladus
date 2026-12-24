@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { ChevronLeft, ClipboardPaste, Search, X } from 'lucide-react'
+import { ArrowLeft, Search, X } from 'lucide-react'
 import { readClipboard, usePhoneShellStore } from './phoneShell'
 import './bubble.css'
 
@@ -8,7 +8,7 @@ import './bubble.css'
  * ENC-TSK-U41 (io, direction DOC-F85D2E86889F): the phone's one control surface, a glass bubble at the bottom.
  *
  *  - home:   menu mark, up to three places (the open one shows its name), magnifier
- *  - detail: back, the page's own actions (portaled into the slot), magnifier
+ *  - detail: back, the page's own copy and main actions (portaled into the slot), magnifier
  *  - search: field, paste, close, with suggestions directly above
  *
  * It takes everything it shows as props, so it can move into @io-kit/shell unchanged for the other apps.
@@ -51,6 +51,7 @@ export function BubbleMenu(props: BubbleMenuProps) {
   const pageSearch = usePhoneShellStore((s) => s.pageSearch)
   const activeFilters = usePhoneShellStore((s) => s.activeFilters)
   const setDetailSlots = usePhoneShellStore((s) => s.setDetailSlots)
+  const setActionsInBubble = usePhoneShellStore((s) => s.setActionsInBubble)
   const [searchingAt, setSearchingAt] = useState<string | null>(null)
   const [text, setText] = useState('')
   const [bar, setBar] = useState<HTMLElement | null>(null)
@@ -64,6 +65,11 @@ export function BubbleMenu(props: BubbleMenuProps) {
     setDetailSlots(bar && panel ? { bar, panel } : null)
     return () => setDetailSlots(null)
   }, [bar, panel, setDetailSlots])
+
+  useEffect(() => {
+    setActionsInBubble(detail)
+    return () => setActionsInBubble(false)
+  }, [detail, setActionsInBubble])
 
   // A search page shows its own field in this place, as the same bubble.
   if (pageSearch?.isOpen) return null
@@ -152,11 +158,11 @@ export function BubbleMenu(props: BubbleMenuProps) {
             value={text}
             onChange={(event) => setText(event.target.value)}
           />
-          <button type="button" className="ev2-bubble__btn" aria-label="Paste" onClick={() => void paste()}>
-            <ClipboardPaste aria-hidden="true" />
+          <button type="button" className="ev2-bubble__btn ev2-bubble__pill" onClick={() => void paste()}>
+            Paste
           </button>
           <button type="button" className="ev2-bubble__btn" aria-label="Close search" onClick={closeSearch}>
-            <X aria-hidden="true" />
+            <X className="ev2-bubble__small" aria-hidden="true" />
           </button>
         </form>
       </div>
@@ -168,8 +174,9 @@ export function BubbleMenu(props: BubbleMenuProps) {
       {detail ? <div className="ev2-dock__slot" ref={setPanel} /> : null}
       <nav className="ev2-bubble ev2-glass" aria-label="Main">
         {detail && !menuOpen ? (
-          <button type="button" className="ev2-bubble__btn" aria-label="Back" onClick={props.onBack}>
-            <ChevronLeft aria-hidden="true" />
+          <button type="button" className="ev2-bubble__btn ev2-bubble__back" aria-label="Back" onClick={props.onBack}>
+            <ArrowLeft aria-hidden="true" />
+            <span className="ev2-bubble__backword">Back</span>
           </button>
         ) : (
           <button
