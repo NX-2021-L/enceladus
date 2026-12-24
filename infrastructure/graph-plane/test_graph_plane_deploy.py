@@ -139,14 +139,16 @@ class OpsWorkflowTests(unittest.TestCase):
         import pathlib
         root = pathlib.Path(__file__).resolve().parents[2]
         cls.root = root
-        cls.wf = (root / ".github" / "workflows" / "graph-plane-ops.yml").read_text()
+        # the ops job of graph-plane-deploy.yml (the former graph-plane-ops.yml was removed in ENC-TSK-U35)
+        text = (root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        cls.wf = text.split("\n  ops:\n", 1)[1]
 
     def test_gamma_only_and_v4_main_only(self):
         self.assertIn("environment: gamma", self.wf)
         self.assertNotIn("environment: prod", self.wf)
         self.assertIn('refs/heads/v4/main', self.wf)
         self.assertIn("--plane gamma", self.wf)
-        self.assertNotIn("inputs.plane", self.wf)
+        self.assertNotIn("inputs.plane ==", self.wf.split("steps:", 1)[1])
 
     def test_evidence_goes_through_the_function_and_the_function_logs_what_it_serves(self):
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
@@ -193,6 +195,144 @@ class OpsWorkflowTests(unittest.TestCase):
 
     def test_a_real_load_needs_a_vector_mode(self):
         self.assertIn("a real export-load needs vectors", self.wf)
+
+
+class OpsPartRoutingTests(unittest.TestCase):
+    """ENC-TSK-U35: part ops of graph-plane-deploy.yml. GitHub dispatches only a workflow whose file is on the default branch, and
+    graph-plane-deploy.yml is on main while graph-plane-ops.yml is on v4/main only. The ops part is gamma only and v4/main only, runs the
+    same steps as graph-plane-ops.yml inline, and every other part skips it."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            raise unittest.SkipTest("PyYAML not installed")
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cls.wf = yaml.safe_load((root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+        cls.jobs = cls.wf["jobs"]
+        cls.inputs = cls.wf[True]["workflow_dispatch"]["inputs"] if True in cls.wf else cls.wf["on"]["workflow_dispatch"]["inputs"]
+
+    def test_the_dispatch_stays_inside_github_limit_of_25_inputs(self):
+        # docs.github.com, workflow syntax, on.workflow_dispatch.inputs: at most 25 top-level properties, 65,535 characters of payload
+        self.assertLessEqual(len(self.inputs), 25)
+        for name in ("command", "graph", "dry_run", "vectors"):
+            self.assertIn(name, self.inputs)
+            self.assertFalse(self.inputs[name]["required"], name)
+        self.assertIn("ops", self.inputs["part"]["options"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes"])
+        self.assertEqual(self.inputs["vectors"]["options"], ["none", "vecf32", "plain", "skip"])
+        # GitHub (and actionlint) reject an empty choice option: nothing in the dispatch block may offer one
+        for name, spec in self.inputs.items():
+            for option in spec.get("options", []):
+                self.assertTrue(str(option), name)
+
+    def _first_step(self):
+        steps = self.jobs["prepare"]["steps"]
+        first = steps[0]
+        self.assertEqual(first["if"], "inputs.part == 'ops'")
+        return first
+
+    def _run_refusal(self, plane, ref):
+        import subprocess
+        first = self._first_step()
+        r = subprocess.run(["bash", "-c", first["run"]], env={"PLANE": plane, "GITHUB_REF": ref, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_ops_on_production_is_refused_in_the_first_step(self):
+        code, out = self._run_refusal("prod", "refs/heads/v4/main")
+        self.assertNotEqual(code, 0)
+        self.assertIn("gamma plane only", out)
+
+    def test_ops_on_any_ref_but_v4_main_is_refused_in_the_first_step(self):
+        for ref in ("refs/heads/main", "refs/heads/agent/x", "refs/tags/v1"):
+            code, out = self._run_refusal("gamma", ref)
+            self.assertNotEqual(code, 0, ref)
+            self.assertIn("v4/main only", out)
+
+    def test_ops_on_gamma_from_v4_main_passes_the_first_step(self):
+        self.assertEqual(self._run_refusal("gamma", "refs/heads/v4/main")[0], 0)
+
+    def test_the_first_step_runs_before_anything_that_touches_the_repository_or_aws(self):
+        steps = self.jobs["prepare"]["steps"]
+        self.assertNotIn("uses", steps[0])
+        self.assertNotIn("aws", steps[0]["run"].lower().replace("::error::", ""))
+
+    def test_stack_steps_of_prepare_skip_ops(self):
+        gated = ("Resolve the engine image pin", "Validate every input", "Refuse production while", "Persistent-cost scan", "Lint the graph plane", "Resolve stack, template")
+        for name in gated:
+            step = next(s for s in self.jobs["prepare"]["steps"] if s.get("name", "").startswith(name))
+            self.assertIn("inputs.part != 'ops'", str(step["if"]), name)
+
+    def test_health_gate_plan_and_apply_skip_ops(self):
+        for name in ("health_gate", "plan", "apply"):
+            self.assertIn("inputs.part != 'ops'", str(self.jobs[name]["if"]), name)
+
+    def test_the_ops_job_runs_only_for_ops_on_gamma_in_the_gamma_environment(self):
+        job = self.jobs["ops"]
+        cond = str(job["if"])
+        self.assertIn("inputs.part == 'ops'", cond)
+        self.assertIn("inputs.plane == 'gamma'", cond)
+        self.assertEqual(job["environment"], "gamma")
+        self.assertEqual(job["needs"], "prepare")
+        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertNotIn("prod", str(job).replace("production", ""))
+        self.assertEqual([j for j in self.jobs if "'ops'" in str(self.jobs[j].get("if", "")) and "== 'ops'" in str(self.jobs[j]["if"])], ["ops"])
+
+    def test_the_ops_job_refuses_other_refs_again_and_validates_the_inputs(self):
+        names = [s.get("name") for s in self.jobs["ops"]["steps"]]
+        self.assertEqual(names[0], "Refuse refs other than v4/main")
+        self.assertIn("refs/heads/v4/main", self.jobs["ops"]["steps"][0]["run"])
+        validate = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
+        for must in ("probe|statement-run|export-load", "^[A-Za-z0-9._-]{1,64}$", "a real export-load needs vectors"):
+            self.assertIn(must, validate)
+
+    def test_the_ops_job_runs_the_script_for_gamma_only_with_the_function_sink(self):
+        mine = {s["name"]: s for s in self.jobs["ops"]["steps"]}
+        run = mine["Run the script"]["run"]
+        self.assertIn("graph_plane_ops.py", run)
+        self.assertIn("--plane gamma", run)
+        self.assertIn("--evidence-sink function", run)
+        self.assertNotIn("inputs.plane", run)
+        self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS"})
+        # every command the workflow offers is a command the script has
+        script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
+        for command in self.inputs["command"]["options"]:
+            self.assertIn(f'"{command}"', script, command)
+
+    def _validate(self, command, graph, dry_run, vectors):
+        import subprocess
+        run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.returncode
+
+    def test_the_input_checks_behave(self):
+        self.assertEqual(self._validate("probe", "ops-scratch", "true", ""), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "true", ""), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "true", "none"), 0)
+        self.assertNotEqual(self._validate("export-load", "enceladus-trial", "false", "none"), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "false", "vecf32"), 0)
+        self.assertNotEqual(self._validate("export-load", "enceladus-trial", "false", ""), 0)
+        self.assertNotEqual(self._validate("", "ops-scratch", "true", ""), 0)
+        self.assertNotEqual(self._validate("drop", "ops-scratch", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "bad graph;rm", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "x" * 65, "true", ""), 0)
+        # ensure-vector-indexes WRITES and has no dry run: a true dry_run would be silently ignored, so it is refused
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "true", "none"), 0)
+        self.assertEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "none"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "vecf32"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "bad key", "false", "none"), 0)
+        # vectors belongs to export-load only
+        self.assertNotEqual(self._validate("probe", "ops-scratch", "true", "skip"), 0)
+        self.assertNotEqual(self._validate("statement-run", "ops-scratch", "true", "plain"), 0)
+
+    def test_no_new_grant_and_no_billed_resource(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        ops_block = text.split("\n  ops:\n", 1)[1]
+        for forbidden in ("cloudformation deploy", "create-stack", "put-role-policy", "attach-role-policy", "create-function", "run-instances"):
+            self.assertNotIn(forbidden, ops_block)
 
 
 class WorkflowConditionTests(unittest.TestCase):

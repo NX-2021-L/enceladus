@@ -4424,6 +4424,7 @@ Resources:
 
   GraphConnectivityAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-graph-connectivity-low${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -4537,6 +4538,12 @@ Resources:
       # FeedPublisherSqsTrigger above.
       FunctionResponseTypes:
         - ReportBatchItemFailures
+      # ENC-ISS-982: at most two concurrent invocations. On 2026-12-21 about 100 records closed in 30 s ran in
+      # parallel (237 invocations in 10 minutes), deadlocked on one Neo4j hub node and timed out at 60 s, and 77
+      # messages reached the dead-letter queue. Two is the smallest value Lambda accepts; FIFO order per record
+      # is unchanged. (Production render differs from before by exactly this property.)
+      ScalingConfig:
+        MaximumConcurrency: 2
       Enabled: !If [IsGamma, false, true]
 
   # ---------------------------------------------------------------------------
@@ -4601,6 +4608,91 @@ Resources:
           - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"NewImage":{"record_type":{"S":[{"anything-but":"reference"}]},"write_kind":{"S":[{"anything-but":["marker"]}]}}}}'
           - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"NewImage":{"record_type":{"S":[{"anything-but":"reference"}]},"write_kind":{"S":[{"exists":false}]}}}}'
           - Pattern: '{"eventName":["REMOVE"],"dynamodb":{"OldImage":{"record_type":{"S":[{"anything-but":"reference"}]}}}}'
+      Enabled: true
+
+  # ENC-ISS-983 (ENC-TSK-T75-0N): the three agent stores reached the gamma graph only through the Pipes into
+  # GraphSyncQueue, whose consumer GraphSyncSqsTrigger is off on gamma since 2026-11-05, so no agent session,
+  # agent type or credential has been projected there since. Direct stream mappings, gamma only, in the style
+  # of the tracker mapping above (no parallel factor: agent records are few and ordered per item).
+  GraphSyncAgentOnFailureQueue:
+    Type: AWS::SQS::Queue
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      QueueName: !Sub "devops-graph-sync-agent-onfailure${EnvironmentSuffix}"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: enceladus
+
+  GraphSyncAgentSessionsStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentSessionsStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
+      Enabled: true
+
+  GraphSyncAgentTypesStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentTypesStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
+      Enabled: true
+
+  GraphSyncAgentCredentialsStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentCredentialsStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
       Enabled: true
 
   # ENC-TSK-S28-0E: on-failure destination for GraphSyncDocumentsStreamTrigger (14-day retention).
@@ -4957,95 +5049,23 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt IntentClassifierTrainingSchedule.Arn
 
-  IntentTrainingCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-intent-training-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K02 cost-preflight guard: 7-day invocation window; weekly cadence
-        should be <=1/week (threshold 2 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "devops-intent-classifier-training${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 2
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: IntentTrainingCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K03 / FTR-106: nightly unlearning cost-preflight (gamma only).
-  UnlearningCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-unlearning-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K03 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "devops-unlearning-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: UnlearningCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K41 / B66 Ph5: CEE cost-preflight guard (ISS-465). Nightly cadence
   # (1/day, EventBridge per-invocation, no standing compute) is far below the
   # threshold; 512MB/300s ceiling per run keeps a full-corpus scan well under
   # $1/mo even at max duration every night. 7-day invocation window mirrors
   # the K02/K03 sibling alarms; breach indicates a runaway/duplicate schedule.
-  CorpusEntropyEngineCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-corpus-entropy-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K41 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "enceladus-corpus-entropy-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: CorpusEntropyEngineCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K42 / B66 Ph5: GDMP Stage-1 remediation cost-preflight guard
   # (ISS-465). Nightly cadence (1/day, EventBridge per-invocation, no standing
   # compute) is far below the threshold. 7-day invocation window mirrors the
   # K03/K41 sibling alarms; breach indicates a runaway/duplicate schedule.
-  CorpusEntropyGdmpRemediationCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-corpus-entropy-gdmp-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K42 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "enceladus-corpus-entropy-gdmp-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: CorpusEntropyGdmpRemediationCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   DeployCodeBuildFinalizeRule:
     Type: AWS::Events::Rule
@@ -7881,6 +7901,45 @@ Resources:
                   - dynamodb:ListStreams
                 Resource: !ImportValue
                   Fn::Sub: ${DataStackName}-DocumentsStreamArn
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentSessionsStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentSessionsStreamArn
+                - !Ref "AWS::NoValue"
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentTypesStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentTypesStreamArn
+                - !Ref "AWS::NoValue"
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentCredentialsStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentCredentialsStreamArn
+                - !Ref "AWS::NoValue"
       Tags:
         - Key: Project
           Value: enceladus
@@ -9769,6 +9828,7 @@ Resources:
   # Drift alarm — fires when the canonical record disagrees with live S3.
   GovernanceVersionDriftAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-governance-version-drift${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -9789,6 +9849,7 @@ Resources:
   # storage-event recompute Lambda is erroring.
   RecomputeGovernanceErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-recompute-governance-errors${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -9809,6 +9870,7 @@ Resources:
   # The drift-checker itself failing is a blind-spot — alarm on its errors too.
   GovernanceDriftCheckErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-governance-drift-check-errors${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -10833,53 +10895,14 @@ Resources:
   # backend/lambda/governance_mart/lambda_function.py::_emit_heartbeat, which is
   # deliberately not in a finally block and is skipped on dry runs and on
   # full-refresh violations), so a missing datapoint means the work did not land.
-  GovernanceMartHeartbeatAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-governance-mart-heartbeat-missing${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-O81 dead-man's switch: the gamma governance mart has not
-        published a MartLastSuccess heartbeat within the expected daily window.
-        Absence is the alarm condition (TreatMissingData: breaching) because a
-        job that never runs produces no error to alarm on.
-      Namespace: Enceladus/GovernanceMart
-      MetricName: MartLastSuccess
-      Dimensions:
-        - Name: FunctionName
-          Value: !Ref GovernanceMartFunction
-      Statistic: Sum
-      Period: 86400
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
+  # ENC-TSK-T75-0N: GovernanceMartHeartbeatAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-O81 -- the second half. The heartbeat catches "never ran"; this
   # catches "Scheduler tried and could not deliver". GovernanceMartScheduleGamma
   # carries a RetryPolicy and this DLQ, so an exhausted delivery lands here
   # rather than vanishing -- but a dead-letter nobody looks at is the same
   # silence in a different place.
-  GovernanceMartScheduleDlqDepthAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-governance-mart-schedule-dlq-depth${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-O81: the gamma governance mart's EventBridge Scheduler DLQ is
-        non-empty, i.e. a scheduled delivery exhausted its RetryPolicy. Any
-        depth above zero is actionable.
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt GovernanceMartScheduleDlq.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: GovernanceMartScheduleDlqDepthAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   GovernanceAuditStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping
