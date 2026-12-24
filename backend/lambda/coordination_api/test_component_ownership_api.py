@@ -528,6 +528,29 @@ class WriteTests(Base):
         self.assertEqual(self.manifest(), {f"{APP}:api/**": "comp-old"})
 
 
+class LegacyRuleTests(Base):
+    """Contract section 13.1, through the routes that reach the validator."""
+
+    def docs(self, cid, **over):
+        return component(cid, required_transition_type="documentation", transition_type="documentation",
+                         component_class="meta", component_address_class="meta",
+                         component_address=f"meta:{cid}", **over)
+
+    def test_a_type_change_out_of_documentation_needs_a_claim(self):
+        self.seed(self.docs("comp-docs"))
+        resp = self.patch("comp-docs", {"required_transition_type": "code"})
+        self.assertEqual((resp["statusCode"], code_of(resp)), (422, "CLAIMS_REQUIRED"), resp["body"])
+        self.assertEqual(self.row("comp-docs")["required_transition_type"], "documentation")
+
+    def test_a_restore_cannot_make_a_second_documentation_component(self):
+        self.seed(self.docs("comp-old-docs"))
+        self.assertEqual(L._handle_components_deprecate("comp-old-docs", event(), HUMAN)["statusCode"], 200)
+        self.seed(self.docs("comp-docs"))
+        resp = L._handle_components_restore("comp-old-docs", event(), HUMAN)
+        self.assertEqual((resp["statusCode"], code_of(resp)), (409, "DOCUMENTATION_DUPLICATE"), resp["body"])
+        self.assertEqual(self.row("comp-old-docs")["lifecycle_status"], "deprecated")
+
+
 class ProposalTests(Base):
     def test_a_proposal_carries_a_review_and_owns_nothing(self):
         self.seed(component("comp-tools", claims_of("tools/**")))
@@ -682,6 +705,19 @@ class ManifestProposalTests(Base):
         self.assertEqual(self.row("comp-elr")["lifecycle_status"], "approved")
         self.assertEqual(self.manifest()[f"{APP}:tools/elr/**"], "comp-elr")
         self.assertEqual(self.row(ref)["proposal_status"], "approved")
+
+    def test_claims_before_is_the_live_manifest_for_each_set_claims_component(self):
+        """Contract section 13.2."""
+        ref = self.proposed(self.manifest_body(self.changes()))
+        none = {"comp-api": [], "comp-tools": [], "comp-multi": []}
+        self.assertEqual(self.view(ref)["review"]["claims_before"], none)
+        self.assertEqual(self.patch("comp-api", {"ownership_claims": claims_of("api/handler.py")})["statusCode"], 200)
+        self.assertEqual(self.view(ref)["review"]["claims_before"],
+                         {**none, "comp-api": claims_of("api/handler.py")})
+        listed = body_of(self.read(kind="proposal"))["proposals"][0]
+        self.assertEqual(listed["review"]["claims_before"]["comp-api"], claims_of("api/handler.py"))
+        single = self.proposed(proposal_body("comp-one", claims_of("web/**")))
+        self.assertEqual(self.view(single)["review"]["claims_before"], {})
 
     def test_approval_is_all_or_nothing(self):
         ref = self.proposed(self.manifest_body(self.changes()))

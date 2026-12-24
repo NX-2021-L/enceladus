@@ -616,6 +616,14 @@ def _pending_overlaps(proposal: Mapping[str, Any], rows: Iterable[Mapping[str, A
     return out[:MAX_LISTED_CONFLICTS]
 
 
+def _claims_before(proposal: Mapping[str, Any], manifest: Mapping[str, Any]) -> Dict[str, List[str]]:
+    """Contract section 13.2: what each ``set_claims`` component holds in the proposal's
+    repository now; an empty list when it holds nothing there."""
+    ids = [c["component_id"] for c in proposal.get("changes") or [] if c.get("action") == "set_claims"]
+    return {cid: sorted(e["claim"] for e in manifest.get("claims") or [] if e["component_id"] == cid)
+            for cid in ids}
+
+
 def _build_review(
     host: Any, proposal: Mapping[str, Any], judged: Judgement, standing: List[Dict[str, Any]]
 ) -> Tuple[Dict[str, Any], Dict[str, List[Dict[str, str]]]]:
@@ -679,6 +687,7 @@ def _build_review(
         "newly_owned": newly_owned,
         "released_count": released,
         "unowned_after": unowned,
+        "claims_before": _claims_before(proposal, judged.manifests[only]) if only else {},
         "conflicts": [],
         "pending_conflicts": _pending_overlaps(proposal, standing),
         "warnings": judged.warnings,
@@ -1076,12 +1085,13 @@ def refresh_conflicts(
     proposals: List[Tuple[Mapping[str, Any], Dict[str, Any]]],
     rows: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
-    """On a read, a pending proposal's conflicts are those with the manifests as they
-    are now; its file counts stay those of the time it was made. ``proposals`` is
-    [(stored row, view)]; the views are changed in place."""
+    """On a read, a pending proposal's conflicts and ``claims_before`` are those with
+    the manifests as they are now; its file counts stay those of the time it was made.
+    ``proposals`` is [(stored row, view)]; the views are changed in place."""
     pending = [(item, view) for item, view in proposals
                if view.get("proposal_status") == "pending" and item.get("review")
-               and any(c["ownership_claims"] for c in _proposal_changes(item))]
+               and (item.get("proposal_type") == "manifest"
+                    or any(c["ownership_claims"] for c in _proposal_changes(item)))]
     if not pending:
         return
     if rows is None:
@@ -1109,6 +1119,11 @@ def refresh_conflicts(
             "conflicts": found[:MAX_LISTED_CONFLICTS],
             "pending_conflicts": _pending_overlaps(item, rows),
         }
+        repo = _text(item.get("repo"))
+        if item.get("proposal_type") == "manifest" and repo:
+            if repo.lower() not in manifests:
+                manifests[repo.lower()] = store.load_manifest(ddb, host.COMPONENTS_TABLE, repo)
+            view["review"]["claims_before"] = _claims_before(item, manifests[repo.lower()])
 
 
 def _proposal_files(host: Any, ref: str, component_id: str, cursor: str) -> Dict[str, Any]:
