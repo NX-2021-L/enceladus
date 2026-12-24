@@ -4,11 +4,11 @@ No network, no AWS, no credential: the route is a fake (same shape as test_desk_
 
 What these tests hold:
 
-* io_word and head_sha are accepted by github.pr.merge only, sent together or not at all, checked here before any call;
+* io_word and head_sha are accepted by github.pr.merge (and, ENC-TSK-U07-0S, by open and update; ready and label have their own tests), sent together or not at all, checked here before any call;
 * an old merge call reaches the route with exactly the payload it had before (no io_word, no head_sha);
 * the route's answer (on_io_word true), its refusals (HEAD_MOVED, AUDIT_WRITE_FAILED, the two merge refusals) come back
   with their rule and next step, and the next step tells the caller when io_word is the way and when it is not;
-* the schema, the caps copies and the server text carry the two arguments; open and update_branch do not.
+* the schema, the caps copies and the server text carry the two arguments; update_branch, close and reopen do not.
 """
 from __future__ import annotations
 
@@ -76,9 +76,9 @@ def test_a_half_formed_or_malformed_pair_is_refused_before_any_call(over, needle
     assert rt.calls == []
 
 
-@pytest.mark.parametrize("action", ["github.pr.open", "github.pr.update_branch"])
+@pytest.mark.parametrize("action", ["github.pr.update_branch", "github.pr.close", "github.pr.reopen"])
 @pytest.mark.parametrize("name", ["io_word", "head_sha"])
-def test_open_and_update_branch_do_not_accept_the_two_arguments(action, name):
+def test_update_branch_close_and_reopen_do_not_accept_the_two_arguments(action, name):
     rt = Route()
     out = rt.client().write(action, args_for(action, **{name: True if name == "io_word" else HEAD}))
     assert out["error"]["code"] == "UNKNOWN_ARGUMENT" and rt.calls == []
@@ -159,7 +159,7 @@ def test_every_refusal_entry_still_has_a_rule_an_owner_and_a_step():
 
 
 # ------------------------------------------------------------------- the schema, the caps and the text
-def test_the_schema_and_the_caps_copies_carry_the_two_arguments_on_merge_only():
+def test_the_schema_and_the_caps_copies_carry_the_two_arguments_where_they_belong():
     root = Path(__file__).resolve().parents[2]
     copies = [
         root / "tools" / "enceladus-mcp-server" / "parity" / "caps.json",
@@ -173,7 +173,12 @@ def test_the_schema_and_the_caps_copies_carry_the_two_arguments_on_merge_only():
     merge = by_name[MERGE]["inputSchema"]
     assert merge["properties"]["io_word"]["type"] == "boolean" and merge["properties"]["head_sha"]["type"] == "string"
     assert "io_word" not in merge["required"] and "head_sha" not in merge["required"]
-    for name in ("github.pr.open", "github.pr.update_branch"):
+    for name in ("github.pr.open", "github.pr.update"):  # ENC-TSK-U07-0S
+        schema = by_name[name]["inputSchema"]
+        assert schema["properties"]["io_word"]["type"] == "boolean" and schema["properties"]["head_sha"]["type"] == "string"
+        assert "io_word" not in schema["required"] and "head_sha" not in schema["required"]
+        assert "production branch" in schema["properties"]["io_word"]["description"]
+    for name in ("github.pr.update_branch", "github.pr.close", "github.pr.reopen"):
         props = by_name[name]["inputSchema"]["properties"]
         assert "io_word" not in props and "head_sha" not in props
     assert len(caps["actions"]) >= 133

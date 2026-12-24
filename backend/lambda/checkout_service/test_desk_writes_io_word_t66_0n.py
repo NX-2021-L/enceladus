@@ -380,9 +380,9 @@ def test_the_two_merge_refusals_gain_one_sentence_and_the_others_do_not():
     st, out = dw.run("pr_merge", env.deps(), PROJECT, TASK, body())
     assert out["code"] == "PRODUCTION_IS_IOS" and out["message"] == dw.PRODUCTION_RULE + dw.IO_WORD_HINT
     assert "io_word" in out["message"] and "head_sha" in out["message"] and "never io's word" in out["message"]
-    # open and update_branch keep the rule text exactly
+    # open has its own sentence (ENC-TSK-U07-0S), never the merge's; update_branch keeps the rule text exactly
     st, out = dw.run("pr_open", Env(task=task(deploy_target="prod")).deps(), PROJECT, TASK, body())
-    assert out["code"] == "PRODUCTION_IS_IOS" and out["message"] == dw.PRODUCTION_RULE
+    assert out["code"] == "PRODUCTION_IS_IOS" and out["message"] == dw.PRODUCTION_RULE + dw.TEXT_WORD_HINT
     st, out = dw.run("pr_update_branch", Env(task=task(status="pr"), pr=env.pr).deps(), PROJECT, TASK, body())
     assert out["code"] == "PRODUCTION_IS_IOS" and out["message"] == dw.PRODUCTION_RULE
     # the lease refusal is not one of the two
@@ -390,7 +390,7 @@ def test_the_two_merge_refusals_gain_one_sentence_and_the_others_do_not():
     assert out["code"] == "WRITE_VERB_NOT_ALLOWED" and dw.IO_WORD_HINT not in out["message"]
 
 
-def test_open_and_update_branch_ignore_io_word_and_head_sha():
+def test_io_word_changes_nothing_for_an_open_into_the_working_branch_or_for_update_branch():
     env = Env()
     st, out = dw.run("pr_open", env.deps(), PROJECT, TASK, body(io_word=True, head_sha=SHA))
     assert st == 200 and out["created"] is True
