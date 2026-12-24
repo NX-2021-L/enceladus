@@ -628,15 +628,9 @@ def test_an_answer_is_always_plain_json():
 
 def test_module_constants_agree_with_their_sources():
     import desk_commit
-    import yaml
 
-    class Loader(yaml.SafeLoader):
-        pass
-
-    Loader.add_multi_constructor("!", lambda loader, suffix, node: None)
     assert sg.KEEP_SECONDS_DESK_COMMIT > desk_commit.DEADLINE_SECONDS
-    template = os.path.join(HERE, "..", "..", "..", "infrastructure", "cloudformation", "02-compute.yaml")
-    resources = yaml.load(open(template), Loader=Loader)["Resources"]
-    functions = [r["Properties"] for n, r in resources.items() if r["Type"] == "AWS::Lambda::Function" and "Checkout" in n]
-    assert functions and lf._FUNCTION_SECONDS in [f.get("Timeout") for f in functions]
+    template = open(os.path.join(HERE, "..", "..", "..", "infrastructure", "cloudformation", "02-compute.yaml")).read()
+    function = template.split('FunctionName: !Sub "enceladus-checkout-service${EnvironmentSuffix}"', 1)[1].split("AWS::Lambda::Function", 1)[0]
+    assert float(re.search(r"^      Timeout: (\d+)$", function, re.M).group(1)) == lf._FUNCTION_SECONDS
     assert sv.EVIDENCE_POINTS == (sg.COMMITTED, sg.MERGED)
