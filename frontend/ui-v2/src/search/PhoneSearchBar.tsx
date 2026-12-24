@@ -1,0 +1,296 @@
+import { useRef, useState, type ReactNode } from 'react'
+import { Check, Search, SlidersHorizontal, X } from 'lucide-react'
+import { fieldOf } from '@io-kit/search'
+import type { IndexRow, PropertyDef, Query, Token } from '@io-kit/search'
+import type { FilterInputProps, SortOption } from '@io-kit/search-ui'
+import { Button } from '../design-system'
+import { PhoneSheet } from '../shell/PhoneSheet'
+import { readClipboard, typeInto, usePhoneShellStore } from '../shell/phoneShell'
+
+/**
+ * ENC-TSK-U41 (design hand-back DOC-3B0EBD88F202): a search page's bubble on phones.
+ *
+ *  - one row: the field, filters, paste, close
+ *  - with filters on, a row above it: how many, how many records are left, clear
+ *  - the filter sheet, which also holds the sort
+ *
+ * Saved filters, dates and every other property stay in the kit's own sheet, one tap further ("More filters").
+ */
+export interface PhoneSearch {
+  close: () => void
+  rows: readonly IndexRow[]
+  sortOptions: SortOption[]
+  sortId: string
+  onSortChange: (id: string) => void
+}
+
+/** The groups of the sheet, by property; a page that lacks the property, or its values, lacks the group. */
+const CHIP_GROUPS = ['record_type', 'status']
+const SELECT_GROUP = 'project_id'
+const SEGMENT_GROUP = 'priority'
+/** A status list runs to dozens; the rarer ones are under "More filters". */
+const CHIPS_SHOWN = 8
+
+const isFreeText = (token: Token) => !token.propertyKey
+const words = (value: string) => {
+  const text = value.replace(/[-_]+/g, ' ')
+  return text.charAt(0).toUpperCase() + text.slice(1)
+}
+const valuesOf = (token: Token): string[] =>
+  Array.isArray(token.value)
+    ? token.value.map(String)
+    : typeof token.value === 'object'
+      ? []
+      : String(token.value).split(',').map((value) => value.trim())
+const isChoice = (token: Token, key: string) => token.propertyKey === key && (token.operator === '=' || token.operator === 'in')
+
+/** The values chosen for one property. */
+export const chosenFor = (query: Query, key: string): string[] =>
+  query.tokens.filter((token) => isChoice(token, key)).flatMap(valuesOf)
+
+/** The query with exactly these values chosen for one property; everything else in it is kept. */
+export function withChosen(query: Query, key: string, values: string[]): Query {
+  const rest = query.tokens.filter((token) => !isChoice(token, key))
+  if (values.length === 0) return { ...query, tokens: rest }
+  return { ...query, tokens: [...rest, { propertyKey: key, operator: '=', value: values.length === 1 ? values[0]! : values }] }
+}
+
+/** Every value of a property in the whole collection, most used first, so a chip never vanishes once another is on. */
+function valuesIn(rows: readonly IndexRow[], key: string): string[] {
+  const counts = new Map<string, number>()
+  for (const row of rows) {
+    const field = fieldOf(row, key)
+    for (const value of Array.isArray(field) ? field : [field]) {
+      if (value !== undefined && value !== null && value !== '') counts.set(String(value), (counts.get(String(value)) ?? 0) + 1)
+    }
+  }
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([value]) => value)
+}
+
+const resultsLabel = (count: number) => `${count.toLocaleString('en-US')} ${count === 1 ? 'result' : 'results'}`
+
+function Group({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="ev2-pfs__group" role="group" aria-label={label}>
+      <span className="ev2-pfs__label">{label}</span>
+      {children}
+    </div>
+  )
+}
+
+function FilterSheet({
+  search,
+  properties,
+  query,
+  onQueryChange,
+  onClear,
+  onMore,
+  onClose,
+}: Pick<FilterInputProps, 'properties' | 'query' | 'onQueryChange'> & {
+  search: PhoneSearch
+  onClear: () => void
+  onMore: () => void
+  onClose: () => void
+}) {
+  const count = usePhoneShellStore((s) => s.resultCount)
+  const groupOf = (key: string): { property: PropertyDef; values: string[]; chosen: string[] } | null => {
+    const property = properties.find((p) => p.key === key)
+    const values = property ? valuesIn(search.rows, key) : []
+    return property && values.length > 0 ? { property, values, chosen: chosenFor(query, key) } : null
+  }
+  const choose = (key: string, values: string[]) => onQueryChange(withChosen(query, key, values))
+  const project = groupOf(SELECT_GROUP)
+  const priority = groupOf(SEGMENT_GROUP)
+  const ownKeys = [...CHIP_GROUPS, SELECT_GROUP, SEGMENT_GROUP]
+  const others = query.tokens.filter((token) => !ownKeys.some((key) => isChoice(token, key)))
+
+  const chips = (key: string) => {
+    const group = groupOf(key)
+    if (!group) return null
+    const shown = [...new Set([...group.values.slice(0, CHIPS_SHOWN), ...group.chosen])]
+    return (
+      <Group key={key} label={group.property.label}>
+        <div className="ev2-pfs__chips">
+          {shown.map((value) => {
+            const on = group.chosen.includes(value)
+            return (
+              <button
+                key={value}
+                type="button"
+                className="ev2-pfs__chip"
+                aria-pressed={on}
+                onClick={() => choose(key, on ? group.chosen.filter((v) => v !== value) : [...group.chosen, value])}
+              >
+                {on ? <Check aria-hidden="true" /> : null}
+                {words(value)}
+              </button>
+            )
+          })}
+        </div>
+      </Group>
+    )
+  }
+
+  return (
+    <PhoneSheet
+      title="Filters and sort"
+      onClose={onClose}
+      footer={
+        <>
+          <Button disabled={query.tokens.length === 0} onClick={onClear}>Clear</Button>
+          <Button variant="primary" onClick={onClose}>{`Show ${resultsLabel(count)}`}</Button>
+        </>
+      }
+    >
+      <div className="ev2-pfs">
+        {chips('record_type')}
+        {project ? (
+          <Group label={project.property.label}>
+            <select
+              className="ev2-pfs__select"
+              aria-label={project.property.label}
+              value={project.chosen.length > 1 ? 'several' : (project.chosen[0] ?? '')}
+              onChange={(event) => choose(SELECT_GROUP, event.target.value ? [event.target.value] : [])}
+            >
+              <option value="">Every project</option>
+              {project.chosen.length > 1 ? <option value="several" disabled>{`${project.chosen.length} projects`}</option> : null}
+              {[...project.values].sort((a, b) => a.localeCompare(b)).map((value) => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </Group>
+        ) : null}
+        {chips('status')}
+        {priority ? (
+          <Group label={priority.property.label}>
+            <div className="ev2-pfs__segments">
+              {['', ...[...priority.values].sort((a, b) => a.localeCompare(b))].map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  className="ev2-pfs__segment"
+                  aria-pressed={value === '' ? priority.chosen.length === 0 : priority.chosen.includes(value)}
+                  onClick={() => choose(SEGMENT_GROUP, value === '' ? [] : [value])}
+                >
+                  {value === '' ? 'Any' : value}
+                </button>
+              ))}
+            </div>
+          </Group>
+        ) : null}
+        <Group label="Sort by">
+          <select
+            className="ev2-pfs__select"
+            aria-label="Sort by"
+            value={search.sortId}
+            onChange={(event) => search.onSortChange(event.target.value)}
+          >
+            {search.sortOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+          </select>
+        </Group>
+        {others.length > 0 ? (
+          <Group label="Also on">
+            <div className="ev2-pfs__chips">
+              {others.map((token, index) => {
+                const label = properties.find((p) => p.key === token.propertyKey)?.label
+                const range = typeof token.value === 'object' && !Array.isArray(token.value)
+                const text = range ? (label ?? 'Range') : `${label ? `${label} ` : ''}${valuesOf(token).join(', ')}`
+                return (
+                  <button
+                    key={`${index}-${text}`}
+                    type="button"
+                    className="ev2-pfs__chip"
+                    aria-label={`Remove ${text}`}
+                    onClick={() => onQueryChange({ ...query, tokens: query.tokens.filter((t) => t !== token) })}
+                  >
+                    {text}
+                    <X aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          </Group>
+        ) : null}
+        <Button variant="link" onClick={onMore}>More filters</Button>
+      </div>
+    </PhoneSheet>
+  )
+}
+
+export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch; field: ReactNode; filter: FilterInputProps }) {
+  const { query, properties, onQueryChange } = filter
+  const count = usePhoneShellStore((s) => s.resultCount)
+  const [sheet, setSheet] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const on = query.tokens.length
+
+  // The kit's own Filter and Clear buttons are in the row under this one, hidden on phones (searchSplit.css): Clear also
+  // lets go of a saved filter, and Filter opens the sheet with saved filters, dates and every property.
+  const kitButton = (which: 'filter' | 'clear') => {
+    const buttons = rootRef.current?.closest('.io-search__controls')?.querySelectorAll<HTMLButtonElement>('.io-search__row2 > button')
+    return which === 'filter' ? buttons?.[0] : buttons?.[buttons.length - 1]
+  }
+  const clear = () => kitButton('clear')?.click()
+  const paste = async () => {
+    const input = rootRef.current?.querySelector('input')
+    const text = await readClipboard()
+    if (!input) return
+    if (text) typeInto(input, text)
+    input.focus({ preventScroll: true })
+  }
+  const summary = query.tokens.every(isFreeText)
+    ? `“${query.tokens.flatMap(valuesOf).join(' ')}”`
+    : `${on} ${on === 1 ? 'filter' : 'filters'} on`
+
+  return (
+    <div className="ev2-phone-search" ref={rootRef}>
+      {on > 0 ? (
+        <div className="ev2-phone-search__row">
+          <button
+            type="button"
+            className="ev2-bubble__btn ev2-phone-search__on"
+            aria-label={`Filters and sort, ${summary}`}
+            aria-haspopup="dialog"
+            onClick={() => setSheet(true)}
+          >
+            <SlidersHorizontal className="ev2-bubble__small" aria-hidden="true" />
+            <span className="ev2-bubble__pilltext">{summary}</span>
+          </button>
+          <span className="ev2-phone-search__count">{resultsLabel(count)}</span>
+          <button type="button" className="ev2-bubble__btn ev2-phone-search__clear" onClick={clear}>Clear</button>
+        </div>
+      ) : null}
+      <div className="ev2-phone-search__row">
+        <Search className="ev2-bubble__lead" aria-hidden="true" />
+        {field}
+        {on > 0 ? null : (
+          <button
+            type="button"
+            className="ev2-bubble__btn"
+            aria-label="Filters and sort"
+            aria-haspopup="dialog"
+            onClick={() => setSheet(true)}
+          >
+            <SlidersHorizontal className="ev2-bubble__small" aria-hidden="true" />
+          </button>
+        )}
+        <button type="button" className="ev2-bubble__btn ev2-bubble__pill" onClick={() => void paste()}>Paste</button>
+        <button type="button" className="ev2-bubble__btn" aria-label="Close search" onClick={search.close}>
+          <X className="ev2-bubble__small" aria-hidden="true" />
+        </button>
+      </div>
+      {sheet ? (
+        <FilterSheet
+          search={search}
+          properties={properties}
+          query={query}
+          onQueryChange={onQueryChange}
+          onClear={clear}
+          onMore={() => {
+            setSheet(false)
+            kitButton('filter')?.click()
+          }}
+          onClose={() => setSheet(false)}
+        />
+      ) : null}
+    </div>
+  )
+}

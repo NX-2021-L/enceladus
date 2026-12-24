@@ -1,0 +1,355 @@
+/* ENC-TSK-U41: glass, and the phone's sheets, buttons and input boxes. Phones only (48rem and below).
+ * Values: design hand-back DOC-3B0EBD88F202.
+ *
+ * Glass goes on what floats (the bubble, its panels, the menu, sheets, the top edge), never on page content and never
+ * on glass. On the bubble's glass, text and icons are var(--text) only, so they read over any page. */
+:root {
+  --ev2-glass-fill: color-mix(in srgb, var(--surface-raised) 72%, transparent);
+  --ev2-glass-filter: blur(1.25rem) saturate(1.6);
+  --ev2-glass-border: var(--border-strong);
+  --ev2-glass-shadow: var(--shadow-lg);
+  --ev2-bubble-h: 3.75rem;
+  --ev2-bubble-inset: 0.625rem;
+  /* What a page must leave free at its end so its last row clears the bubble. */
+  --ev2-bubble-clear: calc(var(--ev2-bubble-h) + max(var(--ev2-bubble-inset), var(--io-safe-bottom)) + var(--space-4));
+  /* Sheets, the menu and notes hold more text than the bubble, so their glass is denser. */
+  --ev2-sheet-fill: color-mix(in srgb, var(--surface-raised) 82%, transparent);
+  --ev2-sheet-border: var(--border);
+  --ev2-sheet-radius: 1.75rem;
+  --ev2-field-radius: var(--radius-xl);
+}
+
+/* Solid wherever blur is missing or unwanted: text must never sit on a see-through panel without it. */
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  :root {
+    --ev2-glass-fill: var(--surface-raised);
+    --ev2-sheet-fill: var(--surface-raised);
+    --ev2-sheet-border: var(--border-strong);
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root {
+    --ev2-glass-fill: var(--surface-raised);
+    --ev2-glass-filter: none;
+    --ev2-sheet-fill: var(--surface-raised);
+    --ev2-sheet-border: var(--border-strong);
+  }
+}
+
+.ev2-glass {
+  border: 1px solid var(--ev2-glass-border);
+  background: var(--ev2-glass-fill);
+  box-shadow: var(--ev2-glass-shadow);
+  -webkit-backdrop-filter: var(--ev2-glass-filter);
+  backdrop-filter: var(--ev2-glass-filter);
+}
+
+@media (max-width: 48rem) {
+  /* The design system injects its component CSS at run time, after this file, so each rule below carries one more
+   * selector than the rule it changes. Heights go through the tokens the components already read. */
+  :root:root {
+    --control-h: 2.75rem;
+    --v2-control-height: 2.75rem;
+    --v2-control-height-sm: 2.75rem;
+  }
+  /* Inline copy glyphs sit inside a line of text: their box stays small, or every row grows. */
+  :root .enc-copy {
+    --control-h: 2rem;
+  }
+
+  /* ---- Buttons ---- */
+  :root .ev2-btn,
+  :root .ev2-tb,
+  :root .ev2-bd__trigger,
+  :root .ev2-rdh__action {
+    border-radius: var(--radius-pill);
+  }
+  :root .ev2-btn {
+    font-size: var(--text-base);
+  }
+  :root .ev2-btn.ev2-btn--normal,
+  :root .ev2-btn.ev2-btn--normal:hover:not(:disabled),
+  :root .ev2-rdh__action,
+  :root .ev2-rdh__action:hover:not(:disabled) {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-raised);
+    color: var(--text);
+  }
+  :root .ev2-btn.ev2-btn--normal:active:not(:disabled),
+  :root .ev2-rdh__action:active:not(:disabled) {
+    background: var(--enc-slate);
+  }
+  :root .ev2-btn.ev2-btn--primary,
+  :root .ev2-btn.ev2-btn--primary:hover:not(:disabled),
+  :root .ev2-rdh__action.ev2-rdh__modal-submit,
+  :root .ev2-rdh__action.ev2-rdh__modal-submit:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--text-on-accent);
+  }
+  :root .ev2-btn.ev2-btn--primary:active:not(:disabled),
+  :root .ev2-rdh__action.ev2-rdh__modal-submit:active:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  :root .ev2-btn.ev2-btn--link,
+  :root .ev2-btn.ev2-btn--link:hover:not(:disabled) {
+    padding-inline: var(--space-4);
+    color: var(--link-hover);
+    text-decoration: none;
+  }
+  :root .ev2-btn.ev2-btn--link:active:not(:disabled) {
+    background: var(--tint-teal-20);
+  }
+  :root .ev2-btn.ev2-btn--danger,
+  :root .ev2-btn.ev2-btn--danger:hover:not(:disabled) {
+    border-color: var(--enc-red);
+    background: var(--enc-red);
+    color: var(--text-on-accent);
+  }
+  :root .ev2-btn.ev2-btn--danger:active:not(:disabled) {
+    background: var(--enc-red-light);
+  }
+
+  /* ---- Choices ---- */
+  :root .ev2-seg {
+    padding: var(--space-0);
+    border-radius: var(--radius-pill);
+  }
+  :root .ev2-seg .ev2-seg__btn {
+    min-height: var(--control-h);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+  :root .ev2-seg .ev2-seg__btn--sel {
+    background: var(--enc-slate);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  :root .ev2-tab {
+    min-height: var(--control-h);
+  }
+  :root .ev2-checkbox,
+  :root .ev2-radio,
+  :root .ev2-toggle {
+    min-height: var(--control-h);
+    align-items: center;
+  }
+  :root .ev2-checkbox .ev2-checkbox__box,
+  :root .ev2-table .ev2-table__cb,
+  :root .ev2-radio .ev2-radio__dot {
+    width: 1.5rem;
+    height: 1.5rem;
+    margin-top: var(--space-0);
+  }
+  /* The component queue sizes every span in the cell for the thumb, the drawn box too; the outer one is enough. */
+  :root .ev2-table .ev2-table__cb {
+    min-width: 0;
+    min-height: 0;
+  }
+  :root .ev2-table .ev2-table__sel > span {
+    justify-content: flex-start;
+  }
+  /* Small controls that sit outside the button component: the thumb gets 44px, the drawing stays where it was. */
+  :root .ev2-header__actions > button:not([class]),
+  :root .ev2-alert .ev2-alert__dismiss,
+  :root .ev2-flash .ev2-flash__dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--control-h);
+    min-height: var(--control-h);
+  }
+  :root .ev2-header__actions > button:not([class]) {
+    margin-inline-end: calc(-1 * var(--space-3));
+  }
+  :root .ev2-alert .ev2-alert__dismiss,
+  :root .ev2-flash .ev2-flash__dismiss {
+    margin: calc(-1 * var(--space-3));
+  }
+  :root .ev2-copy::after {
+    content: '';
+    position: absolute;
+    inset: calc(-1 * var(--space-2));
+  }
+  :root .ev2-esc__idlink {
+    min-height: var(--control-h);
+  }
+  /* The larger buttons no longer fit beside every title: they go below it when its longest word needs the room. The
+   * header sets min-width inline. */
+  :root .ev2-header--h1 {
+    flex-wrap: wrap;
+  }
+  :root .ev2-header--h1 > :first-child {
+    flex: 1 1 0;
+    min-width: min-content !important;
+  }
+  /* An id that wraps keeps whole ends on both lines. */
+  :root code {
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+  :root .ev2-toggle .ev2-toggle__track {
+    box-sizing: border-box;
+    width: 3.25rem;
+    height: 2rem;
+    border-radius: var(--radius-pill);
+  }
+  :root .ev2-toggle .ev2-toggle__knob {
+    width: 1.75rem;
+    height: 1.75rem;
+  }
+  :root .ev2-toggle--on .ev2-toggle__track .ev2-toggle__knob {
+    transform: translateX(1.25rem);
+  }
+
+  /* ---- Input boxes: 16px text, so iOS never zooms the page to them ---- */
+  :root .ev2-input,
+  :root .ev2-select__trigger,
+  :root .ev2-multi__trigger,
+  :root .ev2-date__trigger,
+  :root .ev2-textarea,
+  :root .ev2-esc__textarea,
+  :root .ev2-reg__search,
+  :root .ev2-queue__input,
+  :root .ev2-rdh__note-textarea {
+    border-color: var(--border);
+    border-radius: var(--ev2-field-radius);
+    background: var(--surface-sunken);
+    font-size: var(--text-base);
+  }
+  :root .ev2-textarea,
+  :root .ev2-esc__textarea,
+  :root .ev2-rdh__note-textarea {
+    min-height: 5.75rem;
+    padding: 0.625rem 0.875rem;
+  }
+  :root .ev2-input .ev2-input__field {
+    font-size: var(--text-base);
+  }
+  :root .ev2-input .ev2-input__field::placeholder,
+  :root .ev2-textarea::placeholder,
+  :root .ev2-esc__textarea::placeholder,
+  :root .ev2-rdh__note-textarea::placeholder {
+    color: var(--text-dim);
+  }
+  :root .ev2-input.ev2-input--focused,
+  :root .ev2-textarea:focus,
+  :root .ev2-esc__textarea:focus,
+  :root .ev2-rdh__note-textarea:focus {
+    border-color: var(--accent);
+    outline: 2px solid var(--tint-teal-50);
+    outline-offset: 0;
+    box-shadow: none;
+  }
+
+  /* ---- Sheets: glass that floats clear of all three edges ---- */
+  .io-sheet[data-side='bottom'] .io-sheet__scrim {
+    background: var(--tint-void-60);
+  }
+  .io-sheet[data-side='bottom'] .io-sheet__panel,
+  .io-sheet[data-side='bottom'][data-full='true'] .io-sheet__panel {
+    width: auto;
+    flex: 1;
+    min-width: 0;
+    height: auto;
+    max-height: calc(100% - var(--ev2-sheet-top) - max(var(--ev2-bubble-inset), var(--io-safe-bottom)));
+    margin: var(--space-0) max(var(--ev2-bubble-inset), var(--io-safe-right))
+      max(var(--ev2-bubble-inset), var(--io-safe-bottom)) max(var(--ev2-bubble-inset), var(--io-safe-left));
+    padding: var(--space-2) 0.875rem var(--space-4);
+    border: 1px solid var(--ev2-sheet-border);
+    border-radius: var(--ev2-sheet-radius);
+    background: var(--ev2-sheet-fill);
+    box-shadow: var(--ev2-glass-shadow);
+    -webkit-backdrop-filter: var(--ev2-glass-filter);
+    backdrop-filter: var(--ev2-glass-filter);
+    animation: ev2-sheet-up var(--dur-slow) var(--ease-orbit);
+  }
+  .io-sheet[data-side='bottom'] .io-sheet__panel .io-sheet__header {
+    padding: var(--space-4) var(--space-0) var(--space-2);
+  }
+  .io-sheet[data-side='bottom'] .io-sheet__title {
+    color: var(--text);
+    font-size: var(--text-xl);
+    font-weight: var(--fw-bold);
+  }
+  .io-sheet .io-sheet__close {
+    border: 0;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-2xl);
+  }
+  .io-sheet .io-search__sheetfooter {
+    background: transparent;
+  }
+  .io-sheet .io-search__sheetdone {
+    border-radius: var(--radius-pill);
+  }
+  /* Every box inside a sheet: 44px tall with 16px text, so iOS never zooms to it. Cloudscape lifts its own selectors
+   * with :not(#id) and sizes its fields in px, so nothing short of !important reaches them; only element names are
+   * relied on, never its hashed classes. */
+  .io-sheet .io-sheet__body input,
+  .io-sheet .io-sheet__body select {
+    min-height: var(--control-h-lg) !important;
+    border-radius: var(--ev2-field-radius) !important;
+    font-size: var(--text-base) !important;
+  }
+  .io-sheet .io-search__sheetbody button {
+    min-height: var(--control-h-lg) !important;
+    border-radius: var(--ev2-field-radius) !important;
+  }
+
+  /* The app's own sheets (PhoneSheet.tsx): grab bar, scrolling body, footer that stays. */
+  /* The sheet takes the focus when it opens, for screen readers; a ring round all of it says nothing. */
+  .ev2-psheet .io-sheet__panel:focus-visible {
+    outline: none;
+  }
+  .ev2-psheet .io-sheet__body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ev2-psheet__handle {
+    position: absolute;
+    inset: 0 0 auto;
+    height: var(--space-6);
+    touch-action: none;
+  }
+  .ev2-psheet__handle::before {
+    content: '';
+    position: absolute;
+    top: var(--space-2);
+    left: 50%;
+    width: 2.25rem;
+    height: 0.3125rem;
+    border-radius: var(--radius-pill);
+    background: var(--enc-frost);
+    opacity: 0.6;
+    translate: -50% 0;
+  }
+  .ev2-psheet__scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .ev2-psheet__footer {
+    flex: none;
+    display: flex;
+    gap: var(--space-2);
+    padding-top: var(--space-4);
+  }
+  .ev2-psheet__footer .ev2-btn--primary,
+  .ev2-psheet__footer .ev2-btn--danger {
+    flex: 1;
+  }
+  /* A sheet takes the bubble's place. Hidden, not removed, so focus can return to the button that opened it. */
+  .ev2-shell:has(> .ev2-psheet) :is(.ev2-dock, .io-search__controls) {
+    visibility: hidden;
+  }
+}
+
+@media (max-width: 48rem) and (prefers-reduced-motion: reduce) {
+  .io-sheet[data-side='bottom'] .io-sheet__panel,
+  .io-sheet[data-side='bottom'][data-full='true'] .io-sheet__panel {
+    animation: none;
+  }
+}
