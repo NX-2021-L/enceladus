@@ -7,7 +7,12 @@ What happens to a node whose label differs from the inferred one (said here, not
           written to both.
   AFTER   the match names the inferred label: the edge is written to the inferred-label node only (the placeholder or the real
           node of that label). The node of the other label no longer receives it. Ids come in one label per prefix
-          (ID_PREFIX_TO_LABEL), so that state is an id carried by a node of a foreign label: a data fault, not a normal case."""
+          (ID_PREFIX_TO_LABEL), so that state is an id carried by a node of a foreign label: a data fault, not a normal case.
+
+KNOWN LIMIT (lead's decision, 2026-12-24): in the gamma export of 2026-12-24 03:20Z (7853 nodes, 20939 relationships; census run
+51583703430) 266 of 7853 nodes are Task nodes whose id shape no prefix explains. An edge end with such an id keeps the label-less match
+(correct, never skipped, never a guessed label), which reads every node: slower, not wrong. If the dual-write timings show those writes
+matter, the id shapes are named then and the inference extended."""
 import os
 import re
 import sys
