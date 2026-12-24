@@ -1051,8 +1051,14 @@ def _result_cap_of(engine: Any) -> Optional[int]:
     return cap if cap and cap > 0 else None
 
 
+def function_engine_of(repo: Any) -> Optional["FunctionEngine"]:
+    """The FunctionEngine a repository runs over, or None (Neo4j family, direct FalkorDB connection, any other)."""
+    eng = getattr(repo, "engine", None)
+    return eng if isinstance(eng, FunctionEngine) else None
+
+
 def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param: str, cursor_column: str, page_size: int,
-               start: Any, deadline: Optional[float] = None) -> Iterable[List[Dict[str, Any]]]:
+               start: Any, deadline: Optional[float] = None, advance: Optional[Callable[[Any], Any]] = None) -> Iterable[List[Dict[str, Any]]]:
     """Yield the pages of a read whose statement orders by ``cursor_column`` and takes ``$cursor_param`` (rows strictly after
     it) and LIMIT ``page_size`` itself. ``start`` is required and must not be None (in Cypher ``x > null`` is null: no rows,
     and the read would end as if complete). The cursor column MUST be unique per row (for the edges of the projection load
@@ -1072,6 +1078,8 @@ def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param:
         if len(rows) < page_size:
             return
         cursor = rows[-1][cursor_column]
+        if advance is not None:  # for a statement that reads ">= $cursor" (an engine id: "id(x) > negative" wraps on FalkorDB)
+            cursor = advance(cursor)
 
 
 NEIGHBORS_PAGE_QUERY = (
