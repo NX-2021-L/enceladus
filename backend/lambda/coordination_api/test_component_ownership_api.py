@@ -320,7 +320,19 @@ class Base(unittest.TestCase):
             return real(**kwargs)
 
         self.ddb.transact_write_items = transact
+        send = API.transact
+
+        def registry_only(host, build):
+            # tools/test_write_kind_stamp_guard_s47_0b.py allowlists API.transact on this promise.
+            def checked():
+                items, tags, result = build()
+                tables = {op["TableName"] for entry in items for op in entry.values()}
+                self.assertLessEqual(tables, {L.COMPONENTS_TABLE})
+                return items, tags, result
+            return send(host, checked)
+
         for patcher in (
+            mock.patch.object(API, "transact", registry_only),
             mock.patch.object(L, "_get_ddb", return_value=self.ddb),
             mock.patch.object(L, "ENABLE_COMPONENT_PROPOSAL", True),
             mock.patch.object(L, "_load_escalation_approver_allowlist", return_value={HUMAN["email"]}),
