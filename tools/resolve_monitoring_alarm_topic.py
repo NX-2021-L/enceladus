@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve the SNS topic ARN the monitoring stack passes as SnsTopicArn (ENC-TSK-T75-0P).
+"""Resolve the SNS topic ARN the monitoring stack passes as SnsTopicArn (ENC-TSK-T75-0O).
 
 The topic is a reviewed value of the plane, not a click in GitHub: envs/<plane>.yaml carries
 monitoring_alarm_topic as a topic NAME ("" = no notification). The monitoring workflow calls this tool with

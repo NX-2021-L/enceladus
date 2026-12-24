@@ -4,7 +4,7 @@ from pathlib import Path
 
 import resolve_monitoring_alarm_topic as t
 
-R, A = "us-west-2", "356364570033"
+R, A = "us-west-2", "123456789012"
 
 
 class ResolveTopicTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class ResolveTopicTests(unittest.TestCase):
 
     def test_arn_value_fails(self):
         with self.assertRaises(t.TopicError):
-            t.resolve_arn('monitoring_alarm_topic: "arn:aws:sns:us-west-2:356364570033:devops-feed-alerts"\n', R, A)
+            t.resolve_arn('monitoring_alarm_topic: "arn:aws:sns:us-west-2:123456789012:devops-feed-alerts"\n', R, A)
 
     def test_bad_characters_fail(self):
         for bad in ("a b", "a/b", "a;b", "a$(x)", "a.b", "../x"):

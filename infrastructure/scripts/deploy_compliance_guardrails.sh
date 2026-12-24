@@ -109,7 +109,7 @@ JSON
   log "[OK] seeded policy '${DOCUMENT_STORAGE_POLICY_ID}' in ${GOVERNANCE_POLICIES_TABLE}"
 }
 
-# ENC-TSK-T75-0P: deploy_dashboard removed. The Enceladus-Agent-Compliance dashboard was deleted on io's word (definition kept
+# ENC-TSK-T75-0O: deploy_dashboard removed. The Enceladus-Agent-Compliance dashboard was deleted on io's word (definition kept
 # in DOC-9088F4ADB837); this script no longer recreates it.
 
 main() {

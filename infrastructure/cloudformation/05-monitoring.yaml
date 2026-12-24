@@ -383,7 +383,7 @@ Resources:
   # ---------------------------------------------------------------------------
 
   # CodeSize stomp sentinel — any Lambda < 1024 bytes
-  # ENC-TSK-T75-0P: CodeSizeMinimumAlarm removed (red since 2026-04-11: the health monitor never publishes LambdaCodeSize because
+  # ENC-TSK-T75-0O: CodeSizeMinimumAlarm removed (red since 2026-04-11: the health monitor never publishes LambdaCodeSize because
   # FUNCTION_NAMES is unset, ENC-ISS-986; the deploy workflow already validates CodeSize after every apply). io decides it by name.
 
   # ENC-TSK-S28-0E: stream-consumer IteratorAge + on-failure queue alarms.
@@ -483,7 +483,7 @@ Resources:
       MetricName: Errors
       Statistic: Sum
       Period: 300
-      # ENC-TSK-T75-0P: sustained, not a burst. Three consecutive 5-minute periods above the threshold (it was one:
+      # ENC-TSK-T75-0O: sustained, not a burst. Three consecutive 5-minute periods above the threshold (it was one:
       # 69 entries into ALARM in 30 days). Replayed over the 30 days of the metric on aligned 5-minute buckets: 0
       # entries (2 of 2: 1; 1 of 1: 10; the real alarm logged 69 because it re-evaluates every minute on sliding windows,
       # so the replay undercounts the old rule).
@@ -606,7 +606,7 @@ Resources:
         - [!Ref SnsTopicArn]
         - !Ref "AWS::NoValue"
 
-  # ENC-TSK-T75-0P (ENC-ISS-982): the graph-sync dead-letter queue must tell someone. Replaces the hand-made, action-less
+  # ENC-TSK-T75-0O (ENC-ISS-982): the graph-sync dead-letter queue must tell someone. Replaces the hand-made, action-less
   # graph-sync-dlq-messages (deleted by io after this one is proven). Production only; the queue name is the one the
   # production data stack creates. It notifies on a CHANGE into ALARM, so it speaks at the next NEW arrival after the queue is empty.
   GraphSyncDlqMessagesAlarm:

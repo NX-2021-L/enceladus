@@ -46,7 +46,7 @@ environment_suffix: "-gamma"
 # fails otherwise). Counts only where the plane-keyed condition FalkorDBStageOn is true; production is unaffected.
 graph_engine_stage: "neo4j"
 codedeploy_app_name: "enceladus-lambda-gamma"
-# ENC-TSK-T75-0P: SNS topic NAME the monitoring stack's alarms notify (empty = nobody notified). Read and checked by cloudformation-monitoring-stack-deploy.yml through tools/resolve_monitoring_alarm_topic.py; gamma stays silent.
+# ENC-TSK-T75-0O: SNS topic NAME the monitoring stack's alarms notify (empty = nobody notified). Read and checked by cloudformation-monitoring-stack-deploy.yml through tools/resolve_monitoring_alarm_topic.py; gamma stays silent.
 monitoring_alarm_topic: ""
 
 # ENC-FTR-090 / ENC-TSK-F59 Phase 1 \u2014 artifact promotion fields.

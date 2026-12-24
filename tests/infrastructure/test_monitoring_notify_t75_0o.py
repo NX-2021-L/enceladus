@@ -1,4 +1,4 @@
-"""ENC-TSK-T75-0P: production alarms that notify, without a flood.
+"""ENC-TSK-T75-0O: production alarms that notify, without a flood.
 
 error-rate is sustained (3 of 3 five-minute periods); the graph-sync dead-letter queue has an alarm of its own
 (production only); the unguarded codesize alarm is gone; every production alarm takes its action from the SnsTopicArn

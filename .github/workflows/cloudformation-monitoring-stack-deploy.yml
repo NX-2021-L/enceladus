@@ -94,7 +94,7 @@ jobs:
           stack_name="${{ github.event.inputs.stack_name || env.DEFAULT_STACK_NAME }}${ENVIRONMENT_SUFFIX}"
           echo "stack_name=${stack_name}" >> "${GITHUB_OUTPUT}"
 
-      # ENC-TSK-T75-0P: the SNS topic the stack's alarms notify is a REVIEWED value of the plane (envs/<plane>.yaml
+      # ENC-TSK-T75-0O: the SNS topic the stack's alarms notify is a REVIEWED value of the plane (envs/<plane>.yaml
       # monitoring_alarm_topic: a topic NAME, "" = nobody notified), never a literal ARN in the template and never a click in
       # GitHub. The ARN is built from this run's region and account. A missing key or a name that is not a plain topic
       # name fails the run before any change set exists (tools/resolve_monitoring_alarm_topic.py, tested).
