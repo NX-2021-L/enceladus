@@ -31,9 +31,9 @@ RANKED_TIE_FIELD = "score"
 INFORMATIVE_COLUMNS = ("fw",)  # rules edges and flow: the flow weight is equal only after a strict reload
 PAGE_SIZES = {"ids_limit": 500, "ranked_limit": 20, "adjacency_limit": 5000}
 RESULT_ORDERED = ("ranked",)
-# The six statements FalkorDB rejects in their Neo4j text (class DIALECT in the list have no rule of their own): the Neo4j text runs on Neo4j, the
+# The seven statements FalkorDB rejects in their Neo4j text (class DIALECT in the list have no rule of their own): the Neo4j text runs on Neo4j, the
 # FalkorDB form (DOC-6605B603BA99) runs on FalkorDB, and the two are compared by these rules.
-DIALECT_RULES = {"R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels"}
+DIALECT_RULES = {"R12": "ids", "R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels"}
 SPECIAL_RULES = ("neighbors", "path", "pathway", "export_nodes", "export_rels")
 EXPORT_PAGES = {"neo4j": {"export_nodes": 500, "export_rels": 500}, "falkordb": {"export_nodes": 200, "export_rels": 1000}}
 

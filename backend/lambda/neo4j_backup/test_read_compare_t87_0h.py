@@ -90,10 +90,10 @@ def dialect_rows(stmt_id, params, engine):
 
 def rows_for(stmt_id, params, engine="neo4j"):
     """The same rows on both engines, deterministic from the statement id and its parameters."""
-    if LISTED[stmt_id]["class"] == "DIALECT":
+    if canon.rule_of(LISTED[stmt_id]) in canon.SPECIAL_RULES:
         return dialect_rows(stmt_id, params, engine)
     anchor = params.get("record_id") or params.get("rid") or "ALL"
-    rule = LISTED[stmt_id]["rule"]
+    rule = canon.rule_of(LISTED[stmt_id])
     if rule == "ranked":
         return ["rid", "score"], [{"rid": "ENC-TSK-%s-%d" % (anchor[-3:], i), "score": 3.0 if i < 2 else 1.0 / (i + 1)} for i in range(5)]
     if rule == "count":
@@ -373,10 +373,10 @@ def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=N
 def test_equal_engines_pass_and_every_statement_is_accounted_for():
     ev, lam = run_command()
     assert ev["passed"] is True and ev["differing_statements"] == []
-    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 43 and len(ALL_IDS) == 49
+    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 49
     assert len(ev["refused_by_design"]) == 12 and all(not r["sent_to_engine"] for r in ev["refused_by_design"])
-    assert len(ev["dialect"]) == 6 and ev["dialect_forms_compared"] is True
-    assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R16", "R26", "R51", "R52"}
+    assert len(ev["dialect"]) == 7 and ev["dialect_forms_compared"] is True
+    assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"}
     assert len(lam.events) == 1 and set(lam.events[0]) == {"mode", "run_id"}                  # nothing but the mode and a run id goes to the function
     assert ev["no_row_contents"] is True and "Fix the" not in json.dumps(ev)
 
@@ -444,6 +444,7 @@ def test_only_an_engine_refusal_of_the_text_counts_as_a_rejection_anything_else_
     assert ops.is_engine_refusal("ResponseError Type mismatch: expected List, String, or Null but was Path")
     assert ops.is_engine_refusal("ResponseError FalkorDB currently only supports shortestPaths in WITH or RETURN clauses, errCtx: ...")
     assert ops.is_engine_refusal("ResponseError Unknown function 'elementId'")
+    assert ops.is_engine_refusal("ResponseError Type mismatch: expected List, String, or Null but was VecF32")      # R12
     assert not ops.is_engine_refusal("Unknown function 'elementId'")              # no engine error class
     assert not ops.is_engine_refusal("ResponseError Invalid input 'x': expected a")   # a syntax error is not what 6.0.3 said about these texts
     assert not ops.is_engine_refusal("ResponseError Unknown function 'foo'")
@@ -477,7 +478,7 @@ def test_the_shipped_list_and_the_seam_list_are_one_file_once_both_are_on_the_tr
 # ---- the DIALECT forms ----------------------------------------------------------------------------------------------------------
 
 def test_the_falkordb_forms_are_the_engines_own_text_and_the_listed_text_elsewhere():
-    assert "size(n.embedding)" in LISTED["R12"]["statement"] and "$embedding_dim" in FORMS.text(LISTED["R12"])
+    assert "size(n.embedding)" in LISTED["R12"]["statement"] and "$embedding_dim" in FORMS.text(LISTED["R12"]) == LISTED["R12"]["falkordb_form"]
     assert "[:CHILD_OF|R*..2]" in FORMS.text(LISTED["R03"]) and "[:CHILD_OF|R*..5]" in FORMS.text(LISTED["R16"])   # the types minus the Project ones
     assert "BELONGS_TO" not in FORMS.text(LISTED["R03"]).split("shortestPath", 1)[1].split("]", 1)[0]
     assert "id(n) >= $min_id" in FORMS.text(LISTED["R51"]) and "id(r) >= $min_id" in FORMS.text(LISTED["R52"])
@@ -485,12 +486,17 @@ def test_the_falkordb_forms_are_the_engines_own_text_and_the_listed_text_elsewhe
     assert FORMS.text(LISTED["R01"]) == LISTED["R01"]["statement"]
 
 
-def test_the_embedding_dimension_goes_with_the_text_that_needs_it():
+def test_the_parameters_the_list_adds_to_a_falkordb_form_are_sent_with_it():
     seen = []
-    fn = ops.GraphFunction("gamma", "enceladus", invoke=lambda p: seen.append(p) or {"header": [], "rows": [], "counters": {}})
-    ops._falkordb_execute(fn, {"bytes": 0})("RETURN $embedding_dim AS d", {})
-    ops._falkordb_execute(fn, {"bytes": 0})("RETURN 1", {})
-    assert seen[0]["params"] == {"embedding_dim": 256} and seen[1]["params"] == {}
+
+    def invoke(p):
+        seen.append(p)
+        return {"header": [[1, "record_id"]], "rows": [], "counters": {}}
+
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=invoke)
+    ops._falkordb_side(fn, canon, LISTED, ["R12"], None, forms=FORMS)
+    assert seen and all(p["params"]["embedding_dim"] == 256 and p["params"]["limit"] == 500 for p in seen)
+    assert LISTED["R12"]["falkordb_params_added"] == {"embedding_dim": 256}
 
 
 def test_a_path_that_is_longer_on_one_engine_is_reported_by_pair_and_a_missing_export_row_by_key():

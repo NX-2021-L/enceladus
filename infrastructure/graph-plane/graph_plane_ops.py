@@ -2654,8 +2654,6 @@ def read_statements() -> Dict[str, Dict[str, Any]]:
         return {s["id"]: s for s in json.load(fh)["statements"]}
 
 
-EMBEDDING_DIM = 256  # graph_sync/embedding.py EMBEDDING_DIMENSIONS, the length the pipeline enforces
-
 # The FalkorDB forms of the DIALECT statements as DOC-6605B603BA99 writes them (R03/R16 paths, R26 pathway edges). R02 and the export pages are
 # imported from the code that uses them (falkordb_forms.py, the exporter). These two sit in the seam lane's reader branch, which is not on this
 # tree: when it lands, import them from there and delete these copies (the evidence names where each form came from).
@@ -2687,6 +2685,9 @@ class FalkorForms:
 
     def text(self, stmt: Dict[str, Any]) -> str:
         i, listed = stmt["id"], stmt["statement"]
+        if stmt.get("falkordb_form"):  # the list carries this form itself (R12)
+            self.source[i] = "read-statements list falkordb_form"
+            return stmt["falkordb_form"]
         if i == "R02":
             self.source[i] = "graph_query_api/falkordb_forms.py neighbors_cypher"
             return _falkordb_forms().neighbors_cypher("-", "-", None, 2, returns="neighbor, start, path_lists")
@@ -2704,16 +2705,11 @@ class FalkorForms:
         if i == "R52":
             self.source[i] = "neo4j_backup REL_PAGE_CYPHER_FALKORDB"
             return _backup_module().REL_PAGE_CYPHER_FALKORDB
-        if "size(n.embedding)" in listed:  # R12: size() is refused on a vecf32 value; the column is the stored dimension (DOC-6605B603BA99)
-            self.source[i] = "DOC-6605B603BA99 (size(n.embedding) -> $embedding_dim)"
-            return listed.replace("size(n.embedding)", "$embedding_dim")
         return listed
 
 
 def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]]:
     def execute(text: str, params: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, Any]]]:
-        if "$embedding_dim" in text:
-            params = dict(params, embedding_dim=EMBEDDING_DIM)
         body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": text, "params": params, "read_only": True})
         if not isinstance(body, dict) or "rows" not in body:
             if isinstance(body, dict) and body.get("error") == "reply_too_large":
@@ -2742,7 +2738,8 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
         t0 = time.perf_counter()
         before = stats["bytes"]
         try:
-            doc = canon.run_statement(listed[i], execute, titles, row_cap, text=forms.text(listed[i]),
+            extra = listed[i].get("falkordb_params_added") or {}
+            doc = canon.run_statement(listed[i], (lambda text, params, _x=extra: execute(text, dict(params, **_x))), titles, row_cap, text=forms.text(listed[i]),
                                       paging=canon.paging_for("falkordb", canon.rule_of(listed[i])))
         except ReplyTooLarge as exc:
             doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
@@ -2865,10 +2862,11 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
     return evidence
 
 
-# The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the six DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
+# The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the seven DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
 ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
                           "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
-                          "Unknown function 'elementId'")                                                      # R51 R52
+                          "Unknown function 'elementId'",                                                      # R51 R52
+                          "Type mismatch: expected List, String, or Null but was VecF32")                      # R12
 NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOADING", "Connection", "connect", "throttl", "Throttl", "Rate exceeded",
                          "Task timed out", "ECONN", "Broken pipe")
 
