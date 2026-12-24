@@ -3,6 +3,7 @@ environment-profile selection by explicit name, env var, and default;
 unknown-profile fail-fast; and the per-API base-URL override table.
 """
 
+import io
 import os
 import unittest
 from unittest.mock import patch
@@ -180,6 +181,20 @@ class DeprecatedAliasTests(unittest.TestCase):
     def test_cli_choices_accept_the_old_name_but_validity_lists_only_the_new(self):
         self.assertIn("v4-gamma", elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES)
         self.assertNotIn("v4-gamma", elr_profiles.VALID_ENVIRONMENT_PROFILES)
+
+    def test_old_name_prints_one_notice_on_stderr(self):
+        elr_profiles._NOTIFIED_ALIASES.clear()
+        with patch("sys.stderr", new_callable=io.StringIO) as err, patch("sys.stdout", new_callable=io.StringIO) as out:
+            elr_profiles.get_environment_profile("v4-gamma")
+            elr_profiles.get_environment_profile("v4-gamma")
+        self.assertEqual(err.getvalue().count("deprecated"), 1)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_new_name_prints_no_notice(self):
+        elr_profiles._NOTIFIED_ALIASES.clear()
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            elr_profiles.get_environment_profile("gamma")
+        self.assertEqual(err.getvalue(), "")
 
     def test_unknown_name_still_fails(self):
         with self.assertRaises(ValueError):

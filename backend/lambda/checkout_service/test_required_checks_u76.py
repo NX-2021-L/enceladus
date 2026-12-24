@@ -1,0 +1,195 @@
+"""ENC-TSK-U76: the required workflow checks of a task's components at merged-main.
+
+The rules are tested on required_checks.judge with fakes; the wiring through the real lambda_handler with the
+world of fakes of test_scope_gate_u27.py.
+
+Run: python3 -m pytest test_required_checks_u76.py -q
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import required_checks as rc
+from test_scope_gate_u27 import REPO, envelope, lf, world  # noqa: F401  (world is a fixture)
+
+HEAD = "a" * 40
+FLOW = ".github/workflows/design-fidelity.yml"
+ENTRY = f"{REPO}:{FLOW}"
+
+
+def run(conclusion="success", **over):
+    return {"id": 5, "run_number": 1, "run_attempt": 1, "path": FLOW, "event": "pull_request", "head_sha": HEAD,
+            "status": "completed", "conclusion": conclusion, "html_url": "https://github.com/x/runs/5", **over}
+
+
+def deps(rows=None, runs=(), status=200, component_error=None, total=None):
+    rows = {"comp-ui": {"required_checks": [ENTRY]}} if rows is None else rows
+    calls = []
+
+    def component(cid):
+        if component_error:
+            raise component_error
+        return rows.get(cid)
+
+    def github(repo, path, timeout):
+        calls.append(path)
+        if "/pulls/" in path:
+            return status, {"head": {"sha": HEAD}}
+        return status, {"workflow_runs": list(runs), "total_count": len(runs) if total is None else total}
+
+    made = rc.Deps(component=component, github=github)
+    made.calls = calls
+    return made
+
+
+VERDICT = {"result": "pass", "owners": {"comp-ui": 2}}
+TASK = {"checkout_components": ["comp-ui"]}
+
+
+@pytest.fixture
+def enforce(monkeypatch):
+    monkeypatch.setenv(rc.MODE_ENV, "enforce")
+
+
+def judged(made, task=TASK, verdict=VERDICT):
+    return rc.judge(made, task, verdict, REPO, 7)
+
+
+def test_a_successful_run_passes_and_keeps_the_run(enforce):
+    refusal, record = judged(deps(runs=[run()]))
+    assert refusal is None and record["result"] == "pass" and record["head_sha"] == HEAD
+    assert record["checks"][0]["run_id"] == 5 and "runs/5" in rc.note(record)
+
+
+@pytest.mark.parametrize("runs,said", [
+    ([], "missing"),
+    ([run("skipped")], "skipped"),
+    ([run("neutral")], "neutral"),
+    ([run("failure")], "failure"),
+    ([run(None, status="in_progress")], "in_progress"),
+    ([run(head_sha="b" * 40)], "missing"),
+    ([run(event="push")], "missing"),
+    ([run(path=".github/workflows/other.yml")], "missing"),
+    ([run(), run("failure", id=6, run_number=2)], "failure"),
+])
+def test_anything_but_a_successful_newest_run_refuses(enforce, runs, said):
+    refusal, record = judged(deps(runs=runs))
+    assert (refusal["status"], refusal["code"]) == (409, rc.REFUSED) and record["checks"][0]["result"] == said
+
+
+def test_a_ref_after_the_run_path_is_cut(enforce):
+    assert judged(deps(runs=[run(path=f"{FLOW}@refs/heads/x")]))[0] is None
+
+
+@pytest.mark.parametrize("broken", [
+    dict(component_error=RuntimeError("down")),
+    dict(status=500),
+    dict(runs=[run()], total=9999),
+    dict(rows={"comp-ui": {"required_checks": ["not a workflow"]}}),
+])
+def test_what_cannot_be_read_refuses_in_enforce(enforce, broken):
+    refusal, _ = judged(deps(**broken))
+    assert (refusal["status"], refusal["code"]) == (503, rc.UNREADABLE)
+
+
+def test_the_owners_of_changed_files_count_even_when_not_pinned(enforce):
+    refusal, _ = judged(deps(), task={"checkout_components": ["comp-api"], "components": []})
+    assert refusal["code"] == rc.REFUSED
+
+
+def test_the_tasks_current_components_do_not_count(enforce):
+    made = deps()
+    refusal, record = judged(made, task={"checkout_components": ["comp-api"], "components": ["comp-ui"]},
+                             verdict={"result": "pass", "owners": {"comp-api": 1}})
+    assert refusal is None and record is None and made.calls == []
+
+
+def test_no_verdict_refuses_in_enforce(enforce):
+    refusal, _ = judged(deps(rows={}), verdict=None)
+    assert refusal["code"] == rc.NO_VERDICT
+
+
+def test_entries_of_another_repository_do_not_count(enforce):
+    made = deps(rows={"comp-ui": {"required_checks": [f"other/repo:{FLOW}"]}})
+    assert judged(made) == (None, None) and made.calls == []
+
+
+def test_a_component_without_the_field_is_unaffected(enforce):
+    made = deps(rows={"comp-ui": {}})
+    assert judged(made) == (None, None) and made.calls == []
+
+
+@pytest.mark.parametrize("setting", [None, "observe", "nonsense"])
+def test_observe_is_the_default_and_refuses_nothing(monkeypatch, setting):
+    monkeypatch.delenv(rc.MODE_ENV, raising=False)
+    if setting:
+        monkeypatch.setenv(rc.MODE_ENV, setting)
+    refusal, record = judged(deps())
+    assert refusal is None and record["mode"] == "observe" and record["result"] == "fail"
+    assert judged(deps(component_error=RuntimeError("down"))) == (None, None)
+
+
+def test_off_reads_nothing(monkeypatch):
+    monkeypatch.setenv(rc.MODE_ENV, "off")
+    made = deps()
+    assert judged(made) == (None, None) and made.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Through the handler
+# ---------------------------------------------------------------------------
+
+
+def at_pr(w):
+    w.ready("comp-a")
+    assert w.committed(w.push({"a/one.py": "a2"}))[0] == 200
+    assert w.advance("pr")[0] == 200
+    w.merge(7)
+    return w
+
+
+def wire(monkeypatch, conclusion):
+    """comp-a requires the workflow; its run on the merged head concluded ``conclusion``."""
+    def github(repo, path, timeout):
+        if "/pulls/" in path:
+            return 200, {"head": {"sha": HEAD}}
+        return 200, {"workflow_runs": [run(conclusion)], "total_count": 1}
+
+    monkeypatch.setattr(lf, "_required_checks_deps", lambda: rc.Deps(
+        component=lambda cid: {"required_checks": [ENTRY]} if cid == "comp-a" else None, github=github))
+
+
+def test_merged_main_is_refused_and_writes_nothing(world, monkeypatch, enforce):
+    w = at_pr(world("observe"))
+    wire(monkeypatch, "skipped")
+    before = len(w.patches), len(w.worklog)
+    status, code, env = envelope(w.merged_main(7))
+    assert (status, code) == (409, rc.REFUSED) and w.task["status"] == "pr"
+    assert (len(w.patches), len(w.worklog)) == before
+    assert env["details"]["checks"][0]["result"] == "skipped"
+
+
+def test_merged_main_passes_and_the_run_is_kept_on_the_task(world, monkeypatch, enforce):
+    w = at_pr(world("observe"))
+    wire(monkeypatch, "success")
+    status, body = w.merged_main(7)
+    assert status == 200 and w.task["status"] == "merged-main" and body["required_checks"]["result"] == "pass"
+    assert [t for t in w.worklog if "[REQUIRED-CHECKS]" in str(t) and "runs/5" in str(t)]
+
+
+def test_observe_moves_the_task_and_says_it_would_have_refused(world, monkeypatch):
+    monkeypatch.delenv(rc.MODE_ENV, raising=False)
+    w = at_pr(world("observe"))
+    wire(monkeypatch, "failure")
+    status, body = w.merged_main(7)
+    assert status == 200 and w.task["status"] == "merged-main" and body["required_checks"]["result"] == "fail"
+
+
+def test_a_check_that_crashes_refuses_only_in_enforce(world, monkeypatch, enforce):
+    w = at_pr(world("observe"))
+    monkeypatch.setattr(lf, "_required_checks_deps", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert envelope(w.merged_main(7))[:2] == (503, rc.UNREADABLE)
+    monkeypatch.setenv(rc.MODE_ENV, "observe")
+    status, body = w.merged_main(7)
+    assert status == 200 and "required_checks" not in body

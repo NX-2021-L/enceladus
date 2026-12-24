@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from test_component_ownership_api import (
-    AGENT, API, APP, HUMAN, KIT, L, Base, body_of, claims_of, code_of, component, event,
+    AGENT, API, APP, HUMAN, KIT, L, PRIVATE, Base, body_of, claims_of, code_of, component, event,
 )
 
 store = API.store
@@ -180,6 +180,75 @@ class ModeReadTests(ScopeModeBase):
         with mock.patch.object(store, "read_scope_mode", side_effect=RuntimeError("boom")):
             resp = self.write()
         self.assertEqual(resp["statusCode"], 500, resp["body"])
+        self.assertEqual(self.transactions, [])
+
+
+class SwitchCardReadTests(ScopeModeBase):
+    """GET ?kind=scope (ENC-TSK-U28-0G): everything io's switch card shows, in one read."""
+
+    def settings(self):
+        resp = self.read(kind="scope")
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        return {r["repo"]: r for r in body_of(resp)["repos"]}
+
+    def share(self, version, *paths, repo=APP):
+        body = {"repo": repo, "entries": [{"path": p, "rule": "CI forces it"} for p in paths],
+                "expected_version": version}
+        return API.write_companion_list(L._HOST, event(body), HUMAN)
+
+    def test_every_repository_is_listed_before_anything_was_set(self):
+        repos = body_of(self.read(kind="scope"))["repos"]
+        self.assertEqual([r["repo"] for r in repos], ["*", APP, KIT, PRIVATE])
+        for r in repos:
+            self.assertEqual({k: r[k] for k in ("mode", "stage", "version", "companions", "companions_version")},
+                             {"mode": "observe", "stage": "A", "version": 0, "companions": [],
+                              "companions_version": 0}, r["repo"])
+
+    def test_it_shows_what_is_stored_and_the_versions_a_write_accepts(self):
+        self.write(stage="B")
+        self.write(repo="*", mode="off")
+        self.assertEqual(self.share(0, "README.md")["statusCode"], 200)
+        got = self.settings()
+        self.assertEqual((got[APP]["mode"], got[APP]["stage"], got[APP]["version"]), ("enforce", "B", 1))
+        self.assertTrue(got[APP]["updated_at"].endswith("Z"))
+        self.assertEqual(got[APP]["companions"], [{"path": "README.md", "rule": "CI forces it"}])
+        self.assertEqual((got["*"]["mode"], got[KIT]["mode"]), ("off", "observe"))
+        self.assertEqual(self.write(mode="observe", version=got[APP]["version"])["statusCode"], 200)
+        self.assertEqual(self.share(got[APP]["companions_version"], "README.md", "tools/a.py")["statusCode"], 200)
+        # A list alone, without a mode row, is still observe with version 0.
+        self.assertEqual(self.share(0, "package.json", repo=KIT)["statusCode"], 200)
+        kit = self.settings()[KIT]
+        self.assertEqual((kit["mode"], kit["version"], kit["companions_version"]), ("observe", 0, 1))
+
+    def test_who_set_it_is_not_given_to_every_reader(self):
+        self.write()
+        self.share(0, "README.md")
+        self.assertNotIn(HUMAN["email"], self.read(kind="scope")["body"])
+
+    def test_a_row_with_an_unknown_value_can_still_be_written_over(self):
+        self.put(L.COMPONENTS_TABLE, {"component_id": APP_KEY, "record_kind": "scope_mode", "repo": APP,
+                                      "mode": "refuse", "stage": "A", "version": 4})
+        row = self.settings()[APP]
+        self.assertEqual((row["mode"], row["version"]), ("observe", 4))
+        self.assertEqual(self.write(version=row["version"])["statusCode"], 200)
+
+    def test_a_stored_row_of_a_repository_that_left_the_registry_is_still_shown(self):
+        self.put(L.COMPONENTS_TABLE, {"component_id": "ownership-mode#acme/gone", "record_kind": "scope_mode",
+                                      "repo": "Acme/Gone", "mode": "enforce", "stage": "A", "version": 2})
+        self.assertEqual(self.settings()["Acme/Gone"]["mode"], "enforce")
+
+    def test_a_failed_read_is_an_error_and_never_observe(self):
+        self.write()
+        with mock.patch.object(self.ddb, "scan", side_effect=RuntimeError("boom")):
+            resp = self.read(kind="scope")
+        self.assertGreaterEqual(resp["statusCode"], 500, resp["body"])
+        self.assertNotIn("repos", body_of(resp))
+        with mock.patch.object(store, "load_scope_settings", side_effect=RuntimeError("boom")):
+            resp = self.read(kind="scope")
+        self.assertEqual(resp["statusCode"], 500, resp["body"])
+
+    def test_reading_writes_nothing(self):
+        self.settings()
         self.assertEqual(self.transactions, [])
 
 

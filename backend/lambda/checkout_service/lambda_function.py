@@ -121,6 +121,7 @@ from enceladus_shared.github_app_auth import (
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
 import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
 import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
+import required_checks as _required_checks  # ENC-TSK-U76: components' required workflow runs at merged-main
 import merge_commit_rule as _merge_rule  # ENC-TSK-T66-0W: merged-main only on the task's own commit (lane D)
 import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
@@ -2003,6 +2004,59 @@ def _scope_call(hook: str, *args: Any, **kwargs: Any) -> Any:
     except Exception as exc:  # noqa: BLE001 - the write gate of every lane must not fail on the scope check
         logger.warning("[SCOPE] error=%s at=%s", type(exc).__name__, hook)
         return None
+
+
+# ---------------------------------------------------------------------------
+# ENC-TSK-U76: required checks of components at merged-main (rules in required_checks.py)
+# ---------------------------------------------------------------------------
+
+def _required_checks_deps() -> "_required_checks.Deps":
+    ddb = _scope_deps().ddb if _scope_gate is not None else boto3.client(
+        "dynamodb", region_name=CHECKOUT_TOKENS_REGION,
+        config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2}),
+    )
+    table = _scope_registry_table()
+
+    def component(component_id: str) -> Optional[Dict[str, Any]]:
+        item = ddb.get_item(TableName=table, Key={"component_id": {"S": component_id}}).get("Item")
+        if not item:
+            return None
+        found = item.get(_required_checks.FIELD)
+        if found is None:
+            return {}
+        values = [v.get("S") for v in found["L"]] if "L" in found else found.get("SS")
+        return {_required_checks.FIELD: values if values is not None else found}
+
+    def github(repo: str, path: str, timeout: float) -> Tuple[int, Any]:
+        if not GITHUB_APP_ID or not GITHUB_INSTALLATION_ID:
+            raise _required_checks.Unreadable("the GitHub App is not configured")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, "GET", path, timeout=timeout, extra_headers={"User-Agent": "checkout-service/1.0"},
+            repo=repo,
+            scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"actions": "read", "pull_requests": "read"}},
+        )
+
+    return _required_checks.Deps(component=component, github=github)
+
+
+def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -> Tuple[Optional[dict], Optional[dict]]:
+    """(refusal, record). Outside enforce nothing that goes wrong here refuses; in enforce it does."""
+    mode = _required_checks.mode()
+    if mode == _required_checks.OFF:
+        return None, None
+    try:
+        return _required_checks.judge(
+            _required_checks_deps(), task, getattr(scope_state, "result", None), repo, pr_id,
+        )
+    except BaseException as exc:  # noqa: BLE001 - as the scope check: nothing a dependency raises stops observe
+        logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
+        if mode != _required_checks.ENFORCE:
+            return None, None
+        return {
+            "status": 503, "code": _required_checks.UNREADABLE, "details": {},
+            "message": f"merged-main refused: the required checks could not be judged ({type(exc).__name__}). "
+                       "Nothing was written.",
+        }, None
 
 
 def _scope_error(refusal: Dict[str, Any]) -> dict:
@@ -4191,6 +4245,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     response_extras: dict = {}
     recommit_pending: Optional[Tuple[str, str]] = None  # (new CCI, old CCI) until the tracker accepts the move
     scope_state = None  # ENC-TSK-U27: the scope verdict of this move, stored once the tracker accepts it
+    checks_record = None  # ENC-TSK-U76: the required checks of a move to merged-main
 
     if nonforward is not None:
         # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
@@ -4520,6 +4575,17 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         )
         if scope_state and scope_state.refusal:
             return _scope_error(scope_state.refusal)
+        # ENC-TSK-U76: every workflow a component of this change requires has passed on the pull request's head
+        checks_refusal, checks_record = _required_checks_call(task, scope_state, f"{owner}/{repo}", int(pr_id))
+        if checks_refusal is not None:
+            return _error(
+                checks_refusal["status"], checks_refusal["message"], code=checks_refusal["code"],
+                retryable=checks_refusal["status"] == 503, details=checks_refusal["details"],
+                next_actions=[
+                    "Read the runs of the pull request's head commit (github.run.list). A required workflow must have "
+                    "concluded success there; if the change needs rework, move the task back and open it again.",
+                ],
+            )
         transition_evidence["pr_id"] = pr_id
         transition_evidence["merged_at"] = merged_at
 
@@ -4840,6 +4906,13 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             response_extras["commit_complete_id_superseded"] = old_cci
             if not _supersede_token(old_cci, provider or session_id):
                 response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"
+
+    # --- ENC-TSK-U76: keep the runs on the task ---
+    if checks_record:
+        response_extras["required_checks"] = checks_record
+        log_status, _ = _log_task(project_id, task_id, _required_checks.note(checks_record), provider=provider)
+        if log_status not in (200, 201):
+            logger.warning("[REQUIRED-CHECKS] note not written to %s (HTTP %s)", task_id, log_status)
 
     # --- ENC-TSK-U27: store the scope verdict of the accepted move ---
     scope = _scope_call("settle_advance", scope_state, project_id, task_id, task, provider) if scope_state else None

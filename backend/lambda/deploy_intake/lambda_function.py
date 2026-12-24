@@ -1130,8 +1130,48 @@ def _handle_get_history(project_id: str, limit: int = 10) -> Dict:
             break
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
+    results.extend(_recorded_only_deploys(ddb, project_id, limit))
     results.sort(key=lambda r: r.get("deployed_at", ""), reverse=True)
     return _ok({"project_id": project_id, "deployments": results[:limit]})
+
+
+def _recorded_only_deploys(ddb, project_id: str, limit: int) -> List[Dict[str, Any]]:
+    """ENC-TSK-T84-0B (ENC-ISS-814): a record_only submission (a Gen2 Lambda deploy that already happened) is stored as a
+    request# row with a terminal status and never gets a deploy# row. List those rows too, newest first, in the history
+    shape. Nothing is written: no version is assigned and the changelog's deploy# rows are untouched."""
+    found: List[Dict[str, Any]] = []
+    kwargs: Dict[str, Any] = {
+        "TableName": DEPLOY_TABLE,
+        "KeyConditionExpression": "project_id = :pid AND begins_with(record_id, :prefix)",
+        "FilterExpression": "#st = :recorded",
+        "ExpressionAttributeNames": {"#st": "status"},
+        "ExpressionAttributeValues": {
+            ":pid": {"S": project_id},
+            ":prefix": {"S": "request#"},
+            ":recorded": {"S": RECORD_ONLY_STATUS},
+        },
+        "ScanIndexForward": False,  # request ids start with their UTC time
+    }
+    while True:
+        resp = ddb.query(**kwargs)
+        for item in resp.get("Items", []):
+            data = _ddb_deser(item)
+            found.append({
+                "deploy_id": data.get("request_id"),
+                "record_id": data.get("record_id"),
+                "record_type": "request",
+                "project_id": project_id,
+                "status": data.get("status"),
+                "deployment_type": data.get("deployment_type"),
+                "change_type": data.get("change_type"),
+                "release_summary": data.get("summary"),
+                "changes": data.get("changes", []),
+                "related_record_ids": data.get("related_record_ids", []),
+                "deployed_at": data.get("submitted_at", ""),
+            })
+        if len(found) >= limit or "LastEvaluatedKey" not in resp:
+            return found[:limit]
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
 
 # ---------------------------------------------------------------------------

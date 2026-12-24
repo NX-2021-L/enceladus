@@ -440,9 +440,24 @@ def _get_neo4j_credentials() -> Dict[str, str]:
     return json.loads(resp["SecretString"])
 
 
+def _function_engine_stage() -> bool:
+    """True only for the stage falkordb with FALKORDB_FUNCTION_NAME set (ENC-TSK-T87-0F). The stages neo4j and dual-write
+    (and any unset value) are False, so nothing below changes for them."""
+    return _graph_repo.function_engine_stage()
+
+
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        if _function_engine_stage():
+            # ENC-TSK-T87-0F: stage falkordb with the in-network function named by the settings: the reader runs on
+            # FalkorDB through the function; no neo4j package, no Neo4j secret, no connection pool.
+            try:
+                _neo4j_driver = _graph_repo.open_repository({}).driver
+                return _neo4j_driver
+            except Exception:
+                logger.exception("[ERROR] Failed to initialize the function engine")
+                return None
         try:
             _graph_repo.require_driver()
         except ImportError:
@@ -3762,6 +3777,15 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         "CASE WHEN n.embedding IS NULL THEN 0 ELSE size(n.embedding) END AS embedding_dim "
         "LIMIT $limit"
     )
+    _on_neo4j = getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") == "neo4j"
+    if not _on_neo4j:
+        # ENC-TSK-T87-0F (found by the read comparison): FalkorDB refuses size() on a vecf32 value; every stored embedding has the one
+        # length the pipeline enforces, so the dimension is a parameter. The Neo4j text above is untouched.
+        node_projection = (
+            "RETURN n.record_id AS record_id, n.status AS status, "
+            "CASE WHEN n.embedding IS NULL THEN 0 ELSE $embedding_dim END AS embedding_dim "
+            "LIMIT $limit"
+        )
     if vertex_set_query:
         node_cypher = (
             "MATCH (start) WHERE start.project_id = $project_id "
@@ -3784,6 +3808,8 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
             + node_projection
         )
         node_params = {"project_id": project_id, "limit": MAX_RESULTS}
+    if not _on_neo4j:
+        node_params["embedding_dim"] = _graph_repo.EMBEDDING_DIMENSIONS
 
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
