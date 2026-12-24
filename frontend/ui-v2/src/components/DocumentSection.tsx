@@ -33,19 +33,25 @@ export function DocumentSection({
               Updated
             </button>
           )}
-          <button
-            type="button"
-            onClick={onEdit}
-            aria-label={`Edit section ${section.headingText || 'untitled'}`}
-            className="ev2-docsec__edit-btn"
-          >
-            Edit
-          </button>
+          {!section.unmatched && !section.readOnly && (
+            <button
+              type="button"
+              onClick={onEdit}
+              aria-label={`Edit section ${section.headingText || 'untitled'}`}
+              className="ev2-docsec__edit-btn"
+            >
+              Edit
+            </button>
+          )}
         </div>
       </div>
-      {section.body ? (
+      {section.unmatched ? (
+        <p className="ev2-docsec__empty">
+          The text of this section could not be matched. Read it in the full text below.
+        </p>
+      ) : section.body ? (
         <MarkdownContent text={section.body} projectId={projectId} />
-      ) : (
+      ) : section.readOnly ? null : (
         <p className="ev2-docsec__empty">Empty section.</p>
       )}
     </div>
