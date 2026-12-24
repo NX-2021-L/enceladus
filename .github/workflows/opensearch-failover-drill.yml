@@ -29,7 +29,7 @@ name: OpenSearch Failover Drill (gamma)
 # fallback arm, then this workflow restarts the service and asserts recovery.
 #
 # GAMMA ONLY. The OpenSearch node exists only on gamma (DOC-499FA089EC30:
-# v3-prod is FROZEN). Dispatch this workflow from a v4/** ref.
+# prod is FROZEN). Dispatch this workflow from a v4/** ref.
 
 on:
   workflow_dispatch:

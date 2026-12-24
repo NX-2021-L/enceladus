@@ -104,12 +104,21 @@ DYNAMODB_REGION = os.environ.get("DYNAMODB_REGION", "us-west-2")
 CORS_ORIGIN = "https://enceladus.jreese.net"
 GITHUB_API_BASE = "https://api.github.com"
 
-# Allowed owner/repo pairs (safety guardrail — gates issue creation AND webhook DPL creation)
-ALLOWED_REPOS = [
-    r.strip()
-    for r in os.environ.get("ALLOWED_REPOS", "NX-2021-L/enceladus").split(",")
-    if r.strip()
-]
+# ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): the accepted repos are computed from the
+# repo registry on project records, through its one resolver (code_repos.py). The ALLOWED_REPOS
+# environment value is retired and nothing here reads it.
+#
+# code_repos.py reaches this function by the build vendoring it to the function root from its one
+# source in the shared layer (.build_extras), as github_app_auth.py does; this function has no layer.
+try:
+    import code_repos as _code_repos
+except ImportError:  # source tree, tests, or a build whose layer carries the module
+    from enceladus_shared import code_repos as _code_repos
+
+#: The one repo this function served before the registry. It is always accepted, so a registry
+#: outage or a plane whose registry is not seeded yet never stops the deploy gate. The deploy gate
+#: handlers (pull_request, workflow_run) run for this repo only, until W4 names a mark for others.
+GATE_REPO = "NX-2021-L/enceladus"
 
 # Webhook configuration (Phase 3)
 GITHUB_WEBHOOK_SECRET_NAME = os.environ.get(
@@ -123,6 +132,13 @@ TRACKER_API_BASE = os.environ.get(
 # GMF (Generational Metabolism Framework) feature flag — DOC-63420302EF65
 ENABLE_GMF_GATE = os.environ.get("ENABLE_GMF_GATE", "false").lower() == "true"
 DEPLOY_TABLE = os.environ.get("DEPLOY_TABLE", "devops-deployment-manager")
+# The projects table that holds the registry (code_repos on each project record). The plane is
+# read from the deploy table's suffix when PROJECTS_TABLE is not set.
+PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE") or (
+    "projects-gamma" if DEPLOY_TABLE.endswith("-gamma") else "projects"
+)
+_REGISTRY_TTL_S = 60.0
+_registry_cache: Dict[str, Any] = {"at": 0.0, "value": None, "failed_at": None}
 GAMMA_INTEGRATION_BRANCH = os.environ.get("GAMMA_INTEGRATION_BRANCH", "v4/main")
 
 # Record ID parsing: prefix → project, type suffix → record type
@@ -196,7 +212,10 @@ def _get_webhook_secret() -> str:
 # (.build_extras in this directory); the import below is therefore the same as a
 # layer function's.
 
-from enceladus_shared.github_app_auth import GitHubAppConfig, get_installation_token
+from enceladus_shared.github_app_auth import LIST_INSTALLATION_SCOPE, GitHubAppConfig, get_installation_token
+import code_snapshot  # ENC-TSK-T64-0C: the snapshot fill (its own module)
+import desk_reads  # ENC-TSK-T65-0A: the four pull request desk reads (its own module)
+import installation_repos  # ENC-TSK-T98: the installation repo list (its own module)
 
 _GITHUB_APP_CONFIG = GitHubAppConfig(
     app_id=GITHUB_APP_ID,
@@ -215,9 +234,59 @@ def _get_installation_token(repositories: List[str], permissions: Dict[str, str]
     )
 
 
-def _allowed_repo_names() -> List[str]:
-    """Bare repository names of ALLOWED_REPOS, the scope of calls that name no repository."""
-    return sorted({r.split("/", 1)[-1] for r in ALLOWED_REPOS}) or ["enceladus"]
+def _default_repo_names() -> List[str]:
+    """Bare repository names for calls that name no repository (the org project reads and the
+    issue node lookup): the gate repo, as before the registry."""
+    return [GATE_REPO.split("/", 1)[-1]]
+
+
+def _load_registry() -> Optional[Dict[str, Dict[str, Any]]]:
+    """The repo registry, cached for a minute. A failed read is remembered for the same minute, so a
+    role without the table grant makes one denied call and one warning per window, not one per
+    delivery. During the window and after a failure the last good copy is used; with none, None is
+    returned and only GATE_REPO is accepted. Logs the table and the error class, never a value."""
+    now = time.monotonic()
+    cache = _registry_cache
+    if cache["value"] is not None and (now - cache["at"]) < _REGISTRY_TTL_S:
+        return cache["value"]
+    failed_at = cache.get("failed_at")
+    if failed_at is not None and (now - failed_at) < _REGISTRY_TTL_S:
+        return cache["value"]
+    try:
+        registry = _code_repos.load_registry(
+            boto3.client("dynamodb", region_name=DYNAMODB_REGION), PROJECTS_TABLE
+        )
+    except Exception as exc:  # noqa: BLE001 - any read failure degrades to the last copy or the floor
+        cache["failed_at"] = now
+        logger.warning(
+            "repo_registry_unavailable table=%s error=%s using_last_copy=%s retry_after_s=%d",
+            PROJECTS_TABLE, type(exc).__name__, cache["value"] is not None, int(_REGISTRY_TTL_S),
+        )
+        return cache["value"]
+    cache["value"] = registry
+    cache["at"] = now
+    cache["failed_at"] = None
+    return registry
+
+
+def _repo_accepted(repo_full: str, purpose: str) -> bool:
+    """Is ``owner/name`` accepted for ``purpose``: "event" (a webhook delivery), "read" or "write"?
+
+    Computed from the registry: events need a readable repo (an excluded repo's payloads are
+    content), reads need a readable or writable repo, writes need the write flag. An unclassified
+    repo is refused. GATE_REPO is always accepted (see its comment)."""
+    if _code_repos.normalize_repo(repo_full) is None:
+        return False
+    if repo_full.lower() == GATE_REPO.lower():
+        return True
+    registry = _load_registry()
+    if not registry:
+        return False
+    if purpose == "event":
+        return _code_repos.may_read(registry, repo_full)
+    if purpose == "write":
+        return _code_repos.may_write(registry, repo_full)
+    return _code_repos.may_read(registry, repo_full) or _code_repos.may_write(registry, repo_full)
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +357,7 @@ def _graphql_request(
     ``permissions`` defaults to the read set; the issue lookup and the project
     mutations pass the write set. ``repositories`` defaults to the allowed repos."""
     token = _get_installation_token(
-        repositories or _allowed_repo_names(), permissions or _GQL_READ_PERMISSIONS
+        repositories or _default_repo_names(), permissions or _GQL_READ_PERMISSIONS
     )
     payload: Dict[str, Any] = {"query": query}
     if variables:
@@ -623,11 +692,10 @@ def _handle_create_issue(event: Dict, claims: Dict) -> Dict:
 
     # Safety: only allow configured repos
     full_repo = f"{owner}/{repo}"
-    if full_repo not in ALLOWED_REPOS:
+    if not _repo_accepted(full_repo, "write"):
         return _error(
             403,
-            f"Repository '{full_repo}' is not in the allowed list.",
-            allowed_repos=ALLOWED_REPOS,
+            f"Repository '{full_repo}' is not registered for writes in the repo registry.",
         )
 
     # Optional fields
@@ -823,15 +891,30 @@ def _handle_webhook(event: Dict) -> Dict:
     # -----------------------------------------------------------------------
     repo_full = body.get("repository", {}).get("full_name", "")
 
-    # ENC-ISS-222: filter webhook events to ALLOWED_REPOS before creating DPL records
-    if repo_full and repo_full not in ALLOWED_REPOS:
+    # ENC-ISS-222 / ENC-TSK-T64-0B: accept only events from a repo the registry lists as readable
+    # (plus GATE_REPO), before any record is created.
+    if repo_full and not _repo_accepted(repo_full, "event"):
         logger.info(
-            "Webhook %s/%s from unauthorized repo %s (allowed: %s)",
-            gh_event, action, repo_full, ALLOWED_REPOS,
+            "Webhook %s/%s from a repo the registry does not accept: %s",
+            gh_event, action, repo_full,
         )
         return _response(200, {
             "processed": False,
             "reason": "repo_not_allowed",
+            "repo": repo_full,
+        })
+
+    # The deploy gate handlers are live in both planes and served one repo. Accepting an event from
+    # another registered repo must not run them for it (ENC-TSK-T64-0B); W4 names a mark for more.
+    if gh_event in ("pull_request", "workflow_run") and repo_full.lower() != GATE_REPO.lower():
+        logger.info(
+            "Webhook %s/%s on %s: deploy gate runs for %s only",
+            gh_event, action, repo_full, GATE_REPO,
+        )
+        return _response(200, {
+            "processed": False,
+            "reason": "gate_repo_only",
+            "event": gh_event,
             "repo": repo_full,
         })
 
@@ -1841,7 +1924,7 @@ def _handle_validate_commit(event: Dict, claims: Dict) -> Dict:
         return _error(400, "Required query params: owner, repo, sha")
 
     full_repo = f"{owner}/{repo}"
-    if full_repo not in ALLOWED_REPOS:
+    if not _repo_accepted(full_repo, "read"):
         return _error(403, f"Repository not allowed: {full_repo}")
 
     token = _get_installation_token([repo], {"contents": "read"})
@@ -1897,7 +1980,7 @@ def _handle_compare_main(event: Dict, claims: Dict) -> Dict:
         return _response(200, {"valid": False, "sha": sha, "reason": "sha_not_40_hex"})
 
     full_repo = f"{owner}/{repo}"
-    if full_repo not in ALLOWED_REPOS:
+    if not _repo_accepted(full_repo, "read"):
         return _error(403, f"Repository not allowed: {full_repo}")
 
     token = _get_installation_token([repo], {"contents": "read"})
@@ -1935,6 +2018,67 @@ def _handle_compare_main(event: Dict, claims: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+def _list_installation_repos() -> List[str]:
+    """The ONE call site of the listing scope (ENC-TSK-T98): metadata read on every repository the
+    installation covers. The token is minted, used for the page walk and dropped inside this
+    function: it is not cached, returned or logged. Only the names leave."""
+    token = get_installation_token(_GITHUB_APP_CONFIG, scope=LIST_INSTALLATION_SCOPE)
+    return installation_repos.list_installation_repos(GITHUB_API_BASE, code_snapshot.UrllibTransport(), token)
+
+
+def _handle_installation_repos(event: Dict, claims: Dict) -> Dict:
+    """GET /api/v1/github/code/installation-repos (ENC-TSK-T98). The work is in installation_repos.py."""
+    status, payload = installation_repos.handle(claims, list_repos=_list_installation_repos)
+    return _response(status, payload)
+
+
+def _handle_code_snapshot(event: Dict, claims: Dict, context: Any) -> Dict:
+    """POST /api/v1/github/code/snapshot (ENC-TSK-T64-0C). The work is in code_snapshot.py."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    budget = max(1.0, remaining() / 1000.0 - 4.0) if callable(remaining) else None
+    status, payload = code_snapshot.handle(
+        _parse_body(event),
+        claims,
+        mint=_get_installation_token,
+        env=os.environ,
+        code_repos=_code_repos,  # the one import of the registry module, shared with the webhook set (T64-0B)
+        budget_seconds=budget,
+    )
+    return _response(status, payload)
+
+
+_DESK_ROUTES = (
+    ("/github/pr/status", "pr_status"),
+    ("/github/pr/list", "pr_list"),
+    ("/github/ci/failure", "ci_failure"),
+    ("/github/deploy/status", "deploy_status"),
+    ("/github/run/jobs", "run_jobs"),  # ENC-TSK-T66-0R
+    ("/github/run/list", "run_list"),
+    ("/github/deploy/lambda", "lambda_deploy"),  # ENC-TSK-T66-0P
+)
+
+
+def _handle_desk_read(route: str, event: Dict, claims: Dict, context: Any) -> Dict:
+    """GET /api/v1/github/{pr/status,pr/list,ci/failure,deploy/status} (ENC-TSK-T65-0A). The work is in
+    desk_reads.py. One token per request, pull_requests read and actions read on the one repo it names,
+    minted after the registry check."""
+    remaining = getattr(context, "get_remaining_time_in_millis", None)
+    budget = max(1.0, remaining() / 1000.0 - 4.0) if callable(remaining) else None
+    status, payload = desk_reads.handle(
+        route,
+        event.get("queryStringParameters") or {},
+        claims,
+        mint=lambda bare: _get_installation_token([bare], desk_reads.DESK_READ_PERMISSIONS),
+        registry=_load_registry(),
+        code_repos=_code_repos,
+        gate_repo=GATE_REPO,
+        transport=code_snapshot.UrllibTransport(),
+        api_base=GITHUB_API_BASE,
+        budget_seconds=budget,
+    )
+    return _response(status, payload)
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     method, path = _path_method(event)
 
@@ -1960,6 +2104,13 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
         return _handle_compare_main(event, claims)
     elif method == "GET" and "/github/commits/validate" in path:
         return _handle_validate_commit(event, claims)
+    elif method == "GET" and "/github/code/installation-repos" in path:
+        return _handle_installation_repos(event, claims)
+    elif method == "POST" and "/github/code/snapshot" in path:
+        return _handle_code_snapshot(event, claims, context)
+    elif method == "GET" and any(frag in path for frag, _ in _DESK_ROUTES):
+        route = next(name for frag, name in _DESK_ROUTES if frag in path)
+        return _handle_desk_read(route, event, claims, context)
     elif method == "POST" and "/github/issues" in path:
         return _handle_create_issue(event, claims)
     elif method == "POST" and "/github/deploy/gamma-success/" in path:

@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help=(
             "ELR ENVIRONMENT profile (ENC-TSK-P77) -- which deployed "
             "Enceladus environment to read from (default: prod; "
@@ -164,7 +164,7 @@ def fetch_document(
 ) -> Dict[str, Any]:
     # ENC-TSK-P77: `profile_name` stays the TRANSPORT profile (unchanged
     # contract, always "internal" here); `environment_profile_name` is
-    # the NEW "prod"/"v4-gamma" axis, threaded from --profile.
+    # the NEW "prod"/"gamma" axis, threaded from --profile.
     config = get_profile(profile_name, environment_profile_name=environment_profile_name)
     client = InternalClient(config, timeout=timeout)
     key_sent = bool(config.key_for("document"))

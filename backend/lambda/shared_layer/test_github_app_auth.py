@@ -460,6 +460,134 @@ class ScopedMintTests(unittest.TestCase):
         self.assertNotIsInstance(ctx.exception, gha.GitHubScopeError)
 
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-T98: the one all-repositories mode, exactly metadata read.
+# ---------------------------------------------------------------------------
+
+_LIST_SCOPE = {"repositories": "all", "permissions": {"metadata": "read"}}
+
+
+class AllRepositoriesScopeTests(unittest.TestCase):
+    def setUp(self):
+        gha._token_cache.clear()
+
+    def tearDown(self):
+        gha._token_cache.clear()
+
+    def test_the_exact_listing_scope_is_accepted_and_posts_a_permissions_only_body(self):
+        norm = gha.normalize_scope(_LIST_SCOPE)
+        self.assertTrue(norm.is_all_repositories)
+        self.assertEqual(norm.request_body(), {"permissions": {"metadata": "read"}})
+        self.assertTrue(gha.normalize_scope(gha.LIST_INSTALLATION_SCOPE).is_all_repositories)
+        # idempotent on its own output
+        self.assertIs(gha.normalize_scope(norm), norm)
+
+    def test_all_with_any_other_permission_set_is_refused(self):
+        for perms in (
+            {"contents": "read"},
+            {"metadata": "write"},
+            {"metadata": "read", "contents": "read"},
+            {"metadata": "read", "actions": "read"},
+            {"contents": "read", "metadata": "write"},
+            {},
+            None,
+        ):
+            with self.assertRaises(gha.InvalidScopeError, msg=str(perms)):
+                gha.normalize_scope({"repositories": "all", "permissions": perms})
+
+    def test_the_existing_refusals_are_unchanged(self):
+        for scope in (
+            {"repositories": [], "permissions": {"metadata": "read"}},
+            {"permissions": {"metadata": "read"}},
+            {"repositories": None, "permissions": {"metadata": "read"}},
+            {"repositories": "ALL", "permissions": {"metadata": "read"}},
+            {"repositories": "enceladus", "permissions": {"metadata": "read"}},
+            {"repositories": "*", "permissions": {"metadata": "read"}},
+        ):
+            with self.assertRaises(gha.InvalidScopeError, msg=str(scope)):
+                gha.normalize_scope(scope)
+        self.assertIsNone(gha.normalize_scope(None))  # scope=None stays the legacy unscoped call
+        # a LIST holding one repo that is literally named "all" is still an ordinary named scope
+        named = gha.normalize_scope({"repositories": ["all"], "permissions": {"metadata": "read"}})
+        self.assertFalse(named.is_all_repositories)
+        self.assertEqual(named.request_body(), {"repositories": ["all"], "permissions": {"metadata": "read"}})
+
+    def test_a_tampered_all_scope_object_is_refused(self):
+        bad = gha.InstallationScope(repositories=("@all",), permissions=(("contents", "read"),))
+        with self.assertRaises(gha.InvalidScopeError):
+            gha.normalize_scope(bad)
+
+    def _mint(self, payload):
+        resp = _urlopen_response(payload)
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=resp) as mock_open, \
+             patch.object(gha, "logger") as mock_logger:
+            entry = gha._mint_installation_token(_config(), gha.normalize_scope(_LIST_SCOPE))
+        return entry, mock_open, mock_logger
+
+    def test_the_mint_request_has_no_repositories_key(self):
+        payload = _mint_payload(permissions={"metadata": "read"})
+        payload["repository_selection"] = "all"
+        payload.pop("repositories", None)
+        entry, mock_open, _ = self._mint(payload)
+        self.assertEqual(entry["token"], _SECRET_TOKEN)
+        req = mock_open.call_args[0][0]
+        self.assertEqual(json.loads(req.data), {"permissions": {"metadata": "read"}})
+
+    def test_a_response_carrying_an_extra_permission_is_discarded(self):
+        for perms in (
+            {"metadata": "read", "contents": "read"},
+            {"metadata": "read", "issues": "write"},
+            {"metadata": "write"},
+            {"contents": "read"},
+            {},
+        ):
+            payload = _mint_payload(permissions=perms)
+            payload["repository_selection"] = "all"
+            payload.pop("repositories", None)
+            with self.assertRaises(gha.ScopeNotHonoredError, msg=str(perms)):
+                self._mint(payload)
+
+    def test_repository_selection_all_is_accepted_in_this_mode_only(self):
+        payload = _mint_payload(permissions={"metadata": "read"})
+        payload["repository_selection"] = "all"
+        payload.pop("repositories", None)
+        self._mint(payload)  # accepted here
+        wide = _mint_payload(permissions={"contents": "read", "metadata": "read"})
+        wide["repository_selection"] = "all"
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=_urlopen_response(wide)):
+            with self.assertRaises(gha.ScopeNotHonoredError):
+                gha._mint_installation_token(_config(), gha.normalize_scope(_SCOPE))  # refused for a named scope
+
+    def test_the_log_line_names_the_scope_and_never_the_token(self):
+        payload = _mint_payload(permissions={"metadata": "read"})
+        payload["repository_selection"] = "all"
+        payload.pop("repositories", None)
+        _, _, mock_logger = self._mint(payload)
+        rendered = " ".join(
+            str(a) for call in mock_logger.method_calls for a in call[1]
+        ) + " " + " ".join(call[1][0] for call in mock_logger.method_calls if call[1])
+        self.assertIn("all / metadata:read", rendered)
+        self.assertNotIn(_SECRET_TOKEN, rendered)
+
+    def test_the_listing_token_is_never_cached(self):
+        payload = _mint_payload(permissions={"metadata": "read"})
+        payload["repository_selection"] = "all"
+        payload.pop("repositories", None)
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", side_effect=[_urlopen_response(payload), _urlopen_response(payload)]) as mock_open:
+            t1 = gha.get_installation_token(_config(), scope=gha.LIST_INSTALLATION_SCOPE)
+            t2 = gha.get_installation_token(_config(), scope=gha.LIST_INSTALLATION_SCOPE)
+        self.assertEqual((t1, t2), (_SECRET_TOKEN, _SECRET_TOKEN))
+        self.assertEqual(mock_open.call_count, 2)  # minted twice: nothing was kept
+        self.assertEqual(gha._token_cache, {})
+
+    def test_the_request_helper_refuses_the_listing_scope(self):
+        with self.assertRaises(gha.InvalidScopeError):
+            gha.github_request(_config(), "GET", "/installation/repositories", scope=gha.LIST_INSTALLATION_SCOPE)
+
+
 class ScopedCacheKeyTests(unittest.TestCase):
     def setUp(self):
         gha._token_cache.clear()
@@ -736,6 +864,79 @@ def _iter_code_files():
 def _is_test_file(path: str) -> bool:
     name = os.path.basename(path)
     return name.startswith("test_") or name.endswith(("_test.py", ".test.ts", ".test.tsx", ".spec.ts"))
+
+
+# ---------------------------------------------------------------------------
+# ENC-TSK-T98: the all-repositories listing scope has exactly one call site.
+# ---------------------------------------------------------------------------
+
+#: file -> number of references. A second use anywhere fails the build; moving the one call
+#: site means changing this table in the same pull request, with a reason.
+LISTING_SCOPE_CALL_SITES = {"backend/lambda/github_integration/lambda_function.py": 1}
+_LISTING_NAMES = {"LIST_INSTALLATION_SCOPE", "ALL_REPOSITORIES"}
+
+
+def _listing_scope_references(source: str) -> int:
+    """Count uses of the listing scope in a module: its constants, or a literal scope dict whose
+    repositories value is the string "all"."""
+    tree = ast.parse(source)
+    n = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _LISTING_NAMES and isinstance(node.ctx, ast.Load):
+            n += 1
+        elif isinstance(node, ast.Attribute) and node.attr in _LISTING_NAMES:
+            n += 1
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if (
+                    isinstance(k, ast.Constant) and k.value == "repositories"
+                    and isinstance(v, ast.Constant) and v.value == "all"
+                ):
+                    n += 1
+    return n
+
+
+class ListingScopeCallSiteTests(unittest.TestCase):
+    def test_scanner_counts_each_way_to_name_the_listing_scope(self):
+        src = (
+            "from enceladus_shared.github_app_auth import LIST_INSTALLATION_SCOPE as L, get_installation_token\n"
+            "import enceladus_shared.github_app_auth as gha\n"
+            "get_installation_token(cfg, scope=LIST_INSTALLATION_SCOPE)\n"       # 1
+            "get_installation_token(cfg, scope=gha.LIST_INSTALLATION_SCOPE)\n"   # 2
+            "get_installation_token(cfg, scope={'repositories': 'all', 'permissions': {'metadata': 'read'}})\n"  # 3
+            "x = gha.ALL_REPOSITORIES\n"                                          # 4
+        )
+        self.assertGreaterEqual(_listing_scope_references(src), 4)
+        self.assertEqual(_listing_scope_references("get_installation_token(cfg, scope={'repositories': ['enceladus']})"), 0)
+
+    def test_the_listing_scope_has_exactly_the_one_named_call_site(self):
+        found = {}
+        for root in _SCAN_ROOTS:
+            for dirpath, dirnames, filenames in os.walk(os.path.join(_REPO_ROOT, root)):
+                dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+                for name in filenames:
+                    if not name.endswith(".py") or name.startswith("test_") or name.endswith("_test.py"):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    rel = os.path.relpath(full, _REPO_ROOT).replace(os.sep, "/")
+                    if rel == _AUTH_FILE.replace(os.sep, "/"):
+                        continue
+                    with open(full, encoding="utf-8") as fh:
+                        source = fh.read()
+                    if "repositories" not in source and "LIST_INSTALLATION_SCOPE" not in source and "ALL_REPOSITORIES" not in source:
+                        continue
+                    try:
+                        n = _listing_scope_references(source)
+                    except SyntaxError:
+                        continue
+                    if n:
+                        found[rel] = n
+        self.assertEqual(
+            found,
+            LISTING_SCOPE_CALL_SITES,
+            "The all-repositories listing scope (metadata read on every repository) has ONE call site: "
+            "github_integration's installation repo list (ENC-TSK-T98). A second use needs a ruling.",
+        )
 
 
 class SingleMintTests(unittest.TestCase):

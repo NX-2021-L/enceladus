@@ -35,7 +35,7 @@ class ComputeAffectedTargetsTest(unittest.TestCase):
         with patch.object(cat, "_run", _fake_run_factory([
             "backend/lambda/tracker_mutation/lambda_function.py",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertFalse(result["full_scope"], result["reason"])
         self.assertEqual(result["affected_functions"], ["tracker_mutation"])
 
@@ -45,7 +45,7 @@ class ComputeAffectedTargetsTest(unittest.TestCase):
             "backend/lambda/tracker_mutation/helpers.py",
             "README.md",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertFalse(result["full_scope"])
         self.assertEqual(result["affected_functions"], ["tracker_mutation"])
 
@@ -54,24 +54,24 @@ class ComputeAffectedTargetsTest(unittest.TestCase):
             "backend/lambda/shared_layer/python/enceladus_shared/appconfig_flags.py",
             "backend/lambda/tracker_mutation/lambda_function.py",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertTrue(result["full_scope"], result["reason"])
 
     def test_deploy_workflow_change_forces_full_scope(self):
         with patch.object(cat, "_run", _fake_run_factory([
             ".github/workflows/_deploy.yml",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertTrue(result["full_scope"])
 
     def test_diff_failure_forces_full_scope(self):
         with patch.object(cat, "_run", lambda cmd: None):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertTrue(result["full_scope"])
 
     def test_no_prior_deployment_forces_full_scope(self):
         with patch.object(cat, "resolve_last_deployed_sha", lambda env, repo: None):
-            result = cat.compute("v4-gamma", "org/repo", "headsha")
+            result = cat.compute("gamma", "org/repo", "headsha")
         self.assertTrue(result["full_scope"])
 
     def test_non_lambda_only_change_is_narrow_and_empty(self):
@@ -79,13 +79,13 @@ class ComputeAffectedTargetsTest(unittest.TestCase):
             "README.md",
             "docs/foo.md",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertFalse(result["full_scope"])
         self.assertEqual(result["affected_functions"], [])
 
 
 class ResolveLastDeployedShaDiscriminatorTest(unittest.TestCase):
-    """ENC-ISS-519: a CFN stack-deploy workflow's `environment: v4-gamma` job
+    """ENC-ISS-519: a CFN stack-deploy workflow's `environment: gamma` job
     attribute makes GitHub Actions auto-create a Deployment + success status
     for the same environment/sha as _deploy.yml's own Lambda code-deploy --
     racing ahead of it. resolve_last_deployed_sha must never treat that
@@ -115,7 +115,7 @@ class ResolveLastDeployedShaDiscriminatorTest(unittest.TestCase):
         ]
         statuses = {2: [{"state": "success"}], 1: [{"state": "success"}]}
         with patch.object(cat, "_run", self._fake_run(deployments, statuses)):
-            sha = cat.resolve_last_deployed_sha("v4-gamma", "org/repo")
+            sha = cat.resolve_last_deployed_sha("gamma", "org/repo")
         self.assertEqual(sha, "realsha")
 
     def test_no_discriminated_record_forces_full_scope(self):
@@ -124,7 +124,7 @@ class ResolveLastDeployedShaDiscriminatorTest(unittest.TestCase):
         deployments = [{"id": 9, "sha": "cfnraced", "task": "deploy"}]
         statuses = {9: [{"state": "success"}]}
         with patch.object(cat, "_run", self._fake_run(deployments, statuses)):
-            result = cat.compute("v4-gamma", "org/repo", "headsha")
+            result = cat.compute("gamma", "org/repo", "headsha")
         self.assertTrue(result["full_scope"], result["reason"])
         self.assertIn("no prior successful deployment", result["reason"])
 
@@ -141,7 +141,7 @@ class ResolveLastDeployedShaDiscriminatorTest(unittest.TestCase):
         statuses = {3: [{"state": "success"}], 2: [{"state": "success"}]}
         diff_lines = ["backend/lambda/tracker_mutation/lambda_function.py"]
         with patch.object(cat, "_run", self._fake_run(deployments, statuses, diff_lines)):
-            result = cat.compute("v4-gamma", "org/repo", "headsha")
+            result = cat.compute("gamma", "org/repo", "headsha")
         self.assertFalse(result["full_scope"], result["reason"])
         self.assertEqual(result["base_sha"], "priorsha")
         self.assertEqual(result["affected_functions"], ["tracker_mutation"])
@@ -154,7 +154,7 @@ class ResolveLastDeployedShaDiscriminatorTest(unittest.TestCase):
         deployments = [{"id": 1, "sha": "headsha", "task": cat.LAMBDA_CODE_DEPLOY_TASK}]
         statuses = {1: [{"state": "success"}]}
         with patch.object(cat, "_run", self._fake_run(deployments, statuses)):
-            result = cat.compute("v4-gamma", "org/repo", "headsha")
+            result = cat.compute("gamma", "org/repo", "headsha")
         self.assertFalse(result["full_scope"], result["reason"])
         self.assertEqual(result["base_sha"], "headsha")
         self.assertEqual(result["affected_functions"], [])
@@ -188,7 +188,7 @@ class TestComputeTemplateWidensScope(unittest.TestCase):
     def test_compute_template_change_alone_forces_full_scope(self):
         with patch.object(cat, "_run", self._fake_run(
                 ["infrastructure/cloudformation/02-compute.yaml"])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha",
+            result = cat.compute("gamma", "org/repo", "headsha",
                                  base_sha_override="priorsha")
         self.assertTrue(
             result["full_scope"],
@@ -201,7 +201,7 @@ class TestComputeTemplateWidensScope(unittest.TestCase):
         # narrowing optimisation still has to be worth having.
         with patch.object(cat, "_run", self._fake_run(
                 ["infrastructure/cloudformation/03-api.yaml"])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha",
+            result = cat.compute("gamma", "org/repo", "headsha",
                                  base_sha_override="priorsha")
         self.assertFalse(result["full_scope"], result["reason"])
         self.assertEqual(result["affected_functions"], [])
@@ -248,7 +248,7 @@ class TestExtraSourceMapMcpCode(unittest.TestCase):
         with patch.object(cat, "_run", _fake_run_factory([
             "tools/compute_affected_targets.py",
         ])):
-            result = cat.compute("v4-gamma", "org/repo", "headsha", base_sha_override="basesha")
+            result = cat.compute("gamma", "org/repo", "headsha", base_sha_override="basesha")
         self.assertTrue(result["full_scope"], result["reason"])
 
 

@@ -27,7 +27,7 @@ jobs:
     name: Build + Deploy PWA to gamma
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: v4-gamma
+    environment: gamma
     concurrency:
       group: ui-gamma-deploy
       cancel-in-progress: false
@@ -52,7 +52,7 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Configure AWS credentials (OIDC, v4-gamma environment)
+      - name: Configure AWS credentials (OIDC, gamma environment)
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::356364570033:role/GitHubActions-V4Gamma-DeployRole

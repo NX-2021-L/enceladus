@@ -1,0 +1,6 @@
+{
+  "_doc": "Default pin for the FalkorDB engine image the graph plane host runs (ENC-PLN-111). Pull the linux/arm64 manifest by digest, never by tag: an x86 runner pulling by tag gets the amd64 manifest. Source: the io-kit session read the tag's index from Docker Hub; the digest is checked again by the deploy lane. A dispatch input overrides this file.",
+  "repository": "falkordb/falkordb",
+  "engine_image_tag": "6.0.3",
+  "arm64_digest": "sha256:788e4991aff2383c6ed9a12a469431d042b2f2e223dbbba8fc00851e94b301b2"
+}

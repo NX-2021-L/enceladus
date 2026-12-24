@@ -105,6 +105,7 @@ def measure_arc(mod, arc: str) -> dict:
         mock.patch.object(mod, "_store_token"), mock.patch.object(mod, "_delete_token"),
         mock.patch.object(mod, "_validate_commit", return_value=(True, "")),
         mock.patch.object(mod, "_validate_pr_merged", return_value=(True, "")),
+        mock.patch.object(mod, "_merge_commit_refusal", return_value=None),  # T66-0W: the rule has its own tests
         mock.patch.object(mod, "_validate_code_on_main_evidence", return_value=(True, "")),
         mock.patch.dict(mod._DEPLOY_SUCCESS_VALIDATORS, {a: (lambda e: (True, "")) for a in
                                                          ("github_pr_deploy", "lambda_deploy", "web_deploy")}),

@@ -17,7 +17,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 
-SKIP_RECORD_TYPES = frozenset({"reference", "relationship"})
+# ENC-TSK-T66-0A: delivery_lease is internal authority state (an item in the tracker table read by key),
+# never a searchable record.
+SKIP_RECORD_TYPES = frozenset({"reference", "relationship", "delivery_lease"})
 SSL_CONTEXT = ssl.create_default_context()
 SSL_CONTEXT.check_hostname = False
 SSL_CONTEXT.verify_mode = ssl.CERT_NONE

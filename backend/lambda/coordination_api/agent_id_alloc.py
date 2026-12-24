@@ -86,6 +86,8 @@ __all__ = [
     "SCI_TTL_SECONDS",
     "mint_sci",
     "revoke_sci_for_session",
+    "public_session",
+    "redact_sci",
     "issue_credential",
     "rotate_credential",
     "revoke_credential",
@@ -737,8 +739,7 @@ def retire_session_with_checkout_release(
         )
     if sci_token_id:
         logger.info(
-            "[INFO] Revoked SCI %s for session %s (reason=%s)",
-            sci_token_id, session_id, reason,
+            "[INFO] Revoked the SCI of session %s (reason=%s)", session_id, reason,
         )
     return {
         "session": updated,
@@ -753,7 +754,6 @@ def retire_session_with_checkout_release(
             for task in tasks
         ],
         "sci_revoked": bool(sci_token_id),
-        "sci_token_id": sci_token_id or "",
     }
 
 
@@ -810,6 +810,56 @@ SCI_PREFIX = "SCI"
 # record at expiry, which is CORRECT here (a token is not append-only session state):
 # an absent token reads as invalid at the Ph3 enforcement gate, i.e. expiry fails closed.
 SCI_TTL_SECONDS = 86400
+
+
+# ---------------------------------------------------------------------------
+# Public form of a session item (ENC-ISS-953 / ENC-TSK-T66-0Z)
+# ---------------------------------------------------------------------------
+# The session item stores the session's live Session Claim ID as ``sci_token_id``: the token IS
+# the credential the session writes with. No answer and no log line may carry it, except the
+# claim answer's own top-level ``sci`` field (the caller needs it once). Every handler that
+# returns a session item goes through ``public_session``; internal readers (revoke, retire,
+# the validation gates) keep reading the full item with ``get_session``.
+
+_SCI_SHAPED_RE = re.compile(r"SCI-[0-9a-fA-F]{32}")
+_SCI_REDACTED = "[sci removed]"
+
+
+def redact_sci(text: Any) -> str:
+    """Return ``text`` with every value shaped like an SCI replaced; for log lines and messages."""
+    return _SCI_SHAPED_RE.sub(_SCI_REDACTED, str(text))
+
+
+def _scrub_sci_value(value: Any) -> Any:
+    """Copy ``value`` with SCI-shaped strings removed from dict values/list items and
+    replaced inside longer strings; the input is never mutated."""
+    if isinstance(value, str):
+        return _SCI_SHAPED_RE.sub(_SCI_REDACTED, value)
+    if isinstance(value, Mapping):
+        out: Dict[Any, Any] = {}
+        for key, inner in value.items():
+            if isinstance(inner, str) and _SCI_SHAPED_RE.fullmatch(inner.strip()):
+                continue  # a whole value shaped like an sci is dropped, not masked
+            out[key] = _scrub_sci_value(inner)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [
+            _scrub_sci_value(inner)
+            for inner in value
+            if not (isinstance(inner, str) and _SCI_SHAPED_RE.fullmatch(inner.strip()))
+        ]
+    return value
+
+
+def public_session(item: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The public form of a session item: ``sci_token_id`` and any SCI-shaped value removed,
+    ``has_sci`` true or false in their place. Returns None for None."""
+    if item is None:
+        return None
+    has_sci = bool(str(item.get("sci_token_id") or "").strip())
+    out = _scrub_sci_value({k: v for k, v in item.items() if k != "sci_token_id"})
+    out["has_sci"] = has_sci
+    return out
 
 
 def mint_sci(session: Mapping[str, Any]) -> Dict[str, Any]:
@@ -909,7 +959,7 @@ def revoke_sci_for_session(
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             logger.info(
-                "[INFO] SCI %s for session %s already revoked or expired", token_id, session_id
+                "[INFO] The SCI of session %s is already revoked or expired", session_id
             )
             return {
                 "token_id": token_id,
@@ -921,7 +971,7 @@ def revoke_sci_for_session(
 
     revoked = _deserialize(resp.get("Attributes", {}))
     logger.info(
-        "[INFO] Revoked SCI %s for session %s (reason=%s)", token_id, session_id, reason
+        "[INFO] Revoked the SCI of session %s (reason=%s)", session_id, reason
     )
     return revoked
 
@@ -1024,7 +1074,7 @@ def sweep_idle_sessions(
 
     retired: List[str] = []
     skipped: List[Dict[str, str]] = []
-    revoked_scis: List[str] = []
+    revoked_sci_count = 0
     released_tasks: List[str] = []
     released_by_session: Dict[str, List[str]] = {}
     if not dry_run:
@@ -1038,8 +1088,8 @@ def sweep_idle_sessions(
                 # Concurrently retired/transitioned between scan and update — idempotent skip.
                 skipped.append({"session_id": sid, "reason": str(exc)})
                 continue
-            if result.get("sci_revoked") and result.get("sci_token_id"):
-                revoked_scis.append(str(result["sci_token_id"]))
+            if result.get("sci_revoked"):
+                revoked_sci_count += 1
             task_ids = [str(t) for t in result.get("released_tasks", [])]
             if task_ids:
                 released_tasks.extend(task_ids)
@@ -1057,8 +1107,7 @@ def sweep_idle_sessions(
         "retired": retired,
         "skipped_count": len(skipped),
         "skipped": skipped,
-        "revoked_sci_count": len(revoked_scis),
-        "revoked_scis": revoked_scis,
+        "revoked_sci_count": revoked_sci_count,
         "released_task_count": len(released_tasks),
         "released_tasks": released_tasks,
         "released_by_session": released_by_session,
@@ -1079,14 +1128,13 @@ def _revoke_sci_after_sweep(session_id: str, *, reason: str) -> Optional[str]:
     except (ValueError, BotoCoreError, ClientError) as exc:
         logger.warning(
             "[ERROR] SCI revocation failed for swept session %s (reason=%s): %s",
-            session_id, reason, exc,
+            session_id, reason, redact_sci(exc),
         )
         return None
     if revoked and not revoked.get("already_revoked"):
         token_id = str(revoked.get("token_id") or revoked.get("pk") or "")
         logger.info(
-            "[INFO] Revoked SCI %s for swept session %s (reason=%s)",
-            token_id, session_id, reason,
+            "[INFO] Revoked the SCI of swept session %s (reason=%s)", session_id, reason,
         )
         return token_id or None
     return None
@@ -1153,7 +1201,7 @@ def sweep_unclaimed_sessions(
 
     retired: List[str] = []
     skipped: List[Dict[str, str]] = []
-    revoked_scis: List[str] = []
+    revoked_sci_count = 0
     released_tasks: List[str] = []
     released_by_session: Dict[str, List[str]] = {}
     if not dry_run:
@@ -1167,8 +1215,8 @@ def sweep_unclaimed_sessions(
                 # Claimed or retired between scan and update — idempotent skip.
                 skipped.append({"session_id": sid, "reason": str(exc)})
                 continue
-            if result.get("sci_revoked") and result.get("sci_token_id"):
-                revoked_scis.append(str(result["sci_token_id"]))
+            if result.get("sci_revoked"):
+                revoked_sci_count += 1
             task_ids = [str(t) for t in result.get("released_tasks", [])]
             if task_ids:
                 released_tasks.extend(task_ids)
@@ -1186,8 +1234,7 @@ def sweep_unclaimed_sessions(
         "retired": retired,
         "skipped_count": len(skipped),
         "skipped": skipped,
-        "revoked_sci_count": len(revoked_scis),
-        "revoked_scis": revoked_scis,
+        "revoked_sci_count": revoked_sci_count,
         "released_task_count": len(released_tasks),
         "released_tasks": released_tasks,
         "released_by_session": released_by_session,
@@ -1281,7 +1328,6 @@ def _release_retired_session_checkouts(
             for task in tasks
         ],
         "sci_revoked": bool(sci_token_id),
-        "sci_token_id": sci_token_id or "",
     }
 
 

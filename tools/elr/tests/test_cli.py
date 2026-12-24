@@ -31,10 +31,10 @@ class AllowAbbrevTests(unittest.TestCase):
 
     def test_full_flag_name_is_accepted(self):
         # ENC-TSK-P77: --profile is now the ENVIRONMENT profile (elr_lib.profiles),
-        # not elr_lib.config's transport profile -- "v4-gamma" is a valid choice.
+        # not elr_lib.config's transport profile -- "gamma" is a valid choice.
         parser = elr_smoke.build_parser()
-        args = parser.parse_args(["--profile", "v4-gamma", "--timeout", "7"])
-        self.assertEqual(args.profile, "v4-gamma")
+        args = parser.parse_args(["--profile", "gamma", "--timeout", "7"])
+        self.assertEqual(args.profile, "gamma")
         self.assertEqual(args.timeout, 7)
 
     def test_default_profile_is_prod(self):
@@ -88,8 +88,8 @@ class EnvironmentProfileSmokeTests(unittest.TestCase):
 
     def test_run_health_smoke_reports_environment_profile_and_governance_hash(self):
         with patch("elr_lib.transport.urllib.request.urlopen", return_value=self._fake_response()):
-            digest = elr_smoke.run_health_smoke("v4-gamma", 5)
-        self.assertEqual(digest["profile"], "v4-gamma")
+            digest = elr_smoke.run_health_smoke("gamma", 5)
+        self.assertEqual(digest["profile"], "gamma")
         self.assertEqual(digest["governance_hash"], "abc123")
         # ENC-TSK-Q10: no prefix-resolution fields on any digest -- ELR
         # holds no prefix map, so there is nothing to report.
@@ -109,7 +109,7 @@ class EnvironmentProfileSmokeTests(unittest.TestCase):
         import os
 
         stdout = io.StringIO()
-        with patch.dict(os.environ, {"ENCELADUS_PROFILE": "v4-gamma"}), patch(
+        with patch.dict(os.environ, {"ENCELADUS_PROFILE": "gamma"}), patch(
             "elr_lib.transport.urllib.request.urlopen", return_value=self._fake_response()
         ):
             with contextlib.redirect_stdout(stdout):
@@ -121,7 +121,7 @@ class EnvironmentProfileSmokeTests(unittest.TestCase):
                 from elr_lib import profiles as elr_profiles_mod
 
                 resolved = elr_profiles_mod.get_environment_profile(None)
-        self.assertEqual(resolved.name, "v4-gamma")
+        self.assertEqual(resolved.name, "gamma")
 
     def test_all_profiles_emits_one_digest_per_profile(self):
         from elr_lib import profiles as elr_profiles_mod

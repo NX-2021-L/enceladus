@@ -10,7 +10,7 @@ Description: >
 # Import contract. The distribution was created out of band, so it is adopted, never created, by
 # .github/workflows/cfn-resource-import.yml (mode=import) with infrastructure/cloudformation/resource-import-mcp-edge-prod.json.
 # The procedure is the one in docs/how-to/import-the-gamma-mcp-distribution.md; this stack is enceladus-mcp-edge-prod, and
-# the workflow routes a stack name without the gamma suffix to the v3-prod environment, which waits for a reviewer.
+# the workflow routes a stack name without the gamma suffix to the prod environment, which waits for a reviewer.
 #
 # Where the stack lives: that workflow is pinned to us-west-2 and 07-ui-cdn.yaml also lives there; CloudFront is global so
 # the stack region does not change the distribution. The Lambda@Edge version and the ACM certificate are us-east-1 ARNs,

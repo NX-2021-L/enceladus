@@ -3,7 +3,7 @@ name: CloudFormation API Stack Deploy
 # ENC-TSK-J62 / ENC-FTR-120: plan/apply split with a GitHub Environment gate.
 # The plan job creates (but does not execute) the change-set and writes its
 # resource-level summary to the job summary. The apply job runs inside a
-# GitHub Environment — v3-prod (required reviewer: io) for main, v4-gamma
+# GitHub Environment — prod (required reviewer: io) for main, gamma
 # (no reviewer) for v4/** — so a merge to main PAUSES as a reviewable,
 # rejectable request instead of deploying prod directly (the 1292/J08 class).
 # Change-set creation uses `aws cloudformation deploy --no-execute-changeset`
@@ -44,9 +44,9 @@ on:
       # for the compute lane by P40/O61 and the UI lanes by PR #1186/#1187).
       # Empty keeps the historical ref-derived routing (push events never supply
       # it); 'production' targets the prod stack from a trusted v4 ref, with the
-      # apply still pausing at the v3-prod required-reviewer Environment.
+      # apply still pausing at the prod required-reviewer Environment.
       target_environment:
-        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the v3-prod required-reviewer gate before applying."
+        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the prod required-reviewer gate before applying."
         type: choice
         required: false
         default: ""
@@ -252,12 +252,12 @@ jobs:
     if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # ENC-FTR-120: v3-prod carries a required-reviewer rule (io); v4-gamma has
+    # ENC-FTR-120: prod carries a required-reviewer rule (io); gamma has
     # none. A prod-targeted run therefore pauses here as a rejectable request.
     # ENC-TSK-P54: gate on the RESOLVED plane (target_environment first, ref
     # second) so a v4/main dispatch with target_environment=production reaches
     # this gate instead of silently routing to gamma (P40 pattern).
-    environment: ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && startsWith(github.ref, 'refs/heads/v4/'))) && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ (github.event.inputs.target_environment == 'gamma' || (github.event.inputs.target_environment == '' && startsWith(github.ref, 'refs/heads/v4/'))) && 'gamma' || 'prod' }}
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

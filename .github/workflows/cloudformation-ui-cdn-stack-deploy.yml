@@ -4,8 +4,8 @@ name: CloudFormation UI CDN Stack Deploy
 # plan/apply split with a GitHub Environment gate, mirroring the sibling CFN
 # stack-deploy workflows (compute/api/monitoring). The plan job creates — but
 # does not execute — the 07-ui-cdn change-set and writes its resource summary
-# to the job summary. The apply job runs inside a GitHub Environment: v3-prod
-# (required reviewer: io) for main, v4-gamma (no reviewer) for v4/**. A merge
+# to the job summary. The apply job runs inside a GitHub Environment: prod
+# (required reviewer: io) for main, gamma (no reviewer) for v4/**. A merge
 # to main therefore PAUSES as a reviewable, rejectable request instead of
 # deploying prod directly (the ENC-FTR-120 / 1292/J08 class).
 #
@@ -62,9 +62,9 @@ on:
       # not a control). This input mirrors cloudformation-compute-stack-deploy.yml:
       # empty keeps the historical ref-derived routing (push events never supply
       # it), 'production' targets the prod stack from a trusted v4 ref — with the
-      # apply job still pausing at the v3-prod required-reviewer Environment.
+      # apply job still pausing at the prod required-reviewer Environment.
       target_environment:
-        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the v3-prod required-reviewer gate before applying."
+        description: "Override the target plane (empty = derive from ref, as before). 'production' pauses at the prod required-reviewer gate before applying."
         type: choice
         required: false
         default: ""
@@ -286,12 +286,12 @@ jobs:
     # min caused a mid-wait cancel that left the stack rolling back. 90 gives the
     # distribution room to settle before the CFN wait is cancelled.
     timeout-minutes: 90
-    # ENC-FTR-120: v3-prod carries a required-reviewer rule (io); v4-gamma has
+    # ENC-FTR-120: prod carries a required-reviewer rule (io); gamma has
     # none. A prod-targeted run therefore pauses here as a rejectable request.
     # ENC-TSK-P52: gate on the RESOLVED plane (plan job output), not the ref,
     # so a v4/main dispatch with target_environment=production reaches this
     # gate instead of silently routing to gamma (P40 pattern).
-    environment: ${{ needs.plan.outputs.environment_suffix == '-gamma' && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ needs.plan.outputs.environment_suffix == '-gamma' && 'gamma' || 'prod' }}
 
     steps:
       - name: Configure AWS credentials (environment-scoped OIDC)

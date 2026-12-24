@@ -2,7 +2,7 @@ name: CloudFormation GitHub Roles Stack Deploy
 
 # ENC-TSK-L50 / ENC-PLN-068: 04-github-roles.yaml has no push-deploy lane.
 # Durable IAM fixes (EventBridge Scheduler for Rhythm Cycle) require updating the
-# live enceladus-github-roles stack. Plan/apply split with v3-prod gate per
+# live enceladus-github-roles stack. Plan/apply split with prod gate per
 # DOC-B716E8FB10B6 Channel C + ENC-FTR-120 (ENC-TSK-J62/J64).
 
 on:
@@ -132,7 +132,7 @@ jobs:
     if: needs.plan.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: v3-prod
+    environment: prod
 
     steps:
       - name: Configure AWS credentials (BackendDeployRole)

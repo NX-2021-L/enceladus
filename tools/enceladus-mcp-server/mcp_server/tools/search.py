@@ -13,6 +13,7 @@ from mcp_server.meta_support import (
     meta_tool_error,
     meta_tool_success,
     raw_call_summary,
+    redact_text,
     result_metadata,
 )
 from mcp_server.runtime import RUNTIME
@@ -103,14 +104,14 @@ async def search(args: dict) -> list[TextContent]:
         return meta_tool_error(
             "search",
             code="boundary_denied",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
     except Exception as exc:
         return meta_tool_error(
             "search",
             code="tool_resolution_failed",
-            message=str(exc),
+            message=redact_text(exc, raw_args),
             action=action,
         )
 

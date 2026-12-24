@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ENC-TSK-Q21 FR-8: v3-prod promote preflight (DOC-5368FE6515ED).
+"""ENC-TSK-Q21 FR-8: prod promote preflight (DOC-5368FE6515ED).
 
-"Promote is a merge": a v3-prod deploy dispatch must target a commit that is
+"Promote is a merge": a prod deploy dispatch must target a commit that is
 an ancestor-or-equal of origin/main (the promote PR actually merged), and if
 a gamma_sha is supplied (the v4/main head the promote PR was cut from), that
 gamma commit must be an ancestor-or-equal of commit_sha AND the diff between
@@ -12,7 +12,7 @@ files) -- never a vehicle for smuggling unvalidated runtime changes past the
 gamma validation gate and the reviewer-approved dispatch.
 
 Invoked from _deploy.yml's promote_preflight job for every workflow_dispatch
-/ workflow_call whose target_environment == v3-prod. Stdlib only; shells out
+/ workflow_call whose target_environment == prod. Stdlib only; shells out
 to `git`. Exits non-zero with a `::error::`-prefixed message (parseable by
 both a human and the Actions UI) on any violation; exits 0 on success.
 """
@@ -68,7 +68,7 @@ def changed_deployable_paths(a: str, b: str) -> List[str]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--commit-sha", required=True, help="the SHA being deployed to v3-prod")
+    parser.add_argument("--commit-sha", required=True, help="the SHA being deployed to prod")
     parser.add_argument(
         "--gamma-sha", default="",
         help="the v4/main head_sha the promote PR was cut from (optional)",
@@ -96,7 +96,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not commit_is_ancestor:
         print(
             f"::error::ENC-TSK-Q21 FR-8 ancestry: commit_sha {commit_sha} is not an "
-            f"ancestor-or-equal of {main_ref} -- a v3-prod deploy must target a commit "
+            f"ancestor-or-equal of {main_ref} -- a prod deploy must target a commit "
             f"that has actually landed on main via the promote PR merge, not an "
             f"arbitrary/hand-crafted dispatch."
         )
@@ -141,7 +141,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("gamma_sha not supplied -- skipping gamma-ancestry and deployable-delta checks.")
 
-    print("PASS: v3-prod promote preflight.")
+    print("PASS: prod promote preflight.")
     return 0
 
 

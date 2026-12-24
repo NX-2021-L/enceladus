@@ -338,8 +338,10 @@ class NonProdLatentGateTests(unittest.TestCase):
         failures, allowed, warns = self._scan(g.NONPROD_ROOT, allow)
         self.assertEqual(failures, [], failures)
         self.assertEqual([w for w in warns if "stale" in w], [])
+        # ENC-TSK-T73-0B: the search node is behind EnableSearchNode (default false) and no longer allow-listed;
+        # the shared NAT and its address stay until Part B.
         self.assertEqual({a[0][1] for a in allowed},
-                         {"OpenSearchIndexerNatGateway", "OpenSearchIndexerNatGatewayEip", "OpenSearchNodeInstance"})
+                         {"OpenSearchIndexerNatGateway", "OpenSearchIndexerNatGatewayEip"})
 
 
 if __name__ == "__main__":
