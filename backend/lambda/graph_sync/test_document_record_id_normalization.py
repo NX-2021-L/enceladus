@@ -14,6 +14,7 @@ import sys
 import types
 import unittest
 from unittest.mock import MagicMock
+import pytest
 
 
 def _load_lambda_module():
@@ -59,6 +60,7 @@ def _dynamodb_image_for_document(
     }
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestDocumentRecordIdNormalization(unittest.TestCase):
     def setUp(self):
         # Snapshot the originals so monkey-patches in one test do not

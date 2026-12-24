@@ -1,6 +1,7 @@
 import importlib.util
 import pathlib
 import unittest
+import pytest
 
 
 MODULE_PATH = pathlib.Path(__file__).with_name("mcp_client.py")
@@ -10,6 +11,7 @@ assert SPEC and SPEC.loader
 SPEC.loader.exec_module(mcp_client)
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class CoordinationMcpClientTests(unittest.TestCase):
     def test_write_capability_includes_governance_hash(self):
         client = mcp_client.CoordinationMcpClient()

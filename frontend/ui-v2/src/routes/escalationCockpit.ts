@@ -15,6 +15,9 @@ import { toEscalationRows, type EscalationRow } from './escalationRows'
 
 export const gateSource = createGateSource({ baseUrl: '', fetch: gateFetch, getHumanSession: humanSession })
 
+/** Query key of the escalation feed, followed by its `compact` flag. */
+export const ESCALATION_FEED_KEY = 'escalation-cockpit'
+
 const PENDING: State[] = ['pending', 'snoozed']
 const TERMINAL: State[] = ['decided', 'expired', 'superseded']
 const TERMINAL_CAP = 100

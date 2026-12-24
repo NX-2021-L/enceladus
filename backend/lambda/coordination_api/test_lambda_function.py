@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 MODULE_PATH = pathlib.Path(__file__).with_name("lambda_function.py")
 SPEC = importlib.util.spec_from_file_location("coordination_lambda", MODULE_PATH)
@@ -176,6 +177,7 @@ class CoordinationLambdaUnitTests(unittest.TestCase):
         self.assertIn("CODEX_API_KEY", blob)
         self.assertIn("COORDINATION_CALLBACK_PROVIDER=\"openai_codex\"", blob)
 
+    @pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
     def test_compute_governance_hash_local_uses_mcp_server_source(self):
         class _FakeMcpServer:
             def _compute_governance_hash(self, force_refresh=False):
@@ -1141,6 +1143,7 @@ class CoordinationLambdaUnitTests(unittest.TestCase):
             },
         ),
     )
+    @pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
     def test_dispatch_bedrock_api_uses_bedrock_agent_runtime(self, _mock_bedrock_prompt):
         class _FakeBedrockClient:
             def __init__(self):
@@ -1859,6 +1862,7 @@ class IntakeDebounceStateTests(unittest.TestCase):
         self.assertEqual(coordination_lambda.DEBOUNCE_WINDOW_SECONDS, 180)
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class IntakeDebounceCapabilitiesTests(unittest.TestCase):
     """Tests for intake section in capabilities response."""
 
@@ -2021,6 +2025,7 @@ class WorkerRuntimeHardeningTests(unittest.TestCase):
         self.assertEqual(changed, ["JAP-TASK-412"])
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class DispatchPlanLifecycleTests(unittest.TestCase):
     def test_promote_expired_intake_requests_generates_dispatch_plan(self):
         now_epoch = int(time.time())
@@ -2385,7 +2390,32 @@ class CoordinationRequestTargetUsageTests(unittest.TestCase):
         )
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class SessionBridgeIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        # ENC-TSK-U46: provider adapters are wired once per process and capture whatever
+        # _dispatch_*_api is patched at that moment, so a later test used a stale adapter (and, with a
+        # live environment, the real function and its live secret). Re-wire per test.
+        import provider_adapters.registry as _adapter_registry
+        _adapter_registry.reset_provider_adapters_for_tests()
+        self._adapters_wired_before = coordination_lambda._PROVIDER_ADAPTERS_WIRED
+        coordination_lambda._PROVIDER_ADAPTERS_WIRED = False
+        # The plan generator reads S3, the health API and the coordination request API; a test that
+        # does not state its own dispatch_plan gets "generator unavailable", the fall-back the
+        # handler already takes, instead of a minute of retries against a null AWS.
+        _gen = patch.object(
+            coordination_lambda,
+            "_generate_dispatch_plan_for_request",
+            side_effect=RuntimeError("dispatch plan generator unavailable in tests (ENC-TSK-U46)"),
+        )
+        _gen.start()
+        self.addCleanup(_gen.stop)
+
+    def tearDown(self):
+        import provider_adapters.registry as _adapter_registry
+        _adapter_registry.reset_provider_adapters_for_tests()
+        coordination_lambda._PROVIDER_ADAPTERS_WIRED = self._adapters_wired_before
+
     def test_dispatch_codex_full_auto_routes_to_direct_api(self):
         request = {
             "request_id": "CRQ-CODEX-DIRECT",
@@ -2396,6 +2426,9 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
                 "preferred_provider": "openai_codex",
                 "model": "gpt-5.1-codex-max",
             },
+            # ENC-TSK-U46: the dispatch plan the live generator used to return (it read S3, the health
+            # API and the coordination request API); stated here so no request leaves the process.
+            "dispatch_plan": {"dispatches": [{"dispatch_id": "DSP-CODEX01", "sequence_order": 0, "provider": "openai_codex", "execution_mode": "codex_full_auto"}]},
             "task_ids": [],
             "feature_id": None,
             "issue_ids": [],
@@ -2467,6 +2500,9 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
                 "model": "gpt-5.1-codex-max",
             },
             "related_record_ids": ["JAP-TASK-412", "JAP-TASK-413"],
+            # ENC-TSK-U46: the dispatch plan the live generator used to return (it read S3, the health
+            # API and the coordination request API); stated here so no request leaves the process.
+            "dispatch_plan": {"dispatches": [{"dispatch_id": "DSP-CODEX-NOOP", "sequence_order": 0, "provider": "openai_codex", "execution_mode": "codex_full_auto"}]},
             "task_ids": [],
             "feature_id": None,
             "issue_ids": [],
@@ -2623,6 +2659,9 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
             "state": "queued",
             "dispatch_attempts": 0,
             "provider_session": {"model": "gpt-5-codex"},
+            # ENC-TSK-U46: the dispatch plan the live generator used to return (it read S3, the health
+            # API and the coordination request API); stated here so no request leaves the process.
+            "dispatch_plan": {"dispatches": [{"dispatch_id": "DSP-244", "sequence_order": 0, "provider": "openai_codex", "execution_mode": "codex_app_server"}]},
             "task_ids": [],
             "feature_id": None,
         }
@@ -2737,6 +2776,9 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
                 "model": "claude-sonnet-4-6",
                 "permission_mode": "acceptEdits",
             },
+            # ENC-TSK-U46: the dispatch plan the live generator used to return (it read S3, the health
+            # API and the coordination request API); stated here so no request leaves the process.
+            "dispatch_plan": {"dispatches": [{"dispatch_id": "DSP-CLAUDE01", "sequence_order": 0, "provider": "claude_agent_sdk", "execution_mode": "claude_agent_sdk"}]},
             "task_ids": [],
             "feature_id": None,
             "issue_ids": [],
@@ -2885,6 +2927,9 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
                     "agent_alias_id": "ALIAS123",
                 },
             },
+            # ENC-TSK-U46: the dispatch plan the live generator used to return (it read S3, the health
+            # API and the coordination request API); stated here so no request leaves the process.
+            "dispatch_plan": {"dispatches": [{"dispatch_id": "DSP-BEDROCK01", "sequence_order": 0, "provider": "aws_bedrock_agent", "execution_mode": "bedrock_agent"}]},
             "task_ids": [],
             "feature_id": None,
             "issue_ids": [],
@@ -2979,6 +3024,7 @@ class SessionBridgeIntegrationTests(unittest.TestCase):
                 }
 
         with patch.object(coordination_lambda, "_get_ssm", return_value=_FakeSsm()), \
+             patch.object(coordination_lambda, "_write_session_archive_records", return_value={"archived": False, "reason": "stubbed"}), \
              patch.object(coordination_lambda, "_update_request"), \
              patch.object(coordination_lambda, "_finalize_tracker_from_request"):
             out = coordination_lambda._refresh_request_from_ssm(request)
@@ -3684,6 +3730,7 @@ class AnthropicEnhancementsTests(unittest.TestCase):
         self.assertTrue(claude["features"]["cost_attribution"])
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TriggerGovernanceSyncPushTests(unittest.TestCase):
     """Tests for ENC-TSK-729: push-on-write governance sync trigger in coordination_api."""
 

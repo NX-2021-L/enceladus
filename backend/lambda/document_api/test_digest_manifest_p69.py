@@ -32,6 +32,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -245,6 +246,7 @@ class ETagAndIfNoneMatchTests(unittest.TestCase):
         self.assertNotEqual(hashlib.sha256(normalized.encode("utf-8")).hexdigest(), content_hash)
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class OutlinePersistenceOnWriteTests(unittest.TestCase):
     @patch.object(document_api, "_authenticate", return_value=CLAIMS)
     @patch.object(document_api, "_validate_project_exists", return_value=None)
