@@ -405,6 +405,29 @@ describe('DocumentSectionsView', () => {
     )
   })
 
+  it('saves the shown one of two sections with the same title', async () => {
+    const body = '# Doc Title\n\n## Notes\n\nFirst notes.\n\n## Notes\n\nSecond notes.\n'
+    const notes = (ordinal: number) => outlineEntry({ heading_path: ['Notes'], ordinal })
+    vi.mocked(fetchDocumentManifest).mockResolvedValue(makeManifest({ outline: [H1_ENTRY, notes(1), notes(2)] }))
+    vi.mocked(fetchDocumentRecord).mockResolvedValue({ content: body, content_hash: 'hash-v1' })
+    vi.mocked(patchSection).mockReturnValue(new Promise(() => {}))
+    await renderView({ ...RECORD, content: body })
+
+    const card = container.querySelector('[data-testid="document-section-notes-2"]')!
+    expect(card.textContent).toContain('Second notes.')
+    act(() => card.querySelector<HTMLButtonElement>('[aria-label="Edit section Notes"]')?.click())
+    expect(container.querySelector('textarea')?.value).toBe('Second notes.')
+    act(() => {
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save')?.click()
+    })
+    await flush()
+    expect(patchSection).toHaveBeenCalledTimes(1)
+    expect(patchSection).toHaveBeenCalledWith(
+      DOC_ID,
+      expect.objectContaining({ anchor: { heading_path: ['Notes'], ordinal: 2 }, body: 'Second notes.' }),
+    )
+  })
+
   it('has no Edit button for a section without a match, and shows the full text', async () => {
     vi.mocked(fetchDocumentManifest).mockResolvedValue(
       makeManifest({ outline: [H1_ENTRY, FIRST_ENTRY, outlineEntry({ heading_path: ['Gone'] }), SECOND_ENTRY] }),
