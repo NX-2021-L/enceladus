@@ -13,6 +13,8 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+import native_push  # ENC-TSK-U10: native iPhone devices (SNS)
+
 d: Any = None  # the hosting lambda_function module, bound by handle()/handle_escalation_push_sns()
 
 
@@ -207,6 +209,39 @@ def _inherit_prefs(item: Dict[str, Any], donors: List[Dict[str, Any]]) -> Dict[s
     return item
 
 
+def _register_native(pk: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """ENC-TSK-U10-0A: POST subscribe with platform ios_native (contract section 2.5)."""
+    token, environment, label = body.get("token"), body.get("environment"), body.get("device_name")
+    if not isinstance(token, str) or not native_push.TOKEN_RE.match(token):
+        return d._error(400, "token must be the hex Apple device token.")
+    if environment not in tuple(native_push.ENVIRONMENTS):
+        return d._error(400, f"environment must be one of {list(native_push.ENVIRONMENTS)}.")
+    if not isinstance(label, str) or not 1 <= len(label.strip()) <= 64:
+        return d._error(400, "device_name is required (1-64 chars).")
+    app_arn = native_push.platform_app_arn(environment)
+    if not app_arn:
+        return d._error(503, "native push not configured", retryable=False)
+    token = token.lower()
+    device_id = native_push.device_id_for(environment, token)
+    try:
+        arn = native_push.create_endpoint(d._get_sns(), app_arn, token)
+        ddb = d._get_ddb()
+        existing = ddb.get_item(TableName=PUSH_SUBSCRIPTIONS_TABLE,
+                                Key={"pk": {"S": pk}, "sk": {"S": device_id}}).get("Item")
+        item = dict(existing) if existing else {
+            "pk": {"S": pk}, "sk": {"S": device_id}, "device_id": {"S": device_id},
+            "label": {"S": label.strip()}, "created_at": {"S": d._gate_fmt(d._gate_now())},
+            "prefs": {"S": json.dumps(_notify_default_prefs(), separators=(",", ":"))}}
+        item.update({"platform": {"S": native_push.PLATFORM}, "environment": {"S": environment},
+                     "endpoint": {"S": arn},
+                     "endpoint_hash": {"S": hashlib.sha256(arn.encode("utf-8")).hexdigest()}})
+        ddb.put_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Item=item)
+    except Exception as exc:  # noqa: BLE001
+        d.logger.error("native device registration failed: %s", native_push.error_code(exc))
+        return d._error(500, "Failed to save device.")
+    return d._response(200, _notify_device_from_item(item))
+
+
 def _handle_notifications(method: str, path: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """Notify v2 routes (contracts/notify/v2). Approver allow-list only; fails closed."""
     if d._webpush is None:
@@ -245,6 +280,8 @@ def _handle_notifications(method: str, path: str, event: Dict[str, Any], claims:
         body = _body()
         if not isinstance(body, dict):
             return d._error(400, "A JSON object body is required.")
+        if body.get("platform") == native_push.PLATFORM:
+            return _register_native(pk, body)
         device_id = body.get("device_id")
         if not isinstance(device_id, str) or not _NOTIFY_DEVICE_ID_RE.match(device_id):
             return d._error(400, "device_id is required (8-128 chars).")
@@ -356,6 +393,11 @@ def _handle_notifications(method: str, path: str, event: Dict[str, Any], claims:
                                 ExpressionAttributeValues={":l": item["label"]})
                 return d._response(200, _notify_device_from_item(item))
             if method == "DELETE":
+                if native_push.is_native(item):
+                    try:
+                        d._get_sns().delete_endpoint(EndpointArn=item["endpoint"]["S"])
+                    except Exception as exc:  # noqa: BLE001 -- the row goes either way
+                        d.logger.warning("native endpoint delete failed: %s", native_push.error_code(exc))
                 ddb.delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
                 resp = d._response(204, None)
                 resp["body"] = ""
@@ -533,6 +575,8 @@ def _notify_push_anomaly(issue_id: str, project_id: str, service: str, impact: A
         sent_endpoints: set = set()
         for item in devices:
             try:
+                if native_push.is_native(item):
+                    continue  # ENC-TSK-U10: native devices get escalations only
                 ehash = (item.get("endpoint_hash") or {}).get("S")
                 if ehash and ehash in sent_endpoints:
                     continue
@@ -592,6 +636,8 @@ def _notify_push_component_proposal(proposal_ref: str, project_id: str, suggeste
         sent_endpoints: set = set()
         for item in devices:
             try:
+                if native_push.is_native(item):
+                    continue  # ENC-TSK-U10: native devices get escalations only
                 ehash = (item.get("endpoint_hash") or {}).get("S")
                 if ehash and ehash in sent_endpoints:
                     continue
@@ -649,6 +695,8 @@ def notify_fanout(host: Any, kind: str, render: Any, topic: str) -> int:
         sent_endpoints: set = set()
         for item in devices:
             try:
+                if native_push.is_native(item):
+                    continue  # ENC-TSK-U10: native devices get escalations only
                 ehash = (item.get("endpoint_hash") or {}).get("S")
                 if ehash and ehash in sent_endpoints:
                     continue
@@ -683,6 +731,8 @@ def count_enabled_devices(host: Any, kind: str) -> int:
     count = 0
     for _email, devices in _approver_devices():
         for item in devices:
+            if native_push.is_native(item):
+                continue
             cfg = _notify_prefs_from_item(item)["types"].get(kind)
             if not cfg or not cfg.get("enabled"):
                 continue

@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.34",
-  "updated_at": "2026-12-23T16:22:05Z",
-  "last_change_summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table.",
+  "version": "2026-12-23.40",
+  "updated_at": "2026-12-23T20:00:00Z",
+  "last_change_summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11447,9 +11447,53 @@
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
         }
       }
+    },
+    "notifications.native": {
+      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. An empty platform application ARN answers 503 'native push not configured'.",
+      "fields": {
+        "platform": {
+          "type": "string",
+          "enum": [
+            "ios_native"
+          ],
+          "definition": "Marks a native row and wire device. Web rows keep ios|macos|other."
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "development",
+            "production"
+          ],
+          "definition": "Which Apple push environment the app build registered with; picks APNS_SANDBOX or APNS."
+        },
+        "token": {
+          "type": "string",
+          "definition": "Request only: hex Apple device token (64-200 chars). Not stored in the row and never logged."
+        },
+        "device_name": {
+          "type": "string",
+          "definition": "Request only: 1-64 chars, stored as the row's label on first registration."
+        },
+        "endpoint": {
+          "type": "string",
+          "definition": "SNS platform endpoint ARN. Never leaves the server."
+        },
+        "NOTIFY_SPACE_ID": {
+          "type": "setting",
+          "definition": "Space id of this plane carried in the native push (02-compute.yaml, per plane)."
+        },
+        "NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX": {
+          "type": "setting",
+          "definition": "SNS APNS_SANDBOX platform application ARN (stack parameter NotifyApnsPlatformAppArnSandbox); empty = off."
+        },
+        "NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION": {
+          "type": "setting",
+          "definition": "SNS APNS platform application ARN (stack parameter NotifyApnsPlatformAppArnProduction); empty = off."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
+  "change_summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12893,6 +12937,11 @@
       "version": "2026-12-23.34",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table."
+    },
+    {
+      "version": "2026-12-23.40",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive."
     }
   ]
 }
