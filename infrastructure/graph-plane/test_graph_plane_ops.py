@@ -1995,7 +1995,7 @@ class RepairFromExportTests(unittest.TestCase):
     def _drifted_single_edge(self):
         def drift(eng, old, new):
             t, a, b, p = eng.rels[0]
-            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x") if False else dict(p, weight=0.1))
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1))
         def export(ex_nodes, ex_rels, old, new):
             t, a, b, p = ex_rels[0]
             ex_rels[0] = (t, a, b, dict(p, weight=0.8))
@@ -2024,14 +2024,31 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertIn("not the ones the dry run's digest stands for", str(e.exception))
         self.assertEqual((repr(eng.nodes), repr(eng.rels)), (before_nodes, before_rels))   # nothing at all was written
 
-    def test_the_digest_changes_when_the_plan_changes(self):
+    def test_a_changed_engine_value_gives_a_new_digest_and_the_old_digest_refuses_with_nothing_written(self):
         eng, s3 = self._drifted_single_edge()
-        d1 = self._run(eng, s3)["relationship_property_updates"]["digest"]
+        dry = self._run(eng, s3)["relationship_property_updates"]
+        self.assertEqual(dry["planned"][0]["values"], {"weight": {"export": 0.8, "falkordb": 0.1}})   # numbers: both sides shown
         t, a, b, p = eng.rels[0]
-        eng.rels[0] = (t, a, b, dict(p, weight=0.2))                      # still different from the export, same plan values
-        self.assertEqual(self._run(eng, s3)["relationship_property_updates"]["digest"], d1)   # the digest stands for the EXPORT's values
-        self.assertEqual(ops.rel_updates_digest([]), ops.rel_updates_digest([]))
+        eng.rels[0] = (t, a, b, dict(p, weight=0.2))                    # dual-write changed the edge AFTER the dry run
+        again = self._run(eng, s3)["relationship_property_updates"]
+        self.assertNotEqual(again["digest"], dry["digest"])
+        before = repr(eng.rels)
+        with self.assertRaises(ops.EmptyRefused):
+            self._run(eng, s3, apply=True, updates_digest=dry["digest"])
+        self.assertEqual(repr(eng.rels), before)
         self.assertNotEqual(ops.rel_updates_digest([{"rk": ("T", "A", "1", "B", "2"), "props": {"weight": 1.0}}]), ops.rel_updates_digest([]))
+
+    def test_text_values_are_listed_by_name_only(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, reason="old"))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, reason="new"))
+        eng, s3 = self._build(drift, export)
+        item = self._run(eng, s3)["relationship_property_updates"]["planned"][0]
+        self.assertEqual(item["differing_properties"], ["reason"])
+        self.assertEqual(item["values"], {})
 
     def test_above_the_listed_maximum_a_digest_is_refused_and_writes_nothing(self):
         eng, s3 = self._drifted_single_edge()

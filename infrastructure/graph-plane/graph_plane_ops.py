@@ -1807,9 +1807,10 @@ REL_UPDATE_LIST_MAX = 200  # raised from 50: the evidence is chunked (200 KB per
 
 
 def rel_updates_digest(rel_updates: List[Dict[str, Any]]) -> str:
-    """ENC-TSK-T85-0W: sha256 over the FULL sorted list of planned property updates (type, both ends, and the export's values that would be
-    set, in canonical form). A person checks the listed updates against the log; the writing run proves it has the same plan by this digest."""
-    rows = sorted(json.dumps([list(u["rk"]), {k: canonical_value(v) for k, v in sorted(u["props"].items())}], sort_keys=True, default=str)
+    """ENC-TSK-T85-0W: sha256 over the FULL sorted list of planned property updates (type, both ends, the export's values that would be set AND
+    FalkorDB's present values of the same properties, in canonical form: an edge dual-write changes after the dry run changes the digest). A person checks the listed updates against the log; the writing run proves it has the same plan by this digest."""
+    rows = sorted(json.dumps([list(u["rk"]), {k: canonical_value(v) for k, v in sorted(u["props"].items())},
+                              {k: canonical_value(v) for k, v in sorted(u.get("fk", {}).items())}], sort_keys=True, default=str)
                   for u in rel_updates)
     return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
 
@@ -2070,7 +2071,7 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
                 rel_prop_only_fk.append({"type": rtype, "start": [sl, sk], "end": [el, ek], "properties": only_fk})
             else:
                 names = sorted(k for k in ex_p if canonical_value(ex_p[k]) != canonical_value(fk_p.get(k)))
-                rel_updates.append({"rk": rk, "props": ex_p, "names": names,
+                rel_updates.append({"rk": rk, "props": ex_p, "names": names, "fk": {k: fk_p[k] for k in fk_p if k in ex_p},
                                     "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
                                     "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
                 c["property_updated_from_export"] += 1
@@ -2124,7 +2125,9 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                                                                                   "relationships": len(plan["rel_creates"])},
                           "relationship_property_updates": {
                               "would_write": len(plan["rel_updates"]),
-                              "planned": [{"type": u["rk"][0], "start": [u["rk"][1], u["rk"][2]], "end": [u["rk"][3], u["rk"][4]], "differing_properties": u["names"]}
+                              "planned": [{"type": u["rk"][0], "start": [u["rk"][1], u["rk"][2]], "end": [u["rk"][3], u["rk"][4]], "differing_properties": u["names"],
+                                           "values": {k: {"export": u["props"].get(k), "falkordb": u["fk"].get(k)} for k in u["names"]
+                                                      if isinstance(u["props"].get(k), (int, float, bool)) and (u["fk"].get(k) is None or isinstance(u["fk"].get(k), (int, float, bool)))}}
                                           for u in plan["rel_updates"][:REL_UPDATE_LIST_MAX]],
                               "planned_total": len(plan["rel_updates"]), "listed_max": REL_UPDATE_LIST_MAX,
                               "digest": own_digest, "digest_usable": len(plan["rel_updates"]) <= REL_UPDATE_LIST_MAX,
@@ -2136,6 +2139,8 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
                                    "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
                                    "(flow_weight, last_watermark_epoch_ms, last_refresh) never make a node 'different' (the comparison counts them apart), "
+                                   "the digest covers the export's values and FalkorDB's present values for every planned update, but the seconds between this run's plan and its "
+                                   "write stay open (the time condition on both end nodes in the write is the only check there), "
                                    "an existing relationship is never rewritten EXCEPT a single edge whose non-flow properties differ (relationship_property_updates, "
                                    "listed with its differing property names; graph_sync projects no updated time on an edge, so an edge changed after the "
                                    "export start looks old: check the list against the log), a relationship created because it was MISSING "
