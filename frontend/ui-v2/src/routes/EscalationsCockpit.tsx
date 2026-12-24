@@ -39,6 +39,8 @@ import { RecordId } from '../components/RecordId'
 import { TextWithIds } from '../components/TextWithIds'
 
 const POLL_INTERVAL_MS = 30_000
+/** An id in a table cell never breaks at its hyphens; the table scrolls sideways instead. */
+const ONE_LINE = { whiteSpace: 'nowrap' } as const
 const COMPACT_LIMIT = 8
 const FEED_KEY = ESCALATION_FEED_KEY
 
@@ -176,7 +178,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
     {
       id: 'id', header: 'Escalation', sortingField: 'id',
       cell: (row: EscalationRow) => (
-        <span className="enc-record-link-copyable">
+        <span className="enc-record-link-copyable" style={ONE_LINE}>
           <button className="ev2-esc__idlink" onClick={() => setOpenKey(row.key)}>{row.id}</button>
           <CopyIdButton id={row.id} />
         </span>
@@ -189,13 +191,13 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       id: 'target', header: 'Target record',
       cell: (row: EscalationRow) => (
         <span className="ev2-esc__mono">
-          <RecordLink id={row.targetRecordId} />
+          <span style={ONE_LINE}><RecordLink id={row.targetRecordId} /></span>
           {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
         </span>
       ),
     },
     { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.title}</span> },
-    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono"><TextWithIds text={row.requestedBy} /></span> },
+    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono" style={ONE_LINE}><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
   ]
@@ -652,7 +654,7 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
         <Container header={<Header variant="h3">Evidence</Header>}>
           <ul>
             {card.evidence.map((e, i) => (
-              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code>{e.ref}</code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
+              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code><TextWithIds text={e.ref} /></code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
             ))}
           </ul>
         </Container>
