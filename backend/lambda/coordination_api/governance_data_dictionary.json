@@ -1,12 +1,29 @@
 {
-  "version": "2026-12-24.04",
-  "updated_at": "2026-12-24T02:17:09Z",
-  "last_change_summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed.",
+  "version": "2026-12-24.05",
+  "updated_at": "2026-12-24T04:00:00Z",
+  "last_change_summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax.",
   "owners": [
     "enceladus-platform"
   ],
   "backward_compatibility_policy": "Additive changes are preferred. Removing enum values or required fields requires explicit migration notes and coordinated rollout.",
   "entities": {
+    "auth.cookie_write_guard": {
+      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake and auth_refresh by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
+      "fields": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration only (no address is written in code); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
+        }
+      }
+    },
     "notifications.v2": {
       "description": "ENC-TSK-Q83 (contracts/notify/v2/notify.schema.json): per-device escalation web push. Approver-only routes under /api/v1/coordination/notifications: GET vapid-public-key; POST subscribe {device_id,label,platform,subscription}; GET devices; GET|PUT devices/{device_id}/preferences; PATCH devices/{device_id} {label}; DELETE devices/{device_id} (204); POST devices/{device_id}/test (one generic push to that device only -> {sent,status_code}). Removed (410 Gone): GET|PUT preferences and DELETE subscribe. Storage in enceladus-push-subscriptions: pk PUSHDEV#<principal>, sk <device_id>, attributes device_id,label,platform,endpoint,keys{p256dh,auth},endpoint_hash,created_at,last_sent_at,prefs (JSON {types:{<kind>:{enabled,min_risk,detail?}},detail}; v2.1 ES-R6: types.<kind>.detail (detailed|generic) overrides the device detail for that type). New devices have no enabled type (ES-R1: all off); re-subscribe of the same device_id replaces endpoint/keys and keeps prefs/label; subscribe keeps the principal's existing same-endpoint_hash row as canonical (its device_id is returned, which may differ from the requested one), refreshes its endpoint/keys, and deletes other same-endpoint rows (ENC-TSK-Q94). Sender: for each approver, each PUSHDEV device is pushed once (and at most once per endpoint_hash) iff prefs.types[escalation.kind].enabled and escalation.risk >= min_risk; detail=detailed sends title+summary, generic sends 'New escalation awaiting your decision'; 404/410 prunes the device row; success updates last_sent_at; failures log a device-id hash only. Legacy PUSHSUB#/PUSHPREF# rows are ignored and purged lazily (_purge_legacy_push_rows) on the principal's first v2 subscribe.",
       "fields": {
@@ -7848,7 +7865,7 @@
             "content_type_required",
             "origin_not_allowed"
           ],
-          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
+          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN, APP_BASE_URL origin, or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
         }
       },
       "pwa_surface": "Escalations item in the PWA hamburger menu -> /escalations page: pending feed newest-first (target id/title, mutation type, requesting session, justification, fresh diff, prominent drift warning that still permits informed approve/deny), Approve / Deny / Deny-with-Guidance actions, terminal escalations in a collapsed History section. Ships via the comp-enceladus-pwa gamma pipeline.",
@@ -11473,7 +11490,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
+  "change_summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12972,6 +12989,11 @@
       "version": "2026-12-24.04",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.05",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax."
     }
   ]
 }
