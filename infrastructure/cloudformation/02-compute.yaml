@@ -427,6 +427,19 @@ Parameters:
     Description: >-
       Gamma search network switch (NAT, address, routes, security group, search Lambdas and
       feeders). Only ever meaningful in a gamma stack; production never creates these.
+  # ENC-TSK-T73 E-B1 Part B3 (DOC-B9467D8033FB): EnableSearchNetworkV2 REPLACES EnableSearchNetwork as the switch
+  # of the shared search network. EnableSearchNetwork has a STORED value "true" in the gamma stack and the compute
+  # workflow reuses stored values, so changing its Default would move nothing; a NEW parameter takes its Default
+  # on the next deploy (the same pattern as EnableSearchSubnetRoute in Part B1). "false" removes NAT, NAT route,
+  # route table, security group and its self-ingress rule on gamma. The NAT address keeps DeletionPolicy Retain: it
+  # stays allocated (idle once the NAT is gone; releasing it is io's word only). Undo: set "true" (a NEW NAT,
+  # address, route table and security group with new ids; the retained address is orphaned from the stack).
+  # EnableSearchNetwork is kept (unreferenced) so the stored value does not break the stack.
+  EnableSearchNetworkV2:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Gamma search network switch, step 3 (NAT, route, route table, security group). Production never creates these.
   # ENC-TSK-T84-0U (ENC-PLN-111, DOC-3E8A49AA7305 section 2): the stage a gamma plane runs the graph callers at. It is
   # NOT the switch: it only counts where the plane-keyed condition FalkorDBStageOn is true, so on production it is
   # inert whatever it holds. Default neo4j renders no engine site at all (a plane at neo4j is a no-op). The
@@ -490,11 +503,11 @@ Conditions:
     - !Equals [!Ref EnableSearchIndexing, "true"]
   SearchSubnetRouteOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
-    - !Equals [!Ref EnableSearchNetwork, "true"]
+    - !Equals [!Ref EnableSearchNetworkV2, "true"]
     - !Equals [!Ref EnableSearchSubnetRoute, "true"]
   SearchNetworkOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
-    - !Equals [!Ref EnableSearchNetwork, "true"]
+    - !Equals [!Ref EnableSearchNetworkV2, "true"]
   ResponderEnabled: !Equals [!Ref ResponderEnabled, "true"]
   HasCorsOrigin: !Not [!Equals [!Ref CorsOrigin, ""]]
   # ENC-TSK-R26: effective feed-publisher flags. ENC-TSK-R48 / ruling P100-R30 (io directive
@@ -4296,10 +4309,16 @@ Resources:
     Properties:
       Name: !Sub "enceladus-arc-walk-metrics-hourly${EnvironmentSuffix}"
       ScheduleExpression: "rate(1 hour)"
-      State: ENABLED
+      # ENC-TSK-T76 (ENC-PLN-110 E-B3): gamma does not run the arc-walk telemetry (its figures
+      # are production's dashboard); production keeps ENABLED.
+      State: !If [IsGamma, DISABLED, ENABLED]
       Targets:
         - Arn: !GetAtt ArcWalkMetricsFunction.Arn
           Id: arc-walk-metrics-hourly
+
+  # ENC-TSK-T76-0B (retries zero) is NOT in this change: the CFN deploy role has no
+  # lambda:*FunctionEventInvokeConfig grant, so an AWS::Lambda::EventInvokeConfig here would fail the stack apply
+  # (and the deploy-role reach guard refuses an unclassified type). It follows once io grants it.
 
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
@@ -4347,6 +4366,26 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              # ENC-TSK-T76: bounded read. Changed records only (type-updated-index + BatchGetItem)...
+              - Sid: TrackerBoundedRead
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}/index/type-updated-index"
+              # ...and its one state row, in the stream-less feed-publish-state table.
+              - Sid: ArcWalkStateRow
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/enceladus-feed-publish-state${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - "__arc_walk_metrics__"
       Tags:
         - Key: Project
           Value: enceladus
