@@ -1211,6 +1211,37 @@ def _node_key(labels: Any, record_id: Any, project_id: Any) -> Tuple[str, Option
     return lk, None
 
 
+def canonical_value(v: Any) -> Any:
+    """The rule that makes the two engines' values equal (ENC-TSK-T85-0R): bool stays bool; a number that is integral is the int (1 and 1.0
+    are one value) and any other number is the float rounded to 12 significant digits; a string is exact; a list is element by element in
+    order; null is the same as absent (FalkorDB keeps a null key, Neo4j drops it); a vector is only 'a vector' (its floats differ in
+    the last digits between engines and are not compared: presence is)."""
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return str(v)
+        return int(v) if v == int(v) else float(f"{v:.12g}")
+    if isinstance(v, list):
+        return [canonical_value(x) for x in v]
+    if isinstance(v, dict):
+        return {k: canonical_value(x) for k, x in sorted(v.items()) if x is not None}
+    return str(v)
+
+
+def property_digest(props: Optional[Dict[str, Any]]) -> str:
+    import hashlib
+
+    out: Dict[str, Any] = {}
+    for k, v in sorted((props or {}).items()):
+        if v is None:
+            continue
+        out[k] = "<vector>" if (_is_vector(v) or k == "embedding") else canonical_value(v)
+    return hashlib.sha256(json.dumps(out, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: Dict[str, int], fk_none: Dict[str, int]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for name in sorted(set(ex) | set(fk) | set(ex_none) | set(fk_none)):
@@ -1218,6 +1249,16 @@ def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: D
         out[name] = {"export": sum(e.values()) + ex_none.get(name, 0), "falkordb": sum(f.values()) + fk_none.get(name, 0),
                      "missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
+                     "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+    return out
+
+
+def _values_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]]) -> Dict[str, Any]:
+    """Per label set or type: entries 'key|digest of its properties'; a node whose properties differ is one missing and one extra."""
+    out: Dict[str, Any] = {}
+    for name in sorted(set(ex) | set(fk)):
+        e, f = collections.Counter(ex.get(name, [])), collections.Counter(fk.get(name, []))
+        out[name] = {"missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
     return out
 
@@ -1244,62 +1285,94 @@ def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], 
         skip += page
 
 
-def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE) -> Dict[str, Any]:
+COMPARE_NODE_PAGE = 250  # nodes come back WITH their properties (titles, descriptions, a 256-float vector): a smaller page keeps a response far under 6 MB
+
+
+def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE,
+                   node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
     ex_no_key: Dict[str, int] = collections.defaultdict(int)
     eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
+    ex_vals: Dict[str, List[str]] = collections.defaultdict(list)
     for row in _read_ndjson_gz(nodes_raw):
         eid, labels, props = _node_fields(row)
         lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
         eid_key[eid] = (lk, key)
         if key is not None:
             ex_keys[lk].append(key)
+            ex_vals[lk].append(f"{key}|{property_digest(props)}")
         else:
             ex_no_key[lk] += 1
     # a relationship is identified by (type, start label set and key, end label set and key); a repeat is a repeat
     ex_rels: Dict[str, List[str]] = collections.defaultdict(list)
     ex_rel_no_key: Dict[str, int] = collections.defaultdict(int)
+    ex_rel_vals: Dict[str, List[str]] = collections.defaultdict(list)
     for row in _read_ndjson_gz(rels_raw):
-        rtype, start, end, _props = _rel_fields(row)
+        rtype, start, end, rprops = _rel_fields(row)
         (sl, sk), (el, ek) = eid_key.get(start, ("(missing node)", None)), eid_key.get(end, ("(missing node)", None))
         if sk is None or ek is None:
             ex_rel_no_key[rtype] += 1
         else:
             ex_rels[rtype].append(f"{sl}|{sk}|{el}|{ek}")
+            ex_rel_vals[rtype].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(rprops)}")
 
     timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
     fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
     fk_no_key: Dict[str, int] = collections.defaultdict(int)
-    for row in _paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
-                      page, timing, "nodes"):
+    fk_vals: Dict[str, List[str]] = collections.defaultdict(list)
+    values_error: Optional[str] = None
+    try:
+        node_rows = list(_paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p, properties(n) AS pr "
+                                    "ORDER BY id(n) SKIP $skip LIMIT $n", node_page, timing, "nodes"))
+    except Exception as exc:  # noqa: BLE001 - the engine cannot give properties: say so, never pass without the values
+        values_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        node_rows = list(_paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p "
+                                    "ORDER BY id(n) SKIP $skip LIMIT $n", page, timing, "nodes (keys only)"))
+    for row in node_rows:
         lk, key = _node_key(row.get("l"), row.get("r"), row.get("p"))
         if key is not None:
             fk_keys[lk].append(key)
+            if values_error is None:
+                fk_vals[lk].append(f"{key}|{property_digest(row.get('pr'))}")
         else:
             fk_no_key[lk] += 1
     fk_rels: Dict[str, List[str]] = collections.defaultdict(list)
     fk_rel_no_key: Dict[str, int] = collections.defaultdict(int)
-    for row in _paged(fn, "MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
-                          "labels(b) AS bl, b.record_id AS br, b.project_id AS bp ORDER BY id(r) SKIP $skip LIMIT $n",
-                      page, timing, "relationships"):
+    fk_rel_vals: Dict[str, List[str]] = collections.defaultdict(list)
+    rel_cypher = ("MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                  "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, properties(r) AS pr ORDER BY id(r) SKIP $skip LIMIT $n")
+    if values_error is not None:
+        rel_cypher = rel_cypher.replace(", properties(r) AS pr", "")
+    for row in _paged(fn, rel_cypher, page, timing, "relationships"):
         (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
         if sk is None or ek is None:
             fk_rel_no_key[row["t"]] += 1
         else:
             fk_rels[row["t"]].append(f"{sl}|{sk}|{el}|{ek}")
+            if values_error is None:
+                fk_rel_vals[row["t"]].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(row.get('pr'))}")
 
     per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
     per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
+    values: Dict[str, Any] = {"rule": canonical_value.__doc__, "compared": values_error is None}
+    if values_error is None:
+        values["per_label"] = _values_summary(ex_vals, fk_vals)
+        values["per_type"] = _values_summary(ex_rel_vals, fk_rel_vals)
+        values_ok = all(v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
+                        for part in ("per_label", "per_type") for v in values[part].values())
+    else:
+        values["could_not_compare_values"] = values_error
+        values_ok = False
     nodes_ok, rels_ok = _side_ok(per_label), _side_ok(per_type)
     return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
             "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
-            "per_label": per_label, "per_type": per_type, "timing": timing,
+            "per_label": per_label, "per_type": per_type, "values": values, "values_agree": values_ok, "timing": timing,
             "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values()),
                                  "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
                        "relationships": {"export": sum(v["export"] for v in per_type.values()), "falkordb": sum(v["falkordb"] for v in per_type.values()),
                                          "missing": sum(v["missing"] for v in per_type.values()), "extra": sum(v["extra"] for v in per_type.values())}},
-            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok)}
+            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok and values_ok)}
 
 
 # ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed

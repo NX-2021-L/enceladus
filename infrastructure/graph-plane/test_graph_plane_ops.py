@@ -1301,19 +1301,24 @@ class CompareGraphsTests(unittest.TestCase):
     class _Fake:
         graph = "g"
 
-        def __init__(self, nodes, rels, nodelist=None):
+        def __init__(self, nodes, rels, nodelist=None, rel_props=None, no_properties=False):
             self.nodes, self.rels, self.log = list(nodes), list(rels), []
             self.nodelist = nodelist
+            self.rel_props = rel_props or {}
+            self.no_properties = no_properties
 
         def query(self, cypher, params=None, graph=None):
             self.log.append(cypher)
             if cypher.startswith("MATCH (n) RETURN labels(n)"):
-                return [{"l": l, "r": p.get("record_id"), "p": p.get("project_id")}
+                if "properties(n)" in cypher and self.no_properties:
+                    raise RuntimeError("Unknown function 'properties'")
+                return [{"l": l, "r": p.get("record_id"), "p": p.get("project_id"), "pr": dict(p)}
                         for l, p in self.nodes[params["skip"]:params["skip"] + params["n"]]]
             if cypher.startswith("MATCH (a)-[r]->(b)"):
                 nl = self.nodelist or self.nodes
                 rows = [{"t": t, "al": nl[a][0], "ar": nl[a][1].get("record_id"), "ap": nl[a][1].get("project_id"),
-                         "bl": nl[b][0], "br": nl[b][1].get("record_id"), "bp": nl[b][1].get("project_id")} for t, a, b in self.rels]
+                         "bl": nl[b][0], "br": nl[b][1].get("record_id"), "bp": nl[b][1].get("project_id"),
+                         "pr": dict(self.rel_props.get((t, a, b), {}))} for t, a, b in self.rels]
                 return rows[params["skip"]:params["skip"] + params["n"]]
             raise AssertionError(cypher)
 
@@ -1321,7 +1326,7 @@ class CompareGraphsTests(unittest.TestCase):
         return self._Fake(self.NODES, self.RELS)
 
     def _run(self, fn, s3=None, page=2000):
-        return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page)
+        return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page, node_page=page)
 
     def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
         fn = self._same()
@@ -1332,6 +1337,7 @@ class CompareGraphsTests(unittest.TestCase):
         self.assertEqual(ev["per_label"]["Task"]["sha256_export"], ev["per_label"]["Task"]["sha256_falkordb"])
         self.assertEqual(ev["per_type"]["RELATED_TO"]["sha256_export"], ev["per_type"]["RELATED_TO"]["sha256_falkordb"])
         self.assertEqual((ev["timing"]["calls"], ev["timing"]["by"]), (5, {"nodes": 3, "relationships": 2}))
+
         text = json.dumps(ev)
         for ident in ("ENC-TSK-A01", "ENC-ISS-A01", "enceladus\""):
             self.assertNotIn(ident, text)
@@ -1394,6 +1400,68 @@ class CompareGraphsTests(unittest.TestCase):
         s3.files[key] = s3.files[key][:-1] + bytes([s3.files[key][-1] ^ 1])  # one flipped bit, same size
         with self.assertRaises(ops.ExportFormatError):
             self._run(self._same(), s3)
+
+    # ---- values (ENC-TSK-T85-0R) ----
+    VNODES = [(["Task"], {"record_id": "ENC-TSK-A01", "title": "one", "n": 3, "w": 0.5, "tags": ["a", "b"], "gone": None,
+                          "embedding": [0.1] * 256}),
+              (["Task"], {"record_id": "ENC-TSK-A02", "title": "two"}), (["Project"], {"project_id": "enceladus", "name": "e"})]
+
+    def _vs3(self, nodes=None, rels=None, rel_props=None):
+        rows = [_nrow(f"4:abc:{i}", l, p) for i, (l, p) in enumerate(nodes or self.VNODES)]
+        rr = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", (rel_props or {}).get((t, a, b), {}), ["Task"], ["Task"])
+              for n, (t, a, b) in enumerate(rels or [("RELATED_TO", 0, 1)])]
+        return _export(node_rows=rows, rel_rows=rr)
+
+    def _vrun(self, nodes, rels=None, rel_props=None, export_nodes=None, export_rel_props=None, **kw):
+        fn = self._Fake(nodes, rels or [("RELATED_TO", 0, 1)], rel_props=rel_props, **kw)
+        return ops.compare_graphs(fn, self._vs3(export_nodes, rels, export_rel_props), "b", "neo4j-backups/gamma/", "r")
+
+    def test_the_same_values_pass_and_a_changed_value_is_one_missing_and_one_extra_without_changing_the_keys(self):
+        ok = self._vrun(self.VNODES)
+        self.assertTrue(ok["passed"])
+        self.assertTrue(ok["values_agree"])
+        late = [(l, dict(p, title="OLD LATE WRITE") if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in self.VNODES]
+        ev = self._vrun(late)
+        self.assertTrue(ev["nodes_agree"])  # the keys agree: the old comparison could not see it
+        self.assertFalse(ev["values_agree"])
+        self.assertFalse(ev["passed"])
+        self.assertEqual((ev["values"]["per_label"]["Task"]["missing"], ev["values"]["per_label"]["Task"]["extra"]), (1, 1))
+        self.assertNotIn("OLD LATE WRITE", json.dumps(ev))  # no property value in the output
+
+    def test_the_type_rule_one_equals_one_point_zero_null_equals_absent_and_vectors_count_by_presence(self):
+        engine = [(l, dict(p)) for l, p in self.VNODES]
+        engine[0][1].update({"n": 3.0, "w": 0.5000000000001, "title": "one"})  # 3 vs 3.0; 0.5 vs 0.5 at 13 digits
+        engine[0][1].pop("gone", None)                                        # null on one side, absent on the other
+        engine[0][1]["embedding"] = [0.2] * 256                               # other float values: same presence
+        self.assertTrue(self._vrun(engine)["values_agree"])
+        no_vec = [(l, {k: v for k, v in p.items() if k != "embedding"}) for l, p in engine]
+        self.assertFalse(self._vrun(no_vec)["values_agree"])  # a missing vector is a difference
+        listdiff = [(l, dict(p, tags=["b", "a"]) if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in engine]
+        self.assertFalse(self._vrun(listdiff)["values_agree"])  # a list is compared in order
+        booldiff = [(l, dict(p, n=True) if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in engine]
+        self.assertFalse(self._vrun(booldiff)["values_agree"])  # True is not 1
+
+    def test_a_relationship_property_difference_is_found_by_type(self):
+        rp = {("RELATED_TO", 0, 1): {"weight": 0.7, "source_id": "x"}}
+        self.assertTrue(self._vrun(self.VNODES, rel_props=rp, export_rel_props=rp)["values_agree"])
+        ev = self._vrun(self.VNODES, rel_props={("RELATED_TO", 0, 1): {"weight": 0.9, "source_id": "x"}}, export_rel_props=rp)
+        self.assertTrue(ev["relationships_agree"])
+        self.assertFalse(ev["values_agree"])
+        self.assertEqual((ev["values"]["per_type"]["RELATED_TO"]["missing"], ev["values"]["per_type"]["RELATED_TO"]["extra"]), (1, 1))
+
+    def test_an_engine_that_cannot_give_properties_is_red_and_says_so(self):
+        ev = self._vrun(self.VNODES, no_properties=True)
+        self.assertFalse(ev["passed"])
+        self.assertFalse(ev["values"]["compared"])
+        self.assertIn("properties", ev["values"]["could_not_compare_values"])
+        self.assertTrue(ev["nodes_agree"] and ev["relationships_agree"])  # keys still compared
+
+    def test_canonical_value_unit(self):
+        c = ops.canonical_value
+        self.assertEqual((c(1), c(1.0), c(True), c(0.1 + 0.2)), (1, 1, True, 0.3))
+        self.assertIsNot(c(True), c(1))
+        self.assertEqual(ops.property_digest({"a": None, "b": 1}), ops.property_digest({"b": 1.0}))
+        self.assertNotEqual(ops.property_digest({"b": "1"}), ops.property_digest({"b": 1}))
 
     def test_the_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
