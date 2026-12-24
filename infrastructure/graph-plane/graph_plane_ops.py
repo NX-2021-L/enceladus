@@ -1536,6 +1536,32 @@ COMPARE_LEFT_OUT_PROPERTIES = {
 }
 
 
+FLOW_MODES = ("strict", "info")
+
+
+def _flow_entries(entity: str, props: Optional[Dict[str, Any]], into: "collections.Counter") -> None:
+    """The properties left out of the digest, counted on their own: one (entity, property, value) entry each, per side."""
+    for k in COMPARE_LEFT_OUT_PROPERTIES:
+        v = (props or {}).get(k)
+        if v is not None:
+            into[(entity, k, json.dumps(canonical_value(v), sort_keys=True, default=str))] += 1
+
+
+def _flow_summary(ex: "collections.Counter", fk: "collections.Counter", mode: str) -> Dict[str, Any]:
+    """Per left-out property: how many entities differ (present on one side only, or with another value). strict (the default): any
+    difference makes the comparison red (a load against the export it was loaded from must read 0); info: the count is printed and does
+    not decide (the nightly comparison during dual-write, where Neo4j's refresh rewrites them)."""
+    out: Dict[str, Any] = {}
+    for prop, why in COMPARE_LEFT_OUT_PROPERTIES.items():
+        e = collections.Counter({k: n for k, n in ex.items() if k[1] == prop})
+        f = collections.Counter({k: n for k, n in fk.items() if k[1] == prop})
+        only_e, only_f = sum((e - f).values()), sum((f - e).values())
+        out[prop] = {"export_only_or_other_value": only_e, "falkordb_only_or_other_value": only_f, "differing": max(only_e, only_f),
+                     "export_with_property": sum(e.values()), "falkordb_with_property": sum(f.values()), "why_it_can_differ": why}
+    return {"mode": mode, "decides": mode == "strict", "per_property": out,
+            "ok": all(v["differing"] == 0 for v in out.values()) if mode == "strict" else True}
+
+
 def property_digest(props: Optional[Dict[str, Any]]) -> str:
     import hashlib
 
@@ -1599,8 +1625,12 @@ COMPARE_NODE_PAGE = 250  # nodes come back WITH their properties (titles, descri
 
 
 def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE,
-                   node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
+                   node_page: int = COMPARE_NODE_PAGE, flow_weight_mode: str = "strict") -> Dict[str, Any]:
+    if flow_weight_mode not in FLOW_MODES:
+        raise ValueError(f"flow_weight_mode must be one of {FLOW_MODES}")
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    ex_flow: "collections.Counter" = collections.Counter()
+    fk_flow: "collections.Counter" = collections.Counter()
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
     ex_no_key: Dict[str, int] = collections.defaultdict(int)
     eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
@@ -1612,6 +1642,7 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
         if key is not None:
             ex_keys[lk].append(key)
             ex_vals[lk].append(f"{key}|{property_digest(props)}")
+            _flow_entries(f"N|{lk}|{key}", props, ex_flow)
         else:
             ex_no_key[lk] += 1
     # a relationship is identified by (type, start label set and key, end label set and key); a repeat is a repeat
@@ -1626,6 +1657,7 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
         else:
             ex_rels[rtype].append(f"{sl}|{sk}|{el}|{ek}")
             ex_rel_vals[rtype].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(rprops)}")
+            _flow_entries(f"R|{rtype}|{sl}|{sk}|{el}|{ek}", rprops, ex_flow)
 
     timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
     fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
@@ -1645,6 +1677,7 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
             fk_keys[lk].append(key)
             if values_error is None:
                 fk_vals[lk].append(f"{key}|{property_digest(row.get('pr'))}")
+                _flow_entries(f"N|{lk}|{key}", row.get("pr"), fk_flow)
         else:
             fk_no_key[lk] += 1
     fk_rels: Dict[str, List[str]] = collections.defaultdict(list)
@@ -1662,6 +1695,7 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
             fk_rels[row["t"]].append(f"{sl}|{sk}|{el}|{ek}")
             if values_error is None:
                 fk_rel_vals[row["t"]].append(f"{sl}|{sk}|{el}|{ek}|{property_digest(row.get('pr'))}")
+                _flow_entries(f"R|{row['t']}|{sl}|{sk}|{el}|{ek}", row.get("pr"), fk_flow)
 
     per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
     per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
@@ -1678,14 +1712,16 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
         values["could_not_compare_values"] = values_error
         values_ok = False
     nodes_ok, rels_ok = _side_ok(per_label), _side_ok(per_type)
-    return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
+    flow = _flow_summary(ex_flow, fk_flow, flow_weight_mode) if values_error is None else {
+        "mode": flow_weight_mode, "decides": flow_weight_mode == "strict", "could_not_compare": values_error, "ok": flow_weight_mode != "strict"}
+    return {"command": "compare-graphs", "flow_properties": flow, "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
             "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
             "per_label": per_label, "per_type": per_type, "values": values, "values_agree": values_ok, "timing": timing,
             "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values()),
                                  "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
                        "relationships": {"export": sum(v["export"] for v in per_type.values()), "falkordb": sum(v["falkordb"] for v in per_type.values()),
                                          "missing": sum(v["missing"] for v in per_type.values()), "extra": sum(v["extra"] for v in per_type.values())}},
-            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok and values_ok)}
+            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok and values_ok and flow["ok"])}
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1956,7 +1992,11 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                                                                                   "relationships": len(plan["rel_creates"])},
                           "deletes": 0, "timing": plan["timing"],
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
-                                   "is reported, not repaired; extra is counted, never deleted; no time property = not repaired"}
+                                   "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
+                                   "(flow_weight, last_watermark_epoch_ms, last_refresh) never make a node 'different' (the comparison counts them apart), "
+                                   "an existing relationship is never rewritten (flow_weight untouched), a relationship created because it was MISSING "
+                                   "carries the export's flow_weight, and a node repaired for another reason is written with ALL the export's properties, "
+                                   "those three included"}
     if not apply:
         ev["passed"] = None
         return ev
@@ -2355,6 +2395,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sc.add_argument("--graph", required=True, help="graph key compared with the export (read only on both sides)")
     sc.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sc.add_argument("--prefix", default="neo4j-backups/gamma/")
+    sc.add_argument("--flow-weight-mode", default="strict", choices=list(FLOW_MODES),
+                    help="strict (default): the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences, "
+                         "which is what a load against the export it was loaded from requires; info: the count is printed and does not decide "
+                         "(the nightly comparison during dual-write, where Neo4j's refresh rewrites them)")
     sc.add_argument("--evidence-log-group", default="")
     sc.add_argument("--evidence-stream", default="")
     sc.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
@@ -2411,7 +2455,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id)
+            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
             evidence = ensure_vector_indexes(fn)

@@ -1543,6 +1543,33 @@ class CompareGraphsTests(unittest.TestCase):
     def _run(self, fn, s3=None, page=2000):
         return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page, node_page=page)
 
+    def _s3_flow(self, export_weight):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", ({"flow_weight": export_weight} if n == 0 else {}),
+                       self.NODES[a][0], self.NODES[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
+        return _export(node_rows=rows, rel_rows=rrows)
+
+    def test_the_flow_properties_are_counted_apart_strict_decides_info_does_not(self):
+        fn = self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.9}})
+        strict = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")           # default is strict
+        self.assertEqual(strict["flow_properties"]["mode"], "strict")
+        self.assertEqual(strict["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)
+        self.assertEqual(strict["flow_properties"]["per_property"]["last_refresh"]["differing"], 0)
+        self.assertFalse(strict["passed"])                       # a load against its export must read 0
+        self.assertTrue(strict["values_agree"] and strict["nodes_agree"] and strict["relationships_agree"])  # the main digest leaves it out
+        info = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="info")
+        self.assertEqual(info["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)   # still counted
+        self.assertTrue(info["passed"])                          # the nightly comparison is not decided by it
+        same = ops.compare_graphs(self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.5}}),
+                                  self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")
+        self.assertTrue(same["passed"])
+        self.assertEqual(same["flow_properties"]["per_property"]["flow_weight"]["differing"], 0)
+        with self.assertRaises(ValueError):
+            ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="loose")
+
+    def test_the_cli_option_defaults_to_strict(self):
+        self.assertIn('"--flow-weight-mode", default="strict"', open(ops.__file__).read())
+
     def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
         fn = self._same()
         ev = self._run(fn, page=2)  # 5 nodes and 3 relationships in pages of 2
