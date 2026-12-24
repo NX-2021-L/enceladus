@@ -61,6 +61,7 @@ try:  # DVP-TSK-A23 (E4-R29): web push primitives; absent -> notification routes
     import webpush as _webpush
 except Exception:  # noqa: BLE001
     _webpush = None  # type: ignore[assignment]
+import cookie_write_guard  # ENC-TSK-U15: the cookie-authenticated write rule (pure, no imports)
 import notify_v2  # ENC-TSK-Q83: notify v2 routes + sender (no import of this module)
 import pings  # ENC-FTR-154 / ENC-TSK-T48: governed ping rows, checker and sender
 # ENC-TSK-S94 (ENC-ISS-908): the one sequencing rule for this lambda's status writes.
@@ -1175,8 +1176,7 @@ _jwks_fetched_at: float = 0.0
 _JWKS_TTL = 3600.0
 
 
-def _extract_token(event: Dict[str, Any]) -> Optional[str]:
-    headers = event.get("headers") or {}
+def _bearer_token(headers: Dict[str, Any]) -> Optional[str]:
     auth_header = (
         headers.get("authorization")
         or headers.get("Authorization")
@@ -1186,6 +1186,18 @@ def _extract_token(event: Dict[str, Any]) -> Optional[str]:
         parts = auth_header.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
             return parts[1].strip()
+    return None
+
+
+def _has_bearer(headers: Dict[str, Any]) -> bool:
+    return _bearer_token(headers) is not None
+
+
+def _extract_token(event: Dict[str, Any]) -> Optional[str]:
+    headers = event.get("headers") or {}
+    bearer = _bearer_token(headers)
+    if bearer:
+        return bearer
 
     cookie_header = headers.get("cookie") or headers.get("Cookie") or ""
     cookie_parts: List[str] = []
@@ -1325,6 +1337,9 @@ _HUB_PRINCIPAL_ROUTES = (
     ("GET", re.compile(r"/api/v1/coordination/escalations")),
     ("POST", re.compile(r"/api/v1/coordination/escalations/[a-z0-9_\-]+/[A-Za-z0-9\-]+/(approve|deny)")),
 )
+_ESCALATION_DECIDE_PATH_RE = re.compile(
+    r"/api/v1/coordination/escalations/([a-z0-9_\-]+)/([A-Za-z0-9\-]+)/(approve|deny)"
+)
 _HUB_CORS_PATH_RE = re.compile(
     r"/api/v1/coordination/(hub/exchange|escalations|escalations/[a-z0-9_\-]+/[A-Za-z0-9\-]+/(approve|deny))"
 )
@@ -1411,6 +1426,8 @@ def _authenticate(event: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Opti
 
     try:
         claims = _verify_token(token)
+        # ENC-TSK-U15: the write guard needs to know which credential this was (same order as _extract_token).
+        claims["_credential_source"] = "bearer" if _has_bearer(headers) else "cookie"
         return claims, None
     except ValueError as exc:
         _log_auth_failure("/coordination", "token_validation_failed", event,
@@ -12527,7 +12544,7 @@ def _decision_origins() -> Set[str]:
 def _decision_request_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """ENC-TSK-U13 / ENC-ISS-961: refuse a cross-site forged decision before anything is read.
 
-    The session cookie is SameSite=None and authenticates these routes, so the request
+    The session cookie authenticates these routes, so the request
     itself has to show it was not an HTML form post. A form cannot send application/json;
     a script on another site needs a CORS preflight to do it. Returns the refusal, or None.
     """
@@ -12541,6 +12558,18 @@ def _decision_request_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if (present or cross_site) and not allowed:
         return _error(403, "This origin may not decide.", reason="origin_not_allowed")
     return None
+
+
+def _cookie_write_refusal(event: Dict[str, Any], claims: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """ENC-TSK-U15 / ENC-ISS-963: refuse a cross-site forged write on a cookie session, or None."""
+    method, path = _path_method(event)
+    cookie = (claims or {}).get("_credential_source") == "cookie"
+    refused = cookie_write_guard.check(method, event.get("headers"), _decision_origins(), cookie)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s path=%s reason=%s", method, path, reason)
+    return _error(status, message, reason=reason)
 
 
 def _handle_escalation_decision(
@@ -18865,7 +18894,7 @@ def _cookie_header_line(name: str, value: str, path: str, max_age: int, *, http_
         f"{name}={encoded}",
         f"Path={path}",
         "Secure",
-        "SameSite=None",
+        "SameSite=Lax",
         f"Max-Age={max_age}",
     ]
     if http_only:
@@ -18940,7 +18969,7 @@ def _handle_auth_cognito_terminal_session(event: Dict[str, Any], claims: Dict[st
             "path": "/",
             "secure": True,
             "http_only": True,
-            "same_site": "None",
+            "same_site": "Lax",
             "max_age": expires_in,
         },
         {
@@ -18949,7 +18978,7 @@ def _handle_auth_cognito_terminal_session(event: Dict[str, Any], claims: Dict[st
             "path": "/enceladus",
             "secure": True,
             "http_only": False,
-            "same_site": "None",
+            "same_site": "Lax",
             "max_age": expires_in,
         },
     ]
@@ -18961,7 +18990,7 @@ def _handle_auth_cognito_terminal_session(event: Dict[str, Any], claims: Dict[st
                 "path": "/",
                 "secure": True,
                 "http_only": True,
-                "same_site": "None",
+                "same_site": "Lax",
                 "max_age": TERMINAL_COGNITO_REFRESH_MAX_AGE_SECONDS,
             }
         )
@@ -19799,6 +19828,13 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     if auth_err:
         return auth_err
 
+    # ENC-TSK-U15: every cookie-authenticated write is checked here, before any route. The escalation
+    # decide routes keep their own stricter guard below (_decision_request_guard), which also logs.
+    if not _ESCALATION_DECIDE_PATH_RE.fullmatch(path or ""):
+        refusal = _cookie_write_refusal(event, claims or {})
+        if refusal is not None:
+            return refusal
+
     # --- Phase 2b: Governance routes (auth required) ---
 
     # GET /api/v1/coordination/context/compact (ENC-TSK-Q47): single assembler
@@ -19901,9 +19937,7 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         return _handle_queue_paused_approvals(event, claims or {})
     if method == "GET" and path == "/api/v1/coordination/queue/stale-locks":
         return _handle_queue_stale_locks(event, claims or {})
-    match_escalation_decision = re.fullmatch(
-        r"/api/v1/coordination/escalations/([a-z0-9_\-]+)/([A-Za-z0-9\-]+)/(approve|deny)", path
-    )
+    match_escalation_decision = _ESCALATION_DECIDE_PATH_RE.fullmatch(path)
     if method == "POST" and match_escalation_decision:
         # ENC-TSK-U13 / ENC-ISS-961: request shape and origin, before the card is read.
         refusal = _decision_request_guard(event)

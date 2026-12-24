@@ -83,9 +83,9 @@ def test_clears_every_auth_cookie_with_the_attributes_they_were_set_with(revoke_
         cleared[name] = attrs
     # The three cookies the callback / refresh routes set, byte-for-byte attributes.
     assert cleared == {
-        "enceladus_id_token": ["Path=/", "Secure", "HttpOnly", "SameSite=None", "Max-Age=0"],
-        "enceladus_refresh_token": ["Path=/", "Secure", "HttpOnly", "SameSite=None", "Max-Age=0"],
-        "enceladus_session_at": ["Path=/enceladus", "Secure", "SameSite=None", "Max-Age=0"],
+        "enceladus_id_token": ["Path=/", "Secure", "HttpOnly", "SameSite=Lax", "Max-Age=0"],
+        "enceladus_refresh_token": ["Path=/", "Secure", "HttpOnly", "SameSite=Lax", "Max-Age=0"],
+        "enceladus_session_at": ["Path=/enceladus", "Secure", "SameSite=Lax", "Max-Age=0"],
     }
     # No Domain anywhere: host-scoped cookies must be cleared host-scoped.
     assert not any("Domain=" in c for c in r["cookies"])

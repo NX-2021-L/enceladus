@@ -51,6 +51,12 @@ from botocore.exceptions import BotoCoreError, ClientError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # sibling module when loaded by path (tests)
 import passkeys  # ENC-TSK-Q83: thin passkey routes (does not import this module)
 
+try:  # ENC-TSK-U15: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -409,14 +415,14 @@ def _handle_oauth_callback(event: Dict) -> Dict:
 
     cookies = [
         f"enceladus_id_token={tokens['id_token']}; "
-        f"Path=/; Secure; HttpOnly; SameSite=None; Max-Age={ID_TOKEN_MAX_AGE}",
+        f"Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ID_TOKEN_MAX_AGE}",
         f"enceladus_session_at={now_ms}; "
-        f"Path=/enceladus; Secure; SameSite=None; Max-Age={SESSION_COOKIE_MAX_AGE}",
+        f"Path=/enceladus; Secure; SameSite=Lax; Max-Age={SESSION_COOKIE_MAX_AGE}",
     ]
     if tokens.get("refresh_token"):
         cookies.append(
             f"enceladus_refresh_token={tokens['refresh_token']}; "
-            f"Path=/; Secure; HttpOnly; SameSite=None; Max-Age={REFRESH_TOKEN_MAX_AGE}"
+            f"Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={REFRESH_TOKEN_MAX_AGE}"
         )
 
     if target == PASSKEY_ADD_STATE_PATH:
@@ -502,6 +508,13 @@ def _header(event: Dict, name: str) -> str:
     return ""
 
 
+def _write_origins() -> set:
+    """Origins that may use the legacy refresh (ENC-TSK-U15). The redirect URI is this plane's app."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, ",".join(ALLOWED_ORIGINS), WEBUI_OAUTH_REDIRECT_URI,
+        os.environ.get("APP_BASE_URL"), os.environ.get("HUB_SHELL_ORIGINS"))
+
+
 def _is_kit_request(event: Dict) -> bool:
     return _header(event, "x-requested-with").lower() == KIT_HEADER_VALUE
 
@@ -516,9 +529,9 @@ def _kit_error(status: int, code: str, message: str, extra_headers: Optional[Dic
 
 def _clear_cookies() -> list:
     return [
-        "enceladus_id_token=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0",
-        "enceladus_refresh_token=; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=0",
-        "enceladus_session_at=; Path=/enceladus; Secure; SameSite=None; Max-Age=0",
+        "enceladus_id_token=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+        "enceladus_refresh_token=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+        "enceladus_session_at=; Path=/enceladus; Secure; SameSite=Lax; Max-Age=0",
     ]
 
 
@@ -591,8 +604,8 @@ def _handle_kit_refresh(event: Dict) -> Dict:
         {"Cache-Control": "no-store", "Access-Control-Allow-Origin": origin},
     )
     out["cookies"] = [
-        f"enceladus_id_token={id_token}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age={ID_TOKEN_MAX_AGE}",
-        f"enceladus_session_at={now_ms}; Path=/enceladus; Secure; SameSite=None; Max-Age={SESSION_COOKIE_MAX_AGE}",
+        f"enceladus_id_token={id_token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ID_TOKEN_MAX_AGE}",
+        f"enceladus_session_at={now_ms}; Path=/enceladus; Secure; SameSite=Lax; Max-Age={SESSION_COOKIE_MAX_AGE}",
     ]
     return out
 
@@ -800,6 +813,15 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
     if _is_kit_request(event):
         return _handle_kit_refresh(event)
 
+    # ENC-TSK-U15 / ENC-ISS-963: the legacy form needs only the refresh cookie, so it takes the
+    # same rule as every other cookie-authenticated write (the kit form above has its own).
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is not None:
+        logger.warning("legacy refresh refused reason=%s", refused[1])
+        status, reason, message = refused
+        return _response(status, {"success": False, "error": message, "reason": reason},
+                         {"Cache-Control": "no-store"})
+
     logger.info("auth refresh request")
 
     # --- Extract refresh token cookie ---
@@ -822,11 +844,11 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
     # Set two cookies: new id_token (HttpOnly) and session timestamp (JS-readable)
     set_cookie_id = (
         f"enceladus_id_token={id_token}; "
-        f"Path=/; Secure; HttpOnly; SameSite=None; Max-Age={ID_TOKEN_MAX_AGE}"
+        f"Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ID_TOKEN_MAX_AGE}"
     )
     set_cookie_session = (
         f"enceladus_session_at={now_ms}; "
-        f"Path=/enceladus; Secure; SameSite=None; Max-Age={SESSION_COOKIE_MAX_AGE}"
+        f"Path=/enceladus; Secure; SameSite=Lax; Max-Age={SESSION_COOKIE_MAX_AGE}"
     )
 
     logger.info("refresh succeeded, new id_token issued")
