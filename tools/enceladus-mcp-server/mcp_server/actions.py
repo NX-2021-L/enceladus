@@ -251,6 +251,9 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         "github.pr.update": _entry("github_pr_update", "Set a pull request's title and description", TRANSITION, gov=True),
         "github.pr.close": _entry("github_pr_close", "Close the task's pull request", TRANSITION, gov=True),
         "github.pr.reopen": _entry("github_pr_reopen", "Reopen the task's pull request", TRANSITION, gov=True),
+        # ENC-TSK-U07 (DOC-0084FDA399CA G1, G2): out of draft, and the two cost labels.
+        "github.pr.ready": _entry("github_pr_ready", "Take a draft pull request out of draft", TRANSITION, gov=True),
+        "github.pr.label": _entry("github_pr_label", "Add or remove a cost label on a pull request", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
