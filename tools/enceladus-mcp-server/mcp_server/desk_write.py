@@ -273,7 +273,9 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "PR_EXISTS": (
         _R4,
         "caller",
-        "A pull request is already open on that branch. Read it with github.pr.status or github.pr.list; do not open another.",
+        "A pull request is already open on that branch. Read it with github.pr.status or github.pr.list; do not open another. "
+        "A release bot's pull request (branch changeset-release/<base>) is taken over only while it carries no CCI and its head "
+        "is the task's validated commit: if the bot moved the head, advance the task to committed with the new head and call again.",
     ),
     "PR_NOT_FOUND": (_R4, "caller", "No open pull request is on the head branch. Read github.pr.list; if it was merged or closed nothing is left to open."),
     "HEAD_AMBIGUOUS": (_R4, "caller", "More than one branch ends at the task's commit. Delete the extra branches on your own side, or open from the one you mean by moving the others."),
@@ -284,7 +286,7 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
         "The pull request is open but the task could not be advanced to pr. Call github.pr.open again with the same "
         "arguments: it finds the pull request, creates nothing and retries only the advance.",
     ),
-    "PR_NOT_THIS_TASKS": (_R4, "caller", "That pull request is not this task's: it does not carry this task's CCI or is not in the task's repo. Name the pull request github.pr.open returned."),
+    "PR_NOT_THIS_TASKS": (_R4, "caller", "That pull request is not this task's: it does not carry this task's CCI or is not in the task's repo. Name the pull request github.pr.open returned. For a pull request the release bot opened (branch changeset-release/<base>), advance the task to committed with its head commit and call github.pr.open: it writes the CCI there."),
     "CHECKS_NOT_GREEN": (
         _R5,
         "caller",

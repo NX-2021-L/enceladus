@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.23",
-  "updated_at": "2026-12-24T11:57:23Z",
-  "last_change_summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J.",
+  "version": "2026-12-24.30",
+  "updated_at": "2026-12-24T20:15:00Z",
+  "last_change_summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11111,7 +11111,7 @@
         },
         "pr_open": {
           "type": "object",
-          "definition": "The task must be committed with commit_sha and commit_complete_id on record (409 NOT_COMMITTED; the message says when the branch tip has moved past the task's commit). Head branch: the one non-base branch ending at the sha (409 HEAD_AMBIGUOUS otherwise). Base from deploy_target: gamma gives the registry default_ref else the repo default branch, prod gives the default branch, undeclared is 422 BASE_UNRESOLVED. The body carries the CCI on its own line so the commit gate passes with no edit; the label target:<deploy_target> is added; the task is advanced to pr in process. An existing PR of another task is 409 PR_EXISTS; if the PR opened and the advance failed the answer is 502 PR_OPENED_ADVANCE_FAILED and a retry resumes at the advance and creates nothing. ENC-TSK-T66-0Q: optional title and description (checked like pr_update; the title replaces the default, the description goes below the desk's block). If a pull request is already open on that branch and its body carries an older CCI of this task (same repo, head tip equal to the task's validated commit, the CCI found in the task's own history AND shown by the checkout service's token record to have been issued to this task), only the CCI is replaced and the answer carries refreshed true; any other case stays 409 PR_EXISTS."
+          "definition": "The task must be committed with commit_sha and commit_complete_id on record (409 NOT_COMMITTED; the message says when the branch tip has moved past the task's commit). Head branch: the one non-base branch ending at the sha (409 HEAD_AMBIGUOUS otherwise). Base from deploy_target: gamma gives the registry default_ref else the repo default branch, prod gives the default branch, undeclared is 422 BASE_UNRESOLVED. The body carries the CCI on its own line so the commit gate passes with no edit; the label target:<deploy_target> is added; the task is advanced to pr in process. An existing PR of another task is 409 PR_EXISTS; if the PR opened and the advance failed the answer is 502 PR_OPENED_ADVANCE_FAILED and a retry resumes at the advance and creates nothing. ENC-TSK-T66-0Q: optional title and description (checked like pr_update; the title replaces the default, the description goes below the desk's block). If a pull request is already open on that branch and its body carries an older CCI of this task (same repo, head tip equal to the task's validated commit, the CCI found in the task's own history AND shown by the checkout service's token record to have been issued to this task), only the CCI is replaced and the answer carries refreshed true. ENC-TSK-U70 (ENC-ISS-A13): a release bot's open pull request with no CCI is taken over when its author is github-actions[bot] (type Bot), its head branch is changeset-release/<base> in the same repo, its base is the task's base and its head tip is the task's validated commit: the desk's block with the task's CCI goes on top, the bot's text stays below, the title is untouched, the task advances to pr and the answer carries adopted true. When the bot later moves the head or rewrites the body, the task validates the new head and calls again. Any other case stays 409 PR_EXISTS."
         },
         "pr_merge": {
           "type": "object",
@@ -13081,6 +13081,11 @@
       "version": "2026-12-24.23",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J."
+    },
+    {
+      "version": "2026-12-24.30",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key."
     }
   ]
 }
