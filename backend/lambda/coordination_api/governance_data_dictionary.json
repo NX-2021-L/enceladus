@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.38",
-  "updated_at": "2026-12-24T22:10:00Z",
-  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true (default off) because it cannot tell tasks of an unstarted plan from others. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan. No field added, renamed or removed.",
+  "version": "2026-12-24.40",
+  "updated_at": "2026-12-24T22:16:00Z",
+  "last_change_summary": "ENC-TSK-U27-0P (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 1 of 3: the scope mode row of a repository, its route, which only io's sign-in can use, and scope_mode in the ownership read.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11531,7 +11531,7 @@
       }
     },
     "component_registry.ownership": {
-      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. Nothing here gates a task yet: the checkout verdict is stage S3.",
+      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. The scope check of a task (stage S3, ENC-TSK-U27, contract DOC-BAB9E188BDBD) reads the manifest, the companion list and the scope mode; it refuses only where the scope mode says enforce.",
       "fields": {
         "claim": {
           "type": "string",
@@ -11582,7 +11582,34 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+        },
+        "scope_mode": {
+          "type": "object",
+          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
+          "properties": {
+            "mode": {
+              "type": "enum",
+              "enum": [
+                "off",
+                "observe",
+                "enforce"
+              ],
+              "definition": "off: nothing is checked. observe (the default): the check runs, logs one [SCOPE] line and refuses nothing. enforce: a failing check refuses."
+            },
+            "stage": {
+              "type": "enum",
+              "enum": [
+                "A",
+                "B"
+              ],
+              "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
+            }
+          }
+        },
+        "scope_mode_route": {
+          "type": "string",
+          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
         }
       }
     }
@@ -13091,6 +13118,11 @@
       "version": "2026-12-24.38",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true (default off) because it cannot tell tasks of an unstarted plan from others. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.40",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0P (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 1 of 3: the scope mode row of a repository, its route, which only io's sign-in can use, and scope_mode in the ownership read."
     }
   ]
 }

@@ -20387,6 +20387,10 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     if method == "PATCH" and path == _ownership_api.COMPANION_ROUTE:
         return _ownership_api.write_companion_list(_HOST, event, claims or {})
 
+    # PATCH /api/v1/coordination/components/scope-mode (ENC-TSK-U27-0H): before {componentId}
+    if method == "PATCH" and path == _ownership_api.SCOPE_MODE_ROUTE:
+        return _ownership_api.write_scope_mode(_HOST, event, claims or {})
+
     # PATCH /api/v1/coordination/components/{componentId}
     if method == "PATCH" and match_comp:
         return _handle_components_update(match_comp.group(1), event, claims or {})
