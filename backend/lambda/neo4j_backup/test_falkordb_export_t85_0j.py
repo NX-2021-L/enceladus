@@ -64,9 +64,10 @@ class FakeReader:
         is_node = cypher.startswith("MATCH (n) WHERE id(n)")
         assert is_node or cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"), cypher
         rows = self.nodes if is_node else self.rels
-        sel = [dict(r) for r in rows if r["eid"] > params["after"]][:params["page"]]
+        # like the real engine: a comparison with a NEGATIVE number wraps to a huge unsigned id and matches nothing (statement run 51592622819)
+        self.requested.append(("nodes" if is_node else "rels", params["from"], params["page"]))
+        sel = [] if params["from"] < 0 else [dict(r) for r in rows if r["eid"] >= params["from"]][:params["page"]]
         sel.sort(key=lambda r: r["eid"])
-        self.requested.append(("nodes" if is_node else "rels", params["after"], params["page"]))
         if self.refuse_above_rows is not None and len(sel) > self.refuse_above_rows:
             raise RuntimeError("graph function error: b'{\"errorType\": \"Function.ResponseSizeTooLarge\"}'")
         self.last_response_bytes = len(sel) * self.bytes_per_row
@@ -159,7 +160,7 @@ def test_a_page_refused_for_size_is_read_again_from_the_same_place_with_half_the
     s3, _ = wired(reader, node_page=16)
     lf.lambda_handler(EV, None)
     node_reads = [(a, p) for k, a, p in reader.requested if k == "nodes"]
-    assert node_reads[:3] == [(-1, 16), (-1, 8), (-1, 4)]  # same place (after = -1), half each time, until it fits
+    assert node_reads[:3] == [(0, 16), (0, 8), (0, 4)]  # same place (from = 0), half each time, until it fits
     _key, m = _manifest(s3)
     assert m["node_count"] == 20 and m["consistency"]["nodes"]["distinct_ids"] == 20  # no row lost, none twice
 
@@ -202,7 +203,7 @@ def test_a_row_written_twice_is_red_even_when_the_counts_agree(wired):
 
     def dup(cypher, params=None, **kw):
         rows = orig(cypher, params, **kw)
-        if cypher.startswith("MATCH (n) WHERE id(n)") and params["after"] == 4:
+        if cypher.startswith("MATCH (n) WHERE id(n)") and params["from"] == 5:
             rows = rows + [dict(rows[0])]  # a boundary row delivered twice
         return rows
     reader.read = dup
@@ -446,3 +447,38 @@ def test_the_falkordb_primary_nightly_at_stage_falkordb_sends_it(monkeypatch, wi
     assert lf.lambda_handler({}, None)["ok"]      # no source_engine: the stage's own primary
     assert len(cw.calls) == 1
     assert cw.calls[0][0] == "EnceladusBackup"
+
+
+def test_no_page_parameter_is_ever_below_zero_and_the_first_page_starts_at_zero(wired):
+    """Statement run 51592622819: the engine matched nothing for `id(n) > -1`, so the node file would have been empty."""
+    reader = FakeReader(n_nodes=9, n_rels=5)
+    s3, _ = wired(reader, node_page=4, rel_page=2)
+    out = lf.lambda_handler(EV, None)
+    assert out["ok"]
+    assert reader.requested and all(frm >= 0 for _k, frm, _p in reader.requested), reader.requested
+    assert [frm for k, frm, _p in reader.requested if k == "nodes"][0] == 0
+    assert [frm for k, frm, _p in reader.requested if k == "rels"][0] == 0
+    _key, m = _manifest(s3)
+    assert m["node_count"] == 9 and m["consistency"]["relationships"]["distinct_ids"] == 5
+
+
+def test_the_statements_compare_with_greater_or_equal_a_from_parameter_never_after():
+    for q in (lf.NODE_PAGE_CYPHER_FALKORDB, lf.REL_PAGE_CYPHER_FALKORDB):
+        assert ">= $from" in q and "$after" not in q and "> $from" not in q.replace(">= $from", "")
+
+
+def test_an_export_that_reads_no_node_while_the_graph_has_nodes_is_refused(wired):
+    """The consistency check must catch an empty node file on a graph that holds nodes (what the negative start id did)."""
+    reader = FakeReader(n_nodes=10, n_rels=0)
+    orig = reader.read
+
+    def blind(cypher, params=None, **kw):
+        if cypher.startswith("MATCH (n) WHERE id(n)"):
+            reader.requested.append(("nodes", params["from"], params["page"]))
+            return []  # every node page empty, the counts below still say 10
+        return orig(cypher, params, **kw)
+    reader.read = blind
+    s3, _ = wired(reader, node_page=4)
+    with pytest.raises(lf.BackupError):
+        lf.lambda_handler(EV, None)
+    assert not [k for k in s3.order if k.endswith("manifest.json") or k.endswith("latest.json")]

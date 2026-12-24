@@ -85,13 +85,16 @@ REL_PAGE_CYPHER = (
 # the string 'fk:<id>' so the loader (which only needs a non-empty string and matching start/end eids) reads it unchanged. The relationship
 # query returns the same columns as the Neo4j one (same keys, same labels). With the engine at neo4j NOTHING below is used and the two
 # statements above are byte for byte the pre-existing ones (the no-op snapshot test pins them).
+# NEVER a negative id: the engine turns `id(n) > <negative number>` into an id seek and wraps the number to a huge unsigned value, so the
+# first page of the first real run (statement run 51592622819) came back with 0 rows on a graph that held nodes. The pages therefore start
+# at `id >= 0` and resume at `id >= last id + 1` (the parameter is named $from, and it is never below 0).
 NODE_PAGE_CYPHER_FALKORDB = (
-    "MATCH (n) WHERE id(n) > $after "
+    "MATCH (n) WHERE id(n) >= $from "
     "RETURN id(n) AS eid, labels(n) AS labels, properties(n) AS props "
     "ORDER BY eid LIMIT $page"
 )
 REL_PAGE_CYPHER_FALKORDB = (
-    "MATCH (a)-[r]->(b) WHERE id(r) > $after "
+    "MATCH (a)-[r]->(b) WHERE id(r) >= $from "
     "RETURN id(r) AS eid, type(r) AS type, properties(r) AS props, "
     "id(a) AS start_eid, id(b) AS end_eid, "
     "labels(a) AS start_labels, labels(b) AS end_labels, "
@@ -375,12 +378,12 @@ def _iter_pages_falkordb(reader, cypher, page_rows, max_pages=None):
     """Keyset pages by integer id with a page size that follows the answer size: an answer above NEAR_LIMIT of the 6 MB limit halves
     the size of the pages after it; an answer REFUSED for size is read again from the same place with half the rows; a single row that
     is refused raises PageTooLarge. A page is never cut."""
-    after = -1
+    start = 0  # the first id the next page may carry; never negative (see NODE_PAGE_CYPHER_FALKORDB)
     pages = 0
     size = page_rows
     while True:
         try:
-            rows = reader.read(cypher, {"after": after, "page": size})
+            rows = reader.read(cypher, {"from": start, "page": size})
         except Exception as exc:
             if not _too_big(exc):
                 raise
@@ -395,7 +398,7 @@ def _iter_pages_falkordb(reader, cypher, page_rows, max_pages=None):
         yield rows
         if len(rows) < size or (max_pages is not None and pages >= max_pages):
             return
-        after = rows[-1]["eid"]
+        start = rows[-1]["eid"] + 1
         if getattr(reader, "last_response_bytes", 0) > NEAR_LIMIT * RESPONSE_LIMIT_BYTES and size > 1:
             size = max(1, size // 2)
             logger.warning("[WARN] a page came near the response limit; the next pages have %d rows", size)

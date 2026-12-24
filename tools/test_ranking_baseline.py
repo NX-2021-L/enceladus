@@ -91,3 +91,9 @@ class Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RealShapeTests(unittest.TestCase):
+    def test_the_real_elr_answer_lists_its_ranking_as_rows_with_the_id_first(self):
+        ans = {"ok": True, "ranking": [["ENC-TSK-C64", "task", 1, 1, 0.03], ["DOC-D7D98862DE5B", "document", 2, 2, 0.03]]}
+        self.assertEqual(rb.find_ids(ans), ["ENC-TSK-C64", "DOC-D7D98862DE5B"])
