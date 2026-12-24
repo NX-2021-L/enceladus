@@ -1,6 +1,6 @@
 {
   "version": "2026-12-24.19",
-  "updated_at": "2026-12-24T05:44:42Z",
+  "updated_at": "2026-12-24T07:42:04Z",
   "last_change_summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on.",
   "owners": [
     "enceladus-platform"
@@ -3365,7 +3365,7 @@
       }
     },
     "component_registry.component": {
-      "description": "A registered product component in the Enceladus component registry (ENC-FTR-041). DOC-157A790F9E8B / ENC-TSK-L77 hardens component identity with the injection pair component_address + component_repo_dir and classifies the row with component_address_class + component_class. required_transition_type is the v3 component policy enum code|external_deploy|documentation; checkout_service maps legacy component values at read time while task.transition_type keeps the existing lifecycle arc enum. ENC-TSK-E68 (ENC-PLN-031): capability-declaration fields are consumed by the continuous deploy capability auditor and pre-merge guard. ENC-TSK-J40 added deploy_targets for blast-radius-scoped deploy checks. ENC-TSK-S82 / ENC-ISS-805: every registry mutation (create, approve, reject, revert, deprecate, restore, delete, PATCH of governed fields, io advance) requires a human Cognito ID-token principal on the approver allowlist (403 COMPONENT_DECIDER_REQUIRED otherwise).",
+      "description": "A registered product component in the Enceladus component registry (ENC-FTR-041). DOC-157A790F9E8B / ENC-TSK-L77 hardens component identity with the injection pair component_address + component_repo_dir and classifies the row with component_address_class + component_class. required_transition_type is the v3 component policy enum code|external_deploy|documentation; checkout_service maps legacy component values at read time while task.transition_type keeps the existing lifecycle arc enum. ENC-TSK-E68 (ENC-PLN-031): capability-declaration fields are consumed by the continuous deploy capability auditor and pre-merge guard. ENC-TSK-J40 added deploy_targets for blast-radius-scoped deploy checks. ENC-TSK-S82 / ENC-ISS-805: every registry mutation (create, approve, reject, revert, deprecate, restore, delete, PATCH of governed fields, io advance) requires a human Cognito ID-token principal on the approver allowlist (403 COMPONENT_DECIDER_REQUIRED otherwise). ENC-TSK-U25-0H / ENC-ISS-979: the governed fields of PATCH are lifecycle_status, status, project_id, component_id, ownership_claims, component_repo_dir, component_class, component_address_class, component_address and github_repo.",
       "fields": {
         "component_id": {
           "type": "string",
@@ -3681,6 +3681,74 @@
               ]
             }
           }
+        },
+        "ownership_claims": {
+          "type": "array",
+          "definition": "ENC-TSK-U25: canonical claims of the files this component owns; forms in component_registry.ownership. A code component needs at least one when it is created or approved; a documentation component has none. Human decider only. An archived row keeps the list but holds nothing."
+        },
+        "ownership_claims_updated_at": {
+          "type": "string",
+          "definition": "UTC time of the last write of ownership_claims; server set."
+        },
+        "ownership_claims_updated_by": {
+          "type": "string",
+          "definition": "The human decider who last wrote ownership_claims; server set."
+        }
+      }
+    },
+    "component_registry.ownership": {
+      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. Nothing here gates a task yet: the checkout verdict is stage S3.",
+      "fields": {
+        "claim": {
+          "type": "string",
+          "definition": "One claim, naming its repository. owner/repo:dir/** is every file under dir at any depth (owner/repo:** the whole repository); owner/repo:dir/* only the files directly in dir (owner/repo:* the root files); owner/repo:path/file one exact file. Two components' claims never overlap and there is no precedence rule.",
+          "example": "NX-2021-L/enceladus:backend/lambda/checkout_service/**"
+        },
+        "ownership_manifest": {
+          "type": "object",
+          "definition": "Row ownership-manifest#{owner/repo in lower case}, record_kind ownership_manifest: the compiled ownership of one repository and the lock of every claim write. Fields: repo; claims [{claim, component_id}]; companions [path]; manifest_hash; compiled_at (absent on a manifest that was compiled for a read and never stored)."
+        },
+        "companion_list": {
+          "type": "object",
+          "definition": "Row ownership-companions#{owner/repo in lower case}, record_kind companion_list: files another file's change forces, so any task of the repository may carry them. Fields: repo; version (If-Match); entries [{path (one exact file), rule (what forces it, required), added_by, added_at}]. Written only by PATCH /api/v1/coordination/components/companion-list with the human decider guard."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "CLAIM_SYNTAX",
+            "CLAIM_REPO_UNKNOWN",
+            "CLAIM_SELF_OVERLAP",
+            "CLAIM_OVERLAP",
+            "CLAIM_PATH_NOT_FOUND",
+            "CLAIMS_REQUIRED",
+            "DOCUMENTATION_CLAIM",
+            "DOCUMENTATION_DUPLICATE",
+            "OWNERSHIP_TREE_UNAVAILABLE",
+            "OWNERSHIP_CHANGED",
+            "MANIFEST_TOO_LARGE"
+          ],
+          "definition": "Refusals of an ownership write. 400: CLAIM_SYNTAX (not one of the three forms, or a manifest change naming another repository). 422: CLAIM_REPO_UNKNOWN (not in the code registry), CLAIM_SELF_OVERLAP (two claims of one component overlap), CLAIM_PATH_NOT_FOUND (matches no tracked file), CLAIMS_REQUIRED (a code component without a claim), DOCUMENTATION_CLAIM (a documentation component with one), MANIFEST_TOO_LARGE (over 95 component changes, or over the item limit). 409: CLAIM_OVERLAP (another component holds the files), DOCUMENTATION_DUPLICATE (a second documentation component in one project), OWNERSHIP_CHANGED (the registry moved during the write; read again and retry). 503: OWNERSHIP_TREE_UNAVAILABLE (the repository's file list could not be read; fails closed)."
+        },
+        "warning_code": {
+          "type": "string",
+          "enum": [
+            "REPO_DIR_UNCLAIMED",
+            "EXISTENCE_NOT_CHECKED"
+          ],
+          "definition": "Returned in warnings[] of an accepted write or in review.warnings. REPO_DIR_UNCLAIMED: component_repo_dir lies outside the component's claims. EXISTENCE_NOT_CHECKED: the repository's read_class is excluded, so its files were never read; syntax and overlap were checked (ruled by io 2026-12-23)."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "component_id_taken",
+            "component_not_found",
+            "companion_list_changed"
+          ],
+          "definition": "Reason on refusals without an ownership code: a create names an id in use (409); set_claims names a component that does not exist (422); the companion list has another version than If-Match (412)."
+        },
+        "read_route": {
+          "type": "string",
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
         }
       }
     },
@@ -3871,7 +3939,7 @@
         },
         "no_components_block": {
           "type": "rule",
-          "definition": "If task.components is absent or empty AND body.user_initiated is falsy, checkout service returns 400. Only human operators via PWA (user_initiated=true Cognito path) can advance tasks with no components."
+          "definition": "If task.components is absent or empty, the checkout service returns 400, whatever the request body says (ENC-ISS-977: the body's user_initiated is not read). A signed-in person advances such a task in the PWA, through tracker_mutation."
         },
         "assistant_trigger": {
           "type": "rule",
@@ -3879,7 +3947,7 @@
         },
         "lifecycle_status_gate": {
           "type": "rule",
-          "definition": "ENC-FTR-076 / ENC-TSK-E10: _handle_advance() pre-checks each component's lifecycle_status BEFORE the strictness/transition-type matching. Helper _get_components_lifecycle() fetches per-component {lifecycle_status, rejection_reason} from component-registry. Blocking states: `proposed` -> 400 with code=component_not_approved + blocking component_ids array + 'Pending coordination lead approval. Wait for io to approve via PWA or escalate.' guidance; `rejected` -> 400 with code=component_rejected echoing rejection_reason for agent self-correction. Pass-through states: `active` (default; missing lifecycle_status defaults to active so pre-FTR-076 records are unaffected); `approved` is an unexpected-but-tolerated transient state demoted to active with a [WARNING] log line. user_initiated=true bypasses the gate so PWA closures of legacy tasks against unapproved components remain possible. Fail-open posture: components missing from the registry are skipped (matches _get_required_transition_type behavior)."
+          "definition": "ENC-FTR-076 / ENC-TSK-E10: _handle_advance() pre-checks each component's lifecycle_status BEFORE the strictness/transition-type matching. Helper _get_components_lifecycle() fetches per-component {lifecycle_status, rejection_reason} from component-registry. Blocking states: `proposed` -> 400 with code=component_not_approved + blocking component_ids array + 'Pending coordination lead approval. Wait for io to approve via PWA or escalate.' guidance; `rejected` -> 400 with code=component_rejected echoing rejection_reason for agent self-correction. Pass-through states: `active` (default; missing lifecycle_status defaults to active so pre-FTR-076 records are unaffected); `approved` is an unexpected-but-tolerated transient state demoted to active with a [WARNING] log line. No body field bypasses the gate (ENC-ISS-977); a signed-in person closes such a task in the PWA, through tracker_mutation. Fail-open posture: components missing from the registry are skipped (matches _get_required_transition_type behavior)."
         },
         "advance_failure_count": {
           "type": "integer",
@@ -3891,7 +3959,7 @@
         },
         "registry_enforcement_mode": {
           "type": "rule",
-          "definition": "ENC-TSK-S85 amendment: default is now enforce, with grandfather epoch env COMPONENT_ENFORCEMENT_EPOCH (ISO-8601 UTC, default 2026-11-15T06:00:00Z). In enforce mode a task whose created_at is earlier than the epoch, or missing/unparseable, behaves as observe for that call: logs '[COMPONENT-ENFORCE] mode=enforce grandfathered=true would_reject=true op=<op> task=<id> component=<cid> caller=<provider>' and continues; tasks created at or after the epoch are rejected with COMPONENT_NOT_REGISTERED. A task components field stored as a JSON string (legacy) is parsed to a list before checking. ENC-TSK-S83: env COMPONENT_REGISTRY_ENFORCEMENT = off|observe|enforce (originally default observe; unrecognised value reads as observe; no AppConfig, no CFN change). Applies to component ids absent from component-registry at checkout.task pre-validation and the checkout.advance lifecycle gate (agent-initiated advances; user_initiated PWA advances bypass as before). observe: log '[COMPONENT-ENFORCE] mode=observe would_reject=true op=<checkout.task|checkout.advance> task=<id> component=<cid> caller=<provider>' and continue. enforce: 400 code COMPONENT_NOT_REGISTERED naming the id, direct the caller to component.propose (io approves in the registry UI). off: unchanged fail-open. Transient registry read errors are never treated as unregistered. tracker_mutation tracker.create/tracker.set are not enforced (its role has no component-registry read)."
+          "definition": "ENC-TSK-S85 amendment: default is now enforce, with grandfather epoch env COMPONENT_ENFORCEMENT_EPOCH (ISO-8601 UTC, default 2026-11-15T06:00:00Z). In enforce mode a task whose created_at is earlier than the epoch, or missing/unparseable, behaves as observe for that call: logs '[COMPONENT-ENFORCE] mode=enforce grandfathered=true would_reject=true op=<op> task=<id> component=<cid> caller=<provider>' and continues; tasks created at or after the epoch are rejected with COMPONENT_NOT_REGISTERED. A task components field stored as a JSON string (legacy) is parsed to a list before checking. ENC-TSK-S83: env COMPONENT_REGISTRY_ENFORCEMENT = off|observe|enforce (originally default observe; unrecognised value reads as observe; no AppConfig, no CFN change). Applies to component ids absent from component-registry at checkout.task pre-validation and the checkout.advance lifecycle gate (every advance through this service; a person's PWA advance runs in tracker_mutation). observe: log '[COMPONENT-ENFORCE] mode=observe would_reject=true op=<checkout.task|checkout.advance> task=<id> component=<cid> caller=<provider>' and continue. enforce: 400 code COMPONENT_NOT_REGISTERED naming the id, direct the caller to component.propose (io approves in the registry UI). off: unchanged fail-open. Transient registry read errors are never treated as unregistered. tracker_mutation tracker.create/tracker.set are not enforced (its role has no component-registry read)."
         }
       }
     },
@@ -5593,6 +5661,34 @@
         "sns_notification": {
           "type": "object",
           "definition": "ENC-TSK-E11: ComponentRegistryEventsTopic SNS topic (TopicName=enceladus-component-registry-events${EnvironmentSuffix}) declared in infrastructure/cloudformation/01-data.yaml with matching ComponentRegistryEventsTopicArn output export. coordination_api/deploy.sh plumbs COMPONENT_EVENTS_TOPIC_ARN env var (default constructed from REGION+ACCOUNT_ID+suffix) and adds the ComponentEventsTopicPublish IAM Sid (sns:Publish scoped to the topic ARN). _publish_component_proposed_event() in coordination_api/lambda_function.py runs after the TransactWriteItems succeeds and best-effort publishes the JSON message {event_type: 'component.proposed', component_id, project_id, proposing_agent_session_id, requested_minimum_transition_type, pwa_deep_link} with Subject 'Component proposed: {component_id}'. SNS failures are warning-logged and swallowed so the 201 response never blocks on notification side-channel issues. When COMPONENT_EVENTS_TOPIC_ARN is empty (e.g. local dev), publish is skipped silently."
+        },
+        "proposal_type": {
+          "type": "string",
+          "enum": [
+            "component",
+            "manifest"
+          ],
+          "definition": "ENC-TSK-U25-0F. component (default): one component. manifest: all ownership of one repository, approved or rejected as one decision (ruled by io 2026-12-23)."
+        },
+        "ownership_claims": {
+          "type": "array",
+          "definition": "Claims a proposal of type component asks for. Judged when proposed; an overlap with a standing component is stored in review.conflicts and refuses at approval."
+        },
+        "repo": {
+          "type": "string",
+          "definition": "owner/repo of a manifest proposal."
+        },
+        "changes": {
+          "type": "array",
+          "definition": "Manifest proposal: at most 95 entries, each {action: create | set_claims, component_id, ownership_claims, ...}. create also takes the fields of a new component; set_claims replaces the claims of an existing one."
+        },
+        "review": {
+          "type": "object",
+          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
+        },
+        "base_claims": {
+          "type": "object",
+          "definition": "Per repository, the manifest claims the review was taken against; the full file list is computed again from them. Storage only, not in the proposal view."
         }
       }
     },
@@ -7644,14 +7740,15 @@
           "enum": [
             "deploy_arc_change",
             "direct_state_override",
-            "delivery_lease"
+            "delivery_lease",
+            "repo_add"
           ],
           "constraints": {
             "required": true,
             "immutable": true
           },
           "definition": "Registry-resolved mutation handler key (§5.3 of DOC-5B888FCA43B8).",
-          "usage_guidance": "deploy_arc_change: payload carries new_deploy_arc_type (dictionary-legal transition type; target must be a task); the active checkout survives application. direct_state_override: payload carries target_status plus optional field_values; status legality IS validated per record type, path legality deliberately is NOT — the path is what io approval overrides. Adding a mutation type is a registry entry plus handler, not an architectural change. delivery_lease (ENC-TSK-T66-0A, BRD DOC-DAA271DB76AF 5.5): a session asks for the repo delivery lease by filing this card against the TASK it is delivering (target_record_id is that task; a record that is not a task is refused). payload {repo 'owner/name', session_id the filing session's own ENC-SES id, ttl_days optional integer 1 to 14 (default 7), merge_when_green optional boolean (default false)}; no other payload field is accepted. Filing writes a card, never a lease; the lease is written only when io approves the card, for the session that filed it, if it is still live and the repo is on this project's registry record with the write flag. The live registry (tracker_mutation _ESCALATION_MUTATION_HANDLERS) holds exactly these three types."
+          "usage_guidance": "deploy_arc_change: payload carries new_deploy_arc_type (dictionary-legal transition type; target must be a task); the active checkout survives application. direct_state_override: payload carries target_status plus optional field_values; status legality IS validated per record type, path legality deliberately is NOT — the path is what io approval overrides. Adding a mutation type is a registry entry plus handler, not an architectural change. delivery_lease (ENC-TSK-T66-0A, BRD DOC-DAA271DB76AF 5.5): a session asks for the repo delivery lease by filing this card against the TASK it is delivering (target_record_id is that task; a record that is not a task is refused). payload {repo 'owner/name', session_id the filing session's own ENC-SES id, ttl_days optional integer 1 to 14 (default 7), merge_when_green optional boolean (default false)}; no other payload field is accepted. Filing writes a card, never a lease; the lease is written only when io approves the card, for the session that filed it, if it is still live and the repo is on this project's registry record with the write flag. repo_add (ENC-TSK-U34): a session asks for a repository by filing this card against the TASK that needs it. payload {repo 'owner/name' in the App's organization, private optional boolean (default true), description optional single line of at most 200 characters, tied_to_other_people optional boolean (default false; true registers it with code reading off)}; no other payload field is accepted. Refused at filing when the organization is another one or the repo is already registered. Filing writes a card, never a repository; io's approval creates it (or adopts one that exists, unchanged) and registers it on the card's project. The server writes the card's title and marks it irreversible, so it is never part of a bulk approval; 'candidates' is refused. A private card never registers a repository that is public. A new repository starts with one commit (a README) and without branch rules or a deploy gate. A failed apply can be driven again and never creates it twice. The live registry (tracker_mutation _ESCALATION_MUTATION_HANDLERS) holds exactly these four types."
         },
         "payload": {
           "type": "object",
@@ -10865,7 +10962,7 @@
       }
     },
     "projects.code_repos": {
-      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table.",
+      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table. ENC-TSK-U34: io's word can also arrive as an approved repo_add card. PUT with the body {escalation_id}, internal key only, adds the one entry that card names; the card must be approved by an allow-listed human, unchanged since, and being applied. Every other write stays io's own signed-in PUT.",
       "fields": {
         "code_repos": {
           "type": "list<object>",
@@ -13045,6 +13142,21 @@
       "version": "2026-12-24.14",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
+    },
+    {
+      "version": "2026-12-24.15",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
+    },
+    {
+      "version": "2026-12-24.17",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0A to 0H (ENC-PLN-116 stage S1, BRD DOC-1CF837073748): registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule."
+    },
+    {
+      "version": "2026-12-24.18",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U34 (asked by io 2026-12-23): agents can ask for a new repository. New escalation mutation_type repo_add, filed against the task that needs it; payload {repo, private?, description?, tied_to_other_people?}. io's approval in his queue is the only thing that creates or registers one: the apply creates it in the App's organization (private unless the card says public), or adopts one that exists without changing it, and adds its entry to the project's code_repos with no merge mark, so merges need io's word. PUT projects/{id}/code-repos also accepts {escalation_id} from the internal key, and only for a card that io approved, unchanged since, while it is being applied. The create token carries exactly metadata read and repository_creation write (CREATE_REPOSITORY_SCOPE, one call site); the App must be granted Repository creation before the first use. No delete, visibility or settings call exists. A new repository starts with one commit (a README), without branch rules or a deploy gate. A missing App permission is answered with one plain sentence that names it."
     },
     {
       "version": "2026-12-24.19",

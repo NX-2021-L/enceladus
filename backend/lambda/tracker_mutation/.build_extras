@@ -12,3 +12,6 @@ backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
 # ENC-TSK-U19: the cookie-authenticated write rule, vendored to the function root by
 # .github/workflows/_build.yml from its one source beside coordination_api.
 backend/lambda/coordination_api/cookie_write_guard.py
+
+# ENC-TSK-U34: the repo_add card (rules, and create-or-adopt). Imported as `repo_add`.
+backend/lambda/shared_layer/python/enceladus_shared/repo_add.py

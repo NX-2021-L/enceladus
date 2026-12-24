@@ -588,6 +588,45 @@ class AllRepositoriesScopeTests(unittest.TestCase):
             gha.github_request(_config(), "GET", "/installation/repositories", scope=gha.LIST_INSTALLATION_SCOPE)
 
 
+class CreateRepositoryScopeTests(unittest.TestCase):
+    """ENC-TSK-U34: the create token carries exactly metadata read and repository_creation write."""
+
+    PERMS = {"metadata": "read", "repository_creation": "write"}
+
+    def setUp(self):
+        gha._token_cache.clear()
+        self.addCleanup(gha._token_cache.clear)
+
+    def _token(self, returned):
+        payload = _mint_payload(permissions=returned)
+        payload["repository_selection"] = "all"
+        payload.pop("repositories", None)
+        with patch.object(gha, "generate_app_jwt", return_value="app-jwt"), \
+             patch.object(gha.urllib.request, "urlopen", return_value=_urlopen_response(payload)) as mock_open:
+            token = gha.get_installation_token(_config(), scope=gha.CREATE_REPOSITORY_SCOPE)
+        return token, json.loads(mock_open.call_args[0][0].data)
+
+    def test_asks_for_exactly_the_two_permissions_and_is_not_kept(self):
+        token, body = self._token(self.PERMS)
+        self.assertEqual((token, body), (_SECRET_TOKEN, {"permissions": self.PERMS}))
+        self.assertEqual(gha._token_cache, {})
+
+    def test_a_wider_or_other_answer_is_discarded(self):
+        for returned in ({**self.PERMS, "administration": "write"}, {**self.PERMS, "contents": "read"}, {"metadata": "read"}, {}):
+            with self.assertRaises(gha.ScopeNotHonoredError, msg=str(returned)):
+                self._token(returned)
+
+    def test_no_scope_that_names_repositories_can_ask_for_it(self):
+        self.assertNotIn("repository_creation", gha.APP_PERMISSION_GRID)
+        with self.assertRaises(gha.PermissionOutsideGridError):
+            gha.normalize_scope({"repositories": ["enceladus"], "permissions": {"repository_creation": "write"}})
+        for perms in ({"repository_creation": "write"}, {**self.PERMS, "contents": "write"}, {"metadata": "read", "administration": "write"}):
+            with self.assertRaises(gha.InvalidScopeError):
+                gha.normalize_scope({"repositories": "all", "permissions": perms})
+        with self.assertRaises(gha.InvalidScopeError):
+            gha.github_request(_config(), "POST", "/orgs/x/repos", scope=gha.CREATE_REPOSITORY_SCOPE)
+
+
 class ScopedCacheKeyTests(unittest.TestCase):
     def setUp(self):
         gha._token_cache.clear()
@@ -937,6 +976,22 @@ class ListingScopeCallSiteTests(unittest.TestCase):
             "The all-repositories listing scope (metadata read on every repository) has ONE call site: "
             "github_integration's installation repo list (ENC-TSK-T98). A second use needs a ruling.",
         )
+
+
+class CreateScopeCallSiteTests(unittest.TestCase):
+    def test_the_create_scope_is_used_once_by_the_apply_of_an_approved_card(self):
+        found = {}
+        for full in _iter_code_files():
+            rel = os.path.relpath(full, _REPO_ROOT).replace(os.sep, "/")
+            if not rel.endswith(".py") or rel == _AUTH_FILE.replace(os.sep, "/") or _is_test_file(full):
+                continue
+            with open(full, encoding="utf-8") as fh:
+                text = fh.read()
+            if "CREATE_REPOSITORY_SCOPE" not in text and "repository_creation" not in text:
+                continue
+            found[rel] = (text.count("scope=_CREATE_REPOSITORY_SCOPE"), text.count("repository_creation"))
+        self.assertEqual(found, {"backend/lambda/coordination_api/lambda_function.py": (1, 0)},
+                         "The create token has ONE call site (ENC-TSK-U34). A second use needs io's ruling.")
 
 
 class SingleMintTests(unittest.TestCase):

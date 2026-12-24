@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T02:34:42Z",
+  "generatedAt": "2026-12-24T08:52:47Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -965,6 +965,104 @@
       "via": "search"
     },
     {
+      "name": "component.list",
+      "title": "List a project's components and claims",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "Project whose components to list."
+          },
+          "lifecycle_status": {
+            "type": "string",
+            "description": "Only components with this lifecycle status, for example production."
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "component.manifest",
+      "title": "Get a repository's ownership manifest",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name."
+          }
+        },
+        "required": [
+          "repo"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "component.owner",
+      "title": "Find the component that owns a path",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name."
+          },
+          "path": {
+            "type": "string",
+            "description": "One file path in the repository. Give path or paths."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "File paths in the repository, at most 50. Give path or paths."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo",
+              "path"
+            ]
+          },
+          {
+            "required": [
+              "repo",
+              "paths"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
       "name": "component.propose",
       "title": "Propose component",
       "inputSchema": {
@@ -1083,6 +1181,32 @@
               "type": "string"
             },
             "description": "Deploy targets of the component."
+          },
+          "ownership_claims": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."
+          },
+          "proposal_type": {
+            "type": "string",
+            "description": "component (default) proposes one component. manifest proposes a whole repository's ownership as one decision: give repo and changes.",
+            "enum": [
+              "component",
+              "manifest"
+            ]
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name, for a manifest proposal."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Changes of a manifest proposal. action create: every field a single proposal has, component_id required. action set_claims: component_id and ownership_claims (replaces its claims in this repository)."
           }
         },
         "required": [
@@ -2974,17 +3098,17 @@
           },
           "target_record_id": {
             "type": "string",
-            "description": "Record the escalation targets. For delivery_lease: the TASK you are delivering (its id, for example ENC-TSK-123); the card is filed against that task, and a record that is not a task is refused.",
+            "description": "Record the escalation targets. For delivery_lease and repo_add: the TASK you are delivering (its id, for example ENC-TSK-123); the card is filed against that task, and a record that is not a task is refused.",
             "x-io-required-by": "backend"
           },
           "mutation_type": {
             "type": "string",
-            "description": "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease (the live registry; any other value is refused with the allowed list).",
+            "description": "Lifecycle-forbidden mutation being proposed. One of: deploy_arc_change, direct_state_override, delivery_lease, repo_add (the live registry; any other value is refused with the allowed list).",
             "x-io-required-by": "backend"
           },
           "payload": {
             "type": "object",
-            "description": "Mutation payload, validated by the backend mutation-handler registry at request time. deploy_arc_change: {new_deploy_arc_type}. direct_state_override: {target_status, field_values?}. delivery_lease (a request for the repo's delivery lease, which io approves in his queue): {repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. Filing writes a card, never a lease.",
+            "description": "Mutation payload, validated by the backend mutation-handler registry at request time. deploy_arc_change: {new_deploy_arc_type}. direct_state_override: {target_status, field_values?}. delivery_lease (a request for the repo's delivery lease, which io approves in his queue): {repo: 'owner/name', session_id: YOUR OWN ENC-SES id (a session asks only for its own lease), ttl_days?: integer 1 to 14 (default 7), merge_when_green?: boolean (default false)}; no other field is accepted. Filing writes a card, never a lease. repo_add (a new GitHub repository, or one that exists and is not registered; io's approval creates it and registers it on the project of project_id): {repo: 'owner/name' in the App's organization, private?: boolean (default true), description?: one line, tied_to_other_people?: boolean (default false; true keeps its code unreadable)}; no other field is accepted.",
             "x-io-required-by": "backend"
           },
           "justification": {

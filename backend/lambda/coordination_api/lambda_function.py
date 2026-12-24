@@ -63,6 +63,9 @@ except Exception:  # noqa: BLE001
     _webpush = None  # type: ignore[assignment]
 import cookie_write_guard  # ENC-TSK-U15: the cookie-authenticated write rule (pure, no imports)
 import notify_v2  # ENC-TSK-Q83: notify v2 routes + sender (no import of this module)
+import component_ownership_api as _ownership_api
+import component_ownership_store as _ownership_store
+
 import pings  # ENC-FTR-154 / ENC-TSK-T48: governed ping rows, checker and sender
 # ENC-TSK-S94 (ENC-ISS-908): the one sequencing rule for this lambda's status writes.
 from version_seq_ops import (
@@ -706,6 +709,20 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 
+class _ModuleHost:
+    """This module as the ownership code's host: its own globals, looked up late, so
+    that a patched helper is seen even when the module is loaded twice (tests)."""
+
+    def __getattr__(self, name: str):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+_HOST = _ModuleHost()
+
+
 # ---------------------------------------------------------------------------
 # Serialization helpers
 # ---------------------------------------------------------------------------
@@ -1103,10 +1120,14 @@ def _get_cognito():
 # layer version that carries the scoped mint is pinned, the vendored line goes and
 # the fallback import below takes over. Source tree and tests use the fallback.
 try:
+    from github_app_auth import CREATE_REPOSITORY_SCOPE as _CREATE_REPOSITORY_SCOPE
     from github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from github_app_auth import ScopedMintRefusedError as _ScopedMintRefusedError
     from github_app_auth import get_installation_token as _shared_get_installation_token
 except ImportError:  # source tree, tests, or after the layer carries the scoped mint
+    from enceladus_shared.github_app_auth import CREATE_REPOSITORY_SCOPE as _CREATE_REPOSITORY_SCOPE
     from enceladus_shared.github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from enceladus_shared.github_app_auth import ScopedMintRefusedError as _ScopedMintRefusedError
     from enceladus_shared.github_app_auth import get_installation_token as _shared_get_installation_token
 
 
@@ -1124,6 +1145,12 @@ try:
     import delivery_lease as _delivery_lease
 except ImportError:  # source tree, tests, or once a layer carrying it is pinned
     from enceladus_shared import delivery_lease as _delivery_lease
+
+# ENC-TSK-U34: the repo_add card. Same packaging.
+try:
+    import repo_add as _repo_add
+except ImportError:  # source tree, tests, or once a layer carrying it is pinned
+    from enceladus_shared import repo_add as _repo_add
 
 
 def _github_queue_scope() -> Dict[str, Any]:
@@ -9179,7 +9206,7 @@ def _scan_component_registry_claims() -> list[Dict[str, Any]]:
         if not last:
             break
         kwargs["ExclusiveStartKey"] = last
-    return items
+    return [i for i in items if not _ownership_store.is_ownership_row(i)]
 
 
 def _validate_component_registry_claims(
@@ -9187,9 +9214,15 @@ def _validate_component_registry_claims(
     component_id: str,
     component_address: str = "",
     component_repo_dir: str = "",
+    has_claims: bool = False,
+    existing_rows: Optional[list] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Enforce I1 address injection plus I2/I3 source injection/non-overlap."""
-    for existing in _scan_component_registry_claims():
+    """Enforce I1 address injection plus I2/I3 source injection/non-overlap.
+
+    ENC-TSK-U25-0F: ``has_claims`` says the written row carries ownership claims; the
+    directory comparison (which names no repository) is skipped between two such rows.
+    """
+    for existing in (_scan_component_registry_claims() if existing_rows is None else existing_rows):
         existing_id = str(existing.get("component_id") or "").strip()
         if existing_id == component_id:
             continue
@@ -9210,6 +9243,8 @@ def _validate_component_registry_claims(
 
         lifecycle_status = str(existing.get("lifecycle_status") or existing.get("status") or "").strip().lower()
         if lifecycle_status == "archived":
+            continue
+        if has_claims and existing.get("ownership_claims"):
             continue
         existing_repo_dir = str(existing.get("component_repo_dir") or "").strip()
         if component_repo_dir and existing_repo_dir and _component_repo_dir_overlaps(existing_repo_dir, component_repo_dir):
@@ -9232,6 +9267,8 @@ def _validate_component_hardening_fields(
     component_id: str,
     *,
     require_all: bool,
+    has_claims: Optional[bool] = None,
+    existing_rows: Optional[list] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, str]]:
     """Validate DOC-157A790F9E8B v3 hardening fields for create/propose/update."""
     parsed: Dict[str, str] = {}
@@ -9401,6 +9438,8 @@ def _validate_component_hardening_fields(
             component_id=component_id,
             component_address=address,
             component_repo_dir=parsed.get("component_repo_dir", repo_dir),
+            has_claims=bool(body.get("ownership_claims")) if has_claims is None else has_claims,
+            existing_rows=existing_rows,
         )
         if conflict:
             return conflict, parsed
@@ -9614,6 +9653,8 @@ def _handle_components_list(event: Dict[str, Any]) -> Dict[str, Any]:
     status_filter = (params.get("status") or "").strip()
     kind_filter = (params.get("kind") or "").strip().lower()
     proposal_status_filter = (params.get("proposal_status") or "").strip().lower()
+    if kind_filter == "ownership":  # ENC-TSK-U25-0F
+        return _ownership_api.ownership_read(_HOST, params)
     if kind_filter == "proposal":
         # status filters the component 'status' attribute; for proposals it is proposal_status.
         status_filter = ""
@@ -9674,12 +9715,16 @@ def _handle_components_list(event: Dict[str, Any]) -> Dict[str, Any]:
                     break
                 kwargs["ExclusiveStartKey"] = last
 
+        # ENC-TSK-U25-0F: manifest and companion rows are never components or proposals.
+        items = [i for i in items if not _ownership_store.is_ownership_row(i)]
         if kind_filter == "proposal":
             want = proposal_status_filter or "pending"
-            proposals = [
-                _proposal_view(i) for i in items
+            chosen = [
+                i for i in items
                 if i.get("record_kind") == "proposal" and (i.get("proposal_status") or "pending") == want
             ]
+            proposals = [_proposal_view(i) for i in chosen]
+            _ownership_api.refresh_conflicts(_HOST, list(zip(chosen, proposals)))
             return _response(200, {"success": True, "proposals": proposals, "count": len(proposals)})
         items = [
             _component_record_with_v3_compat(item) for item in items
@@ -9753,7 +9798,9 @@ def _handle_components_get(component_id: str) -> Dict[str, Any]:
         # ENC-TSK-S82: proposals (archived once decided) return their own view and
         # are exempt from the component opacity rule.
         if py_item.get("record_kind") == "proposal":
-            return _response(200, {"success": True, "proposal": _proposal_view(py_item)})
+            view = _proposal_view(py_item)
+            _ownership_api.refresh_conflicts(_HOST, [(py_item, view)])
+            return _response(200, {"success": True, "proposal": view})
         ls = py_item.get("lifecycle_status", "")
         if ls in _COMPONENT_LIFECYCLE_OPAQUE_STATUSES:
             return _error(404, f"Component '{component_id}' not found")
@@ -9825,6 +9872,8 @@ def _handle_components_create(event: Dict[str, Any], claims: Dict[str, Any]) -> 
     component_id = (body.get("component_id") or "").strip()
     if not component_id:
         component_id = _component_slug(component_name)
+    if "#" in component_id:  # ENC-TSK-U25-0F: "#" keys are the manifest and companion rows
+        return _component_validation_error(400, "component_id may not contain '#'", field="component_id")
 
     # transition_type: Cognito/assistant can set any v3 value; internal key defaults to code
     requested_type = (body.get("transition_type") or "").strip().lower()
@@ -9959,12 +10008,18 @@ def _handle_components_create(event: Dict[str, Any], claims: Dict[str, Any]) -> 
 
     ddb = _get_ddb()
     try:
-        ddb.put_item(
-            TableName=COMPONENTS_TABLE,
-            Item=_py_to_ddb(item),
-            ConditionExpression="attribute_not_exists(component_id)",
+        item, warnings, written = _ownership_api.create_component(
+            _HOST, item, body, _resolve_decider_identity(claims), now
         )
-        return _response(201, {"success": True, "component": item})
+        if not written:
+            ddb.put_item(
+                TableName=COMPONENTS_TABLE,
+                Item=_py_to_ddb(item),
+                ConditionExpression="attribute_not_exists(component_id)",
+            )
+        return _response(201, {"success": True, "component": item, **({"warnings": warnings} if warnings else {})})
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
         return _error(409, f"Component '{component_id}' already exists")
     except Exception as exc:
@@ -10001,6 +10056,7 @@ def _proposal_view(item: Dict[str, Any]) -> Dict[str, Any]:
         "proposing_agent_session_id": item.get("proposing_agent_session_id"),
         "proposed_at": item.get("proposed_at"),
         "lifecycle_status": item.get("lifecycle_status"),
+        **_ownership_api.proposal_fields(item),
     }
     for key in (
         "component_address", "component_repo_dir", "component_address_class", "component_class",
@@ -10076,6 +10132,9 @@ def _handle_components_propose(event: Dict[str, Any], claims: Dict[str, Any]) ->
         body = json.loads(event.get("body") or "{}")
     except json.JSONDecodeError:
         return _component_validation_error(400, "Invalid JSON body", expected_type="object")
+
+    if str(body.get("proposal_type") or "").strip().lower() == "manifest":  # ENC-TSK-U25-0F
+        return _handle_manifest_propose(body, claims)
 
     # ENC-TSK-S82 slice 2: the proposer never chooses a component ID. The server
     # mints a proposal ref; any ID the proposer sends is advisory only and is
@@ -10203,6 +10262,83 @@ def _handle_components_propose(event: Dict[str, Any], claims: Dict[str, Any]) ->
             )
         component_item[field] = val
 
+    # ENC-TSK-U25-0F: claims are judged when proposed; an overlap with a standing
+    # component is stored and shown, and refuses at approval.
+    try:
+        component_item.update(_ownership_api.review_single(_HOST, component_item, body))
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
+
+    failed = _store_component_proposal(component_item, proposing_agent_session_id, now)
+    if failed:
+        return failed
+    _announce_component_proposal(
+        proposal_ref, project_id, proposing_agent_session_id, requested_type, suggested_component_id
+    )
+
+    return _response(
+        201,
+        {
+            "success": True,
+            "proposal_ref": proposal_ref,
+            "proposal_status": "pending",
+            "suggested_component_id": suggested_component_id or None,
+            "version": 1,
+            "lifecycle_status": "proposed",
+            "proposing_agent_session_id": proposing_agent_session_id,
+            "requested_minimum_transition_type": requested_type,
+            "review": component_item["review"],
+        },
+    )
+
+
+def _handle_manifest_propose(body: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /components/propose with proposal_type=manifest (ENC-TSK-U25-0F, ruling D1)."""
+    session = str(body.get("proposing_agent_session_id") or (claims or {}).get("sub")
+                  or (body.get("write_source") or {}).get("provider") or "").strip()
+    if not session:
+        return _component_validation_error(
+            400,
+            "proposing_agent_session_id is required (explicit body field, Cognito sub, or write_source.provider)",
+            field="proposing_agent_session_id", expected_type="string",
+        )
+    proposal_ref = _mint_component_proposal_ref()
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    try:
+        item = _ownership_api.build_manifest_proposal(_HOST, body, proposal_ref, session, now)
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
+    except Exception as exc:
+        logger.exception("components_propose manifest failed")
+        return _error(500, f"Failed to propose the manifest: {exc}")
+    failed = _store_component_proposal(item, session, now)
+    if failed:
+        return failed
+    _announce_component_proposal(proposal_ref, item["project_id"], session, "", "")
+    return _response(
+        201,
+        {
+            "success": True,
+            "proposal_ref": proposal_ref,
+            "proposal_status": "pending",
+            "proposal_type": "manifest",
+            "repo": item["repo"],
+            "version": 1,
+            "lifecycle_status": "proposed",
+            "proposing_agent_session_id": session,
+            "review": item["review"],
+        },
+    )
+
+
+def _store_component_proposal(
+    component_item: Dict[str, Any], proposing_agent_session_id: str, now: str
+) -> Optional[Dict[str, Any]]:
+    """Write a proposal record and its COMPONENT_PROPOSED_BY edge in one transaction.
+    Returns None, or the error response."""
+    proposal_ref = component_id = component_item["component_id"]
+    project_id = component_item["project_id"]
+
     # Build an rel# pair for the COMPONENT_PROPOSED_BY typed edge. Schema mirrors
     # tracker_mutation/_handle_create_relationship._rel_item so graph_sync projects
     # it uniformly via RELATIONSHIP_TYPE_TO_EDGE_LABEL without a custom branch.
@@ -10257,7 +10393,16 @@ def _handle_components_propose(event: Dict[str, Any], claims: Dict[str, Any]) ->
     except Exception as exc:
         logger.exception("components_propose failed")
         return _error(500, f"Failed to propose component: {exc}")
+    return None
 
+
+def _announce_component_proposal(
+    proposal_ref: str,
+    project_id: str,
+    proposing_agent_session_id: str,
+    requested_type: str,
+    suggested_component_id: str,
+) -> None:
     _publish_component_proposed_event(
         proposal_ref=proposal_ref,
         project_id=project_id,
@@ -10271,20 +10416,6 @@ def _handle_components_propose(event: Dict[str, Any], claims: Dict[str, Any]) ->
         )
     except Exception:  # noqa: BLE001 -- notification never fails the proposal
         logger.warning("component proposal push failed for %s", proposal_ref)
-
-    return _response(
-        201,
-        {
-            "success": True,
-            "proposal_ref": proposal_ref,
-            "proposal_status": "pending",
-            "suggested_component_id": suggested_component_id or None,
-            "version": 1,
-            "lifecycle_status": "proposed",
-            "proposing_agent_session_id": proposing_agent_session_id,
-            "requested_minimum_transition_type": requested_type,
-        },
-    )
 
 
 COMPONENT_EVENTS_TOPIC_ARN = os.environ.get("COMPONENT_EVENTS_TOPIC_ARN", "")
@@ -10367,6 +10498,7 @@ def _resolve_decider_identity(claims: Dict[str, Any]) -> str:
 _PROPOSAL_ONLY_FIELDS = (
     "record_kind", "proposal_status", "suggested_component_id", "version",
     "decided_by", "decided_at", "approved_component_id", "rejection_reason",
+    "proposal_type", "repo", "changes", "review", "base_claims",
 )
 
 
@@ -10423,6 +10555,17 @@ def _approve_component_proposal(
     if proposal.get("proposal_status") != "pending" or int(proposal.get("version") or 1) != expected:
         return _proposal_stale_response(proposal, expected)
 
+    if proposal.get("proposal_type") == "manifest":  # ENC-TSK-U25-0F
+        try:
+            return _ownership_api.approve_manifest(_HOST, proposal, expected, approved_by, now)
+        except _ownership_api.ProposalChanged:
+            return _proposal_stale_response(_read_component_proposal(ddb, proposal_ref) or proposal, expected)
+        except _ownership_api.Refused as refused:
+            return refused.response(_HOST)
+        except Exception as exc:
+            logger.exception("components_approve manifest failed")
+            return _error(500, f"Failed to approve the manifest: {exc}")
+
     chosen = str(body.get("component_id") or "").strip() or str(proposal.get("suggested_component_id") or "").strip()
     if not chosen:
         return _component_validation_error(
@@ -10461,55 +10604,36 @@ def _approve_component_proposal(
     if alarm_arn is not None:
         component_item["alarm_arn"] = alarm_arn
 
+    proposal_update = {
+        "TableName": COMPONENTS_TABLE,
+        "Key": {"component_id": {"S": proposal_ref}},
+        "UpdateExpression": (
+            "SET proposal_status = :approved, approved_component_id = :cid, "
+            "lifecycle_status = :archived, #v = #v + :one, "
+            "decided_by = :by, decided_at = :now, updated_at = :now"
+        ),
+        "ConditionExpression": "proposal_status = :pending AND #v = :expected",
+        "ExpressionAttributeNames": {"#v": "version"},
+        "ExpressionAttributeValues": {
+            ":approved": {"S": "approved"},
+            ":pending": {"S": "pending"},
+            ":archived": {"S": "archived"},
+            ":cid": {"S": chosen},
+            ":by": {"S": approved_by},
+            ":now": {"S": now},
+            ":one": {"N": "1"},
+            ":expected": {"N": str(expected)},
+        },
+    }
     try:
-        ddb.transact_write_items(
-            TransactItems=[
-                {
-                    "Put": {
-                        "TableName": COMPONENTS_TABLE,
-                        "Item": _py_to_ddb(component_item),
-                        "ConditionExpression": "attribute_not_exists(component_id)",
-                    }
-                },
-                {
-                    "Update": {
-                        "TableName": COMPONENTS_TABLE,
-                        "Key": {"component_id": {"S": proposal_ref}},
-                        "UpdateExpression": (
-                            "SET proposal_status = :approved, approved_component_id = :cid, "
-                            "lifecycle_status = :archived, #v = #v + :one, "
-                            "decided_by = :by, decided_at = :now, updated_at = :now"
-                        ),
-                        "ConditionExpression": "proposal_status = :pending AND #v = :expected",
-                        "ExpressionAttributeNames": {"#v": "version"},
-                        "ExpressionAttributeValues": {
-                            ":approved": {"S": "approved"},
-                            ":pending": {"S": "pending"},
-                            ":archived": {"S": "archived"},
-                            ":cid": {"S": chosen},
-                            ":by": {"S": approved_by},
-                            ":now": {"S": now},
-                            ":one": {"N": "1"},
-                            ":expected": {"N": str(expected)},
-                        },
-                    }
-                },
-            ]
+        # ENC-TSK-U25-0F: component, manifests and proposal in one transaction.
+        component_item, warnings = _ownership_api.approve_single(
+            _HOST, component_item, proposal, proposal_update, body, approved_by, now
         )
-    except ddb.exceptions.TransactionCanceledException as exc:
-        reasons = getattr(exc, "response", {}).get("CancellationReasons") or []
-        codes = [(r or {}).get("Code") for r in reasons]
-        proposal_failed = len(codes) > 1 and codes[1] == "ConditionalCheckFailed"
-        id_taken = bool(codes) and codes[0] == "ConditionalCheckFailed"
-        if proposal_failed or not id_taken:
-            current = _read_component_proposal(ddb, proposal_ref) or proposal
-            return _proposal_stale_response(current, expected)
-        return _error(
-            409,
-            f"Component ID '{chosen}' is already taken; choose a different component_id.",
-            reason="component_id_taken",
-            component_id=chosen,
-        )
+    except _ownership_api.ProposalChanged:
+        return _proposal_stale_response(_read_component_proposal(ddb, proposal_ref) or proposal, expected)
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except Exception as exc:
         logger.exception("components_approve proposal transaction failed")
         return _error(500, f"Failed to approve proposal: {exc}")
@@ -10539,6 +10663,7 @@ def _approve_component_proposal(
             "alarm_arn": alarm_arn,
             "version": expected + 1,
             "component": component_item,
+            **({"warnings": warnings} if warnings else {}),
         },
     )
 
@@ -10609,6 +10734,13 @@ def _reject_component_proposal(
             "proposal": _proposal_view(updated),
         },
     )
+
+
+def _component_changed(component_id: str) -> Dict[str, Any]:
+    """409: the row is still there, but no longer what this write was judged on (ENC-TSK-U25-0F)."""
+    return _ownership_api.refuse(
+        "OWNERSHIP_CHANGED", f"Component '{component_id}' changed while it was being written; retry."
+    ).response(_HOST)
 
 
 def _handle_components_approve(
@@ -10734,15 +10866,32 @@ def _handle_components_approve(
 
     ddb = _get_ddb()
     try:
-        resp = ddb.update_item(
-            TableName=COMPONENTS_TABLE,
-            Key={"component_id": {"S": component_id}},
-            UpdateExpression="SET " + ", ".join(update_parts),
-            ConditionExpression="attribute_exists(component_id) AND #ls = :proposed",
-            ExpressionAttributeNames=attr_names,
-            ExpressionAttributeValues=attr_vals,
-            ReturnValues="ALL_NEW",
+        # ENC-TSK-U25-0F: approving a proposed row mints a component, so it is judged
+        # as a create; claims travel with their manifests in one transaction.
+        overrides = {
+            key: value for key, value in (
+                ("transition_type", override_type), ("required_transition_type", override_required_type)
+            ) if value
+        }
+        approve_kwargs, warnings, written = _ownership_api.approve_proposed_row(
+            _HOST, component_id, body, overrides,
+            {
+                "TableName": COMPONENTS_TABLE,
+                "Key": {"component_id": {"S": component_id}},
+                "UpdateExpression": "SET " + ", ".join(update_parts),
+                "ConditionExpression": "attribute_exists(component_id) AND #ls = :proposed",
+                "ExpressionAttributeNames": attr_names,
+                "ExpressionAttributeValues": attr_vals,
+                "ReturnValues": "ALL_NEW",
+            },
+            approved_by, now,
         )
+        if written:
+            resp = {"Attributes": _py_to_ddb(_get_component_record(component_id) or {})}
+        else:
+            resp = ddb.update_item(**approve_kwargs)
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
         # Distinguish missing component vs wrong lifecycle_status with a follow-up read.
         existing = ddb.get_item(
@@ -10752,6 +10901,8 @@ def _handle_components_approve(
         if not existing:
             return _error(404, f"Component '{component_id}' not found")
         current = _ddb_to_py(existing).get("lifecycle_status") or "active"
+        if current == "proposed":
+            return _component_changed(component_id)
         return _error(
             409,
             f"Component '{component_id}' cannot be approved from lifecycle_status='{current}' (expected 'proposed')",
@@ -10783,6 +10934,7 @@ def _handle_components_approve(
             "approved_at": now,
             "alarm_arn": alarm_arn,
             "component": updated,
+            **({"warnings": warnings} if warnings else {}),
         },
     )
 
@@ -10836,7 +10988,8 @@ def _handle_components_reject(
             Key={"component_id": {"S": component_id}},
             UpdateExpression=(
                 "SET #ls = :rejected, #ua = :now, "
-                "rejected_at = :now, rejected_by = :by, rejection_reason = :reason"
+                "rejected_at = :now, rejected_by = :by, rejection_reason = :reason "
+                "REMOVE ownership_claims"
             ),
             ConditionExpression="attribute_exists(component_id) AND #ls = :proposed",
             ExpressionAttributeNames={"#ls": "lifecycle_status", "#ua": "updated_at"},
@@ -11461,6 +11614,10 @@ def _render_escalation_diff(
             held = None
         if held and not held.get("revoked_at"):
             diff["current"] = {"session_id": held.get("session_id"), "deadline": held.get("deadline")}
+    elif mutation_type == _repo_add.MUTATION_TYPE:  # ENC-TSK-U34
+        diff["field"] = "repo_add"
+        diff["current"] = None
+        diff["requested"] = _repo_add.card_text(payload, str(escalation.get("project_id") or ""))
     if diff.get("field"):
         diff["before"] = {diff["field"]: diff.get("current")}
         diff["after"] = {diff["field"]: diff.get("requested")}
@@ -12311,7 +12468,7 @@ def _apply_escalation_via_tracker(project_id: str, escalation_id: str,
     )
 
 
-for _legacy_subject_type in ("deploy_arc_change", "direct_state_override", "delivery_lease"):  # delivery_lease: ENC-TSK-T66-0A
+for _legacy_subject_type in ("deploy_arc_change", "direct_state_override", "delivery_lease", "repo_add"):  # delivery_lease: ENC-TSK-T66-0A; repo_add: ENC-TSK-U34
     register_escalation_applier(_legacy_subject_type, _apply_escalation_via_tracker)
 
 
@@ -14070,6 +14227,10 @@ def _handle_components_advance(
         if gate_err is not None:
             return gate_err
 
+    refused = _ownership_api.check_lifecycle(_HOST, component, target_status)  # ENC-TSK-U25-0F
+    if refused:
+        return refused
+
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
     # Per-target status stamp fields. We always update lifecycle_status + updated_at.
@@ -14359,6 +14520,10 @@ def _handle_components_deprecate(
             allowed_source_statuses=sorted(allowed_sources),
         )
 
+    refused = _ownership_api.check_lifecycle(_HOST, component, "deprecated")  # ENC-TSK-U25-0F
+    if refused:
+        return refused
+
     deciding = _resolve_decider_identity(claims)
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
@@ -14470,6 +14635,10 @@ def _handle_components_restore(
             to_status="production",
             allowed_source_statuses=["deprecated"],
         )
+
+    refused = _ownership_api.check_lifecycle(_HOST, component, "production")  # ENC-TSK-U25-0F
+    if refused:
+        return refused
 
     deciding = _resolve_decider_identity(claims)
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -14584,26 +14753,34 @@ def _handle_components_revert(
     now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
     ddb = _get_ddb()
+    revert_kwargs = {
+        "TableName": COMPONENTS_TABLE,
+        "Key": {"component_id": {"S": component_id}},
+        "UpdateExpression": (
+            "SET #ls = :archived, #ua = :now, archived_at = :now, "
+            "reverted_at = :now, reverted_reason = :reason, reverted_by = :by"
+        ),
+        "ConditionExpression": "attribute_exists(component_id) AND #ls <> :archived",
+        "ExpressionAttributeNames": {"#ls": "lifecycle_status", "#ua": "updated_at"},
+        "ExpressionAttributeValues": {
+            ":archived": {"S": "archived"},
+            ":now": {"S": now},
+            ":reason": {"S": reverted_reason},
+            ":by": {"S": deciding},
+        },
+        "ReturnValues": "ALL_NEW",
+    }
     try:
-        resp = ddb.update_item(
-            TableName=COMPONENTS_TABLE,
-            Key={"component_id": {"S": component_id}},
-            UpdateExpression=(
-                "SET #ls = :archived, #ua = :now, archived_at = :now, "
-                "reverted_at = :now, reverted_reason = :reason, reverted_by = :by"
-            ),
-            ConditionExpression=(
-                "attribute_exists(component_id) AND #ls <> :archived"
-            ),
-            ExpressionAttributeNames={"#ls": "lifecycle_status", "#ua": "updated_at"},
-            ExpressionAttributeValues={
-                ":archived": {"S": "archived"},
-                ":now": {"S": now},
-                ":reason": {"S": reverted_reason},
-                ":by": {"S": deciding},
-            },
-            ReturnValues="ALL_NEW",
+        # ENC-TSK-U25-0F: archiving releases the component's claims in the same transaction.
+        revert_kwargs, written = _ownership_api.release_component(
+            _HOST, component_id, "Update", revert_kwargs, now
         )
+        if written:
+            resp = {"Attributes": _py_to_ddb(_get_component_record(component_id) or {})}
+        else:
+            resp = ddb.update_item(**revert_kwargs)
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
         existing = ddb.get_item(
             TableName=COMPONENTS_TABLE,
@@ -14611,6 +14788,8 @@ def _handle_components_revert(
         ).get("Item")
         if not existing:
             return _error(404, f"Component '{component_id}' not found")
+        if str(_ddb_to_py(existing).get("lifecycle_status") or "").strip().lower() not in _COMPONENT_LIFECYCLE_OPAQUE_STATUSES:
+            return _component_changed(component_id)
         # Already archived — 404 per opacity contract.
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
@@ -14666,8 +14845,14 @@ def _handle_components_update(
     # ENC-TSK-S82 / ENC-ISS-805: governed fields are io-only (human allowlisted
     # decider). The checkout-service-assistant key keeps its server-to-server
     # allowance for the two transition-type fields only.
+    # ENC-TSK-U25-0H / ENC-ISS-979: identity and ownership fields are governed
+    # too -- they decide which files a component owns.
     _decider_denied = None
-    _gov_fields = {"lifecycle_status", "status", "project_id", "component_id"}
+    _gov_fields = {
+        "lifecycle_status", "status", "project_id", "component_id",
+        "ownership_claims", "component_repo_dir", "component_class",
+        "component_address_class", "component_address", "github_repo",
+    }
     if _gov_fields & set(body.keys()):
         _decider_denied = _require_component_decider(claims)
     elif not (_is_assistant_request(event) and set(body.keys()) & {"transition_type", "required_transition_type"}):
@@ -14776,10 +14961,16 @@ def _handle_components_update(
                 component_id=component_id,
                 expected_type="governed identity field",
             )
+        # ENC-TSK-U25-0F: the directory comparison depends on the claims the row ends with.
+        stored_claims = (
+            body["ownership_claims"] if "ownership_claims" in body
+            else (_get_component_record(component_id) or {}).get("ownership_claims")
+        )
         hardening_error, hardening_fields = _validate_component_hardening_fields(
             body,
             component_id,
             require_all=False,
+            has_claims=bool(stored_claims),
         )
         if hardening_error:
             return hardening_error
@@ -14808,6 +14999,12 @@ def _handle_components_update(
     attr_vals[":ua"] = {"S": now}
 
     ss = TypeSerializer()
+    if "ownership_claims" in body:  # ENC-TSK-U25-0F: canonical form is set by the ownership write
+        if not isinstance(body["ownership_claims"], list):
+            return _component_validation_error(
+                400, "ownership_claims must be a list of claim strings",
+                field="ownership_claims", component_id=component_id, expected_type="array[string]",
+            )
     for field in updatable_map_fields:
         if field not in body:
             continue
@@ -14882,19 +15079,40 @@ def _handle_components_update(
     update_expr = "SET " + ", ".join(update_parts)
 
     ddb = _get_ddb()
+    update_kwargs = {
+        "TableName": COMPONENTS_TABLE,
+        "Key": {"component_id": {"S": component_id}},
+        "UpdateExpression": update_expr,
+        "ExpressionAttributeNames": attr_names,
+        "ExpressionAttributeValues": attr_vals,
+        "ConditionExpression": "attribute_exists(component_id)",
+        "ReturnValues": "ALL_NEW",
+    }
+    warnings: list = []
+    written = False
+    # What this PATCH writes, among the fields the ownership rules judge (ENC-TSK-U25-0F).
+    patch = {
+        field: body[field] for field in body
+        if field in _ownership_api.JUDGED_PATCH_FIELDS
+        and (field in updatable_fields or field == "ownership_claims")
+    }
     try:
-        resp = ddb.update_item(
-            TableName=COMPONENTS_TABLE,
-            Key={"component_id": {"S": component_id}},
-            UpdateExpression=update_expr,
-            ExpressionAttributeNames=attr_names,
-            ExpressionAttributeValues=attr_vals,
-            ConditionExpression="attribute_exists(component_id)",
-            ReturnValues="ALL_NEW",
-        )
+        if patch:
+            update_kwargs, warnings, written = _ownership_api.update_component(
+                _HOST, component_id, patch, update_kwargs,
+                _resolve_decider_identity(claims), now,
+            )
+        if written:
+            resp = {"Attributes": _py_to_ddb(_get_component_record(component_id) or {})}
+        else:
+            resp = ddb.update_item(**update_kwargs)
         updated = _component_record_with_v3_compat(_ddb_to_py(resp.get("Attributes", {})))
-        return _response(200, {"success": True, "component": updated})
+        return _response(200, {"success": True, "component": updated, **({"warnings": warnings} if warnings else {})})
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
+        if patch and _get_component_record(component_id):
+            return _component_changed(component_id)
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
         logger.exception("components_update failed")
@@ -14910,13 +15128,25 @@ def _handle_components_delete(
         return denied
     ddb = _get_ddb()
     try:
-        ddb.delete_item(
-            TableName=COMPONENTS_TABLE,
-            Key={"component_id": {"S": component_id}},
-            ConditionExpression="attribute_exists(component_id)",
+        # ENC-TSK-U25-0F: deleting releases the component's claims in the same transaction.
+        now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        delete_kwargs, written = _ownership_api.release_component(
+            _HOST, component_id, "Delete",
+            {
+                "TableName": COMPONENTS_TABLE,
+                "Key": {"component_id": {"S": component_id}},
+                "ConditionExpression": "attribute_exists(component_id)",
+            },
+            now,
         )
+        if not written:
+            ddb.delete_item(**delete_kwargs)
         return _response(200, {"success": True, "deleted": component_id})
+    except _ownership_api.Refused as refused:
+        return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
+        if _get_component_record(component_id):
+            return _component_changed(component_id)
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
         logger.exception("components_delete failed")
@@ -17772,12 +18002,147 @@ def _write_project_code_repos(project_id: str, entries: List[Dict[str, Any]], cl
     )
 
 
+def _repo_add_card_problem(card: Optional[Dict[str, Any]]) -> str:
+    """'' only when io approved exactly this card and it is being applied right now.
+
+    The card is not trusted for its status alone: the decision log must verify, its decision must be a human
+    approval by an allow-listed person, and the fingerprint io's click recorded must still match the payload."""
+    if not card:
+        return "the card was not found on this project"
+    if card.get("mutation_type") != _repo_add.MUTATION_TYPE:
+        return "the card is not a repo_add card"
+    if card.get("status") != "applying" or card.get("applied_at"):
+        return "the card is not an approved card being applied"
+    log = _escalation_decision_log(card)
+    decided = [e for e in log if e.get("event") == "decided"]
+    if not _verify_decision_chain(log)[0] or len(decided) != 1:
+        return "the card's decision log does not verify"
+    actor = decided[0].get("actor") if isinstance(decided[0].get("actor"), dict) else {}
+    if decided[0].get("verdict") != "approve" or actor.get("type") != "human":
+        return "the card carries no human approval"
+    approver = card.get("approved_by") if isinstance(card.get("approved_by"), dict) else {}
+    if not _is_allowlisted_escalation_decider(approver):
+        return "the card's approver is not on the approver allowlist"
+    if decided[0].get("callHash") != _gate_call_hash(_escalation_call_basis(card, None)[0]):
+        return "the card changed after it was approved"
+    return ""
+
+
+def _repo_add_github_call(token: str) -> Callable[[str, str, Any], Tuple[int, Any]]:
+    """GitHub calls of one repo_add apply, with the one token minted for it."""
+    def call(method: str, path: str, body: Any) -> Tuple[int, Any]:
+        req = urllib.request.Request(
+            f"https://api.github.com{path}", method=method,
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "User-Agent": "enceladus-repo-add",
+                     "X-GitHub-Api-Version": "2022-11-28"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode() or "{}")
+            except ValueError:
+                return exc.code, {}
+        except (OSError, ValueError) as exc:  # no answer, or not JSON: the outcome is unknown, a retry checks first
+            return 503, {"error": type(exc).__name__}
+    return call
+
+
+def _add_repo_from_approved_card(project_id: str, escalation_id: str) -> Dict[str, Any]:
+    """Create or adopt the repository an approved card names, then add its entry to this project record."""
+    ddb = _get_ddb()
+    try:
+        card = _read_escalation_item(project_id, escalation_id)
+        problem = _repo_add_card_problem(card)
+        if problem:
+            logger.warning("repo_add refused card=%s project=%s reason=%s", escalation_id, project_id, problem)
+            return _error(403, f"No repository was added: {problem}.", code="REPO_ADD_NOT_APPROVED")
+        payload = _escalation_payload_dict(card)
+        problem = _repo_add.validate_payload(payload)
+        if problem:
+            return _error(400, f"No repository was added: {problem}.", code="REPO_ADD_INVALID")
+        raw = ddb.get_item(TableName=PROJECTS_TABLE, Key={"project_id": _serialize(project_id)}, ConsistentRead=True).get("Item")
+        if not raw:
+            return _error(404, f"Project '{project_id}' not found")
+        project = _deserialize(raw)
+        stored = project.get("code_repos")
+        if not isinstance(stored, (list, type(None))):
+            return _error(409, "No repository was added: this project's repository list is not a list.", code="REPO_ADD_REFUSED")
+        # The raw list of this one consistent read, not the computed registry: that is a scan, and it drops
+        # entries that are invalid or listed twice.
+        for row in stored or []:
+            name = str(row.get("repo") or "") if isinstance(row, dict) else ""
+            if name.lower() == str(payload["repo"]).lower():  # an earlier run of this card got this far
+                return _response(200, {"project_id": project_id, "added": {
+                    "repo": name, "created": False, "already_registered": True}})
+        registry = _code_repos.load_registry(ddb, PROJECTS_TABLE)
+        problem = _repo_add.placement_problem(payload, GITHUB_QUEUE_REPO.split("/")[0], registry)
+        if problem:
+            return _error(409, f"No repository was added: {problem}.", code="REPO_ADD_REFUSED")
+        token = _shared_get_installation_token(_GitHubAppConfig(
+            app_id=GITHUB_APP_ID, installation_id=GITHUB_INSTALLATION_ID,
+            private_key_secret=GITHUB_PRIVATE_KEY_SECRET, region=SECRETS_REGION,
+        ), scope=_CREATE_REPOSITORY_SCOPE)
+        made = _repo_add.ensure(_repo_add_github_call(token), payload)
+    except _repo_add.RepoAddError as exc:
+        logger.warning("repo_add failed card=%s project=%s code=%s", escalation_id, project_id, exc.code)
+        return _error(409, str(exc), code=exc.code)
+    except Exception as exc:
+        logger.exception("repo_add stopped card=%s project=%s", escalation_id, project_id)
+        if isinstance(exc, _ScopedMintRefusedError) and "(422)" in str(exc):
+            # GitHub's answer to a token request for a permission the installation does not hold.
+            return _error(409, "No repository was added: the Enceladus GitHub App does not have the \"Repository creation\" "
+                               "permission.", code="REPO_CREATION_PERMISSION_MISSING")
+        return _error(502, f"No repository was registered: the apply stopped on {type(exc).__name__}; a retry is safe.",
+                      code="REPO_ADD_FAILED")
+
+    entry, problems = _code_repos.validate_entry(_repo_add.registry_entry(payload, made["repo"]))
+    outcome = "created" if made["created"] else "found"
+    if problems:
+        return _error(500, f"{made['repo']} was {outcome} on GitHub but its registry entry is not valid.", code="REPO_ADD_NOT_REGISTERED")
+    values = {
+        ":v": _serialize(list(stored or []) + [entry]), ":t": _serialize(_now_z()),
+        ":a": _serialize(_code_repos_actor(card.get("approved_by") or {})),
+    }
+    if "code_repos" in raw:
+        values[":b"] = raw["code_repos"]
+    try:
+        ddb.update_item(
+            TableName=PROJECTS_TABLE,
+            Key={"project_id": _serialize(project_id)},
+            UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+            ExpressionAttributeValues=values,
+            # nothing io changed on the list since it was read may be lost
+            ConditionExpression="attribute_exists(project_id) AND "
+                                + ("code_repos = :b" if "code_repos" in raw else "attribute_not_exists(code_repos)"),
+        )
+    except Exception as exc:
+        logger.exception("repo_add registry write failed card=%s project=%s", escalation_id, project_id)
+        return _error(409, f"{made['repo']} was {outcome} on GitHub but not registered ({type(exc).__name__}); retry the apply, "
+                           "it does not create it twice.", code="REPO_ADD_NOT_REGISTERED")
+    logger.info("[SUCCESS] repo_add card=%s project=%s repo=%s created=%s", escalation_id, project_id, made["repo"], made["created"])
+    return _response(200, {"project_id": project_id, "added": {**made, "already_registered": False}})
+
+
 def _handle_project_code_repos_put(project_id: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """PUT /api/v1/coordination/projects/{id}/code-repos -- replace this record's list.
 
     io only (D-23, D-25, D-27: after the seed a mark changes only by io). The list is validated
     whole; a readable mark on an entry tied to other people needs a scan run id.
+
+    ENC-TSK-U34: io's word can also reach this record as an approved repo_add card. The apply of that card
+    sends {"escalation_id"} and nothing else; what is added is read from the card, never from the caller.
     """
+    if (claims or {}).get("auth_mode") == "internal-key":
+        try:
+            card_body = _json_body(event)
+        except ValueError:
+            card_body = {}
+        if isinstance(card_body, dict) and set(card_body) == {"escalation_id"}:
+            return _add_repo_from_approved_card(project_id, str(card_body["escalation_id"] or ""))
     denied = _require_component_decider(claims)
     if denied:
         return denied
@@ -20017,6 +20382,10 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
     match_comp = re.fullmatch(r"/api/v1/coordination/components/([A-Za-z0-9_\-]+)", path)
     if method == "GET" and match_comp:
         return _handle_components_get(match_comp.group(1))
+
+    # PATCH /api/v1/coordination/components/companion-list (ENC-TSK-U25-0F): before {componentId}
+    if method == "PATCH" and path == _ownership_api.COMPANION_ROUTE:
+        return _ownership_api.write_companion_list(_HOST, event, claims or {})
 
     # PATCH /api/v1/coordination/components/{componentId}
     if method == "PATCH" and match_comp:
