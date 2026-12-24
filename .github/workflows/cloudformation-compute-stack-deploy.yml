@@ -506,8 +506,12 @@ jobs:
           if [ -n "${ENVIRONMENT_SUFFIX}" ]; then
             GRAPH_ENGINE_STAGE="$(sed -n 's/^graph_engine_stage:[[:space:]]*"\{0,1\}\([A-Za-z0-9-]*\)"\{0,1\}.*/\1/p' envs/gamma.yaml | head -1)"
             case "${GRAPH_ENGINE_STAGE}" in neo4j|dual-write|falkordb) ;; *) echo "::error::envs/gamma.yaml graph_engine_stage is '${GRAPH_ENGINE_STAGE}', not neo4j, dual-write or falkordb"; exit 1;; esac
+            # ENC-TSK-T84-1G: the FalkorDB graph key of the dual-write replay, from the same file; empty only at stage neo4j.
+            GRAPH_DUAL_WRITE_GRAPH="$(sed -n 's/^graph_dual_write_graph:[[:space:]]*"\{0,1\}\([A-Za-z0-9._-]*\)"\{0,1\}.*/\1/p' envs/gamma.yaml | head -1)"
+            if [ "${GRAPH_ENGINE_STAGE}" != "neo4j" ] && [ -z "${GRAPH_DUAL_WRITE_GRAPH}" ]; then echo "::error::envs/gamma.yaml graph_dual_write_graph is empty at stage ${GRAPH_ENGINE_STAGE}"; exit 1; fi
           else
             GRAPH_ENGINE_STAGE="neo4j"
+            GRAPH_DUAL_WRITE_GRAPH=""
           fi
 
           aws cloudformation deploy \
@@ -539,6 +543,7 @@ jobs:
               RhythmAbsorbLegacy="${RHYTHM_ABSORB_LEGACY}" \
               RhythmBeatsEnabled="${RHYTHM_BEATS_ENABLED}" \
               GraphEngineStage="${GRAPH_ENGINE_STAGE}" \
+              GraphDualWriteGraph="${GRAPH_DUAL_WRITE_GRAPH}" \
               CursorWebhookSecret="${{ secrets.CURSOR_WEBHOOK_SECRET }}" 2>&1 | tee /tmp/plan-compute.log
               # ADE Component C (ENC-FTR-118): pass the Cursor webhook HMAC secret as a NoEcho
               # param so `aws cloudformation deploy` does not reuse/zero it (same value-strip class

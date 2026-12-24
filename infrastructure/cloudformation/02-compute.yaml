@@ -437,6 +437,15 @@ Parameters:
     AllowedValues: ["neo4j", "dual-write", "falkordb"]
     Description: >-
       Graph engine stage for the gamma graph callers (neo4j, dual-write, falkordb). Ignored on production.
+  # ENC-TSK-T84-1G (ENC-PLN-111): the graph key the dual-write replay targets on the FalkorDB side (the --graph of the export load). It is
+  # read from envs/gamma.yaml (graph_dual_write_graph) by the compute workflow, never a literal here, and it renders only where
+  # FalkorDBStageOn is true, so production and a gamma plane at stage neo4j render exactly as before.
+  GraphDualWriteGraph:
+    Type: String
+    Default: ""
+    AllowedPattern: '^[A-Za-z0-9._-]{0,64}$'
+    Description: >-
+      FalkorDB graph key for the dual-write replay (GraphSyncFunction, GraphHealthMetricsFunction). Empty is valid only at stage neo4j.
   OpenSearchNatGatewaySubnetId:
     Type: AWS::EC2::Subnet::Id
     Default: subnet-21fa106b
@@ -2497,6 +2506,7 @@ Resources:
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
           GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           # ENC-TSK-L06 / B63 Phase 2 AC-6 AC-2: read-only access to the ID Service's HMAC
           # secret so graph_sync can recompute + verify item_id_provenance before MERGE
@@ -3843,6 +3853,7 @@ Resources:
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
           GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           CLOUDWATCH_NAMESPACE: Enceladus/GraphHealth
           PROJECT_ID: enceladus
           # ENC-TSK-N23: bucket for the rhythm heavy-beat completion stanza.
