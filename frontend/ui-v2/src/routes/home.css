@@ -63,6 +63,30 @@
   margin-bottom: var(--space-6);
 }
 
+/* Holds the list's place while it downloads (ENC-TSK-U81): the look and the exact height of the list's own one-line
+ * state (55px stacked on phones, 83px with its header row), so nothing below moves when the list takes over. */
+.home-route__queue-wait {
+  box-sizing: border-box;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  min-height: 82.96875px;
+  padding: var(--space-1) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--v2-panel-radius, 8px);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-row);
+}
+
+@media (max-width: 42.99rem) {
+  .home-route__queue-wait {
+    min-height: 54.921875px;
+  }
+}
+
 .home-route__queue-list {
   display: flex;
   flex-direction: column;
