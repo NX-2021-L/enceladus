@@ -133,10 +133,12 @@ Resources:
         ZipFile: |
           import json
           import os
+          import time
 
           import boto3
 
           _state = {}
+          _MAX_EVIDENCE = 200000
 
 
           def _db():
@@ -155,21 +157,41 @@ Resources:
               return _state["db"]
 
 
+          def _served(op, graph, ok, t0, err=""):
+              # The function's own record of every op it served: never parameters, never rows.
+              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err}))
+
+
           def handler(event, context):
-              op = (event or {}).get("op", "health")
-              db = _db()
-              if op == "health":
-                  db.connection.ping()
+              event = event or {}
+              op = event.get("op", "health")
+              if op == "evidence":
+                  # A JSON document only, size capped, one fixed prefix: it cannot pass for the engine's own record.
+                  doc = event.get("doc")
+                  if not isinstance(doc, dict):
+                      raise ValueError("doc must be a JSON object")
+                  line = json.dumps(doc, sort_keys=True, default=str)
+                  if len(line) > _MAX_EVIDENCE:
+                      raise ValueError("doc too large")
+                  print("[GRAPH-EVIDENCE] run=%s chunk=%s %s" % (str(event.get("run_id", ""))[:40], str(event.get("chunk", 0))[:8], line))
                   return {"ok": True}
-              if op == "query":
-                  graph = db.select_graph(event["graph"])
-                  res = graph.query(event["cypher"], event.get("params") or {})
-                  return json.loads(
-                      json.dumps(
-                          {"header": res.header, "rows": res.result_set}, default=str
-                      )
-                  )
-              raise ValueError("unknown op: %s" % op)
+              t0 = time.time()
+              graph = str(event.get("graph", ""))[:80] if op == "query" else ""
+              try:
+                  db = _db()
+                  if op == "health":
+                      db.connection.ping()
+                      out = {"ok": True}
+                  elif op == "query":
+                      res = db.select_graph(event["graph"]).query(event["cypher"], event.get("params") or {})
+                      out = json.loads(json.dumps({"header": res.header, "rows": res.result_set}, default=str))
+                  else:
+                      raise ValueError("unknown op: %s" % op)
+              except Exception as exc:
+                  _served(op, graph, False, t0, type(exc).__name__)
+                  raise
+              _served(op, graph, True, t0)
+              return out
       Tags:
         - { Key: plane, Value: !Ref Plane }
         - { Key: cost-stack, Value: !Sub "enceladus-graph-function-${Plane}" }

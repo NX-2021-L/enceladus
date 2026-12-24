@@ -2,15 +2,17 @@ name: Graph Plane Ops
 
 # ENC-TSK-T84-1F / ENC-PLN-111. The only way to probe the engine on the graph plane and to run the seam's statement run and the export load: no session
 # identity may invoke the graph function (verified), so the run does it under the CloudFormation deploy role. GAMMA ONLY: the script refuses any other plane and
-# this workflow refuses any ref but v4/main. The evidence is written to the log group /enceladus/graph-plane/evidence-gamma (14 days), which sessions can read;
-# the run summary and the log of a green run are not readable by sessions.
+# this workflow refuses any ref but v4/main. The evidence goes through the function's op "evidence" into the function's own log group
+# (/aws/lambda/enceladus-graph-gamma-fn, 14 days, prefix [GRAPH-EVIDENCE]), which sessions can read; the function also logs one [GRAPH-OP] line for every
+# health and query op it serves, so the proof that the engine answered is the function's own record. The run summary and the log of a green run are not
+# readable by sessions.
 #
 #   probe          health through the function, then RETURN 1 on a scratch key (cleaned)
 #   statement-run  the staged statement shapes on a scratch graph (cleaned)
 #   export-load    the neo4j export into the named graph, with the count check against the manifest; dry_run only reports
 #
-# The invoke right comes from the function stack's resource policy (the sixth caller slot names the deploy role); the export read and the evidence write are the
-# deploy role's own grants (io). Nothing here creates a billed resource.
+# The invoke right comes from the function stack's resource policy (the sixth caller slot names the deploy role: no IAM grant). Only export-load needs a grant
+# of the deploy role (s3:GetObject on the export prefix, io). Nothing here creates a billed resource.
 
 on:
   workflow_dispatch:
@@ -46,7 +48,6 @@ concurrency:
 
 env:
   AWS_REGION: us-west-2
-  EVIDENCE_LOG_GROUP: /enceladus/graph-plane/evidence-gamma
 
 jobs:
   ops:
@@ -88,7 +89,7 @@ jobs:
       - name: Run the script
         run: |
           set -euo pipefail
-          args=("${COMMAND}" --plane gamma --graph "${GRAPH}" --evidence-log-group "${EVIDENCE_LOG_GROUP}" --evidence-stream "${COMMAND}/${GITHUB_RUN_ID}")
+          args=("${COMMAND}" --plane gamma --graph "${GRAPH}" --evidence-sink function --evidence-stream "${COMMAND}/${GITHUB_RUN_ID}")
           if [ "${COMMAND}" = "export-load" ]; then
             [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
             [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")

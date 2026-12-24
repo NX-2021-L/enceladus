@@ -138,8 +138,8 @@ class OpsWorkflowTests(unittest.TestCase):
     def setUpClass(cls):
         import pathlib
         root = pathlib.Path(__file__).resolve().parents[2]
+        cls.root = root
         cls.wf = (root / ".github" / "workflows" / "graph-plane-ops.yml").read_text()
-        cls.net = (root / "infrastructure" / "graph-plane" / "graph-network.yaml").read_text()
 
     def test_gamma_only_and_v4_main_only(self):
         self.assertIn("environment: gamma", self.wf)
@@ -148,10 +148,27 @@ class OpsWorkflowTests(unittest.TestCase):
         self.assertIn("--plane gamma", self.wf)
         self.assertNotIn("inputs.plane", self.wf)
 
-    def test_evidence_goes_to_the_network_stacks_log_group(self):
-        self.assertIn("/enceladus/graph-plane/evidence-gamma", self.wf)
-        self.assertIn('LogGroupName: !Sub "/enceladus/graph-plane/evidence-${Plane}"', self.net)
-        self.assertIn("RetentionInDays: 14", self.net)
+    def test_evidence_goes_through_the_function_and_the_function_logs_what_it_serves(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        self.assertIn("--evidence-sink function", self.wf)
+        self.assertNotIn("evidence-log-group", self.wf)
+        self.assertIn('[GRAPH-EVIDENCE]', fn)
+        self.assertIn('[GRAPH-OP]', fn)
+        self.assertIn("_MAX_EVIDENCE", fn)
+        self.assertIn("doc must be a JSON object", fn)
+
+    def test_the_inline_function_code_fits_the_lambda_limit(self):
+        import textwrap
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
+        self.assertLess(len(textwrap.dedent(code)), 4096)
+
+    def test_the_function_never_logs_parameters_or_rows(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        served = fn.split("def _served", 1)[1].split("def handler", 1)[0]
+        served = "\n".join(line for line in served.splitlines() if not line.strip().startswith("#"))
+        for forbidden in ("params", "cypher", "rows", "result_set"):
+            self.assertNotIn(forbidden, served)
 
     def test_a_real_load_needs_a_vector_mode(self):
         self.assertIn("a real export-load needs vectors", self.wf)

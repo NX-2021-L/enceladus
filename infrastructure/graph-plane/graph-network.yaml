@@ -222,20 +222,7 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-host-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/enceladus-graph-${Plane}-fn-*"
 
-  # ENC-TSK-T84-1F: where the graph plane's ops part (probe, statement run, export load) writes its evidence. Sessions can read log groups;
-  # they cannot read the plane bucket, the run summary or the job log of a green run. One short retention keeps it a pennies line.
-  EvidenceLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub "/enceladus/graph-plane/evidence-${Plane}"
-      RetentionInDays: 14
-      # No Tags property on purpose: tagging a log group at creation needs logs:TagResource, which the deploy role does not hold (the function
-      # stack's log group is untagged for the same reason). The stack's own tags still mark the cost line.
-
 Outputs:
-  EvidenceLogGroupName:
-    Description: Log group the ops part writes its evidence document to (one event per run, stream <command>/<run id>).
-    Value: !Ref EvidenceLogGroup
   VpcId:
     Value: !Ref Vpc
     Export: { Name: !Sub "enceladus-graph-network-${Plane}-VpcId" }
