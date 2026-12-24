@@ -55,6 +55,29 @@ BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); kee
 EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
 
 
+MEMORY_KEYS = ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")
+MEMORY_RSS_FACTOR = 2.0       # a background save can double the resident memory for a moment (copy on write)
+MEMORY_LIMIT_SHARE = 0.70     # twice used_memory_rss must stay under this share of total_system_memory
+
+
+def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
+    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. used_memory, used_memory_rss
+    and total_system_memory must each be measured (above 0): a number the engine did not give reads 0 and would make 2 x 0 pass every
+    limit, so it is red with the reason 'not measured: <name>'. maxmemory 0 is allowed (the engine's word for no limit) and is said so."""
+    nums = {k: int(numbers.get(k) or 0) for k in MEMORY_KEYS}
+    missing = [k for k in ("used_memory", "used_memory_rss", "total_system_memory") if nums[k] <= 0]
+    rss, total = nums["used_memory_rss"], nums["total_system_memory"]
+    need = MEMORY_RSS_FACTOR * rss
+    ok = not missing and need < MEMORY_LIMIT_SHARE * total
+    out: Dict[str, Any] = {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
+                           "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total > 0 else None,
+                           "share_of_total_after_doubling": round(need / total, 4) if total > 0 else None,
+                           "maxmemory_note": "maxmemory 0 means the engine has no memory limit of its own" if nums["maxmemory"] == 0 else "maxmemory is set"}
+    if missing:
+        out["error"] = "not measured: " + ", ".join(missing)
+    return out
+
+
 class GraphFunction:
     """The plane's graph function. ``invoke`` is injectable for tests."""
 
@@ -85,6 +108,11 @@ class GraphFunction:
 
     def health(self) -> None:
         self._invoke({"op": "health"})
+
+    def memory(self) -> Dict[str, int]:
+        """The engine's own INFO memory numbers through op=memory of the graph function (numbers only)."""
+        body = self._invoke({"op": "memory"})
+        return {k: int(body.get(k) or 0) for k in MEMORY_KEYS}
 
 
 EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
@@ -653,6 +681,16 @@ def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
     except Exception as exc:  # noqa: BLE001
         ev["cleanup_error"] = str(exc)[:200]
+    try:  # ENC-TSK-T85-0U: the host's memory headroom, numbers only (a function without op=memory fails this check, which is the signal to deploy it)
+        numbers = fn.memory()
+        verdict = memory_headroom(numbers)
+        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k not in ("ok", "error")}}
+        chk = {"name": "memory_headroom", "ok": verdict["ok"], "required": True}
+        if verdict.get("error"):
+            chk["error"] = verdict["error"]
+        ev["checks"].append(chk)
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "memory_headroom", "ok": False, "required": True, "error": str(exc)[:300]})
     ev["passed"] = all(c["ok"] for c in ev["checks"])
     return ev
 
@@ -1910,6 +1948,11 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
 
     def after_start(props: Dict[str, Any], name: str) -> Optional[bool]:
         t = _parse_ts(props.get(name))
+        if t is None and name == "updated_at" and props.get("is_placeholder") is True:
+            # A placeholder (graph_sync _merge_placeholder: is_placeholder true, no updated_at) is a bare node an edge write made for an end that was not
+            # projected yet. Its real projection after the export start would have set updated_at >= start (the 'changed since export' branch then wins
+            # first), so a placeholder still bare here is older than the export: repairable, counted as placeholder_completed.
+            return False
         return None if t is None else t >= start
 
     cls: Dict[str, Any] = {"nodes": collections.defaultdict(lambda: collections.defaultdict(int)),
@@ -1935,7 +1978,10 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             if any(v is None for v in flags):
                 c["no_time_property_not_repaired"] += 1
                 continue
-            c["different"] += 1
+            if fk is not None and fk["props"].get("is_placeholder") is True and not fk["props"].get("updated_at"):
+                c["placeholder_completed"] += 1  # counted apart: a bare placeholder gets the export's real properties
+            else:
+                c["different"] += 1
             node_repairs.append({"nk": nk, "ex": ex})
         elif ex is not None:
             if any(v is None for v in flags):
@@ -1989,10 +2035,20 @@ def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
 
 
 def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
-                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
+                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None) -> Dict[str, Any]:
+    """switch_time: when dual-write was switched on. A REAL run needs it and refuses an export that STARTED earlier: that export does not
+    hold what dual-write carried, so repairing from it would write old values over new ones the repair cannot see."""
+    if apply and not switch_time:
+        raise EmptyRefused("a repair that writes needs the switch time (when dual-write was switched on): --switch-time")
+    switch = parse_switch_time(switch_time) if switch_time else None
     plan = _plan_repair(fn, s3, bucket, prefix, node_page, page)
+    if apply and plan["start"] < switch:
+        raise EmptyRefused(f"the export started {plan['start'].isoformat()}, before dual-write was switched on ({switch.isoformat()}): "
+                           "a repair from it is refused; use the first export that starts after the switch")
     ev: Dict[str, Any] = {"command": "repair-from-export", "run_id": run_id, "graph": fn.graph, "apply": apply,
                           "export_started": plan["start"].isoformat(), "export_latest": plan["block"].get("latest"),
+                          "switch_time": switch.isoformat() if switch else None,
+                          "export_starts_after_switch": (plan["start"] >= switch) if switch else None,
                           "per_label": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["nodes"].items())},
                           "per_type": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["relationships"].items())},
                           "totals": _repair_totals(plan["cls"]), "would_write": {"nodes": len(plan["node_repairs"]),
@@ -2232,6 +2288,21 @@ class EmptyRefused(Exception):
     """A refusal: nothing was read from or written to the graph."""
 
 
+SWITCH_TIME_FORMATS = ("%Y%m%dT%H%M%SZ", "%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_switch_time(text: str) -> Any:
+    """The moment dual-write was switched on, UTC, as YYYYMMDDTHHMMSSZ (the form of an export's run_ts) or YYYY-MM-DDTHH:MM:SSZ."""
+    import datetime as _dt
+
+    for fmt in SWITCH_TIME_FORMATS:
+        try:
+            return _dt.datetime.strptime(str(text), fmt).replace(tzinfo=_dt.timezone.utc)
+        except ValueError:
+            continue
+    raise EmptyRefused(f"switch time {text!r} is not a UTC time (YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ)")
+
+
 def _repo_file(*parts: str) -> str:
     import os as _os
 
@@ -2388,6 +2459,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
     sr.add_argument("--graph", required=True)
     sr.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
+    sr.add_argument("--switch-time", default="", help="when dual-write was switched on, UTC (YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ). With --apply it "
+                    "is required and the run is refused when the export STARTED earlier; a dry run with it prints whether the export starts after the switch")
     sr.add_argument("--apply", action="store_true",
                     help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
                          "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
@@ -2455,7 +2528,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply)
+            try:
+                evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply,
+                                              switch_time=a.switch_time or None)
+            except EmptyRefused as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 2
             if a.apply:
                 evidence["guards"] = evidence_guards
         elif a.cmd == "compare-graphs":
