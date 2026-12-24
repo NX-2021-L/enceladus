@@ -52,8 +52,6 @@ appconfig_environment_id: ""
 enable_snapstart: "false"
 environment_suffix: ""
 codedeploy_app_name: "enceladus-lambda"
-# ENC-TSK-T75-0O: SNS topic NAME the monitoring stack's alarms notify. Read and checked by cloudformation-monitoring-stack-deploy.yml through tools/resolve_monitoring_alarm_topic.py; the ARN is built from the run's region and account.
-monitoring_alarm_topic: "devops-feed-alerts"
 
 # ENC-TSK-F65 Phase 7 -- artifact promotion fields.
 # artifact_commit_sha + artifact_version_ids are populated by _deploy.yml on each
