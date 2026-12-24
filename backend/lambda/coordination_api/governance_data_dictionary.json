@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.30",
-  "updated_at": "2026-12-24T20:15:00Z",
-  "last_change_summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key.",
+  "version": "2026-12-24.33",
+  "updated_at": "2026-12-24T20:40:00Z",
+  "last_change_summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3767,7 +3767,7 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
         },
         "scope_mode": {
           "type": "object",
@@ -13357,6 +13357,11 @@
       "version": "2026-12-24.30",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key."
+    },
+    {
+      "version": "2026-12-24.33",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes."
     }
   ]
 }
