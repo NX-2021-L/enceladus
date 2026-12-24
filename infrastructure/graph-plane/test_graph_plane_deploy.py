@@ -502,24 +502,34 @@ class OpsPartRoutingTests(unittest.TestCase):
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time=""):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
                                                      "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode,
-                                                     "SWITCH_TIME": switch_time, "PATH": "/usr/bin:/bin"},
+                                                     "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "PATH": "/usr/bin:/bin"},
                            capture_output=True, text=True)
         return r.returncode
 
-    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time=""):
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
         """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
         run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
         r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
-                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "GITHUB_RUN_ID": "1",
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "GITHUB_RUN_ID": "1",
                                                      "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
         return r.stdout.split()
+
+    def test_updates_digest_is_a_writing_repair_input_checked_and_passed_on(self):
+        self.assertEqual(self.inputs["updates_digest"]["default"], "")
+        h = "ab" * 32
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest=h), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest="abc"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", switch_time="20261225T001500Z", updates_digest=h), 0)  # a dry run prints it
+        self.assertNotEqual(self._validate("compare-graphs", "enceladus", "true", "none", updates_digest=h), 0)
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z", updates_digest=h)[-5:],
+                         ["--updates-digest", h, "--confirm-graph", "enceladus", "--apply"])
 
     def test_flow_weight_mode_is_a_compare_graphs_option_strict_by_default(self):
         self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")

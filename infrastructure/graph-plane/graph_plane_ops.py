@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import collections
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -1802,7 +1803,15 @@ def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str
     return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
 
 
-REL_UPDATE_LIST_MAX = 50
+REL_UPDATE_LIST_MAX = 200  # raised from 50: the evidence is chunked (200 KB per log event), 200 entries are about 100 KB
+
+
+def rel_updates_digest(rel_updates: List[Dict[str, Any]]) -> str:
+    """ENC-TSK-T85-0W: sha256 over the FULL sorted list of planned property updates (type, both ends, and the export's values that would be
+    set, in canonical form). A person checks the listed updates against the log; the writing run proves it has the same plan by this digest."""
+    rows = sorted(json.dumps([list(u["rk"]), {k: canonical_value(v) for k, v in sorted(u["props"].items())}], sort_keys=True, default=str)
+                  for u in rel_updates)
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()
 
 
 def repair_rel_update_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
@@ -2083,8 +2092,12 @@ def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
 
 
 def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
-                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None) -> Dict[str, Any]:
-    """switch_time: when dual-write was switched on. A REAL run needs it and refuses an export that STARTED earlier: that export does not
+                       page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None,
+                       updates_digest: Optional[str] = None) -> Dict[str, Any]:
+    """updates_digest (ENC-TSK-T85-0W): the digest a dry run printed for its planned property updates. Empty: a writing run writes NO property
+    update (reports them as not confirmed) and does the rest. Given: it must equal this run's own digest, checked before the first write of any
+    kind, and it is refused when the plan holds more updates than the evidence lists (nobody can have checked the whole list).
+    switch_time: when dual-write was switched on. A REAL run needs it and refuses an export that STARTED earlier: that export does not
     hold what dual-write carried, so repairing from it would write old values over new ones the repair cannot see."""
     if apply and not switch_time:
         raise EmptyRefused("a repair that writes needs the switch time (when dual-write was switched on): --switch-time")
@@ -2093,6 +2106,14 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     if apply and plan["start"] < switch:
         raise EmptyRefused(f"the export started {plan['start'].isoformat()}, before dual-write was switched on ({switch.isoformat()}): "
                            "a repair from it is refused; use the first export that starts after the switch")
+    own_digest = rel_updates_digest(plan["rel_updates"])
+    if apply and updates_digest:
+        if len(plan["rel_updates"]) > REL_UPDATE_LIST_MAX:
+            raise EmptyRefused(f"the plan holds {len(plan['rel_updates'])} property updates, more than the {REL_UPDATE_LIST_MAX} the evidence lists: "
+                               "nobody can have checked the whole list, so a digest is refused; nothing was written")
+        if updates_digest.strip().lower() != own_digest:
+            raise EmptyRefused("the property updates planned now are not the ones the dry run's digest stands for "
+                               f"(dry run {updates_digest.strip().lower()[:16]}..., now {own_digest[:16]}...); nothing was written, run the dry run again")
     ev: Dict[str, Any] = {"command": "repair-from-export", "run_id": run_id, "graph": fn.graph, "apply": apply,
                           "export_started": plan["start"].isoformat(), "export_latest": plan["block"].get("latest"),
                           "switch_time": switch.isoformat() if switch else None,
@@ -2106,8 +2127,11 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                               "planned": [{"type": u["rk"][0], "start": [u["rk"][1], u["rk"][2]], "end": [u["rk"][3], u["rk"][4]], "differing_properties": u["names"]}
                                           for u in plan["rel_updates"][:REL_UPDATE_LIST_MAX]],
                               "planned_total": len(plan["rel_updates"]), "listed_max": REL_UPDATE_LIST_MAX,
+                              "digest": own_digest, "digest_usable": len(plan["rel_updates"]) <= REL_UPDATE_LIST_MAX,
+                              "confirmed": bool(apply and updates_digest),
                               "property_only_in_falkordb_not_planned": {"total": len(plan["rel_prop_only_fk"]),
                                                                         "listed": plan["rel_prop_only_fk"][:REL_UPDATE_LIST_MAX]}},
+                          "known_open_differences": {"edges_with_a_property_only_in_falkordb": len(plan["rel_prop_only_fk"])},
                           "deletes": 0, "timing": plan["timing"],
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
                                    "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
@@ -2151,7 +2175,7 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                 written_rels += w
             held_rels += len(chunk) - w
     ugroups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
-    for item in plan["rel_updates"]:
+    for item in (plan["rel_updates"] if updates_digest else []):  # no confirmed digest: no property update is written
         rtype, sl, sk, el, ek = item["rk"]
         ugroups[(rtype, sl, item["skp"], el, item["ekp"])].append({"s": sk, "e": ek, "props": item["props"]})
     updated_rels = held_updates = 0
@@ -2161,6 +2185,8 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
             w = int(res[0]["w"]) if res else 0
             updated_rels += w
             held_updates += len(chunk) - w
+    if not updates_digest:
+        ev["relationship_property_updates"]["not_confirmed"] = len(plan["rel_updates"])
     ev["relationship_property_updates"]["written"] = updated_rels
     ev["relationship_property_updates"]["held_back"] = held_updates
     ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels}
@@ -2532,6 +2558,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
     sr.add_argument("--switch-time", default="", help="when dual-write was switched on, UTC (YYYYMMDDTHHMMSSZ or YYYY-MM-DDTHH:MM:SSZ). With --apply it "
                     "is required and the run is refused when the export STARTED earlier; a dry run with it prints whether the export starts after the switch")
+    sr.add_argument("--updates-digest", default="", help="with --apply: the digest of the relationship property updates a dry run printed "
+                    "(relationship_property_updates.digest). Empty: no property update is written (reported as not_confirmed); given: it must equal "
+                    "this run's own plan, checked before any write, and is refused above the number of updates the evidence lists")
     sr.add_argument("--apply", action="store_true",
                     help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
                          "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
@@ -2601,7 +2630,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             try:
                 evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply,
-                                              switch_time=a.switch_time or None)
+                                              switch_time=a.switch_time or None, updates_digest=a.updates_digest or None)
             except EmptyRefused as exc:
                 print(f"refused: {exc}", file=sys.stderr)
                 return 2

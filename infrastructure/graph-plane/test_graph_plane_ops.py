@@ -1892,11 +1892,12 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False, switch_time=None):
+    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None):
         if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
             import datetime as dt
             switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
-        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time)
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time,
+                                      updates_digest=updates_digest)
 
     def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
         import datetime as dt
@@ -1981,12 +1982,82 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(item["differing_properties"], ["weight"])                  # flow_weight is not among them
         self.assertEqual((item["type"], len(item["start"]), len(item["end"])), ("RELATED_TO", 2, 2))
         self.assertEqual(dry["would_write"]["relationships"], 0)             # nothing is created
-        done = self._run(eng, s3, apply=True)
+        self.assertEqual(len(dry["relationship_property_updates"]["digest"]), 64)
+        self.assertTrue(dry["relationship_property_updates"]["digest_usable"])
+        done = self._run(eng, s3, apply=True, updates_digest=dry["relationship_property_updates"]["digest"])
         self.assertEqual(done["relationship_property_updates"]["written"], 1)
+        self.assertTrue(done["relationship_property_updates"]["confirmed"])
         self.assertTrue(done["passed"])
         self.assertEqual(eng.rels[0][3]["weight"], 0.8)                      # the export's value is set
         self.assertEqual(eng.rels[0][3]["flow_weight"], 0.9)                 # the left-out property is not sent
         self.assertEqual(done["after"]["relationship_property_updates"], 0)
+
+    def _drifted_single_edge(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x") if False else dict(p, weight=0.1))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        return self._build(drift, export)
+
+    def test_without_a_digest_a_writing_run_writes_no_property_update_and_is_not_green(self):
+        eng, s3 = self._drifted_single_edge()
+        done = self._run(eng, s3, apply=True)
+        up = done["relationship_property_updates"]
+        self.assertEqual((up["written"], up["not_confirmed"], up["confirmed"]), (0, 1, False))
+        self.assertEqual(eng.rels[0][3]["weight"], 0.1)                 # untouched
+        self.assertFalse(done["passed"])                                 # planned updates are left
+
+    def test_a_wrong_digest_refuses_before_any_write_of_any_kind(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"                      # a node repair is also planned
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        before_nodes, before_rels = repr(eng.nodes), repr(eng.rels)
+        with self.assertRaises(ops.EmptyRefused) as e:
+            self._run(eng, s3, apply=True, updates_digest="0" * 64)
+        self.assertIn("not the ones the dry run's digest stands for", str(e.exception))
+        self.assertEqual((repr(eng.nodes), repr(eng.rels)), (before_nodes, before_rels))   # nothing at all was written
+
+    def test_the_digest_changes_when_the_plan_changes(self):
+        eng, s3 = self._drifted_single_edge()
+        d1 = self._run(eng, s3)["relationship_property_updates"]["digest"]
+        t, a, b, p = eng.rels[0]
+        eng.rels[0] = (t, a, b, dict(p, weight=0.2))                      # still different from the export, same plan values
+        self.assertEqual(self._run(eng, s3)["relationship_property_updates"]["digest"], d1)   # the digest stands for the EXPORT's values
+        self.assertEqual(ops.rel_updates_digest([]), ops.rel_updates_digest([]))
+        self.assertNotEqual(ops.rel_updates_digest([{"rk": ("T", "A", "1", "B", "2"), "props": {"weight": 1.0}}]), ops.rel_updates_digest([]))
+
+    def test_above_the_listed_maximum_a_digest_is_refused_and_writes_nothing(self):
+        eng, s3 = self._drifted_single_edge()
+        dry = self._run(eng, s3)
+        digest = dry["relationship_property_updates"]["digest"]
+        old = ops.REL_UPDATE_LIST_MAX
+        ops.REL_UPDATE_LIST_MAX = 0
+        try:
+            self.assertFalse(self._run(eng, s3)["relationship_property_updates"]["digest_usable"])
+            with self.assertRaises(ops.EmptyRefused) as e:
+                self._run(eng, s3, apply=True, updates_digest=digest)
+        finally:
+            ops.REL_UPDATE_LIST_MAX = old
+        self.assertIn("nobody can have checked the whole list", str(e.exception))
+        self.assertEqual(eng.rels[0][3]["weight"], 0.1)
+
+    def test_known_open_differences_are_named_beside_the_result(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x"))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        self.assertEqual(self._run(eng, s3)["known_open_differences"], {"edges_with_a_property_only_in_falkordb": 1})
+        self.assertEqual(self._run(eng, s3, apply=True)["known_open_differences"], {"edges_with_a_property_only_in_falkordb": 1})
 
     def test_a_property_only_on_the_engine_is_counted_apart_with_its_name_and_no_write_is_planned(self):
         def drift(eng, old, new):
