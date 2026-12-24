@@ -61,11 +61,24 @@ class DecideTests(unittest.TestCase):
 
     def test_no_gamma_commit_line(self):
         r = S.decide(facts(body=f"{DOC} ENC-TSK-T84-0X\n"))
-        self.assertTrue(any("exactly one" in x for x in r["reasons"]))
+        self.assertTrue(any("one to 5" in x for x in r["reasons"]), r)
 
-    def test_two_gamma_commit_lines(self):
+    def test_two_distinct_gamma_commit_lines_pass_when_together_they_cover(self):
         r = S.decide(facts(body=f"{DOC} ENC-TSK-T84-0X\ngamma_commit: {'a' * 40}\ngamma_commit: {'c' * 40}\n"))
+        self.assertTrue(r["pass"], r)
+
+    def test_a_repeated_gamma_commit_line_is_refused(self):
+        r = S.decide(facts(body=f"{DOC} ENC-TSK-T84-0X\ngamma_commit: {'a' * 40}\ngamma_commit: {'a' * 40}\n"))
         self.assertFalse(r["pass"])
+        self.assertTrue(any("repeats" in x for x in r["reasons"]), r)
+
+    def test_five_gamma_commit_lines_pass_and_six_are_refused(self):
+        five = "".join(f"gamma_commit: {c * 40}\n" for c in "abcde")
+        self.assertTrue(S.decide(facts(body=f"{DOC} ENC-TSK-T84-0X\n{five}"))["pass"])
+        six = five + f"gamma_commit: {'f' * 40}\n"
+        r = S.decide(facts(body=f"{DOC} ENC-TSK-T84-0X\n{six}"))
+        self.assertFalse(r["pass"])
+        self.assertTrue(any("found 6" in x for x in r["reasons"]), r)
 
     def test_short_or_upper_case_gamma_commit(self):
         for bad in ("a" * 39, "A" * 40, "g" * 40):
@@ -81,7 +94,7 @@ class DecideTests(unittest.TestCase):
 
     def test_gamma_does_not_touch_every_path(self):
         r = S.decide(facts(files=[FN, "backend/lambda/widget/extra.py"]))
-        self.assertTrue(any("does not touch" in x for x in r["reasons"]))
+        self.assertTrue(any("do not touch" in x for x in r["reasons"]))
 
     def test_v4main_history_in_the_branch(self):
         r = S.decide(facts(v4main_commits=["c1"]))
@@ -227,7 +240,7 @@ class GitScenarios(unittest.TestCase):
         commit(self.dir, FN, "v2\n", "the fix")
         code, r = self.check(self.body(gamma=""))
         self.assertEqual(code, 1)
-        self.assertTrue(any("exactly one" in x for x in r["reasons"]))
+        self.assertTrue(any("one to 5" in x for x in r["reasons"]))
 
     def test_gamma_commit_not_on_v4main(self):
         self.branch()
@@ -235,6 +248,64 @@ class GitScenarios(unittest.TestCase):
         code, r = self.check(self.body(gamma=stray))
         self.assertEqual(code, 1)
         self.assertTrue(any("not an ancestor of origin/v4/main" in x for x in r["reasons"]))
+
+    def _gamma_merge(self, path, text, name):
+        """a merged pull request on v4/main: a merge commit whose first-parent diff is the file it brought."""
+        run(self.dir, "checkout", "-q", "v4/main")
+        run(self.dir, "checkout", "-q", "-b", name)
+        commit(self.dir, path, text, f"{name} change")
+        run(self.dir, "checkout", "-q", "v4/main")
+        run(self.dir, "merge", "-q", "--no-ff", "-m", f"Merge pull request {name}", name)
+        sha = run(self.dir, "rev-parse", "HEAD")
+        run(self.dir, "checkout", "-q", "main")
+        return sha
+
+    def test_several_gamma_merges_together_cover_every_path(self):
+        a = self._gamma_merge("backend/lambda/a/lambda_function.py", "a2\n", "pr-a")
+        b = self._gamma_merge("backend/lambda/b/lambda_function.py", "b2\n", "pr-b")
+        self.branch()
+        commit(self.dir, "backend/lambda/a/lambda_function.py", "a2\n", "fix a")
+        commit(self.dir, "backend/lambda/b/lambda_function.py", "b2\n", "fix b")
+        body = self.body(gamma="", extra=f"gamma_commit: {a}\ngamma_commit: {b}")
+        code, r = self.check(body)
+        self.assertEqual((code, r["pass"]), (0, True), r)
+        # one of them alone is not enough
+        code, r = self.check(self.body(gamma=a))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("do not touch" in x for x in r["reasons"]), r)
+
+    def test_a_path_covered_by_none_of_several_is_refused(self):
+        a = self._gamma_merge("backend/lambda/a/lambda_function.py", "a2\n", "pr-a")
+        b = self._gamma_merge("backend/lambda/b/lambda_function.py", "b2\n", "pr-b")
+        self.branch()
+        commit(self.dir, "backend/lambda/a/lambda_function.py", "a2\n", "fix a")
+        commit(self.dir, "backend/lambda/c/lambda_function.py", "c2\n", "fix c, never on gamma")
+        code, r = self.check(self.body(gamma="", extra=f"gamma_commit: {a}\ngamma_commit: {b}"))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("backend/lambda/c/lambda_function.py" in x for x in r["reasons"]), r)
+
+    def test_one_of_several_gamma_commits_not_on_v4main_is_refused(self):
+        a = self._gamma_merge("backend/lambda/a/lambda_function.py", "a2\n", "pr-a")
+        self.branch()
+        stray = commit(self.dir, "backend/lambda/a/lambda_function.py", "a2\n", "fix a")
+        code, r = self.check(self.body(gamma="", extra=f"gamma_commit: {a}\ngamma_commit: {stray}"))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("not an ancestor" in x for x in r["reasons"]), r)
+
+    def test_six_gamma_lines_are_refused_by_the_cli(self):
+        self.branch()
+        commit(self.dir, FN, "v2\n", "the fix")
+        lines = "\n".join(f"gamma_commit: {c * 40}" for c in "abcdef")
+        code, r = self.check(self.body(gamma="", extra=lines))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("found 6" in x for x in r["reasons"]), r)
+
+    def test_a_repeated_gamma_line_is_refused_by_the_cli(self):
+        self.branch()
+        commit(self.dir, FN, "v2\n", "the fix")
+        code, r = self.check(self.body(extra=f"gamma_commit: {self.gamma}"))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("repeats" in x for x in r["reasons"]), r)
 
     def test_gamma_commit_unknown_object(self):
         self.branch()
@@ -248,7 +319,7 @@ class GitScenarios(unittest.TestCase):
         commit(self.dir, "backend/lambda/widget/other.py", "y\n", "also another file")
         code, r = self.check(self.body())
         self.assertEqual(code, 1)
-        self.assertTrue(any("does not touch" in x for x in r["reasons"]))
+        self.assertTrue(any("do not touch" in x for x in r["reasons"]))
 
     def test_v4main_merged_into_the_branch(self):
         self.branch()
