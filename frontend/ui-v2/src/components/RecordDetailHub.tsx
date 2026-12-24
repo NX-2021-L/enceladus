@@ -333,7 +333,8 @@ export function RecordDetailHub({
   const next = primaryActions.find((a) => a.kind === 'check-in') ?? primaryActions.find((a) => a.kind === 'advance' && !a.disabled)
   const mainAction = next
     ? {
-        label: next.label,
+        // As the board writes it; the wide screen's button keeps its own spelling.
+        label: next.kind === 'check-in' ? 'Check in' : next.label,
         disabled: recordMutation.isPending,
         run: () => (next.kind === 'check-in' ? runCheckIn() : openTransition(next)),
       }

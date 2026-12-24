@@ -206,6 +206,7 @@ button.ev2-rc:focus-visible {
 @media (max-width: 48rem) {
   /* ENC-TSK-U94, board E2: rows 12px from the screen's edges and 8px apart; type, id, copy, then project and time. */
   .ev2-rc--feed {
+    width: calc(100% + 2 * var(--space-1));
     margin: var(--space-0) calc(-1 * var(--space-1));
     padding-inline: 0.875rem;
   }
@@ -229,6 +230,9 @@ button.ev2-rc:focus-visible {
     font-size: 0.8125rem;
     line-height: var(--lh-snug);
     opacity: 1;
+  }
+  .ev2-rc--feed .enc-badge {
+    font-size: var(--text-xs);
   }
   .ev2-rc--feed .ev2-rc__feed-project {
     margin-left: auto;

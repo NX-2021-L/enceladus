@@ -88,6 +88,13 @@
   width: 1.875rem;
   height: 1.875rem;
 }
+.ev2-bubble__btn--mark {
+  padding: var(--space-0);
+}
+.ev2-bubble__btn--place:not([aria-current='page']) {
+  gap: 0.375rem;
+  padding-inline: 0.625rem;
+}
 .ev2-bubble__btn[aria-current='page'] {
   padding-inline: 0.875rem;
   background: var(--tint-teal-35);
@@ -142,8 +149,9 @@
   flex-wrap: wrap;
   align-content: flex-start;
   justify-content: flex-start;
+  gap: 0.375rem;
   overflow: hidden;
-  padding-inline: 0.6875rem;
+  padding-inline: 0.625rem 0.875rem;
   line-height: var(--control-h-lg);
 }
 .ev2-bubble__back svg {
@@ -227,6 +235,66 @@
   color: var(--enc-frost);
   font-family: var(--font-body);
   font-size: var(--text-xs);
+}
+.ev2-dock__scrim {
+  position: fixed;
+  /* io-inset-exempt top left right bottom: a full-bleed backdrop. */
+  inset: var(--space-0);
+  z-index: -1;
+  background: color-mix(in srgb, var(--canvas) 70%, transparent);
+}
+.ev2-dock__panel--recent {
+  padding: 0.625rem 0.375rem 0.375rem;
+}
+.ev2-dock__panel--recent .ev2-dock__heading {
+  padding: var(--space-0) var(--space-3) 0.125rem;
+  font-family: var(--font-heading);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  line-height: 1.5;
+}
+.ev2-dock__recent {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: var(--control-h-lg);
+  padding: var(--space-0) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  text-align: start;
+  cursor: pointer;
+}
+.ev2-dock__recent:active {
+  background: var(--tint-teal-20);
+}
+.ev2-dock__recent:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-1 * var(--space-1));
+}
+.ev2-dock__recent > svg {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  stroke-width: 1.75;
+}
+.ev2-dock__recenttext {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev2-dock__recentid {
+  font-family: var(--font-mono);
+}
+/* A search page's own field is not in this dock (searchSplit.css), so its recent searches stand one bubble higher. */
+.ev2-dock--over-search {
+  z-index: calc(var(--z-sticky) - 1);
+  margin-bottom: calc(var(--ev2-bubble-h) + var(--space-2));
 }
 .ev2-dock__list {
   margin: var(--space-0);

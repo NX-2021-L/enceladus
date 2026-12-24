@@ -17,6 +17,9 @@
   align-items: center;
   gap: var(--space-2);
 }
+.ev2-pp__pills .enc-badge {
+  font-size: var(--text-xs);
+}
 .ev2-pp__pills:empty {
   display: none;
 }
@@ -266,6 +269,9 @@
   outline-offset: var(--focus-offset);
 }
 .ev2-pp__morebody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
   padding: var(--space-1) 0 var(--space-4);
   overflow-x: clip;
 }

@@ -60,7 +60,7 @@
     z-index: var(--z-sticky);
     margin: var(--space-0);
     box-sizing: border-box;
-    padding: 0.4375rem;
+    padding: 0.4375rem var(--space-2);
     border: 1px solid var(--ev2-glass-border);
     border-radius: calc(var(--ev2-bubble-h) / 2);
     background: var(--ev2-glass-fill);

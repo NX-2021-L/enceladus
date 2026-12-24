@@ -28,6 +28,7 @@ const base: BubbleMenuProps = {
   ...spies,
   suggest: (text) => [{ id: 'a', title: `Found ${text}`, recordId: 'ENC-TSK-1', kind: 'task', href: '/enceladus/task/ENC-TSK-1' }],
   recents: () => [],
+  onSearched: vi.fn(),
   searchHref: (text) => `/feed?q=${encodeURIComponent(text)}`,
 }
 const show = (props: Partial<BubbleMenuProps> = {}) => act(() => root.render(<BubbleMenu {...base} {...props} />))
@@ -88,6 +89,23 @@ describe('search', () => {
     expect(rows.map((row) => row.querySelector('.ev2-dock__title')!.textContent)).toEqual(['Found glass & bubbles', 'See all results'])
     click(rows[1]!)
     expect(spies.onNavigate).toHaveBeenCalledWith('/feed?q=glass%20%26%20bubbles')
+    expect(host.querySelector('input')).toBeNull()
+  })
+  it('shows the last searches before anything is typed, and runs the one that is pressed', () => {
+    const onSearched = vi.fn()
+    show({ recents: () => ['tide table', 'ENC-TSK-1'], onSearched })
+    click(button('Search'))
+    const rows = [...host.querySelectorAll<HTMLButtonElement>('.ev2-dock__recent')]
+    expect(rows.map((row) => row.querySelector('.ev2-dock__recenttext')!.textContent)).toEqual(['tide table', 'ENC-TSK-1'])
+    expect(rows[1]!.querySelector('.ev2-copy')).not.toBeNull()
+    click(rows[0]!)
+    expect(spies.onNavigate).toHaveBeenCalledWith('/feed?q=tide%20table')
+    expect(onSearched).toHaveBeenCalledWith('tide table')
+  })
+  it('closes when the dimmed page behind the last searches is pressed', () => {
+    show({ recents: () => ['tide table'] })
+    click(button('Search'))
+    click(host.querySelector('.ev2-dock__scrim')!)
     expect(host.querySelector('input')).toBeNull()
   })
   it("uses the page's own field where there is one, and steps aside while it is open", () => {

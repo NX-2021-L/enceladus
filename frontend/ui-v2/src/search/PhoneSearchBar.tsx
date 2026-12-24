@@ -1,10 +1,14 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search, SlidersHorizontal, X } from 'lucide-react'
 import { fieldOf } from '@io-kit/search'
 import type { IndexRow, PropertyDef, Query, Token } from '@io-kit/search'
 import type { FilterInputProps, SortOption } from '@io-kit/search-ui'
 import { Button } from '../design-system'
 import { PhoneSheet } from '../shell/PhoneSheet'
+import { RecentSearches } from '../shell/RecentSearches'
+import { STATUS_ROLES, statusRole } from '../status/statusRole'
+import { recentSearches, rememberSearch } from './recentSearches'
 import { readClipboard, typeInto, usePhoneShellStore } from '../shell/phoneShell'
 
 /**
@@ -30,6 +34,13 @@ const SELECT_GROUP = 'project_id'
 const SEGMENT_GROUP = 'priority'
 /** A status list runs to dozens; the rarer ones are under "More filters". */
 const CHIPS_SHOWN = 8
+
+/** The boards' order: the record types as listed, statuses from not started to done. */
+const TYPE_ORDER = ['task', 'issue', 'feature', 'plan', 'lesson', 'document']
+const placeOf = (key: string, value: string) => {
+  const place = key === 'record_type' ? TYPE_ORDER.indexOf(value) : STATUS_ROLES.indexOf(statusRole(undefined, value))
+  return place < 0 ? TYPE_ORDER.length : place
+}
 
 const isFreeText = (token: Token) => !token.propertyKey
 const words = (value: string) => {
@@ -119,7 +130,7 @@ function FilterSheet({
   const chips = (key: string) => {
     const group = groupOf(key)
     if (!group) return null
-    const shown = [...new Set([...group.values.slice(0, CHIPS_SHOWN), ...group.chosen])]
+    const shown = [...new Set([...group.values.slice(0, CHIPS_SHOWN), ...group.chosen])].sort((a, b) => placeOf(key, a) - placeOf(key, b))
     return (
       <Group key={key} label={group.property.label}>
         <div className="ev2-pfs__chips">
@@ -228,13 +239,30 @@ export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch;
   const rootRef = useRef<HTMLDivElement>(null)
   const on = query.tokens.length
 
+  // What was typed is remembered when it is left: by closing, clearing, or opening a result. Not letter by letter.
+  const typed = query.tokens.filter(isFreeText).flatMap(valuesOf).join(' ')
+  const typedRef = useRef(typed)
+  useEffect(() => {
+    typedRef.current = typed
+  }, [typed])
+  useEffect(() => () => rememberSearch(typedRef.current), [])
+  const [shell, setShell] = useState<Element | null>(null)
+  useEffect(() => setShell(rootRef.current?.closest('.ev2-shell') ?? document.body), [])
+
   // The kit's own Filter and Clear buttons are in the row under this one, hidden on phones (searchSplit.css): Clear also
   // lets go of a saved filter, and Filter opens the sheet with saved filters, dates and every property.
   const kitButton = (which: 'filter' | 'clear') => {
     const buttons = rootRef.current?.closest('.io-search__controls')?.querySelectorAll<HTMLButtonElement>('.io-search__row2 > button')
     return which === 'filter' ? buttons?.[0] : buttons?.[buttons.length - 1]
   }
-  const clear = () => kitButton('clear')?.click()
+  const clear = () => {
+    rememberSearch(typed)
+    kitButton('clear')?.click()
+  }
+  const close = () => {
+    rememberSearch(typed)
+    search.close()
+  }
   const paste = async () => {
     const input = rootRef.current?.querySelector('input')
     const text = await readClipboard()
@@ -279,10 +307,25 @@ export function PhoneSearchBar({ search, field, filter }: { search: PhoneSearch;
           </button>
         )}
         <button type="button" className="ev2-bubble__btn ev2-bubble__pill" onClick={() => void paste()}>Paste</button>
-        <button type="button" className="ev2-bubble__btn" aria-label="Close search" onClick={search.close}>
+        <button type="button" className="ev2-bubble__btn" aria-label="Close search" onClick={close}>
           <X className="ev2-bubble__small" aria-hidden="true" />
         </button>
       </div>
+      {on === 0 && !sheet && shell
+        ? createPortal(
+            <div className="ev2-dock ev2-dock--over-search">
+              <RecentSearches
+                texts={recentSearches()}
+                onChoose={(text) => {
+                  const input = rootRef.current?.querySelector('input')
+                  if (input) typeInto(input, text)
+                }}
+                onDismiss={close}
+              />
+            </div>,
+            shell,
+          )
+        : null}
       {sheet ? (
         <FilterSheet
           search={search}
