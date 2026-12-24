@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Open one draft PR carrying main's content to v4/main. Never merges.
+# Open one PR (ready for review, not a draft) carrying main's content to v4/main. Never merges.
+# ENC-TSK-U07-0F (DOC-0084FDA399CA G1): it was a draft, and the desk's github.pr.merge refuses a draft, so io had to click
+# Ready for review on PR 2104. Ready is not weaker: this workflow never merges, branch protection still applies.
 # Called by .github/workflows/sync-main-to-v4main.yml (ENC-ISS-927 / ENC-TSK-T41).
 # Env: GH_TOKEN, REPO (owner/name), RUN_ID. Needs full history.
 set -euo pipefail
@@ -62,16 +64,16 @@ $NOTE
 
 - Use a **merge commit**, not squash or rebase.
 - Merging deploys gamma, not production.
-- If required checks have not reported, close and reopen this PR to start them.
+- A PR opened by this workflow starts no pull_request checks: start them with github.run.start (execute, io_word true or the lease), or close and reopen this PR.
 
 Opened by sync-main-to-v4main.yml, which never merges. Exempt from the CCI requirement by branch name.
 EOF
 )"
 
-PR_URL="$(gh pr create --repo "$REPO" --draft --base v4/main --head "$BRANCH" \
+PR_URL="$(gh pr create --repo "$REPO" --base v4/main --head "$BRANCH" \
   --title "chore(sync): main -> v4/main @ ${MAIN_SHA:0:12}" --body "$BODY")"
 PR_NUMBER="${PR_URL##*/}"
-echo "Opened draft sync PR: $PR_URL"
+echo "Opened sync PR (ready for review): $PR_URL"
 
 # Close older sync PRs, unless a person has committed to one.
 while read -r NUMBER REF; do
