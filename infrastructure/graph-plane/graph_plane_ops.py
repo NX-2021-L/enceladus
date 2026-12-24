@@ -1075,6 +1075,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
+        # A failure before any evidence (an S3 read denied, a missing file, a bad argument) was invisible to every session: the job
+        # log is not readable by one. Send the error through the same evidence sink so it can be read from the function log.
+        try:
+            emit(a.cmd, run_id, {"command": a.cmd, "run_id": run_id, "graph": a.graph, "passed": False, "could_not_run": True,
+                                 "error_type": type(exc).__name__, "error": str(exc)[:800]},
+                 a.evidence_log_group or None, stream=a.evidence_stream or None, sink=a.evidence_sink, fn=fn)
+        except Exception as exc2:  # noqa: BLE001
+            print(f"evidence sink failed too: {exc2}", file=sys.stderr)
         return 2
     try:
         emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,

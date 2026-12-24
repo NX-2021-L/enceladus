@@ -103,12 +103,12 @@ on:
         default: "probe"
         options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph]
       graph:
-        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key)"
+        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key); empty-graph counts or empties exactly this key (give it again as confirm_graph)"
         type: string
         required: false
         default: ""
       dry_run:
-        description: "ops, export-load only: report what would load, load nothing. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
+        description: "ops, export-load and empty-graph: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial). ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
         type: boolean
         required: false
         default: true

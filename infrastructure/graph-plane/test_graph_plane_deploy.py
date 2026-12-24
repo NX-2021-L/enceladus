@@ -354,6 +354,18 @@ class OpsPartRoutingTests(unittest.TestCase):
             self.assertNotIn("--trial", line)
             self.assertNotIn("--apply", line)
 
+    def test_empty_graph_is_refused_in_validate_before_aws_credentials_are_taken(self):
+        names = [st["name"] for st in self.jobs["ops"]["steps"]]
+        self.assertLess(names.index("Validate inputs"), names.index("Configure AWS credentials (CloudFormation deploy role)"))
+        # a real empty (dry_run false) without the key typed twice dies in that step, and so does a trial without it
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", "other"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "", "true"), 0)
+
+    def test_the_input_descriptions_name_empty_graph(self):
+        for name in ("graph", "dry_run", "command", "confirm_graph", "trial"):
+            self.assertIn("empty-graph", self.inputs[name]["description"], name)
+
     def test_the_new_values_reach_the_shell_only_through_env(self):
         text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
         ops_block = text.split("\n  ops:\n", 1)[1]

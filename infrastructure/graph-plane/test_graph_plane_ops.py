@@ -2,6 +2,7 @@
 import gzip
 import io
 import json
+import sys
 import unittest
 from unittest.mock import MagicMock
 
@@ -780,6 +781,41 @@ class EnsureIndexesTests(unittest.TestCase):
     def test_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
+
+
+class CouldNotRunTests(unittest.TestCase):
+    """A failure before any evidence used to be visible only in the job log, which no session can read."""
+
+    def test_a_failed_s3_read_is_sent_through_the_evidence_sink(self):
+        sent = []
+        orig_invoke = ops.GraphFunction._boto_invoke
+
+        def invoke(self, payload):
+            sent.append(payload)
+            return {"ok": True}
+
+        class _S3Denied:
+            def get_object(self, **kw):
+                raise RuntimeError("AccessDenied: s3:GetObject on neo4j-backups/gamma/latest.json")
+
+        import types
+        fake_boto3 = types.SimpleNamespace(client=lambda name: _S3Denied())
+        ops.GraphFunction._boto_invoke = invoke
+        sys.modules["boto3"] = fake_boto3
+        try:
+            rc = ops.main(["export-load", "--plane", "gamma", "--graph", "enceladus", "--dry-run", "--evidence-sink", "function",
+                           "--evidence-stream", "export-load/1"])
+        finally:
+            ops.GraphFunction._boto_invoke = orig_invoke
+            del sys.modules["boto3"]
+        self.assertEqual(rc, 2)
+        evidence = [p for p in sent if p.get("op") == "evidence"]
+        self.assertTrue(evidence)
+        body = "".join(p["doc"] for p in evidence)
+        self.assertIn("could_not_run", body)
+        self.assertIn("AccessDenied", body)
+        # nothing was asked of the target graph before the failure
+        self.assertFalse([p for p in sent if p.get("op") == "query" and p.get("graph") == "enceladus"])
 
 
 class EmptyGraphTests(unittest.TestCase):
