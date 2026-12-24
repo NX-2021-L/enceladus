@@ -3,6 +3,7 @@ import type { IndexRow } from '@io-kit/search'
 import type { ProjectSummary } from '../api/projects'
 import { inferRecordNavigation } from '../api/projectRegistry'
 import { matchActionCommands } from '../actions/commands'
+import { feedRecordHref } from '../routes/feedRecordTypes'
 import { documentHref, recordHrefForType } from '../routes/recordLink'
 import { suggestRows } from '../search/corpusSource'
 import './headerSearch.css'
@@ -21,7 +22,8 @@ export function buildHeaderSuggestions(text: string, rows: readonly IndexRow[], 
   }
   for (const row of suggestRows(rows, text, 8)) {
     const project = typeof row.fields.project_id === 'string' ? row.fields.project_id : 'enceladus'
-    const href = row.type === 'document' ? documentHref(row.id) : recordHrefForType(project, row.type as never, row.id)
+    const href = feedRecordHref(project, row.type, row.id)
+    if (!href) continue
     // DVP-TSK-B11: structured meta, so the id renders like .enc-record-id (mono accent) and the type in dim mono.
     out.push({ id: row.id, title: row.title || row.id, recordId: row.id, kind: row.type, href })
   }
