@@ -29,6 +29,10 @@ class NotConfigured(Exception):
     """The plane's platform application does not exist (or SNS will not take the request for it)."""
 
 
+class InvalidToken(Exception):
+    """SNS refused the device token itself."""
+
+
 def platform_app_arn(environment: str) -> str:
     return os.environ.get(ENVIRONMENTS[environment][0], "").strip()
 
@@ -56,7 +60,8 @@ def error_code(exc: Exception) -> str:
 def create_endpoint(sns: Any, app_arn: str, token: str) -> str:
     """Create or revive the platform endpoint for ``token`` and return its ARN.
 
-    Raises NotConfigured on NotFound / InvalidParameter from the create call.
+    Raises NotConfigured when the platform application does not exist and InvalidToken when SNS
+    refuses the token.
     CreatePlatformEndpoint is idempotent for equal attributes and raises
     InvalidParameter naming the ARN when they differ. A disabled endpoint is
     returned as is, so the attributes are written in both cases."""
@@ -67,8 +72,11 @@ def create_endpoint(sns: Any, app_arn: str, token: str) -> str:
         code = error_code(exc)
         if code == "InvalidParameter" and match:
             arn = match.group(1)
-        elif code in ("NotFound", "NotFoundException", "InvalidParameter"):
+        elif code in ("NotFound", "NotFoundException") or (
+                code == "InvalidParameter" and "PlatformApplication" in str(exc)):
             raise NotConfigured(code) from None
+        elif code == "InvalidParameter" and "Token" in str(exc):
+            raise InvalidToken(code) from None
         else:
             raise
     sns.set_endpoint_attributes(EndpointArn=arn, Attributes={"Enabled": "true", "Token": token})

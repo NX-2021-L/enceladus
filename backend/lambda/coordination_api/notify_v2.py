@@ -239,6 +239,8 @@ def _register_native(pk: str, body: Dict[str, Any]) -> Dict[str, Any]:
     except native_push.NotConfigured as exc:
         d.logger.warning("native push not configured: %s", exc)
         return d._error(503, "native push not configured", retryable=False)
+    except native_push.InvalidToken:
+        return d._error(400, "invalid device token")
     except Exception as exc:  # noqa: BLE001
         d.logger.error("native device registration failed: %s", native_push.error_code(exc))
         return d._error(500, "Failed to save device.")
@@ -476,12 +478,32 @@ def _notify_send_native(item: Dict[str, Any], apns: Dict[str, Any]) -> bool:
     return True
 
 
-def _notify_delete_native(item: Dict[str, Any]) -> None:
-    """Delete the row's SNS endpoint (best effort) and then the row."""
+def _endpoint_shared(item: Dict[str, Any]) -> bool:
+    """True when another device row uses this row's SNS endpoint (two approvers, one phone).
+
+    A lookup that fails counts as shared: an orphan endpoint is harmless, a deleted one is not."""
+    own, arn = (item["pk"]["S"], item["sk"]["S"]), item["endpoint"]["S"]
     try:
-        d._get_sns().delete_endpoint(EndpointArn=item["endpoint"]["S"])
-    except Exception as exc:  # noqa: BLE001 -- the row goes either way
-        d.logger.warning("native endpoint delete failed: %s", native_push.error_code(exc))
+        partitions = {_notify_pk(email) for email in d._load_escalation_approver_allowlist()} | {own[0]}
+        for pk in sorted(partitions):
+            rows = d._get_ddb().query(TableName=PUSH_SUBSCRIPTIONS_TABLE, KeyConditionExpression="pk = :pk",
+                                      ExpressionAttributeValues={":pk": {"S": pk}}).get("Items", [])
+            if any((r["pk"]["S"], r["sk"]["S"]) != own and (r.get("endpoint") or {}).get("S") == arn
+                   for r in rows):
+                return True
+    except Exception as exc:  # noqa: BLE001
+        d.logger.warning("native endpoint share lookup failed: %s", native_push.error_code(exc))
+        return True
+    return False
+
+
+def _notify_delete_native(item: Dict[str, Any]) -> None:
+    """Delete the row, and its SNS endpoint (best effort) when no other row uses it."""
+    if not _endpoint_shared(item):
+        try:
+            d._get_sns().delete_endpoint(EndpointArn=item["endpoint"]["S"])
+        except Exception as exc:  # noqa: BLE001 -- the row goes either way
+            d.logger.warning("native endpoint delete failed: %s", native_push.error_code(exc))
     d._get_ddb().delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
 
 

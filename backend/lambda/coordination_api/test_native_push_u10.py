@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_notifications_v2_q83 import Base as _NotifyBase, lf  # noqa: E402
+from test_notifications_v2_q83 import APPROVER, Base as _NotifyBase, lf  # noqa: E402
 from test_escalation_decision_j70 import _escalation_item, _target_item  # noqa: E402
 import native_push  # noqa: E402
 import notify_v2  # noqa: E402
@@ -135,6 +135,25 @@ class TestRegistration(NativeBase):
             status, out = self.call("POST", "subscribe", self.native_body())
             self.assertEqual((503, "native push not configured"), (status, out["error"]), code)
         self.assertEqual([], self.rows())
+
+    def test_rejected_token_is_400(self):
+        self.sns.create_error = _err("InvalidParameter", "Invalid parameter: Token Reason: not valid")
+        code, out = self.call("POST", "subscribe", self.native_body())
+        self.assertEqual((400, "invalid device token"), (code, out["error"]))
+        self.assertEqual([], self.rows())
+
+    def test_shared_endpoint_is_deleted_with_the_last_row_only(self):
+        second = "second@example.test"
+        with mock.patch.object(lf, "_load_escalation_approver_allowlist", return_value={APPROVER, second}):
+            device_id = self.register()
+            code, _ = self.call("POST", "subscribe", self.native_body(), email=second)
+            self.assertEqual(200, code)
+            self.assertEqual(204, self.call("DELETE", f"devices/{device_id}")[0])
+            self.assertEqual([], self.sns.deleted)
+            self.assertEqual(1, len(self.rows()))
+            self.assertEqual(204, self.call("DELETE", f"devices/{device_id}", email=second)[0])
+            self.assertEqual(1, len(self.sns.deleted))
+            self.assertEqual([], self.rows())
 
     def test_sns_failure_stores_nothing(self):
         self.sns.create_error = _err("AuthorizationError", f"token {TOKEN}")
