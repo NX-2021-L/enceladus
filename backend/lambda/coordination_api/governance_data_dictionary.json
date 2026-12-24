@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.06",
-  "updated_at": "2026-12-24T04:10:00Z",
-  "last_change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
+  "version": "2026-12-24.07",
+  "updated_at": "2026-12-24T03:22:16Z",
+  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13003,6 +13003,11 @@
       "version": "2026-12-24.06",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server."
+    },
+    {
+      "version": "2026-12-24.07",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed."
     }
   ]
 }

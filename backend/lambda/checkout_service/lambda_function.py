@@ -5626,6 +5626,16 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
 AUTO_CHECKOUT_WINDOW_MINUTES = 15
 AUTO_CHECKOUT_PROVIDER = "coordination_dispatch"
 
+
+def _auto_checkout_sweep_enabled() -> bool:
+    """ENC-TSK-T76 (ENC-PLN-110 E-B3): the sweep does nothing unless explicitly enabled.
+
+    The sweep cannot tell whether a task belongs to a plan that has not started,
+    so it must not check out such tasks; default is OFF (safe).
+    """
+    return os.environ.get("AUTO_CHECKOUT_SWEEP_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def handler_auto_checkout(event: dict, context: Any) -> dict:
     """EventBridge entry point: auto-checkout tasks that have been waiting > 15 minutes.
 
@@ -5637,6 +5647,9 @@ def handler_auto_checkout(event: dict, context: Any) -> dict:
     This handles coordination-dispatched tasks that weren't checked out by the
     dispatched agent within the window. ENC-FTR-037.
     """
+    if not _auto_checkout_sweep_enabled():
+        logger.info("[END] Auto-checkout sweep disabled (AUTO_CHECKOUT_SWEEP_ENABLED unset/false)")
+        return {"checked_out": [], "errors": [], "checked_out_count": 0, "error_count": 0, "disabled": True}
     logger.info("[START] Auto-checkout scan (window=%d min)", AUTO_CHECKOUT_WINDOW_MINUTES)
 
     # Query open tasks from each active project via tracker API
@@ -5650,7 +5663,7 @@ def handler_auto_checkout(event: dict, context: Any) -> dict:
     for project_id in ["enceladus", "devops", "harrisonfamily"]:
         if breaker_tripped:
             break
-        status, result = _tracker_request("GET", f"/{project_id}?record_type=task&status=open")
+        status, result = _tracker_request("GET", f"/{project_id}?type=task&status=open")
         if status != 200:
             continue
 
