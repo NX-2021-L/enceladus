@@ -7,7 +7,7 @@ import { DocumentOutlineTree } from './DocumentOutlineTree'
 import { DocumentSection } from './DocumentSection'
 import { SectionEditor } from './SectionEditor'
 import { MarkdownContent } from './MarkdownContent'
-import type { DocumentSection as DocumentSectionModel } from '../utils/documentSections'
+import { textOutsideSections, type DocumentSection as DocumentSectionModel } from '../utils/documentSections'
 import './documentSections.css'
 
 // DVP-TSK-916: lazy so the kit (and its unified/remark stack) stays out of the main chunk while the flag is off.
@@ -38,7 +38,9 @@ export function DocumentSectionsView({ record }: { record: Document }) {
       </Suspense>
     )
   }
-  return <LegacyDocumentSectionsView record={record} />
+  // Keyed by document: the route keeps this component when it goes from one
+  // document to the next, and an open editor must not come along.
+  return <LegacyDocumentSectionsView key={record.document_id} record={record} />
 }
 
 function LegacyDocumentSectionsView({ record }: { record: Document }) {
@@ -54,13 +56,18 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
     queryClient.invalidateQueries({ queryKey: recordKeys.detail('document', 'global', documentId) })
   }
 
-  const { manifest, sections, isManifestLoading, isManifestError, changedKeys, clearChanged } =
+  const { manifest, sections: allSections, isManifestLoading, isManifestError, changedKeys, clearChanged } =
     useDocumentOutline(documentId, record.content, { onLiveMutation: invalidateDocument })
 
-  const [editingKey, setEditingKey] = useState<string | null>(null)
-  const [editIfMatch, setEditIfMatch] = useState('')
+  // The document's own title line is not a section unless text follows it.
+  const sections = allSections.filter((s, i) => !(i === 0 && s.readOnly && !s.body))
+  const { lead, showAll } = textOutsideSections(record.content ?? '', allSections)
 
-  const editingSection: DocumentSectionModel | undefined = sections.find((s) => s.key === editingKey)
+  // The section as it was opened, not looked up by key: the first write to a
+  // section gives it a block id and so a new key, and the open editor with the
+  // user's draft would vanish.
+  const [editingSection, setEditingSection] = useState<DocumentSectionModel | null>(null)
+  const [editIfMatch, setEditIfMatch] = useState('')
 
   const hasSections = sections.length > 0
 
@@ -75,14 +82,14 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
   }, [hasSections])
 
   function openEditor(section: DocumentSectionModel) {
-    // AC-2: if_match captured at load — the freshest content_hash we have
-    // right now (the manifest that produced these sections).
-    setEditIfMatch(manifest?.content_hash ?? record.content_hash ?? '')
-    setEditingKey(section.key)
+    // AC-2: if_match captured at load: the hash of the body this section was
+    // cut from. The manifest can already be newer than that body.
+    setEditIfMatch(record.content_hash ?? manifest?.content_hash ?? '')
+    setEditingSection(section)
   }
 
   function closeEditor() {
-    setEditingKey(null)
+    setEditingSection(null)
   }
 
   if (!hasSections && !isManifestLoading) {
@@ -96,6 +103,7 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
       ) : (
         <>
           <DocumentOutlineTree sections={sections} changedKeys={changedKeys} />
+          {lead && !showAll && <MarkdownContent text={lead} projectId={projectId} />}
           {sections.map((section) => (
             <DocumentSection
               key={section.key}
@@ -106,6 +114,14 @@ function LegacyDocumentSectionsView({ record }: { record: Document }) {
               onAcknowledgeChange={() => clearChanged(section.key)}
             />
           ))}
+          {showAll && (
+            <div className="ev2-docsec__section" data-testid="document-full-text">
+              <p className="ev2-docsec__manifest-loading">
+                The outline does not match the whole text. This is the full document.
+              </p>
+              <MarkdownContent text={record.content} projectId={projectId} />
+            </div>
+          )}
         </>
       )}
 
