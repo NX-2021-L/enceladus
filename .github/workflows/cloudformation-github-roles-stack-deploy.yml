@@ -35,6 +35,8 @@ env:
 jobs:
   plan:
     name: Plan github-roles stack change-set
+    # ENC-TSK-U07-0K (G5): the plan assumes a role too, so it waits at Environment prod as well as the apply job.
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
