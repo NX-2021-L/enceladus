@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.03",
-  "updated_at": "2026-12-24T01:36:40Z",
-  "last_change_summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed.",
+  "version": "2026-12-24.04",
+  "updated_at": "2026-12-24T02:00:00Z",
+  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true (default off) because it cannot tell tasks of an unstarted plan from others. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12967,6 +12967,11 @@
       "version": "2026-12-24.03",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.04",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true (default off) because it cannot tell tasks of an unstarted plan from others. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan. No field added, renamed or removed."
     }
   ]
 }
