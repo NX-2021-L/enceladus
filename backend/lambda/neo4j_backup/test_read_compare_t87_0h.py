@@ -281,6 +281,25 @@ def test_the_mode_refuses_on_production_before_anything_is_opened(monkeypatch):
     assert "gamma only" in str(exc.value) and opened == []
 
 
+def test_the_mode_always_reads_neo4j_even_at_stage_falkordb(monkeypatch):
+    # with no source_engine in the event the stage default at stage falkordb is the FalkorDB reader: the digest must still be Neo4j's
+    monkeypatch.setenv("BACKUP_ENV", "gamma")
+    monkeypatch.setenv("GRAPH_ENGINE", "falkordb")
+    monkeypatch.setenv("FALKORDB_FUNCTION_NAME", "enceladus-graph-gamma-fn")
+    seen = []
+
+    class Driver:
+        def verify_connectivity(self): pass
+        def close(self): pass
+
+    monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: seen.append("neo4j credentials") or {})
+    monkeypatch.setattr(lf, "_open_driver", lambda creds: seen.append("neo4j driver") or Driver())
+    monkeypatch.setattr(lf, "_open_falkordb_reader", lambda: seen.append("FALKORDB READER") or Driver())
+    monkeypatch.setattr(lf, "_read_compare", lambda driver, database, cfg, event, run_id: seen.append("compare") or {"run_id": run_id})
+    lf.lambda_handler({"mode": "read_compare", "event_time": EVENT_TIME}, None)
+    assert seen == ["neo4j credentials", "neo4j driver", "compare"]
+
+
 def test_the_mode_accepts_only_its_own_keys_and_ids_of_the_shipped_list(monkeypatch):
     monkeypatch.setenv("BACKUP_ENV", "gamma")
     for bad in ({"statement": "MATCH (n) DETACH DELETE n"}, {"cypher": "x"}, {"dry_run": True}, {"source_engine": "falkordb"}, {"run_id": RID},

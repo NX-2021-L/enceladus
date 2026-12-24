@@ -936,7 +936,8 @@ def lambda_handler(event, context):
         cfg = _config()
         read_compare_run = _read_compare_check(event, cfg) if event.get("mode") == READ_COMPARE_MODE else None
 
-        engine = _source_engine(event)
+        # the read comparison reads Neo4j and nothing else: at stage falkordb (no source_engine in the event) the stage default would be the FalkorDB reader
+        engine = "neo4j" if read_compare_run else _source_engine(event)
         if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
             creds, database = {}, None
             stage.set("connect")
