@@ -629,7 +629,12 @@ def _build_review(
     hashes: Dict[str, str] = {}
     not_checked: List[str] = []
     files_total = released = unowned = 0
+    # A manifest proposal is about one repository: claims a component keeps elsewhere
+    # do not change, so their files are not counted.
+    only = _text(proposal.get("repo")).lower()
     for key in sorted(judged.manifests):
+        if only and key != only:
+            continue
         manifest = judged.manifests[key]
         repo = manifest["repo"]
         base[repo] = list(manifest.get("claims") or [])
