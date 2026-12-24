@@ -55,6 +55,29 @@ BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); kee
 EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
 
 
+MEMORY_KEYS = ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")
+MEMORY_RSS_FACTOR = 2.0       # a background save can double the resident memory for a moment (copy on write)
+MEMORY_LIMIT_SHARE = 0.70     # twice used_memory_rss must stay under this share of total_system_memory
+
+
+def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
+    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. used_memory, used_memory_rss
+    and total_system_memory must each be measured (above 0): a number the engine did not give reads 0 and would make 2 x 0 pass every
+    limit, so it is red with the reason 'not measured: <name>'. maxmemory 0 is allowed (the engine's word for no limit) and is said so."""
+    nums = {k: int(numbers.get(k) or 0) for k in MEMORY_KEYS}
+    missing = [k for k in ("used_memory", "used_memory_rss", "total_system_memory") if nums[k] <= 0]
+    rss, total = nums["used_memory_rss"], nums["total_system_memory"]
+    need = MEMORY_RSS_FACTOR * rss
+    ok = not missing and need < MEMORY_LIMIT_SHARE * total
+    out: Dict[str, Any] = {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
+                           "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total > 0 else None,
+                           "share_of_total_after_doubling": round(need / total, 4) if total > 0 else None,
+                           "maxmemory_note": "maxmemory 0 means the engine has no memory limit of its own" if nums["maxmemory"] == 0 else "maxmemory is set"}
+    if missing:
+        out["error"] = "not measured: " + ", ".join(missing)
+    return out
+
+
 class GraphFunction:
     """The plane's graph function. ``invoke`` is injectable for tests."""
 
@@ -85,6 +108,11 @@ class GraphFunction:
 
     def health(self) -> None:
         self._invoke({"op": "health"})
+
+    def memory(self) -> Dict[str, int]:
+        """The engine's own INFO memory numbers through op=memory of the graph function (numbers only)."""
+        body = self._invoke({"op": "memory"})
+        return {k: int(body.get(k) or 0) for k in MEMORY_KEYS}
 
 
 EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
@@ -653,6 +681,16 @@ def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
     except Exception as exc:  # noqa: BLE001
         ev["cleanup_error"] = str(exc)[:200]
+    try:  # ENC-TSK-T85-0U: the host's memory headroom, numbers only (a function without op=memory fails this check, which is the signal to deploy it)
+        numbers = fn.memory()
+        verdict = memory_headroom(numbers)
+        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k not in ("ok", "error")}}
+        chk = {"name": "memory_headroom", "ok": verdict["ok"], "required": True}
+        if verdict.get("error"):
+            chk["error"] = verdict["error"]
+        ev["checks"].append(chk)
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "memory_headroom", "ok": False, "required": True, "error": str(exc)[:300]})
     ev["passed"] = all(c["ok"] for c in ev["checks"])
     return ev
 
