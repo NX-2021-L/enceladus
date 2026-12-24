@@ -267,7 +267,8 @@ def _compare_structural(primary: Dict[str, Any], secondary: Dict[str, Any]) -> D
 def _two_engine_statistics(primary_repo) -> Optional[Dict[str, Any]]:
     """Both engines while both hold the graph. Off unless GRAPH_STATS_COMPARE=on and the secondary
     function is configured; never raises, never changes the published metrics."""
-    if (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
+    stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"  # the template's stage
+    if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
         return None
     try:
         import graph_repo
