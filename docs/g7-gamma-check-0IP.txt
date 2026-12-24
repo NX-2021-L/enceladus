@@ -1,0 +1,1 @@
+G7 TEST, DO NOT MERGE: throwaway file for the gamma check of the desk (task ZNC-TSK-0IP). Deleted with its branch.
