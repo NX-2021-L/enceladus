@@ -76,8 +76,8 @@ logger.setLevel(logging.INFO)
 # Duplicated per consumer (stdlib only). One line per processed governed record
 # (image carries correlation_id or version_seq). governed_lag_ms = t_projection_done
 # - t_ack, where t_ack is the image's t_ack attribute when present, else the item's
-# updated_at (lag_basis says which). ONE EMF metric: governed_lag_ms (Milliseconds),
-# namespace Enceladus/WritePath, single dimension tool.
+# updated_at (lag_basis says which). governed_lag_ms is a field of the line; no EMF metric is emitted
+# (ENC-TSK-T75-0A, E-B4: the Enceladus/WritePath series informed no alarm or dashboard).
 # ---------------------------------------------------------------------------
 import datetime as _wa_dt
 import time as _wa_time
@@ -127,13 +127,8 @@ def _wa_consumer_emit(
         if stage is not None:  # ENC-TSK-S46-0A: BRD 7.1 feed lag clock (audit line only; never written to the item)
             line.update(stage)
         print("[WRITE-AUDIT] " + json.dumps(line, sort_keys=True, default=str), flush=True)
-        if lag is not None and outcome == "success" and phase == "projected":
-            print(json.dumps({
-                "_aws": {"Timestamp": t_done_ms, "CloudWatchMetrics": [{
-                    "Namespace": "Enceladus/WritePath", "Dimensions": [["tool"]],
-                    "Metrics": [{"Name": "governed_lag_ms", "Unit": "Milliseconds"}]}]},
-                "tool": tool, "governed_lag_ms": lag,
-            }, sort_keys=True), flush=True)
+        # ENC-TSK-T75-0A (E-B4): the Enceladus/WritePath governed_lag_ms EMF series (dimension tool) is no
+        # longer emitted. No alarm or dashboard read it; governed_lag_ms and tool stay fields of the line above.
     except Exception:  # noqa: BLE001 - audit must never break projection
         pass
 
