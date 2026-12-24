@@ -97,11 +97,11 @@ on:
         required: false
         default: ""
       command:
-        description: "ops only: which script command: probe, statement-run, export-load or ensure-vector-indexes (other parts ignore it)"
+        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes or empty-graph (other parts ignore it)"
         type: choice
         required: false
         default: "probe"
-        options: [probe, statement-run, export-load, ensure-vector-indexes]
+        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph]
       graph:
         description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key)"
         type: string
@@ -118,6 +118,16 @@ on:
         required: false
         default: "none"
         options: [none, vecf32, plain, skip]
+      confirm_graph:
+        description: "ops, empty-graph only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
+      trial:
+        description: "ops, empty-graph only: prove the delete path on an EMPTY scratch key left by statement-run or probe (seeds 250 nodes, empties them in 3 batches, must read 0 and 0). Needs dry_run false; refused with dry_run true. Any other command refuses true"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -579,6 +589,8 @@ jobs:
       GRAPH: ${{ github.event.inputs.graph }}
       DRY_RUN: ${{ github.event.inputs.dry_run }}
       VECTORS: ${{ github.event.inputs.vectors }}
+      CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
+      TRIAL: ${{ github.event.inputs.trial }}
     steps:
       - name: Refuse refs other than v4/main
         run: |
@@ -592,7 +604,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "${VECTORS}" != "none" ] || VECTORS=""
-          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes) ;; *) echo "::error::command must be probe, statement-run, export-load or ensure-vector-indexes (got '${COMMAND}')"; exit 1 ;; esac
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes or empty-graph (got '${COMMAND}')"; exit 1 ;; esac
           printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
           if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
             echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
@@ -602,6 +614,18 @@ jobs:
           fi
           if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
             echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
+          fi
+          if [ "${COMMAND}" != "empty-graph" ] && [ -n "${CONFIRM_GRAPH}" ]; then
+            echo "::error::confirm_graph applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" != "empty-graph" ] && [ "${TRIAL}" = "true" ]; then
+            echo "::error::trial applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "empty-graph" ]; then
+            [ "${CONFIRM_GRAPH}" = "${GRAPH}" ] || { echo "::error::empty-graph needs confirm_graph equal to graph (the key typed twice)"; exit 1; }
+            if [ "${TRIAL}" = "true" ] && [ "${DRY_RUN}" = "true" ]; then
+              echo "::error::trial deletes the scratch nodes it seeds; set dry_run to false for a trial, or leave trial off to only count"; exit 1
+            fi
           fi
 
       - name: Configure AWS credentials (CloudFormation deploy role)
@@ -618,5 +642,13 @@ jobs:
           if [ "${COMMAND}" = "export-load" ]; then
             [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
             [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          if [ "${COMMAND}" = "empty-graph" ]; then
+            args+=(--confirm-graph "${CONFIRM_GRAPH}")
+            if [ "${TRIAL}" = "true" ]; then
+              args+=(--trial)
+            elif [ "${DRY_RUN}" != "true" ]; then
+              args+=(--apply)
+            fi
           fi
           python3 infrastructure/graph-plane/graph_plane_ops.py "${args[@]}"

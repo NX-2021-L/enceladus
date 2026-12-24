@@ -216,11 +216,14 @@ class OpsPartRoutingTests(unittest.TestCase):
     def test_the_dispatch_stays_inside_github_limit_of_25_inputs(self):
         # docs.github.com, workflow syntax, on.workflow_dispatch.inputs: at most 25 top-level properties, 65,535 characters of payload
         self.assertLessEqual(len(self.inputs), 25)
-        for name in ("command", "graph", "dry_run", "vectors"):
+        for name in ("command", "graph", "dry_run", "vectors", "confirm_graph", "trial"):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph"])
+        self.assertEqual(self.inputs["confirm_graph"]["default"], "")
+        self.assertIs(self.inputs["trial"]["default"], False)
+        self.assertEqual(self.inputs["trial"]["type"], "boolean")
         self.assertEqual(self.inputs["vectors"]["options"], ["none", "vecf32", "plain", "skip"])
         # GitHub (and actionlint) reject an empty choice option: nothing in the dispatch block may offer one
         for name, spec in self.inputs.items():
@@ -295,17 +298,70 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
             self.assertIn(f'"{command}"', script, command)
 
-    def _validate(self, command, graph, dry_run, vectors):
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false"):
         import subprocess
         run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
-        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True)
         return r.returncode
+
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false"):
+        """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
+        import subprocess
+        run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
+        run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "GITHUB_RUN_ID": "1",
+                                                     "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.stdout.split()
+
+    def test_empty_graph_inputs(self):
+        # dry run (the default) counts; the key must be typed twice
+        self.assertEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus2"), 0)
+        self.assertEqual(self._validate("empty-graph", "enceladus", "false", "none", "enceladus"), 0)
+        # a trial deletes what it seeds: refused together with dry_run true, allowed with dry_run false
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "true", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        self.assertEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        # confirm_graph and trial belong to empty-graph only, the same way vectors belongs to export-load
+        for command, dry in (("probe", "true"), ("statement-run", "true"), ("export-load", "true"), ("ensure-vector-indexes", "false")):
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "g"), 0, command)
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "", "true"), 0, command)
+        # injection through any new value is not a path to the shell
+        self.assertNotEqual(self._validate("empty-graph", "g", "true", "none", "g;rm -rf /"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "g;rm", "true", "none", "g;rm"), 0)
+
+    def test_empty_graph_arguments(self):
+        g = ["empty-graph", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+             "--evidence-stream", "empty-graph/1", "--confirm-graph", "enceladus"]
+        self.assertEqual(self._args("empty-graph", "enceladus", "true", "none", "enceladus"), g)  # counts only: no --apply
+        self.assertEqual(self._args("empty-graph", "enceladus", "false", "none", "enceladus"), g + ["--apply"])
+        t = self._args("empty-graph", "enceladus", "false", "none", "enceladus", "true")
+        self.assertEqual(t, g + ["--trial"])  # a trial is not an apply
+        self.assertNotIn("--apply", t)
+        # the other commands never get the new flags
+        for command in ("probe", "statement-run"):
+            line = self._args(command, "g", "true")
+            self.assertNotIn("--confirm-graph", line)
+            self.assertNotIn("--trial", line)
+            self.assertNotIn("--apply", line)
+
+    def test_the_new_values_reach_the_shell_only_through_env(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        ops_block = text.split("\n  ops:\n", 1)[1]
+        for expr in ("github.event.inputs.confirm_graph", "github.event.inputs.trial"):
+            self.assertEqual(ops_block.count(expr), 1, expr)  # once, in the env block
+        for step in self.jobs["ops"]["steps"]:
+            self.assertNotIn("github.event.inputs", step.get("run", ""), step["name"])
+            self.assertNotIn("inputs.confirm_graph", step.get("run", ""), step["name"])
 
     def test_the_input_checks_behave(self):
         self.assertEqual(self._validate("probe", "ops-scratch", "true", ""), 0)
