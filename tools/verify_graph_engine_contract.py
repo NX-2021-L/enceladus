@@ -41,7 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 MANIFEST_PATH = REPO_ROOT / "infrastructure" / "lambda_workflow_manifest.json"
 COMPUTE_TEMPLATE = REPO_ROOT / "infrastructure" / "cloudformation" / "02-compute.yaml"
-GAMMA_ENV_FILE = REPO_ROOT / "envs" / "v4-gamma.yaml"
+GAMMA_ENV_FILE = REPO_ROOT / "envs" / "gamma.yaml"
 
 sys.path.insert(0, str(TOOLS_DIR))
 
@@ -217,7 +217,7 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
 
 
 def check_stage_declaration(env_file: Path, expected: Dict[str, str]) -> List[str]:
-    """envs/v4-gamma.yaml graph_engine_stage must equal expected_graph_engine.gamma in the manifest."""
+    """envs/gamma.yaml graph_engine_stage must equal expected_graph_engine.gamma in the manifest."""
     import re
 
     m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9-]+)[\"']?\s*(?:#.*)?$", env_file.read_text(), re.M)

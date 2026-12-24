@@ -167,7 +167,7 @@ class TemplateShapeTests(unittest.TestCase):
 class StageDeclarationTests(unittest.TestCase):
     def check(self, text, gamma="neo4j"):
         with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "v4-gamma.yaml"
+            p = Path(d) / "gamma.yaml"
             p.write_text(text)
             return G.check_stage_declaration(p, {"gamma": gamma, "prod": "neo4j"})
 
