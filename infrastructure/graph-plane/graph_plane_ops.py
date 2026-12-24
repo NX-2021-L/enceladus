@@ -1910,6 +1910,11 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
 
     def after_start(props: Dict[str, Any], name: str) -> Optional[bool]:
         t = _parse_ts(props.get(name))
+        if t is None and name == "updated_at" and props.get("is_placeholder") is True:
+            # A placeholder (graph_sync _merge_placeholder: is_placeholder true, no updated_at) is a bare node an edge write made for an end that was not
+            # projected yet. Its real projection after the export start would have set updated_at >= start (the 'changed since export' branch then wins
+            # first), so a placeholder still bare here is older than the export: repairable, counted as placeholder_completed.
+            return False
         return None if t is None else t >= start
 
     cls: Dict[str, Any] = {"nodes": collections.defaultdict(lambda: collections.defaultdict(int)),
@@ -1935,7 +1940,10 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             if any(v is None for v in flags):
                 c["no_time_property_not_repaired"] += 1
                 continue
-            c["different"] += 1
+            if fk is not None and fk["props"].get("is_placeholder") is True and not fk["props"].get("updated_at"):
+                c["placeholder_completed"] += 1  # counted apart: a bare placeholder gets the export's real properties
+            else:
+                c["different"] += 1
             node_repairs.append({"nk": nk, "ex": ex})
         elif ex is not None:
             if any(v is None for v in flags):

@@ -1874,6 +1874,32 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(eng.writes, [])
         self.assertIsNone(ev["passed"])
 
+    def test_a_bare_placeholder_is_completed_from_the_export_and_counted_apart(self):
+        """An edge write for a node dual-write never saw makes a bare placeholder (graph_sync _merge_placeholder: is_placeholder true, no
+        updated_at). The repair used to skip it as 'no time property' for ever; now it completes it from the export."""
+        def drift(eng, old, new):
+            eng.nodes[1] = (eng.nodes[1][0], {"record_id": eng.nodes[1][1]["record_id"], "is_placeholder": True,
+                                              "project_id": "enceladus", "placeholder_created_at": new})
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("placeholder_completed"), 1)
+        self.assertNotIn("no_time_property_not_repaired", ev["totals"]["nodes"])
+        self.assertEqual(ev["would_write"]["nodes"], 1)
+        done = self._run(eng, s3, apply=True)
+        self.assertTrue(done["passed"])
+        self.assertEqual(done["written"]["nodes"], 1)
+        self.assertEqual(done["after"]["would_write"], {"nodes": 0, "relationships": 0})
+        self.assertNotIn("is_placeholder", [k for k, v in eng.nodes[1][1].items() if v is True])
+
+    def test_a_node_without_updated_at_that_is_not_a_placeholder_is_still_not_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1].pop("updated_at", None)
+            eng.nodes[1][1]["title"] = "other"
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
+
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
             eng.nodes[1][1]["title"] = "LOST WRITE"
