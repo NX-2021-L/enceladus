@@ -16,6 +16,7 @@ import type {
 } from '../types/records'
 import { TypedRelationshipSection } from './TypedRelationshipSection'
 import { RecordLink } from './RecordLink'
+import { TextWithIds } from './TextWithIds'
 import { getEnceladusCorpusStore } from '../search/corpusSource'
 import { MarkdownContent } from './MarkdownContent'
 import { useRecordMutation } from '../hooks/useRecordMutation'
@@ -335,8 +336,8 @@ export function RecordDetailHub({
             {/* ENC-TSK-P63 (obs 3): the header id is a real anchor to the
                 record's own page — in the Feed preview pane this is the
                 affordance to open the full record. */}
-            <RecordLink id={recordId} copyable>
-              <RecordId id={recordId} />
+            <RecordLink id={recordId}>
+              <RecordId id={recordId} noCopy="the link around it has the button" />
             </RecordLink>
             {status ? (
               <StatusPill status={status} kind={recordType} />
@@ -677,14 +678,12 @@ function inferNeighborType(id: string): RecordType {
 /** One labeled group of plain (untyped) related-record IDs, rendered as
  *  navigable rows -- clicking a neighbor goes to THAT record's own details
  *  page (graph navigable), never a modal or inline expansion. */
-const GOVERNED_ID = /^[A-Z]{2,5}-[A-Z]{2,5}-[A-Za-z0-9]+$/
-
 /** The Checkout vital: the owning session id is a copyable RecordLink (ENC-TSK-R81-0C); a non-id
  *  owner label (e.g. an SDK name) stays plain text. */
 export function CheckoutVitalValue({ by, state }: { by: string; state?: string | null }) {
   return (
     <>
-      {GOVERNED_ID.test(by) ? <RecordLink id={by} copyable /> : by} ({state ?? 'checked_out'})
+      <TextWithIds text={by} links /> ({state ?? 'checked_out'})
     </>
   )
 }
@@ -723,8 +722,8 @@ export function NeighborGroup({
             <li key={id} className="ev2-rdh__neighbor-row">
               {/* ENC-TSK-R81-0C / ENC-FTR-151 AC-3/4: the id is a RecordLink with its copy
                   button to the right; the title is a sibling so the button stays beside the id. */}
-              <RecordLink id={id} recordType={t} copyable className="ev2-rdh__neighbor-link">
-                <RecordId id={id} />
+              <RecordLink id={id} recordType={t} className="ev2-rdh__neighbor-link">
+                <RecordId id={id} noCopy="the link around it has the button" />
               </RecordLink>
               {title ? <span className="ev2-rdh__neighbor-title">{title}</span> : null}
             </li>

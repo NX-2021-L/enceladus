@@ -48,6 +48,12 @@ export function sectionKey(entry: DocumentOutlineEntry): string {
   return `${slug}-${entry.ordinal}`
 }
 
+/** `Scope {#scope}` shows as "Scope"; the part in braces is an anchor, kept as a link target (ENC-TSK-U54). */
+export function splitHeadingAnchor(heading: string): { title: string; anchor?: string } {
+  const m = /^(.*?)\s*\{#([\w:.-]+)\}\s*$/.exec(heading)
+  return m ? { title: m[1], anchor: m[2] } : { title: heading }
+}
+
 interface HeadingLine {
   index: number
   level: number

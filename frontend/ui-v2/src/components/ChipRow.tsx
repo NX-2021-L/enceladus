@@ -10,6 +10,7 @@
  *   checkout            -> OpChip held / free (neutral, lock glyph)
  * Order on the detail page (spec 6.8): urgency, operational, tags.
  */
+import { TextWithIds } from './TextWithIds'
 import { OpChip, Tag, UrgencyBadge } from './Pill'
 
 export function PriorityChip({ priority }: { priority?: string | null }) {
@@ -36,7 +37,7 @@ export function ComponentChips({ components }: { components?: string[] | string 
     <>
       {list.map((c) => (
         <Tag key={c} code>
-          {c}
+          <TextWithIds text={c} />
         </Tag>
       ))}
     </>

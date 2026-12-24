@@ -16,6 +16,7 @@ import {
 } from '../api/components'
 import { floorClass } from './componentRegistry'
 import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
+import { TextWithIds } from '../components/TextWithIds'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
 /** No component.approve ActionId exists in the manifest vocabulary; component.advance is the nearest decider gate. */
@@ -70,7 +71,7 @@ export function RequiresIoQueue() {
       ? (r.verdict === 'approve' ? `Approved ${r.key}` : `Rejected ${r.key}`)
       : `${r.verdict === 'approve' ? 'Approve' : 'Reject'} not applied: ${r.key}`,
     content: r.state === 'ok'
-      ? (r.verdict === 'approve' ? `Minted component ID ${r.outcome?.component_id ?? '(see registry)'}` : 'Proposal rejected; no component was created.')
+      ? (r.verdict === 'approve' ? <TextWithIds text={`Minted component ID ${r.outcome?.component_id ?? '(see registry)'}`} /> : 'Proposal rejected; no component was created.')
       : `${r.status ?? ''} ${(r.message ?? '').split('\n').join('; ')}`.trim() + (r.state === 'conflict' ? '. The row stays in the queue.' : ''),
   }))
 
@@ -80,7 +81,7 @@ export function RequiresIoQueue() {
         {p.component_name}<br />
         {isManifest(p)
           ? <span className="ev2-queue__sug">Repository manifest: <code>{p.repo}</code>, {plural(p.changes?.length ?? 0, 'component')}</span>
-          : <span className="ev2-queue__sug">Suggested ID: <code>{p.suggested_component_id ?? 'none'}</code> (suggestion, not yet minted)</span>}
+          : <span className="ev2-queue__sug">Suggested ID: <code><TextWithIds text={p.suggested_component_id ?? 'none'} /></code> (suggestion, not yet minted)</span>}
         <br /><Link to="/component-registry/proposals/$ref" params={{ ref: p.component_id }} className="ev2-own__review">Review files and conflicts</Link>
         {conflictsOf(p).length > 0 && <div className="ev2-queue__err">{plural(conflictsOf(p).length, 'conflict')}</div>}
       </span>
@@ -93,7 +94,7 @@ export function RequiresIoQueue() {
         {isManifest(p) ? 'See review' : (p.ownership_claims?.length ? p.ownership_claims : Object.values(p.source_paths ?? {})).join(', ') || 'none'}
       </span>
     ) },
-    { id: 'session', header: 'Proposed by', cell: (p: ComponentProposal) => p.proposing_agent_session_id ?? 'none' },
+    { id: 'session', header: 'Proposed by', cell: (p: ComponentProposal) => <TextWithIds text={p.proposing_agent_session_id ?? 'none'} /> },
     { id: 'when', header: 'Proposed', cell: (p: ComponentProposal) => (p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'none' },
   ]
 

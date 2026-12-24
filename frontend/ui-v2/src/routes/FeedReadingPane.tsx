@@ -8,6 +8,7 @@ import { recordQueryOptions } from '../api/queryOptions'
 import { getPrimitive } from '../primitives/registry'
 import type { SearchResultHit } from '../types/search'
 import { FEED_RECORD_TYPES, feedRecordHref, isPrimitiveFeedType, knownFeedType } from './feedRecordTypes'
+import { RecordId } from '../components/RecordId'
 
 const EscalationPane = lazy(() => import('./EscalationPane').then((m) => ({ default: m.EscalationPane })))
 
@@ -41,7 +42,7 @@ export function FeedReadingPane({ hit }: { hit: SearchResultHit | null }) {
   return (
     <PaneErrorBoundary
       key={`${hit.recordType}:${hit.recordId}`}
-      fallback={<PaneLine hit={hit} text={`${hit.recordId} can't be shown here.`} />}
+      fallback={<PaneLine hit={hit} note="can't be shown here." />}
     >
       <FeedReadingPaneRow hit={hit} />
     </PaneErrorBoundary>
@@ -60,14 +61,14 @@ function FeedReadingPaneRow({ hit }: { hit: SearchResultHit }) {
     )
   }
   const noun = type ? FEED_RECORD_TYPES[type]!.noun : 'a kind of record this app does not know'
-  return <PaneLine hit={hit} text={`${hit.recordId} is ${noun}. It has no preview here.`} />
+  return <PaneLine hit={hit} note={`is ${noun}. It has no preview here.`} />
 }
 
-function PaneLine({ hit, text }: { hit: SearchResultHit; text: string }) {
+function PaneLine({ hit, note }: { hit: SearchResultHit; note: string }) {
   const href = feedRecordHref(hit.projectId || 'enceladus', hit.recordType, hit.recordId)
   return (
-    <Container header={<Header variant="h3">{hit.title || hit.recordId}</Header>}>
-      <Box variant="p">{text}</Box>
+    <Container header={<Header variant="h3">{hit.title || <RecordId id={hit.recordId} />}</Header>}>
+      <Box variant="p"><RecordId id={hit.recordId} /> {note}</Box>
       {href ? (
         <Link to={href} className="feed-route__pane-link">
           Open its page
@@ -93,7 +94,7 @@ function FeedReadingPaneRecord({ hit }: { hit: SearchResultHit }) {
   if (isError || !data) {
     return (
       <Container header={<Header variant="h3">Reading pane</Header>}>
-        <Box variant="p">Couldn't load {hit.recordId} — try selecting it again.</Box>
+        <Box variant="p">Couldn't load <RecordId id={hit.recordId} /> — try selecting it again.</Box>
       </Container>
     )
   }

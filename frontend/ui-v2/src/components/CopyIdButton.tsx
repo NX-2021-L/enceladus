@@ -9,8 +9,7 @@ export const COPIED_CONFIRMATION_MS = 1500
 /**
  * ENC-TSK-R80-0H / ENC-FTR-151 — copy-the-bare-ID button.
  *
- * Rendered by RecordLink when `copyable` is set, and directly by RecordCard's
- * feed variant. Click (or Enter/Space) copies `id` without navigating
+ * Rendered by RecordLink and RecordId unless they are told not to. Click (or Enter/Space) copies `id` without navigating
  * (preventDefault + stopPropagation), then shows a "Copied" confirmation.
  *
  * `nested` renders a `span[role=button]` instead of a `<button>` for use inside
