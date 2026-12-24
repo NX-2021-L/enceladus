@@ -12,7 +12,7 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
                   an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
   empty-graph     the way back from a wrong load: count a graph key's nodes and relationships (the default) or, with --apply,
                   delete them in bounded batches and read again; refuses unless the key is typed twice and gamma's graph engine
-                  stage is neo4j in the manifest and in envs/gamma.yaml; red unless it ends at 0 nodes and 0 relationships
+                  stage allows that key (ENC-TSK-T86-0E, see empty_graph_guards); red unless it ends at 0 nodes and 0 relationships
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -2783,11 +2783,19 @@ def _repo_file(*parts: str) -> str:
     return _os.path.normpath(_os.path.join(here, *REPO_ROOT_REL, *parts))
 
 
+REHEARSAL_KEY_RE = re.compile(r"rehearsal-[0-9]{8}")  # fullmatch only: the scratch keys of the ENC-TSK-T86 rehearsals
+
+
 def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None,
                        env_path: Optional[str] = None) -> Dict[str, Any]:
-    """Every refusal, before any statement: the key typed twice and equal; gamma's engine stage is neo4j in BOTH places that
-    state it (the manifest's expected_graph_engine.gamma and envs/gamma.yaml graph_engine_stage). A stage of dual-write or
-    falkordb means the graph is no longer only a trial copy, so it is never emptied by this command."""
+    """Every refusal, before any statement. The key is typed twice and equal. Gamma's engine stage is read in BOTH places that
+    state it (the manifest's expected_graph_engine.gamma and envs/gamma.yaml graph_engine_stage) and they must agree. Then
+    (ENC-TSK-T86-0E):
+      the configured graph key (envs/gamma.yaml graph_dual_write_graph)  refused at every stage
+      stage neo4j       any other key (the graph is only a trial copy)
+      stage dual-write  only rehearsal-<8 digits>, and only while the configured key is stated
+      stage falkordb, anything else, or the two places differing          refused
+    The plane is gamma only (argparse); production is not touched."""
     if not graph or graph != confirm_graph:
         raise EmptyRefused("the graph key must be typed twice and match (--graph and --confirm-graph)")
     if not GRAPH_RE.match(graph):
@@ -2797,17 +2805,28 @@ def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[s
             stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
     except Exception as exc:  # noqa: BLE001
         raise EmptyRefused(f"cannot read expected_graph_engine from the manifest: {exc}") from exc
-    if stage != "neo4j":
-        raise EmptyRefused(f"the manifest says gamma's graph engine is {stage!r}, not 'neo4j': this graph may be live")
     try:
         with open(env_path or _repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
-            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+            env_text = fh.read()
     except Exception as exc:  # noqa: BLE001
         raise EmptyRefused(f"cannot read envs/gamma.yaml: {exc}") from exc
-    if not m or m.group(1) != "neo4j":
-        raise EmptyRefused(f"envs/gamma.yaml graph_engine_stage is {m.group(1) if m else 'missing'!r}, not 'neo4j': "
-                           "dual-write may be on")
-    return {"manifest_stage": stage, "env_stage": m.group(1)}
+    m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", env_text, re.M)
+    env_stage = m.group(1) if m else None
+    if stage not in ("neo4j", "dual-write"):
+        raise EmptyRefused(f"the manifest says gamma's graph engine is {stage!r}: this graph may be live")
+    if env_stage != stage:
+        raise EmptyRefused(f"envs/gamma.yaml graph_engine_stage is {env_stage or 'missing'!r} and the manifest says {stage!r}: "
+                           "they must agree")
+    k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", env_text, re.M)
+    configured = k.group(1) if k else ""
+    if configured and graph == configured:
+        raise EmptyRefused(f"{graph!r} is the configured graph key (envs/gamma.yaml graph_dual_write_graph): never emptied")
+    if stage == "dual-write":
+        if not configured:
+            raise EmptyRefused("stage dual-write, but envs/gamma.yaml states no graph_dual_write_graph: the live key is unknown")
+        if not REHEARSAL_KEY_RE.fullmatch(graph):
+            raise EmptyRefused("at stage dual-write only a key rehearsal-<8 digits> may be emptied")
+    return {"manifest_stage": stage, "env_stage": env_stage}
 
 
 def repair_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None, env_path: Optional[str] = None) -> Dict[str, Any]:

@@ -2817,7 +2817,7 @@ class CouldNotRunTests(unittest.TestCase):
 class EmptyGraphTests(unittest.TestCase):
     """ENC-TSK-T85-0N: the guarded way back from a wrong load."""
 
-    def _files(self, manifest_stage="neo4j", env_stage="neo4j"):
+    def _files(self, manifest_stage="neo4j", env_stage="neo4j", configured=""):
         import os
         import tempfile
 
@@ -2827,7 +2827,7 @@ class EmptyGraphTests(unittest.TestCase):
         with open(m, "w") as fh:
             json.dump({"expected_graph_engine": {"gamma": manifest_stage, "prod": "neo4j"}}, fh)
         with open(e, "w") as fh:
-            fh.write(f'graph_engine_stage: "{env_stage}"  # a comment\ngraph_dual_write_graph: ""\n')
+            fh.write(f'graph_engine_stage: "{env_stage}"  # a comment\ngraph_dual_write_graph: "{configured}"\n')
         return m, e
 
     def _guard(self, graph="g", confirm="g", **kw):
@@ -2885,6 +2885,39 @@ class EmptyGraphTests(unittest.TestCase):
                    {"manifest_stage": "falkordb", "env_stage": "falkordb"}):
             with self.assertRaises(ops.EmptyRefused, msg=kw):
                 self._guard(**kw)
+
+    # ENC-TSK-T86-0E: the rehearsal keys may be emptied at dual-write, and nothing else
+    def _dual(self, graph, configured="enceladus"):
+        return self._guard(graph, graph, manifest_stage="dual-write", env_stage="dual-write", configured=configured)
+
+    def test_dual_write_allows_a_rehearsal_key(self):
+        self.assertEqual(self._dual("rehearsal-20261222"), {"manifest_stage": "dual-write", "env_stage": "dual-write"})
+
+    def test_dual_write_refuses_every_other_name(self):
+        for graph in ("enceladus", "rehearsal-", "rehearsal-2026122", "rehearsal-202612220", "rehearsal-20261222-x",
+                      "rehearsal-live", "enceladus-rehearsal-20261222", "g-probe-0123abcd", "", "g"):
+            with self.assertRaises(ops.EmptyRefused, msg=graph):
+                self._dual(graph)
+
+    def test_the_configured_key_is_refused_at_every_stage_whatever_it_is_called(self):
+        for stage in ("neo4j", "dual-write", "falkordb"):
+            for key in ("enceladus", "rehearsal-20261222"):
+                with self.assertRaises(ops.EmptyRefused, msg=(stage, key)):
+                    self._guard(key, key, manifest_stage=stage, env_stage=stage, configured=key)
+
+    def test_dual_write_without_a_stated_live_key_refuses(self):
+        with self.assertRaises(ops.EmptyRefused):
+            self._dual("rehearsal-20261222", configured="")
+
+    def test_falkordb_and_a_disagreement_refuse_a_rehearsal_key(self):
+        key = "rehearsal-20261222"
+        for m, e in (("falkordb", "falkordb"), ("dual-write", "neo4j"), ("neo4j", "dual-write")):
+            with self.assertRaises(ops.EmptyRefused, msg=(m, e)):
+                self._guard(key, key, manifest_stage=m, env_stage=e, configured="enceladus")
+
+    def test_production_is_refused_for_a_rehearsal_key_too(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["empty-graph", "--plane", "prod", "--graph", "rehearsal-20261222", "--confirm-graph", "rehearsal-20261222"])
 
     def test_the_cli_refuses_prod_and_a_missing_confirmation_and_sends_nothing(self):
         with self.assertRaises(SystemExit):
