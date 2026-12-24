@@ -380,6 +380,24 @@ class ExportLoadTests(unittest.TestCase):
             ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
 
 
+class NoSinkLineTests(unittest.TestCase):
+    def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
+        got = ops.no_sink_functions()
+        self.assertEqual(got["writes_not_replayed_known_gap"], ["GraphQueryApiFunction"])
+        self.assertEqual(got["no_writes"], ["ProdHealthMonitorFunction"])
+        self.assertEqual(got["known_gap_owner"], "ENC-TSK-T85-0K")
+        self.assertIn("graph_query_api/lambda_function.py:2109", got["known_gap_sites"])
+        self.assertIn("known gap, owner ENC-TSK-T85-0K", got["line"])
+
+    def test_compare_graphs_leaves_the_flow_weight_properties_out_and_says_so(self):
+        a = ops.property_digest({"title": "t", "flow_weight": 0.7})
+        self.assertEqual(a, ops.property_digest({"title": "t", "flow_weight": 0.1}))   # a nightly refresh difference is not a difference
+        self.assertEqual(ops.property_digest({"name": "m", "last_watermark_epoch_ms": 1, "last_refresh": "a"}),
+                         ops.property_digest({"name": "m", "last_watermark_epoch_ms": 2, "last_refresh": "b"}))
+        self.assertNotEqual(a, ops.property_digest({"title": "u", "flow_weight": 0.7}))  # every other property still counts
+        self.assertEqual(sorted(ops.COMPARE_LEFT_OUT_PROPERTIES), ["flow_weight", "last_refresh", "last_watermark_epoch_ms"])
+
+
 class StatementRunTests(unittest.TestCase):
     def setUp(self):
         from unittest import mock
@@ -1525,6 +1543,33 @@ class CompareGraphsTests(unittest.TestCase):
     def _run(self, fn, s3=None, page=2000):
         return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page, node_page=page)
 
+    def _s3_flow(self, export_weight):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", ({"flow_weight": export_weight} if n == 0 else {}),
+                       self.NODES[a][0], self.NODES[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
+        return _export(node_rows=rows, rel_rows=rrows)
+
+    def test_the_flow_properties_are_counted_apart_strict_decides_info_does_not(self):
+        fn = self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.9}})
+        strict = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")           # default is strict
+        self.assertEqual(strict["flow_properties"]["mode"], "strict")
+        self.assertEqual(strict["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)
+        self.assertEqual(strict["flow_properties"]["per_property"]["last_refresh"]["differing"], 0)
+        self.assertFalse(strict["passed"])                       # a load against its export must read 0
+        self.assertTrue(strict["values_agree"] and strict["nodes_agree"] and strict["relationships_agree"])  # the main digest leaves it out
+        info = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="info")
+        self.assertEqual(info["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)   # still counted
+        self.assertTrue(info["passed"])                          # the nightly comparison is not decided by it
+        same = ops.compare_graphs(self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.5}}),
+                                  self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")
+        self.assertTrue(same["passed"])
+        self.assertEqual(same["flow_properties"]["per_property"]["flow_weight"]["differing"], 0)
+        with self.assertRaises(ValueError):
+            ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="loose")
+
+    def test_the_cli_option_defaults_to_strict(self):
+        self.assertIn('"--flow-weight-mode", default="strict"', open(ops.__file__).read())
+
     def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
         fn = self._same()
         ev = self._run(fn, page=2)  # 5 nodes and 3 relationships in pages of 2
@@ -2053,13 +2098,15 @@ class ExportPageChecksTests(unittest.TestCase):
         def __init__(self, vec_as=_UNSET, reject=None):
             self.vec_as, self.reject, self.log = vec_as, reject, []
             self.nodes = []
+            self.graphs_seen, self.params_seen = set(), []
 
         def query(self, cypher, params=None, graph=None):
             self.log.append(cypher)
             if self.reject and self.reject in cypher:
                 raise RuntimeError("engine refused")
             params = params or {}
-            if cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
+            self.graphs_seen.add(self.graph)
+            if cypher.startswith("MATCH (n) DETACH DELETE") or cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
                 self.nodes = []
                 return []
             if cypher.startswith("CREATE (a:ExpA"):
@@ -2068,7 +2115,10 @@ class ExportPageChecksTests(unittest.TestCase):
                               {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
                 return []
             if cypher.startswith("MATCH (n) WHERE id(n) >"):
-                return [dict(n) for n in self.nodes if n["eid"] > params["after"]][:params["page"]]
+                self.params_seen.append(params["min_id"])
+                if params["min_id"] < 0:  # the real engine wraps a negative bound and matches nothing (statement run 51592622819)
+                    return []
+                return [dict(n) for n in self.nodes if n["eid"] >= params["min_id"]][:params["page"]]
             if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
                 return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
                          "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
@@ -2078,6 +2128,19 @@ class ExportPageChecksTests(unittest.TestCase):
         checks = ops.export_page_checks(self._E())
         self.assertEqual([c["name"] for c in checks], ["exporter_node_page_by_id_with_vector_as_list", "exporter_relationship_page_by_id_with_end_keys"])
         self.assertTrue(all(c["ok"] and c["required"] for c in checks), checks)
+
+    def test_the_cases_run_on_their_own_key_and_never_send_a_negative_bound(self):
+        e = self._E()
+        e.graph = "scratch-t83-0d-abcdef12"
+        checks = ops.export_page_checks(e)
+        self.assertTrue(all(c["ok"] for c in checks), checks)
+        self.assertEqual(e.graphs_seen, {"scratch-t83-0d-abcdef12-exp"})  # not the run's scratch graph
+        self.assertEqual(e.graph, "scratch-t83-0d-abcdef12")              # restored, also after a refusal
+        self.assertTrue(e.params_seen and all(v >= 0 for v in e.params_seen), e.params_seen)
+        e2 = self._E(reject="id(n)")
+        e2.graph = "g"
+        ops.export_page_checks(e2)
+        self.assertEqual(e2.graph, "g")
 
     def test_a_vector_that_is_not_a_list_of_numbers_fails_the_node_case(self):
         for bad in ("<vecf32 object>", None, ["a", "b", "c", "d", "e", "f", "g", "h"], [0.5] * 3):

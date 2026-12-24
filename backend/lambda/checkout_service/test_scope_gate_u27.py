@@ -579,6 +579,25 @@ def test_the_client_for_scope_reads_gives_up_early(monkeypatch):
     assert config.retries["total_max_attempts"] == 2
 
 
+@pytest.mark.parametrize("env, gates, scope", [
+    ({}, "component-registry", "component-registry"),  # nothing set: both read the default
+    ({"SCOPE_REGISTRY_TABLE": "registry-g"}, "component-registry", "registry-g"),  # gamma: the older gates are left alone
+    ({"SCOPE_REGISTRY_TABLE": ""}, "component-registry", "component-registry"),
+    ({"COMPONENTS_TABLE": "registry-x"}, "registry-x", "registry-x"),
+])
+def test_the_scope_check_reads_its_own_table_setting(monkeypatch, env, gates, scope):
+    """ENC-TSK-U27-0N: gamma gives the scope check its table without switching the older component gates on."""
+    for name in ("COMPONENTS_TABLE", "SCOPE_REGISTRY_TABLE"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    spec = importlib.util.spec_from_file_location("checkout_service_u27_tables", os.path.join(HERE, "lambda_function.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.COMPONENTS_TABLE == gates
+    assert module._scope_deps().components_table == scope
+
+
 # ---------------------------------------------------------------------------
 # What the gate says, and to whom
 # ---------------------------------------------------------------------------

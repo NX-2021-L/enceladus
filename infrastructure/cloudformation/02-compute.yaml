@@ -835,6 +835,8 @@ Resources:
           # names the code defaults already give ("agent-sessions", "enceladus-checkout-tokens").
           AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
           CHECKOUT_TOKENS_TABLE: !Sub "enceladus-checkout-tokens${EnvironmentSuffix}"
+          # ENC-TSK-U27-0B: the component registry (component ids at create and set, ownership-mode rows). Read only.
+          COMPONENTS_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
           APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
@@ -1083,6 +1085,11 @@ Resources:
           # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
           # to "projects" exactly as before (EnvironmentSuffix is empty there).
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: the table of the component scope check (ENC-PLN-116), its own setting. COMPONENTS_TABLE stays
+          # unset on purpose: with it, gamma's older component gates would start to refuse checkouts, because 27 rows of
+          # component-registry-gamma have no required_transition_type (ENC-ISS-947; decided in ENC-TSK-T66-0U).
+          # Production resolves to "component-registry", the table its gates read already.
+          SCOPE_REGISTRY_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1212,6 +1219,14 @@ Resources:
               - dynamodb:GetItem
               - dynamodb:Scan
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: the scope check reads one registry row by its key. Base table only, gamma's own table; no
+          # Query, no Scan, no write. Only SCOPE_REGISTRY_TABLE points here; the older gates still ask for production's
+          # table, which this role cannot read (ENC-ISS-947). Production's role reads its table already.
+          - Sid: ScopeRegistryRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same
@@ -5985,6 +6000,16 @@ Resources:
                   - dynamodb:GetItem
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+              # ENC-TSK-U27-0B (BRD DOC-1CF837073748 5.10): the tracker checks a task's component ids and reads the
+              # ownership-mode rows. Two item reads on one base table: no write, no Query, no Scan, no index. It goes live
+              # on production only with io's release of this template.
+              - Sid: ComponentRegistryRead
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:

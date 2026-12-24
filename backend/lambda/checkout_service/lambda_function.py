@@ -43,6 +43,7 @@ Environment variables:
     CORS_ORIGIN                   default: https://enceladus.jreese.net
     TOKEN_TTL_DAYS                token expiry in days (default: 90)
     COMPONENTS_TABLE              component registry DynamoDB table (default: component-registry)
+    SCOPE_REGISTRY_TABLE          the same registry as the scope check reads it (default: COMPONENTS_TABLE)
     DOCUMENT_API_BASE             document API base URL (defaults from TRACKER_API_BASE sibling)
     CHECKOUT_ASSISTANT_KEY        secret key for checkout-service-assistant auto-remediation
     COORDINATION_API_BASE         base URL for coordination API (default: https://enceladus.jreese.net/api/v1/coordination)
@@ -333,6 +334,9 @@ COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "us-east-1_b2D0V3E
 COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "6q607dk3liirhtecgps7hifmlk")
 # ENC-FTR-041: Component registry enforcement
 COMPONENTS_TABLE = os.environ.get("COMPONENTS_TABLE", "component-registry")
+# ENC-TSK-U27-0N: the scope check's own setting. On gamma COMPONENTS_TABLE is unset on purpose (ENC-ISS-947), so the
+# gates above pass there; the scope check must read gamma's rows, or it would look healthy without looking.
+SCOPE_REGISTRY_TABLE = os.environ.get("SCOPE_REGISTRY_TABLE") or COMPONENTS_TABLE
 # ENC-TSK-S83 / ENC-PLN-107: fail-closed component use. One flag, three values:
 # off (fail-open), observe (log would-reject, never reject), enforce (reject
 # component ids absent from the registry; the deployed default since ENC-TSK-S85).
@@ -1974,7 +1978,7 @@ def _scope_deps() -> "_scope_gate.Deps":
 
     started = _WA.get("t0")
     return _scope_gate.Deps(
-        ddb=_scope_ddb, components_table=COMPONENTS_TABLE, repo_entry=repo_entry, task_repo=_resolve_task_github_repo,
+        ddb=_scope_ddb, components_table=SCOPE_REGISTRY_TABLE, repo_entry=repo_entry, task_repo=_resolve_task_github_repo,
         github=github, claim=_lookup_sci, get_task=_get_task, set_field=_set_task_field, log=_log_task,
         uses_github=lambda t: str(t or "github_pr_deploy").strip().lower() not in VALID_TRANSITION_TYPES - _GITHUB_PR_TYPES,
         time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
