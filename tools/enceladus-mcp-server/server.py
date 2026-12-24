@@ -6010,7 +6010,9 @@ def _raw_tool_definitions() -> list[Tool]:
             description=(
                 "Update a governance resource with automatic version archival. "
                 "Archives the current version to governance/history/ before writing "
-                "the new content to governance/live/. Returns the new governance hash."
+                "the new content to governance/live/. Returns the new governance hash. "
+                "The content replaces the whole file: pass if_match, the content_hash "
+                "governance.get returned for the version you edited."
             ),
             inputSchema={
                 "type": "object",
@@ -6033,6 +6035,13 @@ def _raw_tool_definitions() -> list[Tool]:
                     "governance_hash": {
                         "type": "string",
                         "description": "Current governance hash for write authorization.",
+                    },
+                    "if_match": {
+                        "type": "string",
+                        "description": (
+                            "SHA-256 of the live content you edited (content_hash from governance.get). "
+                            "Required when the file exists; a stale value is refused and nothing is written."
+                        ),
                     },
                 },
                 "required": ["file_name", "content", "change_summary", "governance_hash"],
@@ -9858,6 +9867,9 @@ async def _governance_update(args: dict) -> list[TextContent]:
         "change_summary": change_summary,
         "governance_hash": args.get("governance_hash", ""),
     }
+    if_match = str(args.get("if_match") or "").strip()
+    if if_match:  # ENC-ISS-976: the server refuses an update of an existing file without it
+        payload["if_match"] = if_match
     encoded_name = urllib.parse.quote(file_name, safe="")  # encode slashes → %2F so API Gateway routes correctly
     resp = _governance_api_request("PUT", f"/{encoded_name}", payload=payload)
     # Invalidate local resource/hash caches after successful governance write.
