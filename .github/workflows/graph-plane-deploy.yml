@@ -7,7 +7,7 @@ name: Graph Plane Deploy
 #   host     -> enceladus-graph-host-<plane>      (needs the image object; refused without io's cost-approved label)
 #   function -> enceladus-graph-function-<plane>  (needs the host stack and the io-kit layer version)
 #   ops      -> runs the graph plane ops script (probe, statement run, export load) under the deploy role; GAMMA ONLY, v4/main only,
-#               no stack, no change set (ENC-TSK-U35: graph-plane-ops.yml itself cannot be dispatched while it is not on the default branch)
+#               no stack, no change set (ENC-TSK-U35: it replaced graph-plane-ops.yml, which cannot be dispatched while it is not on the default branch)
 # Plan and apply are split. Apply runs inside the GitHub Environment of the plane: gamma for gamma, prod for
 # production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
 #
@@ -97,23 +97,23 @@ on:
         required: false
         default: ""
       command:
-        description: "ops only: which script command, probe, statement-run or export-load (other parts ignore it)"
+        description: "ops only: which script command: probe, statement-run, export-load or ensure-vector-indexes (other parts ignore it)"
         type: choice
         required: false
         default: "probe"
-        options: [probe, statement-run, export-load]
+        options: [probe, statement-run, export-load, ensure-vector-indexes]
       graph:
-        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load writes exactly this key (use a fresh scratch key)"
+        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key)"
         type: string
         required: false
         default: ""
       dry_run:
-        description: "ops, export-load only: report what would load, load nothing"
+        description: "ops, export-load only: report what would load, load nothing. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
         type: boolean
         required: false
         default: true
       vectors:
-        description: "ops, export-load with embeddings: vecf32, plain or skip (none for the dry run and for every other command)"
+        description: "ops, export-load with embeddings: vecf32, plain or skip (none for the dry run; any other command refuses a value other than none)"
         type: choice
         required: false
         default: "none"
@@ -592,10 +592,16 @@ jobs:
         run: |
           set -euo pipefail
           [ "${VECTORS}" != "none" ] || VECTORS=""
-          case "${COMMAND}" in probe|statement-run|export-load) ;; *) echo "::error::command must be probe, statement-run or export-load (got '${COMMAND}')"; exit 1 ;; esac
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes) ;; *) echo "::error::command must be probe, statement-run, export-load or ensure-vector-indexes (got '${COMMAND}')"; exit 1 ;; esac
           printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
           if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
             echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
+          fi
+          if [ "${COMMAND}" != "export-load" ] && [ -n "${VECTORS}" ]; then
+            echo "::error::vectors applies to export-load only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
+            echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
           fi
 
       - name: Configure AWS credentials (CloudFormation deploy role)

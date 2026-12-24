@@ -51,6 +51,8 @@ PLANES = {
 }
 GRAPH_LAYER_MARKER = "io-kit-graph"
 ENGINE_VAR = "GRAPH_ENGINE"
+DUAL_WRITE_VAR = "GRAPH_DUAL_WRITE_GRAPH"  # ENC-TSK-T84-1G: guarded like the engine variable, on two callers only
+DUAL_WRITE_CALLERS = frozenset({"GraphSyncFunction", "GraphHealthMetricsFunction"})
 CONNECTION_PREFIX = "FALKORDB_"
 IMPLICIT_ENGINE = "neo4j"
 # Functions that open the graph through open_repository and read GRAPH_ENGINE (ENC-TSK-T84-0U): the engine sites exist on
@@ -189,7 +191,7 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
                     walk(sub, g, where)
                 return
             for k, v in node.items():
-                if k in (ENGINE_VAR,) or str(k).startswith(CONNECTION_PREFIX):
+                if k in (ENGINE_VAR, DUAL_WRITE_VAR) or str(k).startswith(CONNECTION_PREFIX):
                     own = isinstance(v, dict) and isinstance(v.get("Fn::If"), list) and v["Fn::If"][:1] and v["Fn::If"][0] in allowed
                     if not (guarded or own):
                         failures.append(f"{where}: {k} is set outside a plane-keyed condition")
@@ -208,6 +210,10 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
             variables = (((res.get("Properties") or {}).get("Environment") or {}).get("Variables") or {})
             if res.get("Type") == "AWS::Lambda::Function" and ENGINE_VAR in variables:
                 carriers.add(lid)
+    dual = {lid for lid, res in (template.get("Resources") or {}).items() if isinstance(res, dict)
+            and DUAL_WRITE_VAR in ((((res.get("Properties") or {}).get("Environment") or {}).get("Variables")) or {})}
+    if dual != DUAL_WRITE_CALLERS:
+        failures.append(f"{DUAL_WRITE_VAR} sites are on {sorted(dual)} but must be exactly {sorted(DUAL_WRITE_CALLERS)}")
     if carriers != GRAPH_CALLERS:
         failures.append(
             f"GRAPH_ENGINE sites are on {sorted(carriers)} but the graph callers are {sorted(GRAPH_CALLERS)}; "
@@ -225,6 +231,11 @@ def check_stage_declaration(env_file: Path, expected: Dict[str, str]) -> List[st
         return [f"{env_file.name} declares no graph_engine_stage"]
     if m.group(1) != expected["gamma"]:
         return [f"{env_file.name} graph_engine_stage={m.group(1)!r} but expected_graph_engine.gamma={expected['gamma']!r}"]
+    k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z][A-Za-z0-9_-]{0,63}|)[\"']?\s*(?:#.*)?$", env_file.read_text(), re.M)
+    if not k:
+        return [f"{env_file.name} declares no graph_dual_write_graph"]
+    if m.group(1) != "neo4j" and not k.group(1):
+        return [f"{env_file.name} graph_dual_write_graph is empty at stage {m.group(1)!r}"]
     return []
 
 

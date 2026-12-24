@@ -11444,6 +11444,59 @@ async def _component_get(args: dict) -> list[TextContent]:
     return _result_text(_coordination_api_request("GET", f"/components/{urllib.parse.quote(cid, safe='')}"))
 
 
+# ENC-TSK-U25-0E (BRD DOC-1CF837073748 R2.5): the ownership reads. Thin wrappers over coordination_api
+# GET /components; the server owns every rule.
+
+async def _component_list(args: dict) -> list[TextContent]:
+    """component.list: the components of a project with their claims."""
+    project_id = str(args.get("project_id") or "").strip()
+    if not project_id:
+        return _result_text({"error": "Field 'project_id' is required."})
+    resp = _coordination_api_request("GET", "/components", query={"project_id": project_id})
+    rows = resp.get("components") if isinstance(resp, dict) else None
+    if not isinstance(rows, list):
+        return _result_text(resp)
+    # The route has no lifecycle_status filter, so it is applied here.
+    wanted = str(args.get("lifecycle_status") or "").strip()
+    items = [
+        {
+            "component_id": row.get("component_id"),
+            "component_name": row.get("component_name"),
+            "lifecycle_status": row.get("lifecycle_status"),
+            "required_transition_type": row.get("required_transition_type") or row.get("transition_type"),
+            "ownership_claims": row.get("ownership_claims") or [],
+        }
+        for row in rows
+        if not wanted or row.get("lifecycle_status") == wanted
+    ]
+    return _result_text({"success": True, "project_id": project_id, "components": items, "count": len(items)})
+
+
+async def _component_owner(args: dict) -> list[TextContent]:
+    """component.owner: which component owns each path of a repository."""
+    repo = str(args.get("repo") or "").strip()
+    if not repo:
+        return _result_text({"error": "Field 'repo' is required."})
+    paths = args.get("paths") or []
+    if not isinstance(paths, list):
+        return _result_text({"error": "Field 'paths' must be a list of file paths."})
+    path = args.get("path")
+    if path and path not in paths:
+        paths = [path, *paths]
+    if not paths:
+        return _result_text({"error": "Give 'path' or 'paths'."})
+    query = {"kind": "ownership", "repo": repo, "paths": json.dumps(paths)}
+    return _result_text(_coordination_api_request("GET", "/components", query=query))
+
+
+async def _component_manifest(args: dict) -> list[TextContent]:
+    """component.manifest: the claims, companion list and hash of one repository."""
+    repo = str(args.get("repo") or "").strip()
+    if not repo:
+        return _result_text({"error": "Field 'repo' is required."})
+    return _result_text(_coordination_api_request("GET", "/components", query={"kind": "ownership", "repo": repo}))
+
+
 # ============================================================================
 # ENC-FTR-154 / ENC-TSK-T49: governed pings. Thin wrappers over coordination_api
 # /pings routes; the server owns validation, the condition check and the push.
@@ -11974,11 +12027,22 @@ async def _component_propose(args: dict) -> list[TextContent]:
     payload: Dict[str, Any] = {
         "display_name": args.get("display_name", ""),
         "project_id": args.get("project_id", ""),
-        "source_paths": args.get("source_paths", []),
         "description": args.get("description", ""),
-        "requested_minimum_transition_type": args.get("requested_minimum_transition_type", ""),
         "governance_hash": args.get("governance_hash", ""),
     }
+    # ENC-TSK-U25-0E: a repository manifest proposal (ruling D1) has no paths or floor of its own.
+    if args.get("proposal_type") != "manifest":
+        payload["source_paths"] = args.get("source_paths", [])
+        payload["requested_minimum_transition_type"] = args.get("requested_minimum_transition_type", "")
+    # Passed on whenever the caller supplies them, empty values included: the server owns every rule.
+    if args.get("ownership_claims") is not None:
+        payload["ownership_claims"] = args["ownership_claims"]
+    if args.get("proposal_type") is not None:
+        payload["proposal_type"] = args["proposal_type"]
+    if args.get("repo") is not None:
+        payload["repo"] = args["repo"]
+    if args.get("changes") is not None:
+        payload["changes"] = args["changes"]
     if args.get("proposing_agent_session_id"):
         payload["proposing_agent_session_id"] = args["proposing_agent_session_id"]
     if args.get("category"):
@@ -12356,6 +12420,9 @@ _TOOL_HANDLERS = {
     "github_pr_ready": _github_pr_ready,
     "github_pr_label": _github_pr_label,
     "component_get": _component_get,
+    "component_list": _component_list,
+    "component_owner": _component_owner,
+    "component_manifest": _component_manifest,
     # ENC-FTR-076 v2 / ENC-TSK-F40: state machine + edge + lifecycle actions
     "component_advance": _component_advance,
     "component_revert": _component_revert,
