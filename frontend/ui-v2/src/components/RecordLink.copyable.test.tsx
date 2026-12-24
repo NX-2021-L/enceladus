@@ -16,8 +16,8 @@ vi.mock('../routes/recordLink', () => ({
   resolveRecordTarget: (id: string) => (id.startsWith('ENC-') ? { to: '/t', params: {} } : null),
 }))
 
-/** ENC-TSK-R80-0H / ENC-FTR-151 AC-5 -- `copyable` prop on the shared RecordLink. */
-describe('RecordLink copyable', () => {
+/** ENC-TSK-R80-0H / ENC-FTR-151 AC-5 and ENC-TSK-U54 -- the shared RecordLink has a copy button by default. */
+describe('RecordLink copy button', () => {
   let container: HTMLDivElement
   let root: Root
   const writeText = vi.fn().mockResolvedValue(undefined)
@@ -35,13 +35,13 @@ describe('RecordLink copyable', () => {
     container.remove()
   })
 
-  it('renders no copy button by default', () => {
-    act(() => root.render(<RecordLink id="ENC-TSK-1" />))
+  it('leaves the button out only when a call site says why', () => {
+    act(() => root.render(<RecordLink id="ENC-TSK-1" noCopy="the reason" />))
     expect(container.querySelector('[aria-label^="Copy"]')).toBeNull()
   })
 
   it('renders a sibling copy button right of the link that copies the bare id, even with custom children', async () => {
-    act(() => root.render(<RecordLink id="ENC-TSK-1" copyable>See task</RecordLink>))
+    act(() => root.render(<RecordLink id="ENC-TSK-1">See task</RecordLink>))
     const link = container.querySelector('a') as HTMLAnchorElement
     const btn = container.querySelector('[aria-label="Copy ENC-TSK-1"]') as HTMLButtonElement
     expect(btn.tagName).toBe('BUTTON')
@@ -54,7 +54,7 @@ describe('RecordLink copyable', () => {
   })
 
   it('also copies when the id cannot be resolved to a link (plain span)', () => {
-    act(() => root.render(<RecordLink id="NOPE-1" copyable />))
+    act(() => root.render(<RecordLink id="NOPE-1" />))
     expect(container.querySelector('a')).toBeNull()
     expect(container.querySelector('[aria-label="Copy NOPE-1"]')).not.toBeNull()
   })

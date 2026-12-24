@@ -16,23 +16,23 @@ import { CopyIdButton } from './CopyIdButton'
  * than a dead or guessed link — link-styled-but-inert is the defect class
  * this component exists to end (ENC-ISS-717/723/724/725).
  *
- * ENC-TSK-R80-0H / ENC-FTR-151 AC-5: `copyable` appends a copy button to the
- * right of the ID that copies the bare id (not the link text) without
- * navigating. The button is a sibling of the anchor, never nested in it.
+ * ENC-FTR-151 AC-5 / ENC-TSK-U54: a copy button always follows the link. It copies the
+ * bare id (not the link text) without navigating, and it is a sibling of the anchor,
+ * never nested in it. `noCopy` takes it away and needs the reason in words; the only
+ * good one is that the same id already has a button right beside it.
  */
 export function RecordLink({
   id,
   recordType,
   className,
   children,
-  copyable = false,
+  noCopy,
 }: {
   id: string
   recordType?: string
   className?: string
   children?: ReactNode
-  /** Render a copy-ID button immediately right of the link. */
-  copyable?: boolean
+  noCopy?: string
 }) {
   const { data: projects = [] } = useQuery(projectRegistryQueryOptions)
   const target = resolveRecordTarget(id, projects, recordType)
@@ -43,7 +43,7 @@ export function RecordLink({
   ) : (
     <span className={className}>{children ?? id}</span>
   )
-  if (!copyable) return link
+  if (noCopy) return link
   return (
     <span className="enc-record-link-copyable">
       {link}

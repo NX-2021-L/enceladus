@@ -196,12 +196,9 @@ button.ev2-rc:focus-visible {
   }
 }
 
-/* ENC-TSK-U41 (design hand-back DOC-3B0EBD88F202): on phones a feed row is read, not worked on. No copy button (the
- * record's own bubble has it), the title on up to two lines, and small text no smaller than 12px. */
+/* ENC-TSK-U41 (design hand-back DOC-3B0EBD88F202): on phones the title takes up to two lines and small text is no
+ * smaller than 12px. The copy button stays, at every width (ENC-FTR-151, ENC-TSK-U54). */
 @media (max-width: 48rem) {
-  .ev2-rc--feed .ev2-copy {
-    display: none;
-  }
   .ev2-rc--feed .ev2-rc__feed-title {
     display: -webkit-box;
     -webkit-box-orient: vertical;

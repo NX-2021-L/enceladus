@@ -2505,8 +2505,26 @@ class EmptyGraphTests(unittest.TestCase):
         self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})  # the positive case, so a refusal means something
         self.assertEqual(self._guard("enceladus-trial", "enceladus-trial")["env_stage"], "neo4j")
 
-    def test_the_real_repo_files_pass_while_gamma_is_at_neo4j(self):
-        self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+    def test_the_real_repo_files_follow_the_stage_they_state(self):
+        # ENC-TSK-U60: reads the repo's REAL stage, so the test is true at every stage: at neo4j (in both files) the guard passes,
+        # at anything else it refuses. The two cases are also pinned on copied files below, so both are tested whatever the repo says.
+        with open(ops._repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            manifest_stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+        with open(ops._repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+        env_stage = m.group(1) if m else None
+        if manifest_stage == "neo4j" and env_stage == "neo4j":
+            self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        else:
+            with self.assertRaises(ops.EmptyRefused):
+                ops.empty_graph_guards("g", "g")
+
+    def test_both_stage_cases_on_copied_files(self):
+        self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        for kw in ({"manifest_stage": "dual-write", "env_stage": "dual-write"}, {"manifest_stage": "dual-write"}, {"env_stage": "dual-write"},
+                   {"manifest_stage": "falkordb", "env_stage": "falkordb"}):
+            with self.assertRaises(ops.EmptyRefused, msg=kw):
+                self._guard(**kw)
 
     def test_the_cli_refuses_prod_and_a_missing_confirmation_and_sends_nothing(self):
         with self.assertRaises(SystemExit):

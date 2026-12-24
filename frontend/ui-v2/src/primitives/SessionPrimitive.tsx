@@ -3,6 +3,8 @@ import { Bot } from 'lucide-react'
 import type { Session, SessionWorklogEntry } from '../types/session'
 import { PrimitiveCard } from '../components/PrimitiveCard'
 import { KeyValuePairs } from '../design-system'
+import { RecordId } from '../components/RecordId'
+import { TextWithIds } from '../components/TextWithIds'
 
 /**
  * SessionPrimitive — ENC-TSK-L35 (B67 PWA2.0 session detail + worklog
@@ -57,9 +59,9 @@ export function SessionPrimitive({ record }: { record: Session }) {
         <KeyValuePairs
           columns={2}
           items={[
-            { label: 'Session ID', value: record.session_id, mono: true },
-            { label: 'Agent Type', value: record.agent_type_id, mono: true },
-            { label: 'Parent Session', value: record.parent_session_id || 'root', mono: true },
+            { label: 'Session ID', value: <RecordId id={record.session_id} className="" />, mono: true },
+            { label: 'Agent Type', value: <TextWithIds text={record.agent_type_id || '—'} />, mono: true },
+            { label: 'Parent Session', value: <TextWithIds text={record.parent_session_id || 'root'} />, mono: true },
             { label: 'Runtime', value: record.runtime },
             { label: 'Status', value: record.status },
             { label: 'Created At', value: record.created_at || '—', mono: true },
@@ -119,7 +121,7 @@ export function SessionPrimitive({ record }: { record: Session }) {
                 </td>
                 <td style={worklogCellStyle}>
                   {entry.source_record_type && entry.source_record_id
-                    ? `${entry.source_record_type}:${entry.source_record_id}`
+                    ? <>{entry.source_record_type}:<RecordId id={entry.source_record_id} className="" /></>
                     : '—'}
                 </td>
                 <td style={worklogCellStyle}>{entry.description}</td>
