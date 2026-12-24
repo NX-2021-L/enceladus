@@ -119,8 +119,10 @@ PASSTHROUGH_TOOLS = frozenset({
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_commit_create"})
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_run_jobs", "github_run_list", "component_owner"})
+ALIAS_REQUIRED_TOOLS = frozenset({
+    "telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_commit_create",
+    "github_run_jobs", "github_run_list", "component_owner",
+})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search

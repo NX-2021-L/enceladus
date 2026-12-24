@@ -493,6 +493,46 @@ class WriteTests(Base):
         self.assertEqual((resp["statusCode"], code_of(resp)), (409, "OWNERSHIP_CHANGED"), resp["body"])
         self.assertEqual(self.row("comp-old")["required_transition_type"], "code")
 
+    def test_a_row_changed_during_approve_revert_or_delete_answers_changed_not_missing(self):
+        delete = self.ddb.delete_item
+        reason = {"reverted_reason": "no longer wanted"}
+        calls = {
+            "approve": ("update_item", lambda cid: L._handle_components_approve(cid, event({}), HUMAN)),
+            "revert": ("update_item", lambda cid: L._handle_components_revert(cid, event(reason), HUMAN)),
+            "delete": ("delete_item", lambda cid: L._handle_components_delete(cid, event(), HUMAN)),
+        }
+        other, archived = {"status": "deprecated"}, {"lifecycle_status": "archived"}
+        for name, change, expected in (
+            ("approve", other, 409), ("approve", None, 404),
+            ("revert", other, 409), ("revert", None, 404), ("revert", archived, 404),
+            ("delete", other, 409), ("delete", None, 404),
+        ):
+            with self.subTest(call=name, change=change):
+                write, call = calls[name]
+                cid = f"comp-{name}"
+                before = component(  # documentation: the one type that may hold no claim
+                    cid, project_id=name, required_transition_type="documentation", transition_type="documentation",
+                    component_class="meta", component_address_class="meta", component_address=f"meta:{cid}",
+                    lifecycle_status="proposed" if name == "approve" else "production",
+                )
+                left = {**before, **change} if change else None
+                self.seed(before)
+                real = getattr(self.ddb, write)
+
+                def racing(**kwargs):
+                    if left:
+                        self.seed(left)
+                    else:
+                        delete(TableName=L.COMPONENTS_TABLE, Key={"component_id": {"S": cid}})
+                    return real(**kwargs)
+
+                with mock.patch.object(self.ddb, write, racing):
+                    resp = call(cid)
+                self.assertEqual(resp["statusCode"], expected, resp["body"])
+                if expected == 409:
+                    self.assertEqual(code_of(resp), "OWNERSHIP_CHANGED")
+                self.assertEqual(self.row(cid), left)
+
     def test_nested_directories_are_allowed_only_between_rows_with_claims(self):
         self.seed(component("comp-elr", claims_of("tools/elr/**"), component_repo_dir="tools/elr"),
                   component("comp-loose", component_repo_dir="rows/loose"),

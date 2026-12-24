@@ -10726,6 +10726,13 @@ def _reject_component_proposal(
     )
 
 
+def _component_changed(component_id: str) -> Dict[str, Any]:
+    """409: the row is still there, but no longer what this write was judged on (ENC-TSK-U25-0F)."""
+    return _ownership_api.refuse(
+        "OWNERSHIP_CHANGED", f"Component '{component_id}' changed while it was being written; retry."
+    ).response(_HOST)
+
+
 def _handle_components_approve(
     component_id: str, event: Dict[str, Any], claims: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -10884,6 +10891,8 @@ def _handle_components_approve(
         if not existing:
             return _error(404, f"Component '{component_id}' not found")
         current = _ddb_to_py(existing).get("lifecycle_status") or "active"
+        if current == "proposed":
+            return _component_changed(component_id)
         return _error(
             409,
             f"Component '{component_id}' cannot be approved from lifecycle_status='{current}' (expected 'proposed')",
@@ -14765,6 +14774,8 @@ def _handle_components_revert(
         ).get("Item")
         if not existing:
             return _error(404, f"Component '{component_id}' not found")
+        if str(_ddb_to_py(existing).get("lifecycle_status") or "").strip().lower() not in _COMPONENT_LIFECYCLE_OPAQUE_STATUSES:
+            return _component_changed(component_id)
         # Already archived — 404 per opacity contract.
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
@@ -15087,9 +15098,7 @@ def _handle_components_update(
         return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
         if patch and _get_component_record(component_id):
-            return _ownership_api.refuse(
-                "OWNERSHIP_CHANGED", f"Component '{component_id}' changed while it was being written; retry."
-            ).response(_HOST)
+            return _component_changed(component_id)
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
         logger.exception("components_update failed")
@@ -15122,6 +15131,8 @@ def _handle_components_delete(
     except _ownership_api.Refused as refused:
         return refused.response(_HOST)
     except ddb.exceptions.ConditionalCheckFailedException:
+        if _get_component_record(component_id):
+            return _component_changed(component_id)
         return _error(404, f"Component '{component_id}' not found")
     except Exception as exc:
         logger.exception("components_delete failed")
