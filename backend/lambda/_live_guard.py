@@ -15,10 +15,11 @@ What this guard does, once per process, before any test module is imported:
    turns the exit status red if an attempt was made and not declared with expect_refusals(),
    even if something swallowed the exception.
 
-Every function folder under backend/lambda carries a conftest.py that loads this file by
-path, so the guard is active when pytest is started inside one function's folder (pytest
-only loads a parent conftest.py down from its rootdir). test_live_guard_u46.py (in
-code_read, which CI runs whole) proves the refusal and that no folder lacks the conftest.
+backend/lambda/conftest.py loads this file by path, and backend/lambda/pytest.ini makes backend/lambda the pytest
+rootdir whenever pytest starts in or under it, so the guard is active when pytest is started inside one
+function's folder (pytest loads a parent conftest.py only down from its rootdir). It is NOT active under
+`python -m unittest` (no conftest is read; ENC-ISS-991 open remainder). code_read/test_live_guard_u46.py (CI
+runs that folder whole) proves the refusal, the ini and conftest, and that no function folder has an ini of its own.
 """
 from __future__ import annotations
 
