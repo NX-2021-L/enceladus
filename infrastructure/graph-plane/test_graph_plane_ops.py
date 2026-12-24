@@ -936,6 +936,26 @@ class FunctionSinkTests(unittest.TestCase):
             ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
 
 
+class _FakeTime:
+    """A clock that only moves when the code sleeps: the wait loops run in no real time."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+
+def _vec_rows(status_by_label):
+    return [{"label": l, "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": st}
+            for l, st in status_by_label.items()]
+
+
 class EnsureIndexesTests(unittest.TestCase):
     def test_spec_is_derived_from_the_code_that_writes_embeddings(self):
         spec = ops.derived_index_spec()
@@ -957,7 +977,8 @@ class EnsureIndexesTests(unittest.TestCase):
 
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
         fn.query = q
-        ev = ops.ensure_vector_indexes(fn)
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
         out = {r["label"]: r["outcome"] for r in ev["indexes"]}
         self.assertEqual(out["Task"], "created")
         self.assertEqual(out["Issue"], "already_existed")
@@ -966,13 +987,67 @@ class EnsureIndexesTests(unittest.TestCase):
         self.assertTrue(all("dimension: 256, similarityFunction: 'cosine'" in c
                             for c in calls if c.startswith("CREATE VECTOR INDEX")))
 
-    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+    LABELS = ("Task", "Issue", "Feature", "Plan", "Lesson", "Document")
+
+    def _fn(self, statuses_by_read):
+        """db.indexes() answers statuses_by_read[i] on its i-th read (the last one repeats); CREATE says the index already exists."""
+        reads = []
+
+        def q(c, p=None, graph=None):
+            if c.startswith("CREATE VECTOR"):
+                raise RuntimeError("Index already exists")
+            if c == "CALL db.indexes()":
+                reads.append(1)
+                return _vec_rows(statuses_by_read[min(len(reads), len(statuses_by_read)) - 1])
+            raise AssertionError(c)
+
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
-        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("Index already exists")) \
-            if c.startswith("CREATE VECTOR") else []
-        ev = ops.ensure_vector_indexes(fn)
+        fn.query = q
+        fn.reads = reads
+        return fn
+
+    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        fn, ft = self._fn([ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
         self.assertTrue(ev["passed"])
         self.assertEqual({r["outcome"] for r in ev["indexes"]}, {"already_existed"})
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (1, 0.0))
+
+    def test_an_index_that_becomes_ready_on_the_third_read_passes_and_the_wait_is_in_the_evidence(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        building = dict(ready, Task="[Indexing] 0/5114: UNDER CONSTRUCTION")
+        fn, ft = self._fn([building, building, ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertTrue(ev["passed"])
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (3, 6.0))
+        self.assertEqual(ev["not_operational_after_wait"], [])
+
+    def test_an_index_that_never_becomes_ready_fails_and_is_named_with_its_status(self):
+        building = {l: "OPERATIONAL" for l in self.LABELS}
+        building["Task"] = "[Indexing] 0/5114: UNDER CONSTRUCTION"
+        fn, ft = self._fn([building]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=30.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])  # every create was fine; the index is not ready
+        self.assertEqual(ev["not_operational_after_wait"], [{"label": "Task", "property": "embedding",
+                                                             "status": "[Indexing] 0/5114: UNDER CONSTRUCTION"}])
+        self.assertEqual(ev["wait"]["limit_s"], 30.0)
+        self.assertGreaterEqual(ev["wait"]["waited_s"], 30.0)
+        self.assertLessEqual(max(ft.sleeps), ops.INDEX_WAIT_STEP_S)
+
+    def test_an_index_missing_from_the_engines_list_is_not_ready(self):
+        fn, ft = self._fn([{l: "OPERATIONAL" for l in self.LABELS if l != "Plan"}]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["not_operational_after_wait"][0]["label"], "Plan")
+
+    def test_an_unreadable_list_fails(self):
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("down")) if c == "CALL db.indexes()" else []
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(len(ev["not_operational_after_wait"]), 6)
 
     def test_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
@@ -1072,8 +1147,9 @@ class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vect
 
     def test_apply_creates_the_missing_ones_waits_until_operational_and_times_before_and_after(self):
         e = self._E(indexing_polls=2)
-        waits = []
-        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=waits.append)
+        ft = _FakeTime()
+        waits = ft.sleeps
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
         self.assertTrue(ev["passed"])
         self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "created"])
         self.assertTrue(waits)  # it polled db.indexes() until the indexes were operational
@@ -1085,20 +1161,23 @@ class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vect
     def test_apply_is_idempotent_and_finds_what_the_adapter_made(self):
         existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["RANGE"]}, "status": "OPERATIONAL"}]
         e = self._E(existing=existing)
-        ev = ops.ensure_indexes(e, self.SHAPES, apply=True)
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
         self.assertEqual([c["label"] for c in ev["created"]], ["Project"])  # Task was present: not touched
         self.assertTrue(ev["passed"])
-        again = ops.ensure_indexes(e, self.SHAPES, apply=True)
+        again = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
         self.assertEqual(again["created"], [])
         self.assertTrue(again["passed"])
 
     def test_an_error_or_an_index_that_never_turns_operational_is_red(self):
         e = self._E(fail={("Task", "record_id"): "boom"})
-        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, wait_s=2.0, sleep=lambda s: None)
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, wait_s=2.0, sleep=ft.sleep, clock=ft.clock)
         self.assertFalse(ev["passed"])
         self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "error"])
         slow = self._E(indexing_polls=10 ** 6)
-        ev2 = ops.ensure_indexes(slow, self.SHAPES, apply=True, wait_s=6.0, sleep=lambda s: None)
+        ft2 = _FakeTime()
+        ev2 = ops.ensure_indexes(slow, self.SHAPES, apply=True, wait_s=6.0, sleep=ft2.sleep, clock=ft2.clock)
         self.assertFalse(ev2["passed"])
         self.assertEqual(len(ev2["not_operational_after_wait"]), 2)
 
@@ -1108,7 +1187,8 @@ class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vect
         self.assertIn("Task", [m["label"] for m in ev["missing_before"]])
 
     def test_an_empty_graph_has_no_timing(self):
-        ev = ops.ensure_indexes(self._E(nodes=0), self.SHAPES, apply=True)
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(self._E(nodes=0), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
         self.assertIsNone(ev["timing_before"])
         self.assertNotIn("timing_after", ev)
 

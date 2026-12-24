@@ -887,9 +887,48 @@ def derived_index_spec() -> List[Tuple[str, str, int]]:
     return spec
 
 
-def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None
-                          ) -> Dict[str, Any]:
-    """Idempotent: create each cosine vector index, report created / already_existed / error per label."""
+INDEX_WAIT_S = 300.0      # upper limit: an index on this graph builds in seconds to a few minutes, and a search on one that is not ready
+INDEX_WAIT_STEP_S = 3.0   # gives missing or no hits WITHOUT an error (run 51570227526 said passed while Task read "[Indexing] 0/5114")
+
+
+def _status_text(row: Optional[Dict[str, Any]]) -> str:
+    return "(no such index in the engine's list)" if row is None else str(row.get("status", "")) or "(the engine reports no status)"
+
+
+def wait_until_operational(fn: "GraphFunction", not_ready: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]],
+                           wait_s: float = INDEX_WAIT_S, step_s: float = INDEX_WAIT_STEP_S,
+                           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic
+                           ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Read CALL db.indexes() until not_ready(rows) is empty or wait_s seconds have passed. Returns (the last rows, what is still not
+    ready, {waited_s, reads, limit_s}). Only the engine's own word OPERATIONAL counts as ready."""
+    t0 = clock()
+    reads = 0
+    while True:
+        rows = fn.query("CALL db.indexes()")
+        reads += 1
+        pending = not_ready(rows)
+        waited = clock() - t0
+        if not pending or waited >= wait_s:
+            return rows, pending, {"waited_s": round(waited, 1), "reads": reads, "limit_s": wait_s}
+        sleep(min(step_s, max(wait_s - waited, 0.0)))
+
+
+def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or []
+        props = props if isinstance(props, list) else [props]
+        if label in labels and prop in props and "vector" in json.dumps(r.get("types") or {}).lower():
+            return r
+    return None
+
+
+def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None,
+                          wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
+                          clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """Idempotent: create each cosine vector index, report created / already_existed / error per label, then read the engine's list
+    until every wanted index is OPERATIONAL (an index still under construction answers a search with no hits and no error)."""
     spec = spec if spec is not None else derived_index_spec()
     results: List[Dict[str, Any]] = []
     for label, prop, dim in spec:
@@ -907,11 +946,25 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
         results.append(row)
     evidence: Dict[str, Any] = {"command": "ensure-vector-indexes", "graph": fn.graph, "indexes": results,
                                 "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS"}
+
+    def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = []
+        for label, prop, _dim in spec:
+            r = _vector_row(rows, label, prop)
+            if r is None or str(r.get("status", "")).upper() != "OPERATIONAL":
+                out.append({"label": label, "property": prop, "status": _status_text(r)})
+        return out
+
     try:
-        evidence["engine_index_list"] = fn.query("CALL db.indexes()")
-    except Exception as exc:  # noqa: BLE001 - informational
+        rows, pending, waited = wait_until_operational(fn, not_ready, wait_s, sleep=sleep, clock=clock)
+        evidence["engine_index_list"] = rows
+        evidence["wait"] = waited
+        evidence["not_operational_after_wait"] = pending
+    except Exception as exc:  # noqa: BLE001 - without the list nothing can be proven ready
         evidence["engine_index_list"] = f"unavailable: {str(exc)[:150]}"
-    evidence["passed"] = bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+        evidence["not_operational_after_wait"] = [{"label": l, "property": p, "status": "(the list could not be read)"} for l, p, _d in spec]
+    evidence["passed"] = (bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
+                          and not evidence["not_operational_after_wait"])
     return evidence
 
 
@@ -1317,7 +1370,7 @@ def _index_rows(fn: "GraphFunction") -> List[Dict[str, Any]]:
 
 
 def _is_operational(row: Dict[str, Any]) -> bool:
-    return str(row.get("status", "")).upper() in ("OPERATIONAL", "")  # an engine that reports no status is read as operational
+    return str(row.get("status", "")).upper() == "OPERATIONAL"  # only the engine's own word counts (run 51570227526: "[Indexing] 0/5114")
 
 
 def _covers(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
@@ -1347,7 +1400,8 @@ def _timed_lookup(fn: "GraphFunction", label: str, prop: str, value: Any, repeat
 
 
 def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_summary: Optional[Dict[str, Any]] = None,
-                   apply: bool = False, wait_s: float = 60.0, sleep: Callable[[float], None] = time.sleep) -> Dict[str, Any]:
+                   apply: bool = False, wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
+                   clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
     """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
     exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
     timed before and after, when the graph holds data."""
@@ -1394,19 +1448,19 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
                 row["error"] = msg[:300]
         results.append(row)
     ev["created"] = results
-    waited = 0.0
-    after_rows: List[Dict[str, Any]] = []
-    while True:
-        after_rows = _index_rows(fn)
-        pending = [k for k in sorted(wanted) if (_covers(after_rows, k[0], k[1]) is None
-                                                 or not _is_operational(_covers(after_rows, k[0], k[1]) or {}))]
-        if not pending or waited >= wait_s:
-            break
-        sleep(2.0)
-        waited += 2.0
+    def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = []
+        for k in sorted(wanted):
+            r = _covers(rows, k[0], k[1])
+            if r is None or not _is_operational(r):
+                out.append({"label": k[0], "property": k[1], "status": _status_text(r)})
+        return out
+
+    after_rows, pending, waited = wait_until_operational(fn, not_ready, wait_s, sleep=sleep, clock=clock)
     ev["indexes_after"] = after_rows
-    ev["not_operational_after_wait"] = [{"label": k[0], "property": k[1]} for k in pending]
-    ev["waited_s"] = waited
+    ev["not_operational_after_wait"] = pending
+    ev["wait"] = waited
+    ev["waited_s"] = waited["waited_s"]
     if probe_key:
         ev["timing_after"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
     ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted))
