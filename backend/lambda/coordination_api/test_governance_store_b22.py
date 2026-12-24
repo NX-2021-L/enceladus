@@ -7,6 +7,7 @@ Reads stay legacy (CONTENT_STORE_READ=legacy).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -78,7 +79,7 @@ class FakeS3:
         return [(c[1], c[2]) for c in self.calls if c[0] == op]
 
 
-def _event(file_name="agents.md", content="# agents v2\n"):
+def _event(file_name="agents.md", content="# agents v2\n", **extra):
     return {
         "rawPath": f"/api/v1/governance/{file_name}",
         "body": json.dumps({
@@ -86,6 +87,7 @@ def _event(file_name="agents.md", content="# agents v2\n"):
             "content": content,
             "change_summary": "b22 test",
             "governance_hash": HASH,
+            **extra,
         }),
     }
 
@@ -114,6 +116,10 @@ class _Base(unittest.TestCase):
         self.addCleanup(setattr, coordination_lambda, "_GOVERNANCE_STORE", None)
 
     def update(self, **kw):
+        # ENC-ISS-976: a well-behaved writer names the live version it started from.
+        live = self.s3.objects.get((LEGACY, f"governance/live/{kw.get('file_name', 'agents.md')}"))
+        if live is not None:
+            kw.setdefault("if_match", hashlib.sha256(live).hexdigest())
         return coordination_lambda._handle_governance_update(_event(**kw))
 
 

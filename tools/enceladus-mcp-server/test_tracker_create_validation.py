@@ -539,6 +539,41 @@ def test_governance_update_blocks_on_existing_read_failure():
     )
 
 
+def test_governance_update_forwards_if_match_and_passes_a_stale_refusal_back():
+    """ENC-ISS-976: the base the writer named reaches the API, and its refusal reaches the writer."""
+    live = "e" * 64
+    transport = _FakeGovernanceTransport(
+        http_error=(
+            412,
+            {
+                "success": False,
+                "error": "agents.md changed after the version you edited. Nothing was written.",
+                "error_envelope": {
+                    "code": "PRECONDITION_FAILED",
+                    "message": "agents.md changed after the version you edited. Nothing was written.",
+                    "retryable": False,
+                    "details": {"live_content_hash": live},
+                },
+            },
+        )
+    )
+    result = _call_governance_update(
+        {
+            "governance_hash": "a" * 64,
+            "file_name": "agents.md",
+            "content": "# new",
+            "change_summary": "test update",
+            "if_match": "f" * 64,
+        },
+        transport,
+    )
+
+    assert json.loads(transport.requests[0].data.decode("utf-8"))["if_match"] == "f" * 64
+    assert result.get("success") is False
+    assert "PRECONDITION_FAILED" in json.dumps(result)
+    assert live in json.dumps(result)
+
+
 def test_governance_update_never_reaches_a_host_without_a_test_transport():
     """Guard regression (ENC-ISS-894): with no test transport installed the hermetic conftest blocks the call."""
     with patch.object(server, "_require_governance_hash_envelope", return_value=None), patch.object(
