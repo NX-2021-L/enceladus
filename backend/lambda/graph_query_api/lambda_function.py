@@ -903,6 +903,14 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
         "LIMIT $limit"
     )
 
+    # ENC-TSK-T85-0L: FalkorDB rejects the statement above (a path value inside collect, run 51556532668). Any engine other
+    # than neo4j takes the named-path form; with the engine at neo4j the statement above is sent byte for byte.
+    if getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") != "neo4j":
+        import falkordb_forms as _fforms
+
+        cypher = _fforms.neighbors_cypher(left, right, "|".join(types) if edge_types_param else None, depth,
+                                          float(min_weight) if min_weight else None)
+
     nodes = []
     edges = []
     seen_ids: set = set()

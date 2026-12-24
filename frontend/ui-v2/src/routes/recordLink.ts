@@ -23,6 +23,11 @@ export const DOCUMENT_ROUTE_PATH = '/document/$id'
 export const SESSION_ROUTE_PATH = '/session/$id'
 export const AGENT_ROUTE_PATH = '/agent/$agentTypeId'
 
+/** ENC-ISS-992: pages of the other tracker records a feed row can be (feedRecordTypes.ts). */
+export const ESCALATION_ROUTE_PATH = '/escalations/$escalationId'
+export const RECIPE_ROUTE_PATH = '/recipes/$recipeId'
+export const RECIPE_RUN_ROUTE_PATH = '/recipes/runs/$runId'
+
 /** @deprecated Use trackerRoutePath / documentRoutePath — kept for gradual migration. */
 export const RECORD_ROUTE_PATH: Record<RecordType, string> = {
   ...TRACKER_ROUTE_PATH,

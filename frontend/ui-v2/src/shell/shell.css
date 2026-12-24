@@ -400,6 +400,17 @@
   color: var(--text-display);
 }
 
+/* The notices ("Change failed to save", "App update available") close the frame, so on phones they end above the bubble,
+ * also where a page's actions give it a second row. */
+@media (max-width: 48rem) {
+  .ev2-shell:has(> .ev2-flashbar) {
+    padding-bottom: var(--ev2-bubble-clear);
+  }
+  .ev2-shell:has(> .ev2-flashbar):has(.ev2-bubble__back) {
+    padding-bottom: calc(var(--ev2-bubble-clear) + 2.25rem);
+  }
+}
+
 /* In the bubble's place when its file could not be loaded; bubble.css comes with that file, so this stands alone. */
 @media (max-width: 48rem) {
   .ev2-shell__reload {
