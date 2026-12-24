@@ -121,6 +121,8 @@ class StatementRunTests(unittest.TestCase):
                 return path_rows
             if cypher == ops.WALK_STATEMENT:
                 return walk_rows
+            if "queryNodes" in cypher:
+                return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
             if cypher == ops.ID_PROBE:
                 if fail_probe:
                     raise RuntimeError("no id()")
@@ -149,7 +151,7 @@ class StatementRunTests(unittest.TestCase):
                       fail_probe=True)
         ev = ops.statement_run(fn, "abcdef123456")
         self.assertTrue(ev["passed"])
-        self.assertFalse(ev["checks"][-1]["ok"])
+        self.assertFalse([c for c in ev["checks"] if c["name"] == "id_of_relationship_probe"][0]["ok"])
 
 
 VEC = [0.5] * 40
@@ -215,6 +217,48 @@ class ProbeTests(unittest.TestCase):
 
     def test_probe_wrong_answer_fails(self):
         self.assertFalse(ops.probe(self._fn(rows=[[2]]), "abcdef123456")["passed"])
+
+
+class ShapesTests(unittest.TestCase):
+    def test_golden_file_loads_distinct_statements(self):
+        import os
+        golden = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL)
+        shapes = ops.load_shapes(golden)
+        self.assertGreater(len(shapes), 40)
+        self.assertEqual(len({s["text"] for s in shapes}), len(shapes))
+
+    def test_run_shapes_separates_accepted_rejected_and_neo4j_only(self):
+        shapes = [{"text": "MATCH (n) RETURN n", "params": [], "callers": ["a"]},
+                  {"text": "MATCH (n) WHERE n.k = $k RETURN elementId(n)", "params": ["k"], "callers": ["b"]},
+                  {"text": "CALL gds.graph.list()", "params": [], "callers": ["c"]}]
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("unknown function"))
+                               if "elementId" in p["cypher"] else {"header": [], "rows": []})
+        r = ops.run_shapes(fn, shapes)
+        self.assertEqual((r["accepted"], r["rejected"], r["neo4j_only_refused_by_design"]), (1, 1, 1))
+        self.assertIn("unknown function", r["rejections"][0]["error"])
+
+    def test_fixture_values_by_name(self):
+        self.assertEqual(ops._fixture_value("rids"), [])
+        self.assertEqual(ops._fixture_value("k"), 3)
+        self.assertEqual(ops._fixture_value("project_id"), "x")
+        self.assertEqual(len(ops._fixture_value("embedding")), 8)
+
+    def test_vector_roundtrip_passes_and_fails_loudly(self):
+        def invoke(p):
+            if "queryNodes" in p["cypher"]:
+                return {"header": [[1, "vid"], [1, "score"]], "rows": [[1, 1.0], [3, 0.99]]}
+            return {"header": [], "rows": []}
+
+        self.assertTrue(ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=invoke))["ok"])
+
+        def broken(p):
+            if "VECTOR INDEX" in p["cypher"]:
+                raise RuntimeError("syntax error")
+            return invoke(p)
+
+        r = ops.vector_roundtrip(ops.GraphFunction("gamma", "s", invoke=broken))
+        self.assertFalse(r["ok"])
+        self.assertIn("syntax error", json.dumps(r))
 
 
 class EmitTests(unittest.TestCase):

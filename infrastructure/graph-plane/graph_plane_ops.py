@@ -151,6 +151,97 @@ def _check(name: str, cypher: str, run: Callable[[], List[Dict[str, Any]]],
                 "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
 
+
+# ------------------------------------------------------------------------------------------------
+# statement shapes: every distinct statement the six graph functions send today (the golden capture of the pre-seam tree),
+# run once each with fixture parameters, so the list of what FalkorDB rejects exists BEFORE dual-write is switched on.
+# ------------------------------------------------------------------------------------------------
+GOLDEN_REL = "../../backend/lambda/graph_sync/golden_neo4j_statements_pre_seam_8b76abc4.json"
+NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT", "DROP CONSTRAINT", "CREATE INDEX",
+              "CREATE VECTOR INDEX", "DROP INDEX", "db.labels", "db.relationshipTypes", "db.propertyKeys",
+              "db.schema", "db.index.vector.queryNodes", "apoc.")
+LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch")
+
+
+def _fixture_value(name: str) -> Any:
+    n = name.lower().lstrip("_")
+    if n in ("k", "top_k", "limit", "max_depth", "depth", "n"):
+        return 3
+    if n in ("threshold", "weight", "score", "alpha", "decay"):
+        return 0.5
+    if n in ("embedding", "query_embedding", "vec"):
+        return [0.1] * 8
+    if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
+        return 1
+    if any(n == w or n.endswith("_" + w) or n.endswith(w) for w in LIST_NAMES):
+        return []
+    return "x"
+
+
+def load_shapes(golden_path: str) -> List[Dict[str, Any]]:
+    with open(golden_path, encoding="utf-8") as fh:
+        calls = json.load(fh)
+    seen: Dict[str, Dict[str, Any]] = {}
+    for call in calls:
+        for st in call.get("statements") or []:
+            if "text" not in st:  # a session-open record, not a statement
+                continue
+            text = st["text"]
+            e = seen.setdefault(text, {"text": text, "params": list(st.get("params") or []), "callers": []})
+            if call.get("call") not in e["callers"]:
+                e["callers"].append(call.get("call"))
+    return list(seen.values())
+
+
+def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    ok: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+    neo4j_only: List[Dict[str, Any]] = []
+    for sh in shapes:
+        text = sh["text"]
+        if any(tok in text for tok in NEO4J_ONLY):
+            neo4j_only.append({"text": text[:300], "callers": sh["callers"]})
+            continue
+        params = {name: _fixture_value(name) for name in sh["params"]}
+        try:
+            fn.query(text, params)
+            ok.append({"text": text[:120], "callers": sh["callers"]})
+        except Exception as exc:  # noqa: BLE001 - a rejection is the finding, not a crash
+            rejected.append({"text": text[:600], "callers": sh["callers"], "error": str(exc)[:300]})
+    return {"distinct_statements": len(shapes), "accepted": len(ok), "rejected": len(rejected),
+            "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected,
+            "neo4j_only": neo4j_only}
+
+
+VEC_LABEL = "VecProbe"
+VEC_QUERY = (f"CALL db.idx.vector.queryNodes('{VEC_LABEL}', 'embedding', 2, vecf32([1.0, 0.0, 0.0, 0.0])) "
+             "YIELD node, score RETURN node.vid AS vid, score ORDER BY score")
+
+
+def vector_roundtrip(fn: GraphFunction) -> Dict[str, Any]:
+    """vecf32 property, a cosine vector index and one nearest-neighbour query, as the load will rely on."""
+    steps: List[Dict[str, Any]] = []
+
+    def step(name: str, cypher: str) -> Any:
+        try:
+            rows = fn.query(cypher)
+            steps.append({"name": name, "ok": True})
+            return rows
+        except Exception as exc:  # noqa: BLE001
+            steps.append({"name": name, "ok": False, "error": str(exc)[:300]})
+            return None
+
+    step("create_nodes", f"CREATE (:{VEC_LABEL} {{vid: 1, embedding: vecf32([1.0, 0.0, 0.0, 0.0])}}), "
+                         f"(:{VEC_LABEL} {{vid: 2, embedding: vecf32([0.0, 1.0, 0.0, 0.0])}}), "
+                         f"(:{VEC_LABEL} {{vid: 3, embedding: vecf32([0.9, 0.1, 0.0, 0.0])}})")
+    step("create_index", f"CREATE VECTOR INDEX FOR (n:{VEC_LABEL}) ON (n.embedding) "
+                         "OPTIONS {dimension: 4, similarityFunction: 'cosine'}")
+    rows = step("nearest_neighbour", VEC_QUERY)
+    order = [r.get("vid") for r in rows] if rows else None
+    good = bool(rows) and order[:2] == [1, 3]  # nearest first: itself, then the near twin; the orthogonal one is out
+    return {"steps": steps, "returned_vids": order, "ok": all(x["ok"] for x in steps) and good}
+
+
 def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     scratch = f"{fn.graph}-t83-0d-{run_id[:8]}"
     fn.graph = scratch
@@ -178,6 +269,14 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(_check(
             "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
+        vr = vector_roundtrip(fn)
+        checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        try:
+            import os as _os
+            golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
+            evidence["statement_shapes"] = run_shapes(fn, load_shapes(golden))
+        except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
+            evidence["statement_shapes"] = {"error": str(exc)[:300]}
     finally:
         try:
             fn.query("MATCH (n) DETACH DELETE n")
