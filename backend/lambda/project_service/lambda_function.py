@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +44,12 @@ import boto3
 from boto3.dynamodb.types import TypeDeserializer
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 try:
     import jwt
@@ -965,6 +972,24 @@ _PROJECTS_PATH = re.compile(
 # ---------------------------------------------------------------------------
 
 
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: Dict) -> Optional[Dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None."""
+    method = _event_method(event)
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, reason=reason)
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     method = _event_method(event)
     path = _event_path(event)
@@ -1006,6 +1031,10 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
                 str(exc),
             )
             return _error(401, str(exc))
+        # ENC-TSK-U19: this branch is the session cookie.
+        refused = _cookie_write_refusal(event)
+        if refused:
+            return refused
 
     # Parse path
     path_params = event.get("pathParameters") or {}
