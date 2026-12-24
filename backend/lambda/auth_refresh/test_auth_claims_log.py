@@ -84,7 +84,7 @@ def _callback(monkeypatch, id_token):
 
 def _refresh(monkeypatch, id_token, kit):
     monkeypatch.setattr(lf, "_cognito", _FakeCognito(id_token))
-    headers = {"origin": ORIGIN}
+    headers = {"origin": ORIGIN, "content-type": "application/json"}
     if kit:
         headers["x-requested-with"] = "io-kit"
     return lf.lambda_handler({

@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,6 +51,12 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from boto3.dynamodb.types import TypeDeserializer
+
+try:  # ENC-TSK-U15: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 try:
     import jwt
@@ -342,6 +349,13 @@ def _get_lambda_client():
 # ---------------------------------------------------------------------------
 # CORS + Response helpers
 # ---------------------------------------------------------------------------
+
+
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U15)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
 
 
 def _cors_headers() -> Dict[str, str]:
@@ -1307,6 +1321,15 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict:
     _claims, auth_error = _authenticate(event, required_scopes)
     if auth_error:
         return auth_error
+
+    # ENC-TSK-U15 / ENC-ISS-963: a write on the session cookie must show it was not forged by
+    # another site. Anything that is not the internal key was authenticated from the cookie.
+    cookie = (_claims or {}).get("auth_mode") != "internal-key"
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), cookie)
+    if refused is not None:
+        logger.warning("cookie write refused method=%s path=%s reason=%s", method, path, refused[1])
+        return _error(refused[0], refused[2], reason=refused[1],
+                      code="INVALID_INPUT" if refused[0] == 415 else "PERMISSION_DENIED")
 
     # Parse body
     body = {}

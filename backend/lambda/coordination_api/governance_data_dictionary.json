@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.01",
-  "updated_at": "2026-12-24T02:24:40Z",
-  "last_change_summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed.",
+  "version": "2026-12-24.06",
+  "updated_at": "2026-12-24T04:10:00Z",
+  "last_change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
   "owners": [
     "enceladus-platform"
   ],
@@ -2316,6 +2316,10 @@
             "min": 300
           },
           "usage_guidance": "Lambda env var controlling access token lifetime in seconds. Default 28800 (8h). Set to shorter values for higher-security environments. Do not set below 300s -- shorter values increase re-auth noise without meaningful security benefit."
+        },
+        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
+          "type": "boolean",
+          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
         }
       }
     },
@@ -7848,7 +7852,7 @@
             "content_type_required",
             "origin_not_allowed"
           ],
-          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
+          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN, APP_BASE_URL origin, or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
         }
       },
       "pwa_surface": "Escalations item in the PWA hamburger menu -> /escalations page: pending feed newest-first (target id/title, mutation type, requesting session, justification, fresh diff, prominent drift warning that still permits informed approve/deny), Approve / Deny / Deny-with-Guidance actions, terminal escalations in a collapsed History section. Ships via the comp-enceladus-pwa gamma pipeline.",
@@ -11455,9 +11459,26 @@
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
         }
       }
+    },
+    "auth.cookie_write_guard": {
+      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake and auth_refresh by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
+      "fields": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration only (no address is written in code); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
+  "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12911,6 +12932,16 @@
       "version": "2026-12-24.01",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.05",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U15 (ENC-ISS-963): cookie-authenticated writes on coordination_api, deploy_decide, deploy_intake and the legacy auth refresh refuse requests an HTML form could forge (content_type_required, origin_not_allowed); the three session cookies are SameSite=Lax."
+    },
+    {
+      "version": "2026-12-24.06",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server."
     }
   ]
 }

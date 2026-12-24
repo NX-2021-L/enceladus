@@ -386,6 +386,8 @@ MCP_TOKEN_TTL = int(os.environ.get("ENCELADUS_MCP_TOKEN_TTL", "28800"))
 _REFRESH_TOKEN_TTL = 30 * 24 * 3600
 OAUTH_CLIENT_ID = os.environ.get("ENCELADUS_OAUTH_CLIENT_ID", "")
 OAUTH_CLIENT_SECRET = os.environ.get("ENCELADUS_OAUTH_CLIENT_SECRET", "")
+# ENC-TSK-U16 (ENC-ISS-971): the pre-Cognito sign-in routes are off unless this is "1" or "true".
+LEGACY_OAUTH_ENABLED = os.environ.get("ENCELADUS_LEGACY_OAUTH_ENABLED", "").lower() in ("1", "true")
 
 # Cognito-direct OAuth (ENC-FTR-045): when set, OAuth metadata points directly
 # to Cognito Hosted UI and bearer tokens are validated as Cognito JWTs.
@@ -12818,24 +12820,40 @@ def _handle_cognito_register(event: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _legacy_oauth_refused() -> Dict[str, Any]:
+    """ENC-TSK-U16: the answer of a pre-Cognito sign-in route while it is switched off."""
+    logger.warning("[WARNING] pre-Cognito sign-in route refused: ENCELADUS_LEGACY_OAUTH_ENABLED is off")
+    return {
+        "statusCode": 404,
+        "headers": {"content-type": "application/json", "cache-control": "no-store"},
+        "body": json.dumps({"error": "not_found"}),
+        "isBase64Encoded": False,
+    }
+
+
 def _handle_oauth_protected_resource(event: Dict[str, Any]) -> Dict[str, Any]:
     """RFC 9728: OAuth 2.0 Protected Resource Metadata."""
     base = _get_server_base_url(event)
+    document: Dict[str, Any] = {
+        "resource": base,
+        "authorization_servers": [base],
+        "scopes_supported": ["openid", "email", "profile"],
+        "bearer_methods_supported": ["header"],
+    }
+    if not _cognito_mode_active() and not LEGACY_OAUTH_ENABLED:
+        del document["authorization_servers"]  # this server is not one while those routes are off
     return {
         "statusCode": 200,
         "headers": {"content-type": "application/json", "cache-control": "public, max-age=3600"},
-        "body": json.dumps({
-            "resource": base,
-            "authorization_servers": [base],
-            "scopes_supported": ["openid", "email", "profile"],
-            "bearer_methods_supported": ["header"],
-        }),
+        "body": json.dumps(document),
         "isBase64Encoded": False,
     }
 
 
 def _handle_oauth_server_metadata(event: Dict[str, Any]) -> Dict[str, Any]:
     """RFC 8414: OAuth 2.0 Authorization Server Metadata."""
+    if not LEGACY_OAUTH_ENABLED:
+        return _legacy_oauth_refused()
     base = _get_server_base_url(event)
     return {
         "statusCode": 200,
@@ -12931,6 +12949,8 @@ def _verify_refresh_token(token: str) -> Optional[dict]:
 
 def _handle_oauth_authorize(event: Dict[str, Any]) -> Dict[str, Any]:
     """OAuth 2.0 Authorization endpoint — Authorization Code flow with PKCE."""
+    if not LEGACY_OAUTH_ENABLED:
+        return _legacy_oauth_refused()
     qs = event.get("queryStringParameters") or {}
     response_type = qs.get("response_type", "")
     client_id = qs.get("client_id", "")
@@ -13007,6 +13027,8 @@ def _oauth_error_redirect(redirect_uri: str, state: str, error: str,
 
 def _handle_oauth_register(event: Dict[str, Any]) -> Dict[str, Any]:
     """OAuth 2.0 Dynamic Client Registration (RFC 7591) — returns static client metadata."""
+    if not LEGACY_OAUTH_ENABLED:
+        return _legacy_oauth_refused()
     base = _get_server_base_url(event)
     body_raw = event.get("body") or ""
     if event.get("isBase64Encoded"):
@@ -13049,6 +13071,8 @@ def _touch_oauth_client_usage() -> None:
 
 def _handle_oauth_token(event: Dict[str, Any]) -> Dict[str, Any]:
     """OAuth 2.0 token endpoint — authorization_code with PKCE."""
+    if not LEGACY_OAUTH_ENABLED:
+        return _legacy_oauth_refused()
     if not OAUTH_CLIENT_ID or not OAUTH_CLIENT_SECRET:
         return {
             "statusCode": 500,
@@ -13190,7 +13214,8 @@ def _handle_oauth_route(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Route OAuth / well-known requests. Returns None if path is not an OAuth route.
 
     When Cognito mode is active (ENC-FTR-045), dispatches to Cognito-direct
-    handlers; otherwise uses the self-contained HMAC-based flow.
+    handlers; otherwise the self-contained HMAC-based flow, which answers 404
+    unless ENCELADUS_LEGACY_OAUTH_ENABLED is on (ENC-TSK-U16).
     """
     req_ctx = (event.get("requestContext") or {}).get("http", {})
     path = req_ctx.get("path", "")
@@ -13200,6 +13225,15 @@ def _handle_oauth_route(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return _handle_oauth_protected_resource(event)
 
     cognito = _cognito_mode_active()
+
+    if not cognito and not LEGACY_OAUTH_ENABLED and (method, path) in (
+        ("GET", "/.well-known/oauth-authorization-server"),
+        ("GET", "/.well-known/oauth-authorization-server/mcp"),
+        ("GET", "/authorize"),
+        ("POST", "/oauth/token"),
+        ("POST", "/oauth/register"),
+    ):
+        return _legacy_oauth_refused()
 
     if path in ("/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp") and method == "GET":
         return _handle_cognito_oauth_server_metadata(event) if cognito else _handle_oauth_server_metadata(event)
