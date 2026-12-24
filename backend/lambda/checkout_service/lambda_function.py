@@ -2036,7 +2036,11 @@ def _required_checks_deps() -> "_required_checks.Deps":
             scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"actions": "read", "pull_requests": "read"}},
         )
 
-    return _required_checks.Deps(component=component, github=github)
+    started = _WA.get("t0")
+    return _required_checks.Deps(
+        component=component, github=github,
+        time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
+    )
 
 
 def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -> Tuple[Optional[dict], Optional[dict]]:
@@ -2065,10 +2069,7 @@ def _required_checks_no_code(components: list) -> Optional[dict]:
     if mode == _required_checks.OFF:
         return None
     try:
-        deps = _required_checks_deps()
-        refusal = _required_checks.bounded(
-            lambda: _required_checks.judge_no_code(deps, components), _required_checks.NO_CODE_SECONDS[mode],
-        )
+        refusal = _required_checks.judge_no_code(_required_checks_deps(), components)
     except BaseException as exc:  # noqa: BLE001 - as in _required_checks_call
         logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
         if mode != _required_checks.ENFORCE:

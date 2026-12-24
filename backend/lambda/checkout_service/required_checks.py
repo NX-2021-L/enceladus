@@ -33,7 +33,10 @@ logger = logging.getLogger(__name__)
 OFF, OBSERVE, ENFORCE = "off", "observe", "enforce"
 MODE_ENV = "REQUIRED_CHECKS_MODE"
 FIELD = "required_checks"
+#: how long one judgement may take, component rows and GitHub together
 BUDGET_SECONDS = 6.0
+#: left alone for the handler's later writes, out of the function's timeout (as the scope check leaves it)
+KEEP_SECONDS = 8.0
 REQUEST_SECONDS = 3.0
 PAGE = 100
 MAX_PAGES = 5
@@ -60,6 +63,8 @@ class Deps:
     #: (repo, path, timeout) -> (status, body): one GitHub GET, actions and pull_requests read, this repository only
     github: Callable[[str, str, float], Tuple[int, Any]]
     clock: Callable[[], float] = time.monotonic
+    #: seconds left of the function's timeout
+    time_left: Callable[[], float] = lambda: float("inf")
 
 
 def mode() -> str:
@@ -152,6 +157,27 @@ def _result_of(runs: List[Mapping[str, Any]], workflow: str, head: str) -> Dict[
     return {"workflow": workflow, "result": result, "run_id": newest.get("id"), "url": newest.get("html_url")}
 
 
+def _time_for(deps: Deps, cap: float) -> float:
+    seconds = min(cap, deps.time_left() - KEEP_SECONDS)
+    if seconds <= 0:
+        raise Unreadable("no time left for the required checks")
+    return seconds
+
+
+def _read_checks(deps: Deps, components: List[str], repo: str, pr_id: int,
+                 deadline: float) -> Tuple[str, List[Dict[str, Any]]]:
+    """(head commit, one result for each required workflow); both empty when nothing is required."""
+    required = _required(deps, components, repo)
+    if not required:
+        return "", []
+    head = str((_get(deps, repo, f"/pulls/{int(pr_id)}", deadline).get("head") or {}).get("sha") or "")
+    if not _SHA_RE.match(head):
+        raise Unreadable("the pull request names no head commit")
+    runs = _runs(deps, repo, head, deadline)
+    return head, [{**_result_of(runs, workflow, head), "component_ids": component_ids}
+                  for workflow, component_ids in sorted(required.items())]
+
+
 def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, Any]], repo: str,
           pr_id: int) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """(refusal, record). The refusal is set only in enforce. The record is None when the check is off or has
@@ -165,16 +191,12 @@ def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, An
     try:
         owners = _verdict_owners(verdict)
         components = sorted(set(_ids(task.get("checkout_components"))) | set(owners or []))
-        required = _required(deps, components, repo)
-        if required:
-            deadline = deps.clock() + BUDGET_SECONDS
-            head = str((_get(deps, repo, f"/pulls/{int(pr_id)}", deadline).get("head") or {}).get("sha") or "")
-            if not _SHA_RE.match(head):
-                raise Unreadable("the pull request names no head commit")
+        seconds = _time_for(deps, BUDGET_SECONDS)
+        deadline = deps.clock() + seconds  # starts here: the component reads spend it too
+        head, checks = bounded(lambda: _read_checks(deps, components, repo, pr_id, deadline), seconds)
+        if head:
             record["head_sha"] = head
-            runs = _runs(deps, repo, head, deadline)
-            for workflow, component_ids in sorted(required.items()):
-                record["checks"].append({**_result_of(runs, workflow, head), "component_ids": component_ids})
+        record["checks"] = checks
         failed = [c for c in record["checks"] if c["result"] != "success"]
         if failed:
             code = REFUSED
@@ -211,14 +233,20 @@ def judge_no_code(deps: Deps, components: List[str]) -> Optional[Dict[str, Any]]
         return None
     listed: List[str] = []
     code = why = ""
-    try:
+
+    def read() -> List[str]:
+        found = []
         for component_id in sorted(set(_ids(components))):
             try:
                 row = deps.component(component_id)
             except Exception as exc:  # noqa: BLE001
                 raise Unreadable(f"component {component_id}: {type(exc).__name__}") from exc
             if (row or {}).get(FIELD):
-                listed.append(component_id)
+                found.append(component_id)
+        return found
+
+    try:
+        listed = bounded(read, _time_for(deps, NO_CODE_SECONDS[current]))
         if listed:
             code = NO_CODE
             why = (f"{', '.join(listed)} lists required_checks, which only a pull request can pass; "

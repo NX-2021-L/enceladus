@@ -272,3 +272,33 @@ def test_no_code_does_not_wait_out_a_hanging_read(world, monkeypatch, setting, r
         assert envelope(answer)[:2] == refused_as
     else:
         assert answer[0] != 503
+
+
+# The time limit (ENC-TSK-U87)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("left,limit", [(8.2, 0.2), (30.0, 0.3)])
+def test_a_hanging_component_read_is_inside_the_time_limit(monkeypatch, enforce, left, limit):
+    """Capped by the budget, and by the time left less the 8 seconds the handler keeps."""
+    monkeypatch.setattr(rc, "BUDGET_SECONDS", 0.3)
+    never = threading.Event()
+    made = rc.Deps(component=lambda cid: never.wait(5), github=None, time_left=lambda: left)
+    started = time.monotonic()
+    refusal, record = judged(made)
+    never.set()
+    assert refusal["code"] == rc.UNREADABLE and record["result"] == "fail"
+    assert limit - 0.05 <= time.monotonic() - started < limit + 0.5
+
+
+def test_no_time_left_reads_nothing(enforce):
+    read = []
+    made = rc.Deps(component=read.append, github=None, time_left=lambda: 8.0)
+    assert judged(made)[0]["code"] == rc.UNREADABLE
+    assert rc.judge_no_code(made, ["comp-ui"])["code"] == rc.UNREADABLE
+    assert read == []
+
+
+def test_the_service_measures_the_time_left_from_the_start_of_the_request(monkeypatch):
+    monkeypatch.setitem(lf._WA, "t0", lf.time.perf_counter() - 20.0)
+    assert 9.0 < lf._required_checks_deps().time_left() <= 10.0
