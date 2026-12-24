@@ -484,6 +484,13 @@ class TestGatesSchemaContract(_Base):
         self.assertIn("/v1/", self.schema["$id"])
         self.assertEqual("1.0.0", self.schema["x-schemaVersion"])
 
+    def test_proof_method_accepts_notification_actions(self):
+        proof = self._sub("ProofMethod")
+        for value in ("none", "keycloak_acr", "notification_action:approve", "notification_action:deny_with_note"):
+            proof.validate(value)
+        for value in ("notification_action:", "notification_action:Approve", "button", 1):
+            self.assertFalse(proof.is_valid(value), value)
+
     def test_legacy_record_read_back_validates_as_a_gate_card(self):
         with mock.patch.object(self.lf, "_gate_now", return_value=dt.datetime(2026, 7, 2, 5, 0, tzinfo=UTC)):
             rec = self.lf._escalation_public(_escalation_item(status="requested"))

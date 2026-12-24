@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.01",
-  "updated_at": "2026-12-24T01:12:52Z",
-  "last_change_summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed.",
+  "version": "2026-12-24.02",
+  "updated_at": "2026-12-24T01:00:00Z",
+  "last_change_summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11471,9 +11471,124 @@
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
         }
       }
+    },
+    "notifications.native": {
+      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. A missing platform application (or empty ARN setting) answers 503 'native push not configured'. Two approvers may share one device token and so one SNS endpoint: removal or pruning deletes the endpoint only when no other device row uses it. A token SNS refuses answers 400 'invalid device token'; 503 is only for a platform application that does not exist. IAM: SNS has no resource type for the endpoint lifecycle actions (Resource *); sns:Publish is scoped to this plane's endpoints.",
+      "fields": {
+        "platform": {
+          "type": "string",
+          "enum": [
+            "ios_native"
+          ],
+          "definition": "Marks a native row and wire device. Web rows keep ios|macos|other."
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "development",
+            "production"
+          ],
+          "definition": "Which Apple push environment the app build registered with; picks APNS_SANDBOX or APNS."
+        },
+        "token": {
+          "type": "string",
+          "definition": "Request only: hex Apple device token (64-200 chars). Not stored in the row and never logged."
+        },
+        "device_name": {
+          "type": "string",
+          "definition": "Request only: 1-64 chars, stored as the row's label on first registration."
+        },
+        "endpoint": {
+          "type": "string",
+          "definition": "SNS platform endpoint ARN. Never leaves the server."
+        },
+        "NOTIFY_SPACE_ID": {
+          "type": "setting",
+          "definition": "Space id of this plane carried in the native push (02-compute.yaml, per plane)."
+        },
+        "NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX": {
+          "type": "setting",
+          "definition": "SNS APNS_SANDBOX platform application ARN, computed by 02-compute.yaml as app/APNS_SANDBOX/enceladus-notify<environment suffix>. io creates the application under that name; until it exists registration answers 503."
+        },
+        "NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION": {
+          "type": "setting",
+          "definition": "SNS APNS platform application ARN, computed by 02-compute.yaml as app/APNS/enceladus-notify<environment suffix>. io creates the application under that name; until it exists registration answers 503."
+        },
+        "notification_id": {
+          "type": "string",
+          "definition": "escalation:<project id>:<escalation id>:<card etag, unquoted>:<target version or -> at send time; at most 512 chars; opaque to the app."
+        },
+        "category": {
+          "type": "string",
+          "definition": "aps.category = <space id>.escalation; spaces.category = escalation."
+        },
+        "open": {
+          "type": "string",
+          "definition": "/escalations/<escalation id>, opened on a plain tap."
+        },
+        "alert": {
+          "type": "object",
+          "definition": "Detailed devices: title '<project> · <kind> · <risk> risk'; body line one names the action and target from stored card fields (by the applier's subject type, else kind and target), line two 'Requester: <excerpt, at most 120 chars>'; aps.category set. Generic devices: title 'Escalation', generic body, no aps.category (no buttons)."
+        },
+        "server_risk": {
+          "type": "rule",
+          "definition": "Higher of the stored risk and the default for the card's kind (never below the escalation default for a card the hub applies). Used for native titles and the native min_risk filter; web push keeps the stored risk."
+        }
+      }
+    },
+    "notifications.answer": {
+      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, refuses an approve above the risk limit, then decides through the existing decide function with the etag, the server-read callHash and the target version carried in the notification_id. Without an Idempotency-Key header the key is hex SHA-256 of notification_id, a line feed and action_id. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing. The route applies the same Content-Type and Origin guard as approve/deny, before parsing. Another approver pressing the same button after a decision is told 'Already approved.' or 'Already denied.'.",
+      "fields": {
+        "action_id": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "deny",
+            "deny_with_note"
+          ],
+          "definition": "deny_with_note sends text as the guidance note; empty text is refused."
+        },
+        "proof_method": {
+          "type": "string",
+          "definition": "notification_action:<action id> on the decision log entry and decision record of a decision made from a notification; the inbox routes are unchanged. The gates schema accepts ^notification_action:[a-z_]{1,64}$."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "apply_failed",
+            "denied",
+            "denied_with_note",
+            "card_changed",
+            "already_decided",
+            "choose_in_app",
+            "self_review",
+            "step_up_required",
+            "note_required",
+            "expired",
+            "not_found",
+            "unknown_action",
+            "unknown_notification",
+            "open_app",
+            "error"
+          ],
+          "definition": "Machine word beside the shown line."
+        },
+        "NOTIFY_ANSWER_MAX_APPROVE_RISK": {
+          "type": "setting",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "definition": "Highest server risk a notification button may approve (02-compute.yaml, per plane; default critical, owner ruling). The server risk is the higher of the stored risk and the kind/mutation default, so a missing or unknown stored risk takes the default. An unknown setting refuses. Above it: state open_app, no decision. Deny and deny_with_note are not limited."
+        }
+      },
+      "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
+  "change_summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12957,6 +13072,11 @@
       "version": "2026-12-24.01",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.02",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive."
     }
   ]
 }

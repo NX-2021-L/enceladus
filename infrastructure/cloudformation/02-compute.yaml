@@ -621,6 +621,14 @@ Resources:
           # AppBaseUrl override, so the prod default used to leak in; prod still renders !Ref AppBaseUrl.
           APP_BASE_URL: !If [IsGamma, https://enceladus-gamma.jreese.net/, !Ref AppBaseUrl]
           VAPID_SUBJECT: "https://jreese.net"
+          # ENC-TSK-U10: native iPhone push. The space id names this plane in the push payload. The SNS
+          # platform applications are not a CloudFormation resource type: io creates them once per plane
+          # under the names enceladus-notify<suffix>. Until then registration answers 503.
+          NOTIFY_SPACE_ID: !If [IsGamma, enceladus-gamma, enceladus]
+          # ENC-TSK-U10-0C: highest card risk a notification button may approve (low|medium|high|critical).
+          NOTIFY_ANSWER_MAX_APPROVE_RISK: !If [IsGamma, critical, critical]
+          NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}"
+          NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS/enceladus-notify${EnvironmentSuffix}"
           # ENC-TSK-I71 (ENC-FTR-117 AC#8), backported to v4 by ENC-TSK-J91: idle-sweep
           # backstop config. Enable flag read by lambda_function; threshold read by
           # config.py / agent_id_alloc.sweep_idle_sessions. ENC-ISS-441 / ENC-TSK-J94:
@@ -5304,6 +5312,36 @@ Resources:
   # ---------------------------------------------------------------------------
   # IAM Roles (placeholder — full policies in each Lambda's deploy.sh)
   # ---------------------------------------------------------------------------
+
+  # ENC-TSK-U10-0B (ENC-PLN-115): native iPhone push. A managed policy because CoordinationApiRole's
+  # inline policies are at IAM's 10240 byte aggregate limit. The deploy role needs
+  # CoordinationNativePushManagedPolicy (04-github-roles.yaml) BEFORE this stack applies.
+  CoordinationApiNativePushPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "enceladus-coordination-native-push${EnvironmentSuffix}"
+      Roles:
+        - !Ref CoordinationApiRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # SNS defines no IAM resource type for these four actions, so a statement naming app/ or
+          # endpoint/ ARNs would never match them.
+          - Sid: NativePushEndpointLifecycle
+            Effect: Allow
+            Action:
+              - sns:CreatePlatformEndpoint
+              - sns:GetEndpointAttributes
+              - sns:SetEndpointAttributes
+              - sns:DeleteEndpoint
+            Resource: "*"
+          # Publish stays on this plane's two applications' endpoints.
+          - Sid: NativePushPublish
+            Effect: Allow
+            Action: sns:Publish
+            Resource:
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}/*"
+              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS/enceladus-notify${EnvironmentSuffix}/*"
 
   CoordinationApiRole:
     Type: AWS::IAM::Role

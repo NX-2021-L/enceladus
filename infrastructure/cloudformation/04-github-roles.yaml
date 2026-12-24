@@ -714,6 +714,22 @@ Resources:
             Resource:
               - !Sub "arn:aws:lambda:us-west-2:${AWS::AccountId}:function:enceladus-mcp-code-gamma"
               - !Sub "arn:aws:lambda:us-west-2:${AWS::AccountId}:function:enceladus-mcp-code-gamma:*"
+          # ENC-TSK-U10-0B: 02-compute's CoordinationApiNativePushPolicy (the first managed policy that stack
+          # declares). Added to this policy because the deploy role is at its managed-policy quota. io applies
+          # this stack BEFORE the compute stack that declares the policy, or that apply rolls back.
+          - Sid: CoordinationNativePushManagedPolicy
+            Effect: Allow
+            Action:
+              - iam:CreatePolicy
+              - iam:DeletePolicy
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:ListPolicyVersions
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicyVersion
+            Resource:
+              - !Sub "arn:aws:iam::${AWS::AccountId}:policy/enceladus-coordination-native-push"
+              - !Sub "arn:aws:iam::${AWS::AccountId}:policy/enceladus-coordination-native-push-gamma"
 
   # ENC-PLN-068 / ENC-TSK-L51 — Rhythm Cycle EventBridge Scheduler groups/schedules.
   # Same failure class as CodeDeployStackOpsPolicy: inline CloudFormationDeployPolicy

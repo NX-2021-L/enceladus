@@ -3374,6 +3374,17 @@ Resources:
       AuthorizationType: CUSTOM
       AuthorizerId: !Ref EscalationDecisionAuthorizer
 
+  # ENC-TSK-U10-0C (ENC-PLN-115): a notification button decides an escalation, so this route
+  # carries the same authorizer as approve/deny, in addition to coordination_api's own check.
+  RouteNotificationsAnswer:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/v1/coordination/notifications/answer"
+      Target: !Sub integrations/${CoordinationApiIntegration}
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref EscalationDecisionAuthorizer
+
   # DVP-TSK-A23 (E4-R29): escalation web push. Same integration and in-Lambda auth as the
   # escalations feed; coordination_api additionally requires the approver allow-list (403).
   RouteNotificationsVapidKey:
