@@ -66,7 +66,7 @@ describe('review screen', () => {
     expect(text).toContain(`${REPO}:a/x.py`)
     expect(text).toContain('Approve is off because')
     expect(text).toContain('not checked against the files of the repository: the repository is excluded')
-    expect(text.indexOf('comp-holder')).toBeLessThan(text.indexOf('Newly owned files'))
+    expect(text.indexOf('comp-holder')).toBeLessThan(text.indexOf('The files were not read'))
     expect(buttons('Approve')[0]!.disabled).toBe(true)
     expect(buttons('Reject')[0]!.disabled).toBe(false)
   })
@@ -210,5 +210,49 @@ describe('rules', () => {
     vi.stubGlobal('fetch', f)
     await decideProposal(toProposal({ ...BASE, display_name: 'x' }), 'approve', { verdict: 'approve', component_id: 'comp-a', required_transition_type: 'code', ownership_claims: ['a/b:c'] })
     expect(JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string).ownership_claims).toEqual(['a/b:c'])
+  })
+})
+
+describe('a repository that is never read', () => {
+  const NOT_KNOWN = 'The files were not read, so the number of files is not known.'
+  const PARTIAL = 'The file counts cover only the repositories that were read.'
+  const unread = {
+    commit: null, commits: {}, existence: 'not_checked', existence_reason: 'excluded by rule', conflicts: [], warnings: [],
+    files_total: 0, newly_owned_count: 0, newly_owned: [], released_count: 0, unowned_after: 0,
+  }
+  const serve = (proposal: unknown) => vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal })))
+  const single = (r: object) => ({ ...BASE, display_name: 'Widget', ownership_claims: [`${REPO}:a/**`], review: r })
+  const noCounts = () => {
+    const text = host!.textContent!
+    for (const label of ['Files owned after', 'Files unowned after', 'Newly owned files', 'Released files', 'newly owned file']) expect(text).not.toContain(label)
+    expect([...host!.querySelectorAll('button')].some((b) => /^Show \d/.test(b.textContent!))).toBe(false)
+    expect(text.split(NOT_KNOWN)).toHaveLength(2)
+  }
+
+  it('shows no file count on a single proposal', async () => {
+    serve(single(unread))
+    await review()
+    noCounts()
+    expect(host!.textContent).toContain(`${REPO}:a/**`)
+  })
+
+  it('shows no file count on a manifest and still shows what its claims lose and gain', async () => {
+    serve({ ...MANIFEST, review: { ...unread, claims_before: { 'comp-old': [`${REPO}:old/**`] } } })
+    await review()
+    for (const item of host!.querySelectorAll('details')) await act(async () => { item.open = true; item.dispatchEvent(new Event('toggle')) })
+    noCounts()
+    expect(host!.textContent).toContain('1 claim lost · 1 gained')
+    expect(host!.textContent).toContain('Loses 1 claim')
+    expect(host!.textContent).toContain('Gains 1 claim')
+  })
+
+  it('keeps the counts when another repository was read, and says what they cover', async () => {
+    serve(single({ ...unread, commits: { [REPO]: 'abc123' }, files_total: 9, newly_owned_count: 4, released_count: 1 }))
+    await review()
+    expect(host!.textContent).toContain(PARTIAL)
+    expect(host!.textContent).not.toContain(NOT_KNOWN)
+    expect(host!.textContent).toContain('Newly owned files4')
+    expect(host!.textContent).toContain('Released files1')
+    expect(buttons('Show 4 files')).toHaveLength(1)
   })
 })

@@ -21,6 +21,12 @@ export function uncheckedReason(review: ProposalReview | undefined): string | nu
   return reason || 'no reason was given'
 }
 
+/** How much of the claimed files was read. With 'none' the server's counts are zeros that mean unknown. */
+export function filesRead(review: ProposalReview | undefined): 'all' | 'some' | 'none' {
+  if (uncheckedReason(review) === null) return 'all'
+  return review?.commit || Object.keys(review?.commits ?? {}).length > 0 ? 'some' : 'none'
+}
+
 export const warningTexts = (review: ProposalReview | undefined) =>
   (review?.warnings ?? []).map((w) => (typeof w === 'string' ? w : w.message ?? '')).filter(Boolean)
 

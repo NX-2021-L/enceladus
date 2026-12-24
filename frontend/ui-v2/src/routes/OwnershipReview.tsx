@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { Alert, Button } from '../design-system'
 import { listProposalFiles, type ClaimConflict, type ComponentProposal, type ProposalChange, type ProposalFilesPage } from '../api/components'
-import { claimDiff, conflictsOf, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
+import { claimDiff, conflictsOf, filesRead, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
 
 function ConflictLine({ c }: { c: ClaimConflict }) {
   if (!c.claim) return <li>{c.message ?? c.proposal_ref ?? 'Unnamed conflict'}</li>
@@ -110,10 +110,22 @@ function Counts({ items }: { items: [string, number | string | undefined][] }) {
   )
 }
 
+/** Stands where the counts would be, or above them when they are partial. */
+function FilesReadNote({ read }: { read: ReturnType<typeof filesRead> }) {
+  if (read === 'all') return null
+  return (
+    <p>
+      {read === 'none'
+        ? 'The files were not read, so the number of files is not known.'
+        : 'The file counts cover only the repositories that were read.'}
+    </p>
+  )
+}
+
 /** One component of a repository manifest, folded until opened. */
 function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChange }) {
   const claims = change.ownership_claims ?? []
-  const files = newlyOwnedFor(p.review, change.component_id)
+  const files = filesRead(p.review) === 'none' ? undefined : newlyOwnedFor(p.review, change.component_id)
   const replaces = change.action !== 'create'
   const before = replaces ? p.review?.claims_before?.[change.component_id] : undefined
   const diff = before ? claimDiff(before, claims) : undefined
@@ -142,13 +154,16 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
 
 export function OwnershipSummary({ p }: { p: ComponentProposal }) {
   const r = p.review
+  const read = filesRead(r)
+  const counted = read === 'none' ? undefined : r
   if (!isManifest(p)) {
     return (
       <section className="ev2-reg__section" aria-label="Ownership">
         <h2 className="ev2-reg__h2">Claims</h2>
         <Claims claims={p.ownership_claims ?? []} />
-        {r && <Counts items={[['Newly owned files', r.newly_owned_count], ['Released files', r.released_count]]} />}
-        {r && <FileList proposalRef={p.component_id} count={r.newly_owned_count ?? 0} />}
+        <FilesReadNote read={read} />
+        {counted && <Counts items={[['Newly owned files', counted.newly_owned_count], ['Released files', counted.released_count]]} />}
+        {counted && <FileList proposalRef={p.component_id} count={counted.newly_owned_count ?? 0} />}
       </section>
     )
   }
@@ -161,10 +176,13 @@ export function OwnershipSummary({ p }: { p: ComponentProposal }) {
   return (
     <section className="ev2-reg__section" aria-label="Ownership">
       <h2 className="ev2-reg__h2">Repository <code>{p.repo ?? 'unnamed'}</code></h2>
-      <Counts items={[
-        ['Files owned after', owned], ['Files unowned after', r?.unowned_after],
-        ['Newly owned files', r?.newly_owned_count], ['Released files', r?.released_count],
-      ]} />
+      <FilesReadNote read={read} />
+      {read !== 'none' && (
+        <Counts items={[
+          ['Files owned after', owned], ['Files unowned after', r?.unowned_after],
+          ['Newly owned files', r?.newly_owned_count], ['Released files', r?.released_count],
+        ]} />
+      )}
       {groups.filter(([, list]) => list.length > 0).map(([title, list]) => (
         <div key={title} className="ev2-reg__section">
           <h2 className="ev2-reg__h2">{title} {plural(list.length, 'component')}</h2>

@@ -131,6 +131,8 @@ export interface ClaimConflict {
 
 export interface ProposalReview {
   commit?: string | null
+  /** repo -> commit read. Empty when every claimed repository is excluded. */
+  commits?: Record<string, string>
   manifest_hash?: string | null
   files_total?: number
   newly_owned_count?: number
