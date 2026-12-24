@@ -14,7 +14,7 @@ import time
 import pytest
 
 import required_checks as rc
-from test_scope_gate_u27 import REPO, envelope, lf, world  # noqa: F401  (world is a fixture)
+from test_scope_gate_u27 import COMPONENTS, REPO, envelope, lf, world  # noqa: F401  (world is a fixture)
 
 HEAD = "a" * 40
 FLOW = ".github/workflows/design-fidelity.yml"
@@ -108,9 +108,41 @@ def test_the_tasks_current_components_do_not_count(enforce):
     assert refusal is None and record is None and made.calls == []
 
 
-def test_no_verdict_refuses_in_enforce(enforce):
-    refusal, _ = judged(deps(rows={}), verdict=None)
-    assert refusal["code"] == rc.NO_VERDICT
+def unknown(rows, claimants, runs=(run(),)):
+    made = deps(rows=rows, runs=runs)
+    made.manifest = lambda repo: list(claimants)
+    return judged(made, task={"checkout_components": []}, verdict=None)
+
+
+def test_with_no_verdict_and_no_claimant_naming_a_check_the_task_passes(enforce):
+    assert unknown({"comp-x": {}}, ["comp-x", "comp-gone"]) == (None, None)
+
+
+def test_with_no_verdict_a_claimants_failed_check_refuses_and_says_why(enforce):
+    refusal, record = unknown({"comp-ui": {"required_checks": [ENTRY]}}, ["comp-ui"], (run("failure"),))
+    assert refusal["code"] == rc.REFUSED and "owners of the changed files are not known" in refusal["message"]
+    assert record["owners"] == "unknown"
+    assert unknown({"comp-ui": {"required_checks": [ENTRY]}}, ["comp-ui"])[0] is None
+
+
+@pytest.mark.parametrize("broken", ["manifest", "row"])
+def test_with_no_verdict_what_cannot_be_read_answers_503(enforce, broken):
+    def fail(_):
+        raise RuntimeError("down")
+
+    made = deps()
+    made.manifest = fail if broken == "manifest" else (lambda repo: ["comp-ui"])
+    if broken == "row":
+        made.component = fail
+    refusal, _ = judged(made, task={"checkout_components": []}, verdict=None)
+    assert (refusal["status"], refusal["code"]) == (503, rc.UNREADABLE)
+
+
+def test_the_service_reads_the_claimants_from_the_stored_manifest(world):
+    w = world("observe")
+    assert lf._required_checks_deps().manifest(REPO.upper()) == sorted(
+        {cid for cid, (_, claims, *_more) in COMPONENTS.items() if any(c.startswith(REPO + ":") for c in claims)})
+    assert lf._required_checks_deps().manifest("example-org/none") == []
 
 
 def test_entries_of_another_repository_do_not_count(enforce):

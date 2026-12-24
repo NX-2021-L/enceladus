@@ -2036,9 +2036,15 @@ def _required_checks_deps() -> "_required_checks.Deps":
             scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"actions": "read", "pull_requests": "read"}},
         )
 
+    def manifest(repo: str) -> List[str]:
+        import scope_store  # noqa: PLC0415 - a failed import is an unreadable manifest, not a dead service
+
+        claims = scope_store.load_manifest(ddb, table, repo)["claims"]
+        return sorted({str(c.get("component_id") or "") for c in claims} - {""})
+
     started = _WA.get("t0")
     return _required_checks.Deps(
-        component=component, github=github,
+        component=component, github=github, manifest=manifest,
         time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
     )
 

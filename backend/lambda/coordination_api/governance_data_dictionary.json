@@ -11759,7 +11759,7 @@
         },
         "components": {
           "type": "string",
-          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. In enforce, a move without a scope verdict is refused."
+          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. With no verdict, every component holding a claim in the repository's stored manifest stands in for the owners; an unreadable manifest or row is REQUIRED_CHECKS_UNREADABLE."
         },
         "run": {
           "type": "string",
@@ -11767,11 +11767,10 @@
         },
         "error_code": {
           "type": "string",
-          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_SCOPE_VERDICT, 409 REQUIRED_CHECKS_NO_CODE (a no_code task on a component that lists required_checks, whatever its required_transition_type; at checkout and every advance), 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
+          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_CODE (a no_code task on a component that lists required_checks, whatever its required_transition_type; at checkout and every advance), 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
           "enum": [
             "REQUIRED_CHECKS_NOT_PASSED",
-            "REQUIRED_CHECKS_NO_SCOPE_VERDICT",
-          "REQUIRED_CHECKS_NO_CODE",
+            "REQUIRED_CHECKS_NO_CODE",
             "REQUIRED_CHECKS_UNREADABLE"
           ]
         },

@@ -6,13 +6,16 @@ repository needs a run on the pull request's head commit, event ``pull_request``
 ``success``. A skipped, neutral, unfinished, missing or unreadable run does not pass.
 
 The components are the pinned ``checkout_components`` and the owners the scope verdict named for the changed
-files, never the task's current ``components``.
+files, never the task's current ``components``. With no verdict the owners are not known, so every component that
+holds a claim in the repository's stored manifest stands in for them (ENC-TSK-U87). A repository with no manifest
+row has no claims. A manifest that cannot be read is unreadable.
 
 This check has its own switch, REQUIRED_CHECKS_MODE: off, observe (the default, logs only) or enforce. It does
 not follow the scope check's mode row. Reads only; lambda_function writes the log line.
 
-PRECONDITION FOR ENFORCE: the scope check produces a verdict for every code task. Enforce refuses a merged-main
-with no verdict, so without that every code task stops. Nobody sets enforce without io's word.
+PRECONDITION FOR ENFORCE: the scope check produces a verdict for every code task. Without one a task answers for
+the checks of every component that claims files in the repository, its own changes or not. Nobody sets enforce
+without io's word.
 
 A no_code task never reaches merged-main, so under the same switch it may not use a component that lists
 ``required_checks``, whatever that component's required_transition_type (``judge_no_code``).
@@ -48,7 +51,6 @@ _ENTRY_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+):(\.github/workflows/
 
 REFUSED = "REQUIRED_CHECKS_NOT_PASSED"
 UNREADABLE = "REQUIRED_CHECKS_UNREADABLE"
-NO_VERDICT = "REQUIRED_CHECKS_NO_SCOPE_VERDICT"
 NO_CODE = "REQUIRED_CHECKS_NO_CODE"
 
 
@@ -62,6 +64,8 @@ class Deps:
     component: Callable[[str], Optional[Mapping[str, Any]]]
     #: (repo, path, timeout) -> (status, body): one GitHub GET, actions and pull_requests read, this repository only
     github: Callable[[str, str, float], Tuple[int, Any]]
+    #: repo -> the component ids holding a claim in its stored manifest. Raises when unreadable.
+    manifest: Callable[[str], List[str]] = lambda repo: []
     clock: Callable[[], float] = time.monotonic
     #: seconds left of the function's timeout
     time_left: Callable[[], float] = lambda: float("inf")
@@ -164,9 +168,15 @@ def _time_for(deps: Deps, cap: float) -> float:
     return seconds
 
 
-def _read_checks(deps: Deps, components: List[str], repo: str, pr_id: int,
+def _read_checks(deps: Deps, pinned: List[str], owners: Optional[List[str]], repo: str, pr_id: int,
                  deadline: float) -> Tuple[str, List[Dict[str, Any]]]:
     """(head commit, one result for each required workflow); both empty when nothing is required."""
+    if owners is None:
+        try:
+            owners = _ids(deps.manifest(repo))
+        except Exception as exc:  # noqa: BLE001
+            raise Unreadable(f"manifest of {repo}: {type(exc).__name__}") from exc
+    components = sorted(set(pinned) | set(owners))
     required = _required(deps, components, repo)
     if not required:
         return "", []
@@ -190,10 +200,12 @@ def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, An
     why = ""
     try:
         owners = _verdict_owners(verdict)
-        components = sorted(set(_ids(task.get("checkout_components"))) | set(owners or []))
+        pinned = _ids(task.get("checkout_components"))
         seconds = _time_for(deps, BUDGET_SECONDS)
         deadline = deps.clock() + seconds  # starts here: the component reads spend it too
-        head, checks = bounded(lambda: _read_checks(deps, components, repo, pr_id, deadline), seconds)
+        if owners is None:
+            record["owners"] = "unknown"
+        head, checks = bounded(lambda: _read_checks(deps, pinned, owners, repo, pr_id, deadline), seconds)
         if head:
             record["head_sha"] = head
         record["checks"] = checks
@@ -201,9 +213,9 @@ def judge(deps: Deps, task: Mapping[str, Any], verdict: Optional[Mapping[str, An
         if failed:
             code = REFUSED
             why = "; ".join(f"{c['workflow']}: {c['result']}" for c in failed)
-        elif owners is None:
-            code = NO_VERDICT
-            why = "there is no scope verdict, so the owners of the changed files are not known"
+            if owners is None:
+                why += (" (there is no scope verdict, so the owners of the changed files are not known and every "
+                        "component that claims files in this repository counts)")
     except Unreadable as exc:
         code, why = UNREADABLE, str(exc)
     if not code and not record["checks"]:
