@@ -93,7 +93,8 @@ PROBLEM_STATUS: Mapping[str, int] = {
 _PROBLEM_ORDER = {code: i for i, code in enumerate(PROBLEM_STATUS)}
 
 #: A repo marked excluded is never read (ruling D5), so existence of its claims cannot be
-#: checked. False: warn and accept. True: refuse such a claim. Awaits io (contract section 7).
+#: checked. False: warn and accept. True: refuse such a claim. io ruled "Accept and mark"
+#: on 2026-12-23 (contract section 13.3); a later ruling changes this one line.
 REFUSE_UNVERIFIED_CLAIMS = False
 
 #: Optional ``files_by_repo`` value for a repo that must not be read.
@@ -670,12 +671,15 @@ def _existence_problems(
 
 
 def _is_legacy_pass(write: _Write) -> bool:
-    """Contract section 6: a row with no claims before a write that does not touch its
-    claims, class or project passes the two "something is missing or doubled" codes."""
+    """Contract section 13.1: a row with no claims before and after the write passes
+    CLAIMS_REQUIRED when the write leaves its component_class, project_id and ownership
+    class as they were. An edit is refused only for a problem it creates."""
     before = write.before
     if before is None or _raw_claims(before) or _raw_claims(write.row):
         return False
-    return all(_text(before.get(f)) == _text(write.row.get(f)) for f in ("component_class", "project_id"))
+    if any(_text(before.get(f)) != _text(write.row.get(f)) for f in ("component_class", "project_id")):
+        return False
+    return ownership_class(before) == ownership_class(write.row)
 
 
 def _class_problems(writes: List[_Write], documentation_rows: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -710,7 +714,8 @@ def _class_problems(writes: List[_Write], documentation_rows: Iterable[Mapping[s
                         claim=raw, component_id=write.cid, example_fix={"ownership_claims": []},
                     ))
             if _counts_as_live(write.row):
-                if legacy:
+                # A restore makes a second live documentation component, so it is judged.
+                if legacy and _counts_as_live(write.before):
                     documentation.append((_text(write.row.get("project_id")), write.cid))
                 else:
                     fresh.append(write)

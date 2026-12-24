@@ -433,6 +433,46 @@ class LegacyRowTests(unittest.TestCase):
         self.assertEqual(codes(self.edit(before, docs=[doc("comp-d3", project_id="devops")], project_id="devops")),
                          ["DOCUMENTATION_DUPLICATE"])
 
+    def test_a_type_change_into_the_code_class_needs_claims(self):
+        for before in (doc("comp-a"), row("comp-a", required_transition_type="external_deploy")):
+            with self.subTest(required=before["required_transition_type"]):
+                self.assertEqual(codes(self.edit(before, required_transition_type="github_pr_deploy")),
+                                 ["CLAIMS_REQUIRED"])
+
+    def test_a_type_change_out_of_or_inside_the_code_class_needs_none(self):
+        before = row("comp-a")
+        for required in ("documentation", "external_deploy", "code_only", "lambda_deploy"):
+            with self.subTest(required=required):
+                self.assertEqual(codes(self.edit(before, required_transition_type=required)), [])
+
+    def test_a_type_change_to_documentation_cannot_make_a_second_one(self):
+        before = row("comp-a")
+        docs = [doc("comp-d1")]
+        self.assertEqual(codes(self.edit(before, docs=docs, required_transition_type="documentation")),
+                         ["DOCUMENTATION_DUPLICATE"])
+        self.assertEqual(codes(self.edit(before, docs=[doc("comp-d3", project_id="devops")],
+                                         required_transition_type="documentation")), [])
+
+    def test_a_type_change_inside_the_documentation_class_keeps_the_pass(self):
+        before = dict(doc("comp-d2"), required_transition_type="no_code", transition_type="no_code")
+        docs = [doc("comp-d1"), before]
+        self.assertEqual(codes(self.edit(before, docs=docs, required_transition_type="documentation")), [])
+
+    def test_a_restore_cannot_make_a_second_documentation_component(self):
+        for field, value in (("status", "deprecated"), ("lifecycle_status", "deprecated"),
+                             ("status", "archived"), ("lifecycle_status", "archived")):
+            before = doc("comp-d2", **{field: value})
+            with self.subTest(field=field, value=value):
+                self.assertEqual(codes(self.edit(before, docs=[doc("comp-d1"), before], **{field: "active"})),
+                                 ["DOCUMENTATION_DUPLICATE"])
+                self.assertEqual(codes(self.edit(before, docs=[before], **{field: "active"})), [])
+                self.assertEqual(codes(self.edit(before, docs=[doc("comp-d1"), before], description="x")), [])
+
+    def test_restoring_a_code_row_that_never_had_claims_passes(self):
+        for field, value in (("status", "deprecated"), ("status", "archived"), ("lifecycle_status", "archived")):
+            with self.subTest(field=field, value=value):
+                self.assertEqual(codes(self.edit(row("comp-a", **{field: value}), **{field: "active"})), [])
+
     def test_an_archive_releases_and_a_restore_is_judged_as_new(self):
         live = row("comp-a", [c("tools/**")])
         self.assertEqual(codes(self.edit(live, lifecycle_status="archived", files={})), [])
