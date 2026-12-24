@@ -1642,6 +1642,10 @@ Resources:
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main:*"
                   - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/v4/main"
+                  # ENC-TSK-U07-0M (ENC-ISS-967): shared-layer-build.yml's publish job now runs in an Environment, which changes
+                  # the OIDC subject; this must be applied (the github-roles stack, io's) BEFORE that workflow change merges.
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:prod"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:gamma"
       Policies:
         - PolicyName: BuildArtifactsPolicy
           PolicyDocument:
