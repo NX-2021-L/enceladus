@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.44",
-  "updated_at": "2026-12-24T23:20:03Z",
-  "last_change_summary": "ENC-PLN-110 cost bundle (ENC-TSK-T77, ENC-TSK-T75-0E, ENC-TSK-T75-0G, ENC-TSK-T80): the AppConfig extension layer is attached only to functions that read flags; the cost guard scans metric dimensions against an allow-list; four alarms that had no action notify coordination-dead-letter; a read-only Aura capture tool is added. No dictionary definition changes.",
+  "version": "2026-12-24.47",
+  "updated_at": "2026-12-24T23:50:00Z",
+  "last_change_summary": "ENC-TSK-U84 (ENC-ISS-A22): component.propose lists and forwards required_checks; a manifest create change keeps it, checked like a single proposal; a set_claims change that carries it is refused by name; the proposal review page and the queue show the list.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3716,7 +3716,7 @@
         "required_checks": {
           "type": "array",
           "item_type": "string",
-          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it.",
+          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it. An agent may name the list in component.propose, also on a manifest create change; a set_claims change refuses it (ENC-TSK-U84).",
           "usage_guidance": "Set it only where the repository has the workflow, and run that workflow on every pull request (no path filter), or tasks of the component cannot advance once the check enforces.",
           "example": [
             "NX-2021-L/intelligence:.github/workflows/design-fidelity.yml"
@@ -13445,6 +13445,11 @@
       "version": "2026-12-24.44",
       "date": "2026-12-24",
       "summary": "ENC-PLN-110 cost bundle (ENC-TSK-T77, ENC-TSK-T75-0E, ENC-TSK-T75-0G, ENC-TSK-T80): the AppConfig extension layer is attached only to functions that read flags; the cost guard scans metric dimensions against an allow-list; four alarms that had no action notify coordination-dead-letter; a read-only Aura capture tool is added. No dictionary definition changes."
+    },
+    {
+      "version": "2026-12-24.47",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U84 (ENC-ISS-A22): component.propose lists and forwards required_checks; a manifest create change keeps it, checked like a single proposal; a set_claims change that carries it is refused by name; the proposal review page and the queue show the list."
     }
   ]
 }
