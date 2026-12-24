@@ -31,7 +31,8 @@ export const CORPUS_ID = 'enceladus-corpus'
 export const SEQ_SPACES = ['tracker', 'document'] as const
 export const CORPUS_BUDGET = 20_000
 export const SEED_PAGE_LIMIT = 200
-const VALID_TYPES = new Set(['task', 'issue', 'feature', 'plan', 'lesson', 'document'])
+/** Types the seed and delta let through. Live v2 events are not held to this list: see routes/feedRecordTypes.ts. */
+export const CORPUS_RECORD_TYPES: ReadonlySet<string> = new Set(['task', 'issue', 'feature', 'plan', 'lesson', 'document'])
 // document_api's version_seq counter row; never a record (ENC-TSK-Q34).
 export const DOCUMENT_COUNTER_SENTINEL_ID = '__COUNTER__VERSION_SEQ__'
 // ENC-ISS-903: ENC-TSK-S28 writes audit and idempotency rows into the same tables as records. They are never records.
@@ -53,7 +54,7 @@ const list = (v: unknown): string[] | undefined => {
 export function mapCorpusItem(item: FeedCorpusItem): IndexRow | null {
   if (isBookkeepingId(item.record_id)) return null
   const type = String(item.record_type ?? '').toLowerCase()
-  if (!VALID_TYPES.has(type)) return null
+  if (!CORPUS_RECORD_TYPES.has(type)) return null
   const attrs = (item.attrs ?? {}) as Record<string, unknown>
   const pick = (k: string): unknown => attrs[k] ?? (item as unknown as Record<string, unknown>)[k]
   const projectId = item.project_id || (type === 'document' ? 'global' : 'enceladus')
@@ -198,7 +199,7 @@ export function liveChangeFromEvent(
   projects: ProjectSummary[] = [],
 ): LiveChange | null {
   const type = String(event.record_type ?? '').toLowerCase()
-  if (!VALID_TYPES.has(type) || isBookkeepingId(event.recordId)) return null
+  if (!CORPUS_RECORD_TYPES.has(type) || isBookkeepingId(event.recordId)) return null
   const existing = rows.find((r) => r.id === event.recordId)
   if (event.action === 'removed') {
     return existing ? { remove: { key: existing.key ?? existing.id, ...(existing.version ? { version: existing.version } : {}) } } : null
