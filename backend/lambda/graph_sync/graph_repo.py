@@ -605,10 +605,12 @@ Statements = List[Tuple[str, Dict[str, Any]]]
 class SecondaryOutcome:
     """What happened to one record on the secondary: ``ok`` True, or False with ``error``."""
 
-    __slots__ = ("record", "ok", "error", "ms")
+    __slots__ = ("record", "ok", "error", "ms", "what")
 
-    def __init__(self, record: StagedRecord, ok: bool, error: Optional[str], ms: float) -> None:
-        self.record = record
+    def __init__(self, record: Optional[StagedRecord], ok: bool, error: Optional[str], ms: float,
+                 what: str = "") -> None:
+        self.record = record  # None for a non-batched (direct session) write
+        self.what = what
         self.ok = ok
         self.error = error
         self.ms = ms
@@ -653,8 +655,60 @@ def sink_from_env() -> Optional[Callable[[Statements], None]]:
     return lambda_invoke_sink(fn, graph)
 
 
+class _RecordingTx:
+    """Transaction proxy that records every ``run`` while passing it through unchanged."""
+
+    def __init__(self, tx: Any, sink: List[Tuple[str, Dict[str, Any]]]) -> None:
+        self._tx = tx
+        self._buf = sink
+
+    def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        self._buf.append((str(query), params))
+        return self._tx.run(query, parameters, **kwargs) if parameters is not None else self._tx.run(query, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tx, name)
+
+
+class _RecordingSession:
+    """Session wrapper: each ``execute_write`` that commits on the primary has its statements replayed
+    on the secondary afterwards. Reads, and a write that raises, are not replayed."""
+
+    def __init__(self, inner: Any, replay: Callable[[Statements, str], None]) -> None:
+        self._ctx = inner
+        self._s = inner
+        self._replay = replay
+
+    def __enter__(self) -> "_RecordingSession":
+        self._s = self._ctx.__enter__()  # the object the context manager hands out is the live session
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._ctx.__exit__(*exc)
+
+    def execute_write(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        captured: Statements = []
+
+        def _wrapped(tx: Any, *a: Any, **k: Any) -> Any:
+            captured.clear()  # the driver may retry the function; keep only the attempt that committed
+            return fn(_RecordingTx(tx, captured), *a, **k)
+
+        result = self._s.execute_write(_wrapped, *args, **kwargs)
+        if captured:
+            self._replay(list(captured), "session write")
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._s, name)
+
+
 class DualWriteNeo4jRepository(Neo4jRepository):
-    """Neo4j primary plus a best-effort secondary. Everything except ``flush`` is inherited."""
+    """Neo4j primary plus a best-effort secondary. Staged records replay after the batch commit;
+    direct-session writes (typed relationship records and their archive deletes, recipe records,
+    agent nodes, the unbatched path) replay after each committed ``execute_write``. One time budget
+    (``wait_s``) covers every secondary call of this repository's invocation."""
 
     def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[[Statements], None]] = None,
                  on_secondary: Callable[[List[SecondaryOutcome]], None] = lambda outs: None,
@@ -663,38 +717,63 @@ class DualWriteNeo4jRepository(Neo4jRepository):
         self._sink = secondary_sink
         self._on_secondary = on_secondary
         self._wait_s = float(wait_s)
+        self._spent = 0.0
         self.secondary_outcomes: List[SecondaryOutcome] = []
 
+    # ---- budget ------------------------------------------------------------------------
+    def _call_sink(self, statements: Statements) -> Tuple[bool, Optional[str], float]:
+        if self._spent >= self._wait_s:
+            return False, "secondary wait exceeded", 0.0
+        t0 = time.perf_counter()
+        try:
+            self._sink(statements)  # type: ignore[misc]
+            ok, err = True, None
+        except Exception as exc:  # noqa: BLE001
+            ok, err = False, str(exc)[:300]
+        elapsed = time.perf_counter() - t0
+        self._spent += elapsed
+        return ok, err, elapsed * 1000.0
+
+    def _publish(self, outcomes: List[SecondaryOutcome]) -> None:
+        self.secondary_outcomes.extend(outcomes)
+        try:
+            self._on_secondary(outcomes)
+        except Exception:  # noqa: BLE001
+            logger.exception("[ERROR] dual-write secondary marker callback failed")
+
+    # ---- staged records ----------------------------------------------------------------
     def flush(self) -> None:
         records = list(self._pending)
         super().flush()
         if not records or self._sink is None:
             return
         try:
-            self._replay([r for r in records if r.error is None])
+            outcomes: List[SecondaryOutcome] = []
+            for rec in (r for r in records if r.error is None):
+                ok, err, ms = self._call_sink([(st.query, st.params) for st in rec.statements])
+                if not ok:
+                    logger.warning("[WARNING] dual-write secondary failed for %s: %s", rec.key, err)
+                outcomes.append(SecondaryOutcome(rec, ok, err, ms, "staged record"))
+            self._publish(outcomes)
         except Exception:  # noqa: BLE001 - nothing on the secondary may reach the primary outcome
             logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
 
-    def _replay(self, records: List[StagedRecord]) -> None:
-        deadline = time.perf_counter() + self._wait_s
-        outcomes: List[SecondaryOutcome] = []
-        for rec in records:
-            t0 = time.perf_counter()
-            if t0 >= deadline:
-                outcomes.append(SecondaryOutcome(rec, False, "secondary wait exceeded", 0.0))
-                continue
-            try:
-                self._sink([(st.query, st.params) for st in rec.statements])  # type: ignore[misc]
-                outcomes.append(SecondaryOutcome(rec, True, None, (time.perf_counter() - t0) * 1000.0))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[WARNING] dual-write secondary failed for %s: %s", rec.key, exc)
-                outcomes.append(SecondaryOutcome(rec, False, str(exc)[:300],
-                                                 (time.perf_counter() - t0) * 1000.0))
-        self.secondary_outcomes = outcomes
+    # ---- direct-session writes ---------------------------------------------------------
+    def session(self, **kwargs: Any) -> Any:
+        inner = super().session(**kwargs)
+        if self._sink is None:
+            return inner
+        return _RecordingSession(inner, self._replay_session)
+
+    def _replay_session(self, statements: Statements, what: str) -> None:
         try:
-            self._on_secondary(outcomes)
+            ok, err, ms = self._call_sink(statements)
+            if not ok:
+                logger.error("[ERROR] dual-write secondary failed for a %s (%d statements); the engines "
+                             "diverge until it is replayed: %s", what, len(statements), err)
+            self._publish([SecondaryOutcome(None, ok, err, ms, what)])
         except Exception:  # noqa: BLE001
-            logger.exception("[ERROR] dual-write secondary marker callback failed")
+            logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
 
 
 def _neo4j_repo(handle: Any, repo_options: Dict[str, Any]) -> Neo4jRepository:

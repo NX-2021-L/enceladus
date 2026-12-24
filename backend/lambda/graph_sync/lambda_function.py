@@ -2621,6 +2621,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     def _on_secondary(outcomes: List[Any]) -> None:
         """ENC-TSK-T85-0C: record each record's secondary outcome as its own marker."""
         for o in outcomes:
+            if o.record is None:  # a direct-session write has no source-item marker; the failure is logged
+                continue
             try:
                 srec = o.record.meta[2]
                 new_image = (srec.get("dynamodb") or {}).get("NewImage") or {}
