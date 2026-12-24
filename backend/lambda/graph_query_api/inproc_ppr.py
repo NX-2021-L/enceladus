@@ -23,6 +23,8 @@ import os
 import sys
 import threading
 import time
+
+import graph_repo as _graph_repo  # ENC-TSK-T83-0F: repository seam
 from array import array
 from collections import deque
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -236,7 +238,7 @@ def _load_edges(driver, project_id: str, edge_types: Sequence[str], flow_propert
         f"coalesce(r.{flow_property}, 1.0) AS fw"
     )
     rows: List[Sequence[Any]] = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         for rec in session.run(cypher, project_id=project_id):
             rows.append((rec["src"], rec["dst"], rec["t"], rec["fw"]))
     return rows

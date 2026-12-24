@@ -22,7 +22,9 @@ batch_tx_fallback = True.
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -37,6 +39,38 @@ _PARAM_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _WITH_RE = re.compile(r"(?<![A-Za-z_])(?<!STARTS )(?<!ENDS )WITH\s+(DISTINCT\s+)?(?!\*)")
 _RETURN_RE = re.compile(r"(?<![A-Za-z_])RETURN\s+(.*)$", re.S)
 _ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+# (label, property) -> Neo4j vector index name. The ONE mapping in Enceladus; the migration
+# tools/neo4j-migrations/001-hnsw-vector-indexes-governed-records.cypher creates these indexes and a
+# unit test fails when the two differ. The Neo4j adapter maps back to the index name; other
+# adapters use label and property directly (contract amendment A3).
+VECTOR_INDEXES = {
+    ("Task", "embedding"): "governed_task_embedding",
+    ("Issue", "embedding"): "governed_issue_embedding",
+    ("Feature", "embedding"): "governed_feature_embedding",
+    ("Plan", "embedding"): "governed_plan_embedding",
+    ("Lesson", "embedding"): "governed_lesson_embedding",
+    ("Document", "embedding"): "governed_document_embedding",
+}
+
+
+def vector_index_name(label: str, prop: str) -> str:
+    try:
+        return VECTOR_INDEXES[(label, prop)]
+    except KeyError:
+        raise ValueError(f"no vector index for label {label!r} property {prop!r}") from None
+
+
+# Relationship types the projection writes with a :Project node at one end (graph_sync: BELONGS_TO
+# -> Project, and the recipe-to-project pair). Path search on engines without an in-search path
+# predicate excludes them so no path can cross a Project hub. A test scans graph_sync for new ones
+# and graph_query_api checks the live graph once per container (amendment A2).
+PROJECT_EDGE_TYPES = ("BELONGS_TO", "RECIPE_SERVES_PROJECT", "PROJECT_SERVED_BY_RECIPE")
+
+
+class UnsupportedOnEngine(RuntimeError):
+    """The engine refuses this operation (graph data science, fulltext index procedures)."""
 
 
 class UnbatchableStatement(ValueError):
@@ -251,6 +285,42 @@ class GraphRepository:
         """Liveness probe: ``{"engine", "healthy", "latency_ms", ["error"]}``; never raises."""
         raise NotImplementedError
 
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        """Auto-commit read returning every record (Record-like: ``rec["x"]`` / ``rec.get``).
+        Same access mode as the pre-seam ``session.run`` call sites, so Aura behaviour is
+        unchanged. Score columns come back on Neo4j's scale (``scores_on_neo4j_scale``): an
+        engine whose native scale differs converts inside its adapter, never at call sites."""
+        raise NotImplementedError
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        """Like ``query`` but returns the single record (``None`` when there is none)."""
+        raise NotImplementedError
+
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        """Nearest nodes of ``label`` by ``prop`` embedding. Rows: rid, score (Neo4j scale), labels."""
+        raise NotImplementedError
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        """Near-duplicate pairs inside one project: for every node of ``label`` with an embedding,
+        its k nearest other nodes with score >= threshold. Rows: a, b, score, a_ts, b_ts."""
+        raise NotImplementedError
+
+    scores_on_neo4j_scale = True
+    engine_name = "unknown"
+    supports_gds = False
+
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        """Auto-commit write. Returns counters: nodes_created, nodes_deleted, relationships_created,
+        relationships_deleted, properties_set (an absent key means 0)."""
+        raise NotImplementedError
+
+    def require_gds(self) -> None:
+        """Raise UnsupportedOnEngine unless this engine runs graph data science procedures."""
+        if not self.supports_gds:
+            raise UnsupportedOnEngine(f"graph data science is not available on engine {self.engine_name!r}")
+
     def verify_connectivity(self) -> None:
         raise NotImplementedError
 
@@ -282,7 +352,9 @@ class Neo4jRepository(GraphRepository):
         self._state: Dict[NodeKey, Dict[str, Any]] = {}
         self._carry_ms = 0.0  # node-state reads, folded into the next batch's per-record share
 
-    engine = "neo4j"
+    engine = "neo4j"  # legacy string; seam code reads engine_name (contract DOC-6D90798EF35E)
+    engine_name = "neo4j"
+    supports_gds = True
 
     @property
     def driver(self) -> Any:
@@ -299,6 +371,64 @@ class Neo4jRepository(GraphRepository):
         with self._driver.session() as s:
             return s.execute_read(_work)
 
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return list(s.run(query, **params))
+
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        where = []
+        if project_id is not None:
+            where.append("node.project_id = $project_id")
+        if exclude_superseded:
+            where.append("node.superseded_by IS NULL")
+        cypher = (
+            "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
+            "YIELD node, score "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "RETURN node.record_id AS rid, score, labels(node) AS labels"
+        )
+        return self.query(cypher, index_name=index_name, k=k, query_embedding=embedding,
+                          project_id=project_id)
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        cypher = (
+            f"MATCH (n:`{label}`) "
+            "WHERE n.project_id = $project_id "
+            "AND n.superseded_by IS NULL "
+            f"AND n.{prop} IS NOT NULL "
+            f"CALL db.index.vector.queryNodes($index_name, $k, n.{prop}) "
+            "YIELD node AS m, score "
+            "WHERE m.record_id <> n.record_id "
+            "AND m.project_id = $project_id "
+            "AND m.superseded_by IS NULL "
+            "AND score >= $threshold "
+            "RETURN n.record_id AS a, m.record_id AS b, score AS score, "
+            "n.created_at AS a_ts, m.created_at AS b_ts"
+        )
+        return self.query(cypher, project_id=project_id, index_name=index_name, k=int(k),
+                          threshold=float(threshold))
+
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            counters = s.run(query, **params).consume().counters
+        keys = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted",
+                "properties_set")
+        return {k: int(getattr(counters, k, 0) or 0) for k in keys}
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return s.run(query, **params).single()
+
     def verify_connectivity(self) -> None:
         self._driver.verify_connectivity()
 
@@ -306,10 +436,10 @@ class Neo4jRepository(GraphRepository):
         t0 = time.perf_counter()
         try:
             self._driver.verify_connectivity()
-            return {"engine": self.engine, "healthy": True,
+            return {"engine": self.engine_name, "healthy": True,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
         except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
-            return {"engine": self.engine, "healthy": False,
+            return {"engine": self.engine_name, "healthy": False,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(exc)}
 
     def close(self) -> None:
@@ -463,11 +593,261 @@ def _run_waves(tx: Any, waves: List[List[_Group]]) -> None:
 
 
 # ---------------------------------------------------------------------------------------
+# Dual-write (ENC-TSK-T85-0C, BRD V5-FR-2). The primary engine stays authoritative: its flush runs
+# exactly as before, and only AFTER it returns are the committed records' statements replayed on
+# a secondary engine, inside a bounded wait. A secondary failure, timeout or missing setting is
+# recorded in an outcome and never raised, never delays the primary beyond the wait, and never
+# changes a record's primary result. Off unless GRAPH_DUAL_WRITE=on.
+# ---------------------------------------------------------------------------------------
+Statements = List[Tuple[str, Dict[str, Any]]]
+
+
+class SecondaryOutcome:
+    """What happened to one record on the secondary: ``ok`` True, or False with ``error``."""
+
+    __slots__ = ("record", "ok", "error", "ms", "what")
+
+    def __init__(self, record: Optional[StagedRecord], ok: bool, error: Optional[str], ms: float,
+                 what: str = "") -> None:
+        self.record = record  # None for a non-batched (direct session) write
+        self.what = what
+        self.ok = ok
+        self.error = error
+        self.ms = ms
+
+
+# The compute template's GraphEngineStage (neo4j, dual-write, falkordb) is written into GRAPH_ENGINE as is. At
+# "dual-write" Neo4j is still the primary engine for every read and write; the secondary replay is what changes.
+NEO4J_FAMILY = ("neo4j", "dual-write")
+
+
+def dual_write_enabled(stage: Optional[str] = None) -> bool:
+    """On when the stage is dual-write (GRAPH_ENGINE written by the template) or GRAPH_DUAL_WRITE says on."""
+    st = (stage or os.environ.get("GRAPH_ENGINE") or "").strip().lower()
+    return st == "dual-write" or (os.environ.get("GRAPH_DUAL_WRITE") or "off").strip().lower() in ("on", "true", "1")
+
+
+_EMBEDDING_SET_RE = re.compile(r"(\.embedding\s*=\s*)\$(\w+)")
+
+
+def to_secondary_dialect(query: str) -> str:
+    """The one rewrite the secondary needs. A plain list property is an ordinary array on FalkorDB, which no vector
+    index sees; an embedding must be stored as vecf32(...). Every other statement replays unchanged."""
+    return _EMBEDDING_SET_RE.sub(r"\1vecf32($\2)", query)
+
+
+class SecondaryBudgetExceeded(RuntimeError):
+    """The sink stopped before the next statement because the time budget was used up."""
+
+
+def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None,
+                       call_timeout_s: float = 2.0) -> Callable[..., None]:
+    """Sink that replays statements on the in-network graph function (``op=query``) by direct
+    invoke. The function holds the FalkorDB connection; callers never see its credentials.
+
+    Bounds: no retry (``total_max_attempts`` 1, so a timed-out statement is never applied twice),
+    the read timeout is ``call_timeout_s`` (set to the repository's wait), and the sink takes an
+    optional ``deadline`` (a ``time.perf_counter()`` value): before each statement it stops, raising
+    SecondaryBudgetExceeded, once the deadline has passed. So the worst case of one sink call is the
+    time left when it starts plus ONE statement call (at most connect timeout plus read timeout)."""
+    holder: Dict[str, Any] = {}
+
+    def _sink(statements: Statements, deadline: Optional[float] = None) -> None:
+        if "c" not in holder:
+            if client is not None:
+                holder["c"] = client
+            else:
+                import boto3
+                from botocore.config import Config
+
+                holder["c"] = boto3.client("lambda", config=Config(
+                    retries={"total_max_attempts": 1}, read_timeout=max(float(call_timeout_s), 0.5),
+                    connect_timeout=min(max(float(call_timeout_s), 0.5), 2.0)))
+        for query, params in statements:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise SecondaryBudgetExceeded("secondary wait exceeded inside a record")
+            payload = json.dumps({"op": "query", "graph": graph, "cypher": to_secondary_dialect(query),
+                                  "params": params}, default=str).encode()
+            resp = holder["c"].invoke(FunctionName=function_name, InvocationType="RequestResponse",
+                                      Payload=payload)
+            if resp.get("FunctionError"):
+                raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
+                raise RuntimeError(f"secondary function error: {str(raw)[:300]}")
+
+    return _sink
+
+
+def sink_from_env(wait_s: Optional[float] = None) -> Optional[Callable[..., None]]:
+    fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
+    graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
+    if not fn or not graph:
+        return None
+    if wait_s is None:
+        try:
+            wait_s = float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0"))
+        except ValueError:
+            wait_s = 2.0
+    return lambda_invoke_sink(fn, graph, call_timeout_s=wait_s)
+
+
+class _RecordingTx:
+    """Transaction proxy that records every ``run`` while passing it through unchanged."""
+
+    def __init__(self, tx: Any, sink: List[Tuple[str, Dict[str, Any]]]) -> None:
+        self._tx = tx
+        self._buf = sink
+
+    def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Any:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        self._buf.append((str(query), params))
+        return self._tx.run(query, parameters, **kwargs) if parameters is not None else self._tx.run(query, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tx, name)
+
+
+class _RecordingSession:
+    """Session wrapper: each ``execute_write`` that commits on the primary has its statements replayed
+    on the secondary afterwards. Reads, and a write that raises, are not replayed."""
+
+    def __init__(self, inner: Any, replay: Callable[[Statements, str], None]) -> None:
+        self._ctx = inner
+        self._s = inner
+        self._replay = replay
+
+    def __enter__(self) -> "_RecordingSession":
+        self._s = self._ctx.__enter__()  # the object the context manager hands out is the live session
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._ctx.__exit__(*exc)
+
+    def execute_write(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        captured: Statements = []
+
+        def _wrapped(tx: Any, *a: Any, **k: Any) -> Any:
+            captured.clear()  # the driver may retry the function; keep only the attempt that committed
+            return fn(_RecordingTx(tx, captured), *a, **k)
+
+        result = self._s.execute_write(_wrapped, *args, **kwargs)
+        if captured:
+            self._replay(list(captured), "session write")
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._s, name)
+
+
+class DualWriteNeo4jRepository(Neo4jRepository):
+    """Neo4j primary plus a best-effort secondary. Staged records replay after the batch commit;
+    direct-session writes (typed relationship records and their archive deletes, recipe records,
+    agent nodes, the unbatched path) replay after each committed ``execute_write``.
+
+    Time bound, stated exactly: one time budget (``wait_s``) covers every secondary call of this
+    repository's invocation. The sink gets the remaining budget as a deadline and stops before the
+    next statement once it has passed; a record cut off midway is marked failed. The worst case
+    added to an invocation is therefore ``wait_s`` plus ONE statement call (at most the sink's
+    connect timeout plus its read timeout), not ``wait_s``. The sink never retries."""
+
+    def __init__(self, driver: Any, *, secondary_sink: Optional[Callable[..., None]] = None,
+                 on_secondary: Callable[[List[SecondaryOutcome]], None] = lambda outs: None,
+                 wait_s: float = 2.0, **kwargs: Any) -> None:
+        super().__init__(driver, **kwargs)
+        self._sink = secondary_sink
+        self._on_secondary = on_secondary
+        self._wait_s = float(wait_s)
+        self._spent = 0.0
+        self.secondary_outcomes: List[SecondaryOutcome] = []
+
+    # ---- budget ------------------------------------------------------------------------
+    def _call_sink(self, statements: Statements) -> Tuple[bool, Optional[str], float]:
+        if self._spent >= self._wait_s:
+            return False, "secondary wait exceeded", 0.0
+        t0 = time.perf_counter()
+        try:
+            self._sink(statements, t0 + (self._wait_s - self._spent))  # type: ignore[misc]
+            ok, err = True, None
+        except Exception as exc:  # noqa: BLE001
+            ok, err = False, str(exc)[:300]
+        elapsed = time.perf_counter() - t0
+        self._spent += elapsed
+        return ok, err, elapsed * 1000.0
+
+    def _publish(self, outcomes: List[SecondaryOutcome]) -> None:
+        self.secondary_outcomes.extend(outcomes)
+        try:
+            self._on_secondary(outcomes)
+        except Exception:  # noqa: BLE001
+            logger.exception("[ERROR] dual-write secondary marker callback failed")
+
+    # ---- staged records ----------------------------------------------------------------
+    def flush(self) -> None:
+        records = list(self._pending)
+        super().flush()
+        if not records or self._sink is None:
+            return
+        try:
+            outcomes: List[SecondaryOutcome] = []
+            for rec in (r for r in records if r.error is None):
+                ok, err, ms = self._call_sink([(st.query, st.params) for st in rec.statements])
+                if not ok:
+                    logger.warning("[WARNING] dual-write secondary failed for %s: %s", rec.key, err)
+                outcomes.append(SecondaryOutcome(rec, ok, err, ms, "staged record"))
+            self._publish(outcomes)
+        except Exception:  # noqa: BLE001 - nothing on the secondary may reach the primary outcome
+            logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
+
+    # ---- direct-session writes ---------------------------------------------------------
+    def session(self, **kwargs: Any) -> Any:
+        inner = super().session(**kwargs)
+        if self._sink is None:
+            return inner
+        return _RecordingSession(inner, self._replay_session)
+
+    def _replay_session(self, statements: Statements, what: str) -> None:
+        try:
+            ok, err, ms = self._call_sink(statements)
+            if not ok:
+                logger.error("[ERROR] dual-write secondary failed for a %s (%d statements); the engines "
+                             "diverge until it is replayed: %s", what, len(statements), err)
+            self._publish([SecondaryOutcome(None, ok, err, ms, what)])
+        except Exception:  # noqa: BLE001
+            logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
+
+
+def _neo4j_repo(handle: Any, repo_options: Dict[str, Any], stage: Optional[str] = None) -> Neo4jRepository:
+    """Neo4j repository, dual-writing when the stage is dual-write or GRAPH_DUAL_WRITE=on and a sink is configured."""
+    on_secondary = repo_options.pop("on_secondary", None)
+    sink = repo_options.pop("secondary_sink", None)
+    if dual_write_enabled(stage):
+        sink = sink or sink_from_env()
+        if sink is not None:
+            extra: Dict[str, Any] = {}
+            if on_secondary is not None:
+                extra["on_secondary"] = on_secondary
+            return DualWriteNeo4jRepository(handle, secondary_sink=sink,
+                                            wait_s=float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0")),
+                                            **extra, **repo_options)
+        logger.warning("[WARNING] dual-write is on but no secondary function and graph are configured "
+                       "(FALKORDB_FUNCTION_NAME or GRAPH_DUAL_WRITE_FUNCTION, and GRAPH_DUAL_WRITE_GRAPH); it is off")
+    return Neo4jRepository(handle, **repo_options)
+
+
+# ---------------------------------------------------------------------------------------
 # Adapter factory (ENC-TSK-T83-0A). Every Lambda and tool opens its graph handle here; no
 # other module imports a graph driver. GRAPH_ENGINE selects the adapter (default neo4j).
 # ---------------------------------------------------------------------------------------
 class GraphEngineUnavailable(RuntimeError):
     """The requested engine has no adapter in this package."""
+
+
+def _falkordb_layer() -> Any:
+    try:
+        import falkordb_graph_adapter as _layer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise GraphEngineUnavailable("falkordb adapter layer (DVP-TSK-M98) is not attached") from exc
+    return _layer
 
 
 def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
@@ -480,6 +860,14 @@ def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
     return _open
 
 
+def as_repository(handle: Any) -> GraphRepository:
+    """``handle`` itself when it already is a repository, else a repository bound to it."""
+    if isinstance(handle, GraphRepository):
+        return handle
+    import os
+
+    return bind_repository(handle)
+
 def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options: Any) -> GraphRepository:
     """Wrap an engine handle (the per-container object ``open_repository(...).driver`` returned)
     in a per-invocation repository carrying that invocation's session wrapper, commit hook and
@@ -487,8 +875,11 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
     import os
 
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
-    if which == "neo4j":
-        return Neo4jRepository(handle, **repo_options)
+    if which in NEO4J_FAMILY:
+        return _neo4j_repo(handle, repo_options, which)
+    if which == "falkordb":
+        repo_options.pop("on_secondary", None)
+        return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
 
@@ -497,7 +888,7 @@ def require_driver(engine: Optional[str] = None) -> None:
     "driver not installed" log line and fallback)."""
     import os
 
-    if (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower() == "neo4j":
+    if (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower() in NEO4J_FAMILY:
         import neo4j  # noqa: F401
 
 
@@ -513,7 +904,7 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
     import os
 
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
-    if which == "neo4j":
+    if which in NEO4J_FAMILY:
         from neo4j import GraphDatabase  # lazy: tests and non-graph paths need no driver package
 
         driver = GraphDatabase.driver(
@@ -521,7 +912,9 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
             auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
             **(driver_options or {}),
         )
-        return Neo4jRepository(driver, **repo_options)
+        return _neo4j_repo(driver, repo_options, which)
     if which == "falkordb":
-        return _falkordb_adapter_factory()(creds, driver_options=driver_options, **repo_options)
+        repo_options.pop("on_secondary", None)
+        return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
+                                                 **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

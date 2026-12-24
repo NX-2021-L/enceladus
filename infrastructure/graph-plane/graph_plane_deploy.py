@@ -73,7 +73,10 @@ def validate(a: argparse.Namespace) -> int:
         if not TAG_RE.match(a.engine_image_tag or ""):
             errs.append("engine_image_tag must be an explicit release at or above 6.0.3 (latest and floating tags are refused)")
         # With the public source the tarball is built by this lane, so its sha256 is an output, not an input.
-        if not (a.part == "image" and source == "public") and not SHA_RE.match(a.image_sha256 or ""):
+        # ENC-TSK-T84-1E: part host with BOTH image_sha256 and expected_image_id empty reads them from the pointer object the image part
+        # wrote (image/latest.json in the plane bucket); giving only one of them is refused.
+        pointer = a.part == "host" and not (a.image_sha256 or "") and not (a.expected_image_id or "")
+        if not (a.part == "image" and source == "public") and not pointer and not SHA_RE.match(a.image_sha256 or ""):
             errs.append("image_sha256 must be 64 lower-case hex characters")
     if a.part == "image":
         if not ASSET_RE.match(a.asset_name or ""):
@@ -82,7 +85,7 @@ def validate(a: argparse.Namespace) -> int:
             errs.append("release_tag is required for part image with image_source release")
         if source == "public" and not DIGEST_RE.match(a.image_digest or ""):
             errs.append("image_digest must be sha256:<64 hex>, the pinned digest of the public engine image")
-    if a.part == "host" and not IMAGE_ID_RE.match(a.expected_image_id or ""):
+    if a.part == "host" and (a.image_sha256 or a.expected_image_id) and not IMAGE_ID_RE.match(a.expected_image_id or ""):
         errs.append("expected_image_id must be sha256:<64 hex> (docker image inspect --format {{.Id}})")
     if a.part == "function":
         if not LAYER_RE.match(a.layer_arn or ""):
