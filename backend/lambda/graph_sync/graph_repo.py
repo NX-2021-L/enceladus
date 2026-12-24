@@ -733,9 +733,12 @@ class FunctionReadRepository(GraphRepository):
         payload = json.dumps(dict(fields, op=op), default=str).encode()
         resp = self._client.invoke(FunctionName=self._fn, InvocationType="RequestResponse", Payload=payload)
         raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
+        self.last_response_bytes = len(raw or b"")  # ENC-TSK-T85-0J: the export sizes its pages by what came back
         if resp.get("FunctionError"):
             raise RuntimeError(f"graph function error: {str(raw)[:300]}")
         return json.loads(raw or b"{}")
+
+    last_response_bytes = 0
 
     def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
         params = dict(parameters or {})

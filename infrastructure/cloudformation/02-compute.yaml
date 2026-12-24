@@ -2855,6 +2855,9 @@ Resources:
           # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
           GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          # ENC-TSK-T85-0J: the graph key the FalkorDB export reads (same form as the two other sites). Absent on production and on gamma at
+          # stage neo4j, so the backup function renders exactly as before there.
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           # ENC-TSK-Q61: gamma and prod share the bucket and are separated by the
           # <env> path segment (neo4j-backups/<env>/...), not by S3EnvPrefix.
           BACKUP_BUCKET: !Ref Neo4jBackupBucket
