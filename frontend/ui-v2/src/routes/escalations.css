@@ -204,3 +204,38 @@
 .ev2-esc__lease-head { font-size: var(--text-row); overflow-wrap: anywhere; }
 .ev2-esc__lease-confirm { display: flex; flex-direction: column; gap: 8px; }
 .ev2-esc__lease .ev2-esc__mono { overflow-wrap: anywhere; }
+
+/* ENC-TSK-U41: phones. The note sheet behind Deny in the bubble: Cancel is its close button, both are half its width. */
+@media (max-width: 48rem) {
+  .ev2-esc__bulkbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+  .ev2-esc__notesheet .io-sheet__close {
+    display: none;
+  }
+  .ev2-esc__notesheet .io-sheet__title {
+    font-size: var(--text-base);
+  }
+  .ev2-esc__notesheet .ev2-psheet__footer > * {
+    flex: 1;
+  }
+  .ev2-esc__notesheet .ev2-esc__textarea {
+    display: block;
+    box-sizing: border-box;
+    resize: none;
+  }
+  /* The field sits at the sheet's edges: its focus line is drawn inside, or the scrolling body would cut it. */
+  .ev2-esc__notesheet .ev2-esc__textarea:focus {
+    outline-offset: -2px;
+  }
+  .ev2-esc__notehint {
+    margin: var(--space-3) var(--space-0) var(--space-0);
+    font-family: var(--font-body);
+    font-size: var(--text-sm);
+    color: var(--enc-frost);
+  }
+}

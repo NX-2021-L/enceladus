@@ -51,7 +51,11 @@ describe('typography: the kit theme supplies the design-system tokens', () => {
   it('no host stylesheet restyles the search type (no io-search font rule, no 16px coarse-pointer bump)', () => {
     for (const file of walk(srcRoot)) {
       if (!file.endsWith('.css')) continue
-      const source = stripComments(readFileSync(file, 'utf8'))
+      // ENC-TSK-U41 (io, 2026-12-24): the one exception. On phones the field sits in the bottom bubble and takes 16px
+      // text on every device, through the kit's own token; everything else about the search type stays the kit's.
+      const phoneField = /--io-search-input-font-size:\s*var\(--text-base\);/
+      const whole = stripComments(readFileSync(file, 'utf8'))
+      const source = file.endsWith(join('search', 'searchSplit.css')) ? whole.replace(phoneField, '') : whole
       for (const [, selector, body] of source.matchAll(/([^{}@]+)\{([^{}]*)\}/g)) {
         if (!/io-search/.test(selector ?? '')) continue
         expect(body, `${file} ${selector?.trim()}`).not.toMatch(/font-(size|family|weight)/)
@@ -123,6 +127,17 @@ describe('frozen controls: sticky to the page scroller below 960px', () => {
     }
     // The exemption must not be able to empty the contract.
     expect(checked).toBeGreaterThan(0)
+  })
+})
+
+describe('phones: the controls are the bottom bubble (ENC-TSK-U41)', () => {
+  it('the block is fixed to the bottom inside a 48rem block, and never pinned to the top there', () => {
+    const phone = css('search/searchSplit.css').split('@media (max-width: 48rem)')[1] ?? ''
+    const rule = /\.ev2-fill \.io-search__controls\s*\{([^}]*)\}/.exec(phone)?.[1] ?? ''
+    expect(rule).toMatch(/position:\s*fixed/)
+    expect(rule).toMatch(/inset-block-start:\s*auto/)
+    expect(rule).toMatch(/bottom:\s*max\(var\(--ev2-bubble-inset\), var\(--io-safe-bottom\)\)/)
+    expect(rule).toMatch(/--io-search-input-font-size:\s*var\(--text-base\)/)
   })
 })
 
