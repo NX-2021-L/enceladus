@@ -92,6 +92,14 @@ def test_same_origin_read_without_origin_header(env):
     assert _call("GET", "/api/v1/auth/passkeys/fresh-auth", origin=None)[0] == 200
     assert _call("GET", "/api/v1/auth/passkeys", origin=None, kit=False)[0] == 403
     assert _call("GET", "/api/v1/auth/passkeys", origin="null")[0] == 403
+    for site, want in (("same-origin", 200), ("same-site", 403), ("cross-site", 403), ("none", 403)):
+        assert _call("GET", "/api/v1/auth/passkeys", origin=None, headers={"sec-fetch-site": site})[0] == want, site
+
+
+def test_no_origin_read_is_not_readable_from_another_site(env):
+    """No answer names a foreign origin, so a browser would not hand the body to another site's page."""
+    r = lf.lambda_handler(_ev("GET", "/api/v1/auth/passkeys", origin=None), None)
+    assert r["headers"]["Access-Control-Allow-Origin"] == lf.CORS_ORIGIN
 
 
 def test_delete_without_origin_is_refused(env):

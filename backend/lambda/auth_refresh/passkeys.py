@@ -61,16 +61,19 @@ def _fresh_auth_valid(proof: str, refresh_token: str, sub: str, auth_time: int, 
     return hmac.compare_digest(proof, _fresh_auth_proof(refresh_token, sub, auth_time, issued_at))
 
 
-def _origin_ok(origin: str, method: str) -> bool:
-    """A browser sends no Origin on a same-origin GET, so a read may omit it: the io-kit header,
-    still required, cannot be sent cross-site without a preflight. A write always names its Origin."""
-    return origin in d.ALLOWED_ORIGINS or (method == "GET" and not origin)
+def _origin_ok(event: Dict, origin: str, method: str) -> bool:
+    """A browser sends no Origin on a same-origin GET, so a read may omit it, unless the browser
+    says the request came from another site. The io-kit header is still required, and it cannot be
+    sent cross-site without a preflight. A write always names its Origin."""
+    if origin or method != "GET":
+        return origin in d.ALLOWED_ORIGINS
+    return d._header(event, "sec-fetch-site").lower() in ("", "same-origin")
 
 
 def _passkey_session(event: Dict, method: str):
     """Returns (ctx, None) or (None, error response). ctx: refresh_token, access_token, sub, auth_time."""
     origin = d._header(event, "origin")
-    if not _origin_ok(origin, method) or not d._is_kit_request(event):
+    if not _origin_ok(event, origin, method) or not d._is_kit_request(event):
         return None, d._kit_error(403, "AUTH_FORBIDDEN", "origin or request header not allowed")
     refresh_token = d._extract_refresh_token(event)
     if not refresh_token:
