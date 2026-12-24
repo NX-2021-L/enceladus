@@ -912,11 +912,11 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
             docs[i] = canon.run_statement(listed[i], execute, titles, paging=canon.paging_for("neo4j", canon.rule_of(listed[i])))
             docs[i]["ms"] = int((time.time() - t0) * 1000)
     document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "event_time": event["event_time"], "env": cfg["env"], "statements": docs}
-    key = "%sread-compare/%s/neo4j.json" % (cfg["prefix"], run_id)
+    key = "%s%s/read-compare/%s/neo4j.json" % (cfg["prefix"], cfg["env"], run_id)
     s3 = s3 or _get_s3()
     written = _put_json(s3, cfg["bucket"], key, document)
     # the pointer is written last: a reader that finds it finds a complete document
-    _put_json(s3, cfg["bucket"], "%sread-compare/latest.json" % cfg["prefix"],
+    _put_json(s3, cfg["bucket"], "%s%s/read-compare/latest.json" % (cfg["prefix"], cfg["env"]),
               {"run_id": run_id, "event_time": event["event_time"], "key": key, "bytes": written["bytes"], "sha256": written["sha256"], "env": cfg["env"]})
     return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"],
             "sha256": written["sha256"], "ms": int((time.time() - started) * 1000),

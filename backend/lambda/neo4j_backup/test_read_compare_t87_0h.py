@@ -172,7 +172,24 @@ class FakeS3:
         return {"Body": io.BytesIO(self.objects[(Bucket, Key)])}
 
 
-CFG = {"bucket": "b", "prefix": "neo4j-backups/gamma/", "env": "gamma"}
+def _real_config():
+    """The function's own _config() with the template's environment (BACKUP_BUCKET b, BACKUP_PREFIX neo4j-backups/, gamma): the prefix does NOT
+    hold the environment, the export keys add it, and so must the read comparison keys (a hand-written cfg once hid exactly that)."""
+    import os
+    saved = {k: os.environ.get(k) for k in ("BACKUP_BUCKET", "BACKUP_PREFIX", "BACKUP_ENV")}
+    os.environ.update({"BACKUP_BUCKET": "b", "BACKUP_PREFIX": "neo4j-backups/", "BACKUP_ENV": "gamma"})
+    try:
+        return lf._config()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+CFG = _real_config()
+assert CFG == {"bucket": "b", "prefix": "neo4j-backups/", "env": "gamma"}
 
 
 def run_neo4j(driver, event=None, s3=None):
