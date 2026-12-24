@@ -1867,11 +1867,17 @@ def repair_node_create_cypher(label_expr: str, kp: str, vec_keys: Iterable[str] 
 
 
 def repair_node_update_cypher(label_expr: str, kp: str, names: Iterable[str], vec_keys: Iterable[str] = ()) -> str:
-    """ENC-TSK-T85-0Y: the write for a node that DIFFERS and has no time property: the export's properties replace the node's, but only while each
-    differing property still holds the value the plan read (r.fk): a node dual-write changed between the plan and the write is held back."""
-    guards = " AND ".join(f"(n.{_ident(k)} = r.fk.{_ident(k)} OR (n.{_ident(k)} IS NULL AND r.fk.{_ident(k)} IS NULL))" for k in names) or "true"
-    vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
-    return f"UNWIND $rows AS r MATCH (n:{label_expr} {{{_ident(kp)}: r.k}}) WHERE {guards} SET n = r.props{vec_sets} RETURN count(n) AS w"
+    """ENC-TSK-T85-0Y, ENC-ISS-A23: the write for a node that DIFFERS and has no time property. ONLY the differing properties are set, each to the
+    export's value (r.ex.<name>; a null removes the property); every other property of the node is left as it is. Written only while each differing
+    property still holds the value the plan read (r.fk): a node dual-write changed between the plan and the write is held back. A node whose only
+    difference is a vector is never planned (a vector cannot be guarded), so the vector is set only together with a guarded plain property."""
+    names = list(names)
+    if not names:
+        raise ValueError("a node update needs at least one differing plain property to guard")
+    guards = " AND ".join(f"(n.{_ident(k)} = r.fk.{_ident(k)} OR (n.{_ident(k)} IS NULL AND r.fk.{_ident(k)} IS NULL))" for k in names)
+    sets = ", ".join(f"n.{_ident(k)} = r.ex.{_ident(k)}" for k in names)
+    sets += "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
+    return f"UNWIND $rows AS r MATCH (n:{label_expr} {{{_ident(kp)}: r.k}}) WHERE {guards} SET {sets} RETURN count(n) AS w"
 
 
 def repair_rel_diagnose_cypher(sl: str, skp: str, el: str, ekp: str) -> str:
@@ -2156,13 +2162,15 @@ def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:
 
     def node_update_check() -> List[Dict[str, Any]]:
         seed()
-        w = fn.query(node_upd_q, {"rows": [{"k": "R1", "props": {"record_id": "R1", "title": "from export"}, "fk": {"title": "old"}},       # still holds the planned value
-                                           {"k": "R4", "props": {"record_id": "R4", "title": "from export"}, "fk": {"title": "something else"}}]})   # changed since the plan
+        w = fn.query(node_upd_q, {"rows": [{"k": "R1", "ex": {"title": "from export"}, "fk": {"title": "old"}},       # still holds the planned value
+                                           {"k": "R4", "ex": {"title": "from export"}, "fk": {"title": "something else"}}]})   # changed since the plan
         got = {r["k"]: r["t"] for r in fn.query("MATCH (n:`RepairA`) RETURN n.record_id AS k, n.title AS t")}
-        return [{"w": w[0]["w"] if w else None, "got": got}]
+        kept = fn.query("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.updated_at AS u")   # ENC-ISS-A23: a property that did not differ is left as it is
+        return [{"w": w[0]["w"] if w else None, "got": got, "kept": kept[0]["u"] if kept else None}]
 
     checks.append(_check("repair_node_update_only_while_the_planned_value_still_holds", node_upd_q, node_update_check,
-                         lambda r: r[0]["w"] == 1 and r[0]["got"].get("R1") == "from export" and r[0]["got"].get("R4") == "end"))
+                         lambda r: r[0]["w"] == 1 and r[0]["got"].get("R1") == "from export" and r[0]["got"].get("R4") == "end"
+                         and r[0]["kept"] == old))
     diag_q = repair_rel_diagnose_cypher("RepairA", "record_id", "RepairA", "record_id")
 
     def diag_check() -> List[Dict[str, Any]]:
@@ -2205,7 +2213,7 @@ def _export_start(latest: Dict[str, Any]) -> Any:
 
 
 def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_page: int, page: int,
-                 exclude_ids: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                 exclude_ids: Optional[Iterable[str]] = None, sync_log_checked_through: Optional[str] = None) -> Dict[str, Any]:
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
     start = _export_start(block["latest"])
     # --- the export (truth) ---
@@ -2291,6 +2299,20 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
                     continue
                 keys = (set(ex["props"]) | set(fk["props"]))
                 names = sorted(k for k in keys if property_digest({k: ex["props"].get(k)}) != property_digest({k: fk["props"].get(k)}))
+                plain_names = [k for k in names if not _is_vector(ex["props"].get(k)) and not _is_vector(fk["props"].get(k))]
+                if not plain_names:
+                    c["vector_only_difference_held"] += 1   # ENC-ISS-A23: a vector cannot be guarded, never planned alone
+                    ids["held_no_time"].append(tag)
+                    continue
+                placeholder_in_falkordb = fk["props"].get("is_placeholder") is True and ex["props"].get("is_placeholder") is not True
+                if not sync_log_checked_through and not placeholder_in_falkordb:
+                    # (a placeholder in FalkorDB that the export holds as a real node has no newer values to lose: planned without the log, guarded
+                    # on the values the plan read)
+                    # ENC-ISS-A23: without a time property nothing tells a difference caused by a later dual-write from one the export carries; the
+                    # plan holds the node unless graph sync's log was read for the whole span (exclude_ids is then its answer).
+                    c["different_without_time_held"] += 1
+                    ids["held_no_time"].append(tag)
+                    continue
                 c["different_without_time"] += 1
                 ids["different"].append(tag)
                 node_updates.append({"nk": nk, "ex": ex, "names": names, "fk_props": fk["props"]})
@@ -2381,6 +2403,13 @@ def start19_of(start: Any) -> str:
     return start.strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _held_nodes(cls: Dict[str, Any]) -> int:
+    """ENC-ISS-A23: nodes the plan holds (a difference without a time property whose live-write question is open, or a vector-only difference):
+    in no list the pass check reads, yet the two graphs still differ there."""
+    t = _repair_totals(cls)["nodes"]
+    return int(t.get("different_without_time_held", 0)) + int(t.get("vector_only_difference_held", 0))
+
+
 def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
     out: Dict[str, Dict[str, int]] = {}
     for part in ("nodes", "relationships"):
@@ -2394,7 +2423,8 @@ def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
 
 def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
                        page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None,
-                       updates_digest: Optional[str] = None, exclude_ids: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+                       updates_digest: Optional[str] = None, exclude_ids: Optional[Iterable[str]] = None,
+                       sync_log_checked_through: Optional[str] = None) -> Dict[str, Any]:
     """exclude_ids (ENC-TSK-T85-0Y): ids of nodes without a time property that graph sync's log shows dual-write touched after the export start
     ("Label:key" or the bare key): they are left out of the plan, like a node changed since the export.
     updates_digest (ENC-TSK-T85-0W, 0Y): the digest a dry run printed for its planned property updates, relationship and node updates together. Empty: a writing run writes NO property
@@ -2405,7 +2435,13 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     if apply and not switch_time:
         raise EmptyRefused("a repair that writes needs the switch time (when dual-write was switched on): --switch-time")
     switch = parse_switch_time(switch_time) if switch_time else None
-    plan = _plan_repair(fn, s3, bucket, prefix, node_page, page, exclude_ids)
+    plan = _plan_repair(fn, s3, bucket, prefix, node_page, page, exclude_ids, sync_log_checked_through)
+    if sync_log_checked_through:
+        # ENC-ISS-A23: the claim "graph sync's log was read" must be a time at or after the export start; anything else cannot cover the span
+        read_to = parse_switch_time(sync_log_checked_through)
+        if read_to < plan["start"]:
+            raise EmptyRefused(f"sync_log_checked_through {read_to.isoformat()} is before the export start {plan['start'].isoformat()}: "
+                               "the log read cannot cover the span since the export started; nothing was written")
     if apply and plan["start"] < switch:
         raise EmptyRefused(f"the export started {plan['start'].isoformat()}, before dual-write was switched on ({switch.isoformat()}): "
                            "a repair from it is refused; use the first export that starts after the switch")
@@ -2440,6 +2476,7 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                           "known_open_differences": {"edges_with_a_property_only_in_falkordb": len(plan["rel_prop_only_fk"])},
                           # ENC-TSK-T85-0Y: nodes without a time property
                           "would_write_without_time": {"nodes_created": len(plan["node_creates"]), "node_updates": len(plan["node_updates"])},
+                          "held_nodes": _held_nodes(plan["cls"]),
                           "node_property_updates": {
                               "would_write": len(plan["node_updates"]),
                               "planned": [{"id": f"{u['nk'][0]}:{u['nk'][1]}", "differing_properties": u["names"],
@@ -2509,10 +2546,12 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     ngroups: Dict[Tuple[Tuple[str, ...], str, Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
     for item in (plan["node_updates"] if updates_digest else []):   # no confirmed digest: no node update is written
         ex = item["ex"]
-        plain, vecs = _split_vectors(ex["props"])
+        # ENC-ISS-A23: only a vector that DIFFERS is set (the export's vector must not overwrite one that does not differ)
+        vecs = {k: ex["props"][k] for k in item["names"] if _is_vector(ex["props"].get(k))}
         names = tuple(k for k in item["names"] if not _is_vector(ex["props"].get(k)) and not _is_vector(item["fk_props"].get(k)))
         ngroups[(tuple(ex["labels"]), ex["kp"], names, tuple(sorted(vecs)))].append(
-            {"k": ex["props"].get(ex["kp"]), "props": plain, "vecs": vecs, "fk": {k: item["fk_props"].get(k) for k in names}})
+            {"k": ex["props"].get(ex["kp"]), "ex": {k: ex["props"].get(k) for k in names}, "vecs": vecs,
+             "fk": {k: item["fk_props"].get(k) for k in names}})
     updated_no_time = held_no_time = 0
     for (labels, kp, names, vec_keys), rows in ngroups.items():
         label_expr = ":".join(_ident(x) for x in labels)
@@ -2557,7 +2596,7 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels,
                      "nodes_created_without_time": created_no_time, "nodes_without_time_already_there": existed_no_time}
     ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
-    after = _plan_repair(fn, s3, bucket, prefix, node_page, page, exclude_ids)
+    after = _plan_repair(fn, s3, bucket, prefix, node_page, page, exclude_ids, sync_log_checked_through)
     ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),
                                                                            "relationships": len(after["rel_creates"])}}
     ev["after"]["relationship_property_updates"] = len(after["rel_updates"])
@@ -2570,8 +2609,10 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
     ev["relationship_rows_not_written"] = not_written
     ev["changed_while_repairing"]["relationships_held_by_time"] = not_written["by_reason"].get("held_by_time", 0)
     ev["changed_while_repairing"]["relationships_not_matched"] = (not_written["by_reason"].get("end_not_found", 0) + not_written["by_reason"].get("several_matches", 0))
+    held = _held_nodes(after["cls"])
+    ev["after"]["held_nodes"] = held
     ev["passed"] = (not after["node_repairs"] and not after["rel_creates"] and not after["rel_updates"]
-                    and not after["node_creates"] and not after["node_updates"])
+                    and not after["node_creates"] and not after["node_updates"] and held == 0)   # ENC-ISS-A23: held nodes still differ
     return ev
 
 
@@ -2956,6 +2997,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--updates-digest", default="", help="with --apply: the digest of the relationship property updates a dry run printed "
                     "(relationship_property_updates.digest). Empty: no property update is written (reported as not_confirmed); given: it must equal "
                     "this run's own plan, checked before any write, and is refused above the number of updates the evidence lists")
+    sr.add_argument("--sync-log-checked-through", default="", help="ENC-ISS-A23: the UTC time up to which graph sync's log was read for dual-write writes after the "
+                    "export start (--exclude-ids is its answer). Without it a node without a time property that differs is HELD, never planned as an update.")
     sr.add_argument("--exclude-ids", default="", help="comma-separated ids of nodes without a time property that graph sync's log shows dual-write touched "
                     "after the export start (Label:key or the bare key): they are left out of the plan")
     sr.add_argument("--apply", action="store_true",
@@ -3030,7 +3073,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply,
                                               switch_time=a.switch_time or None, updates_digest=a.updates_digest or None,
-                                              exclude_ids=[x for x in a.exclude_ids.split(",") if x.strip()])
+                                              exclude_ids=[x for x in a.exclude_ids.split(",") if x.strip()],
+                                              sync_log_checked_through=a.sync_log_checked_through or None)
             except EmptyRefused as exc:
                 print(f"refused: {exc}", file=sys.stderr)
                 return 2

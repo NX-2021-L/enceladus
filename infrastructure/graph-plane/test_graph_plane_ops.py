@@ -1864,7 +1864,12 @@ class RepairFromExportTests(unittest.TestCase):
                     for l, p in self.nodes:
                         if p.get("record_id") == r["k"] or p.get("project_id") == r["k"]:
                             if all(p.get(k) == r["fk"].get(k) for k in names):
-                                p.clear(); p.update(r["props"]); done += 1
+                                for k, v in r["ex"].items():          # ENC-ISS-A23: only the differing properties are set; null removes
+                                    if v is None:
+                                        p.pop(k, None)
+                                    else:
+                                        p[k] = v
+                                done += 1
                             break
                 return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
@@ -1964,12 +1969,12 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None, exclude_ids=None):
+    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None, exclude_ids=None, log_checked="2099-01-01T00:00:00Z"):
         if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
             import datetime as dt
             switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
         return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time,
-                                      updates_digest=updates_digest, exclude_ids=exclude_ids)
+                                      updates_digest=updates_digest, exclude_ids=exclude_ids, sync_log_checked_through=log_checked)
 
     def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
         import datetime as dt
@@ -2300,6 +2305,82 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(eng.nodes[-1][1]["name"], "right")
         self.assertTrue(done["passed"])
 
+    def test_ISS_A23_a_node_without_a_time_property_that_differs_is_held_unless_the_sync_log_was_read(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "newer live value"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "older export value"}))
+        eng, s3 = self._build(drift, exp)
+        held = self._run(eng, s3, log_checked=None)                          # the log was not read: nothing is planned
+        self.assertEqual(held["totals"]["nodes"].get("different_without_time"), None)
+        self.assertEqual(held["totals"]["nodes"].get("different_without_time_held"), 1)
+        self.assertEqual(held["would_write_without_time"]["node_updates"], 0)
+        self.assertEqual(held["ids"]["no_time"]["listed"], ["Project:p1"])
+        done = self._run(eng, s3, apply=True, log_checked=None, updates_digest="0" * 64) if False else self._run(eng, s3, apply=True, log_checked=None)
+        self.assertEqual(eng.nodes[-1][1]["name"], "newer live value")       # never overwritten
+        read = self._run(eng, s3)                                            # the log was read and shows no live write: planned
+        self.assertEqual(read["would_write_without_time"]["node_updates"], 1)
+
+    def test_ISS_A23_a_run_with_held_nodes_does_not_pass_and_prints_the_count(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "newer live value"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "older export value"}))
+        eng, s3 = self._build(drift, exp)
+        dry = self._run(eng, s3, log_checked=None)
+        self.assertEqual(dry["held_nodes"], 1)                               # printed beside the would-write counts
+        done = self._run(eng, s3, apply=True, log_checked=None)
+        self.assertEqual(done["after"]["held_nodes"], 1)
+        self.assertFalse(done["passed"])                                     # the two graphs still differ there
+
+    def test_ISS_A23_a_log_time_before_the_export_start_is_refused(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "x"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "y"}))
+        eng, s3 = self._build(drift, exp)
+        with self.assertRaises(ops.EmptyRefused):
+            self._run(eng, s3, log_checked="2000-01-01T00:00:00Z")
+        with self.assertRaises(ops.EmptyRefused):
+            self._run(eng, s3, log_checked="not a time")
+
+    def test_ISS_A23_a_placeholder_in_falkordb_is_planned_without_the_log_and_a_real_node_stays_held(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "is_placeholder": True}))          # an edge write made it
+            eng.nodes.append((["Project"], {"project_id": "p2", "name": "newer live value"}))       # a real node
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "real", "is_placeholder": False}))
+            nodes.append((["Project"], {"project_id": "p2", "name": "older export value"}))
+        eng, s3 = self._build(drift, exp)
+        dry = self._run(eng, s3, log_checked=None)
+        planned = [u["id"] for u in dry["node_property_updates"]["planned"]]
+        self.assertEqual(planned, ["Project:p1"])                                  # the placeholder, without sync_log_checked_through
+        self.assertEqual(dry["held_nodes"], 1)                                     # the real node stays held
+        self.assertEqual(dry["ids"]["held_no_time"]["listed"], ["Project:p2"])
+        done = self._run(eng, s3, apply=True, log_checked=None, updates_digest=dry["node_property_updates"]["digest"])
+        names = {p["project_id"]: p for _l, p in eng.nodes if "project_id" in p}
+        self.assertEqual(names["p1"].get("name"), "real")                          # repaired
+        self.assertEqual(names["p2"].get("name"), "newer live value")              # never overwritten
+        self.assertFalse(done["passed"])                                           # p2 is still held
+
+    def test_ISS_A23_only_the_differing_properties_are_set(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong", "usage_count": 4}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right", "usage_count": 2}))
+        eng, s3 = self._build(drift, exp)
+        digest = self._run(eng, s3)["node_property_updates"]["digest"]
+        eng.before_write = lambda e: None
+        self._run(eng, s3, apply=True, updates_digest=digest)
+        self.assertEqual(eng.nodes[-1][1], {"project_id": "p1", "name": "right", "usage_count": 2})
+        # the statement names the differing properties and does not replace the node
+        q = ops.repair_node_update_cypher("`Project`", "project_id", ["name"])
+        self.assertNotIn("SET n = ", q)
+        self.assertIn("SET n.`name` = r.ex.`name`", q.replace("n.name", "n.`name`").replace("r.ex.name", "r.ex.`name`"))
+        self.assertNotIn("usage_count", q)
+        with self.assertRaises(ValueError):
+            ops.repair_node_update_cypher("`Project`", "project_id", [])
+
     def test_a_node_without_a_time_property_that_changed_between_plan_and_write_keeps_its_values(self):
         def drift(eng, old, new):
             eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
@@ -2533,7 +2614,11 @@ class RepairShapeChecksTests(unittest.TestCase):
                 for r in params["rows"]:
                     cur = self.nodes.get(r["k"])
                     if cur is not None and all(cur.get(k) == r["fk"].get(k) for k in names):
-                        self.nodes[r["k"]] = dict(r["props"])
+                        for k, v in r["ex"].items():
+                            if v is None:
+                                self.nodes[r["k"]].pop(k, None)
+                            else:
+                                self.nodes[r["k"]][k] = v
                         done += 1
                 return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
@@ -2571,6 +2656,8 @@ class RepairShapeChecksTests(unittest.TestCase):
                 return [{"w": done}]
             if cypher.startswith("MATCH (n:`RepairA`) RETURN n.record_id AS k"):
                 return [{"k": k, "t": v.get("title")} for k, v in self.nodes.items()]
+            if cypher.startswith("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.updated_at AS u"):
+                return [{"u": self.nodes["R1"].get("updated_at")}]
             if cypher.startswith("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.embedding IS NOT NULL"):
                 return [{"has": "embedding" in self.nodes["R1"]}]
             if cypher.startswith("MATCH (:`RepairA` {record_id: 'R1'})-[r:`RELATED_TO`]->(:`RepairA` {record_id: 'R4'}) RETURN r.weight"):
