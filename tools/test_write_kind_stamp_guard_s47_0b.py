@@ -76,7 +76,6 @@ STAMP_HELPERS = {
 # (path relative to backend/lambda, enclosing function) -> reason. Keep one line per entry.
 ALLOWLIST: Dict[Tuple[str, str], str] = {
     # (e) counters / generic executors on the tracker or documents table
-    ("coordination_api/lambda_function.py", "_approve_component_proposal"): "(e) component-registry table transaction (component Put + proposal Update); no tracker or documents item",
     ("tracker_mutation/lambda_function.py", "_next_record_id"): "(e) counter item `counter#<type>`, not a projected record",
     ("tracker_mutation/lambda_function.py", "_next_subtask_suffix"): "(e) counter item `counter#subtask#...`, not a projected record",
     ("tracker_mutation/lambda_function.py", "_s28_commit"): "(e) generic TransactWriteItems executor; Update entries are stamped by their builders, Puts are audit#/idempotency/counter items",
@@ -94,6 +93,11 @@ ALLOWLIST: Dict[Tuple[str, str], str] = {
     ("convergence_telemetry/counter_store.py", "increment"): "resource-API writer on CONVERGENCE_TABLE",
     ("convergence_telemetry/counter_store.py", "mark_processed"): "resource-API writer on CONVERGENCE_TABLE",
     ("percolation_monitor/lambda_function.py", "_write_ddb"): "resource-API writer on PERCOLATION_TABLE",
+    # ENC-TSK-U25-0F: ownership writes. The table is COMPONENTS_TABLE, named where the kwargs or items are built.
+    ("coordination_api/component_ownership_api.py", "transact"): "TransactItems on COMPONENTS_TABLE only (component, manifest, companion and proposal rows); held by test_component_ownership_api.py",
+    ("coordination_api/lambda_function.py", "_handle_components_approve"): "kwargs dict targets COMPONENTS_TABLE (component registry)",
+    ("coordination_api/lambda_function.py", "_handle_components_revert"): "kwargs dict targets COMPONENTS_TABLE (component registry)",
+    ("coordination_api/lambda_function.py", "_handle_components_update"): "kwargs dict targets COMPONENTS_TABLE (component registry)",
     ("coordination_api/agent_id_alloc.py", "_next_seq"): "agent id/session tables (table_name param), not the tracker table",
     ("coordination_api/agent_id_alloc.py", "_put_node"): "agent id/session tables (table_name param), not the tracker table",
     ("coordination_api/agent_id_alloc.py", "_release_retired_session_checkouts"): "TransactItems over agent session / checkout token tables",

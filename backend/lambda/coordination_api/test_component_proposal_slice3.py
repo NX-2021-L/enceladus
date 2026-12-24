@@ -25,7 +25,7 @@ class Slice3Tests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_approve_200_carries_approved_component_id(self):
-        d = C._ddb(C._proposal_item())
+        d = C._ddb(C._proposal_item(requested_minimum_transition_type="external_deploy"))
         with mock.patch.object(L, "_get_ddb", return_value=d):
             resp = L._handle_components_approve(C.REF, C._event({"component_id": "comp-chosen"}, "1"), C.HUMAN)
         out = C._body(resp)

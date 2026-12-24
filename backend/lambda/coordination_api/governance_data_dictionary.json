@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.20",
-  "updated_at": "2026-12-24T09:48:44Z",
-  "last_change_summary": "ENC-TSK-U43: with several writable repos on a project, a desk call by a task without github_repo uses the repo the project record's own repo field names, when that is one of the project's writable repos. REPO_AMBIGUOUS stays when the field is absent, unclear or names a repo that is not one of them; an unread project record answers 503 REGISTRY_UNAVAILABLE. The task's github_repo still wins; one writable repo behaves as before. No new field or grant.",
+  "version": "2026-12-24.22",
+  "updated_at": "2026-12-24T11:50:02Z",
+  "last_change_summary": "ENC-TSK-U25-0J (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg of ENC-TSK-U25-0A to 0H, server half: registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3348,7 +3348,7 @@
       }
     },
     "component_registry.component": {
-      "description": "A registered product component in the Enceladus component registry (ENC-FTR-041). DOC-157A790F9E8B / ENC-TSK-L77 hardens component identity with the injection pair component_address + component_repo_dir and classifies the row with component_address_class + component_class. required_transition_type is the v3 component policy enum code|external_deploy|documentation; checkout_service maps legacy component values at read time while task.transition_type keeps the existing lifecycle arc enum. ENC-TSK-E68 (ENC-PLN-031): capability-declaration fields are consumed by the continuous deploy capability auditor and pre-merge guard. ENC-TSK-J40 added deploy_targets for blast-radius-scoped deploy checks. ENC-TSK-S82 / ENC-ISS-805: every registry mutation (create, approve, reject, revert, deprecate, restore, delete, PATCH of governed fields, io advance) requires a human Cognito ID-token principal on the approver allowlist (403 COMPONENT_DECIDER_REQUIRED otherwise).",
+      "description": "A registered product component in the Enceladus component registry (ENC-FTR-041). DOC-157A790F9E8B / ENC-TSK-L77 hardens component identity with the injection pair component_address + component_repo_dir and classifies the row with component_address_class + component_class. required_transition_type is the v3 component policy enum code|external_deploy|documentation; checkout_service maps legacy component values at read time while task.transition_type keeps the existing lifecycle arc enum. ENC-TSK-E68 (ENC-PLN-031): capability-declaration fields are consumed by the continuous deploy capability auditor and pre-merge guard. ENC-TSK-J40 added deploy_targets for blast-radius-scoped deploy checks. ENC-TSK-S82 / ENC-ISS-805: every registry mutation (create, approve, reject, revert, deprecate, restore, delete, PATCH of governed fields, io advance) requires a human Cognito ID-token principal on the approver allowlist (403 COMPONENT_DECIDER_REQUIRED otherwise). ENC-TSK-U25-0H / ENC-ISS-979: the governed fields of PATCH are lifecycle_status, status, project_id, component_id, ownership_claims, component_repo_dir, component_class, component_address_class, component_address and github_repo.",
       "fields": {
         "component_id": {
           "type": "string",
@@ -3664,6 +3664,18 @@
               ]
             }
           }
+        },
+        "ownership_claims": {
+          "type": "array",
+          "definition": "ENC-TSK-U25: canonical claims of the files this component owns; forms in component_registry.ownership. A code component needs at least one when it is created or approved; a documentation component has none. Human decider only. An archived row keeps the list but holds nothing."
+        },
+        "ownership_claims_updated_at": {
+          "type": "string",
+          "definition": "UTC time of the last write of ownership_claims; server set."
+        },
+        "ownership_claims_updated_by": {
+          "type": "string",
+          "definition": "The human decider who last wrote ownership_claims; server set."
         }
       }
     },
@@ -5576,6 +5588,34 @@
         "sns_notification": {
           "type": "object",
           "definition": "ENC-TSK-E11: ComponentRegistryEventsTopic SNS topic (TopicName=enceladus-component-registry-events${EnvironmentSuffix}) declared in infrastructure/cloudformation/01-data.yaml with matching ComponentRegistryEventsTopicArn output export. coordination_api/deploy.sh plumbs COMPONENT_EVENTS_TOPIC_ARN env var (default constructed from REGION+ACCOUNT_ID+suffix) and adds the ComponentEventsTopicPublish IAM Sid (sns:Publish scoped to the topic ARN). _publish_component_proposed_event() in coordination_api/lambda_function.py runs after the TransactWriteItems succeeds and best-effort publishes the JSON message {event_type: 'component.proposed', component_id, project_id, proposing_agent_session_id, requested_minimum_transition_type, pwa_deep_link} with Subject 'Component proposed: {component_id}'. SNS failures are warning-logged and swallowed so the 201 response never blocks on notification side-channel issues. When COMPONENT_EVENTS_TOPIC_ARN is empty (e.g. local dev), publish is skipped silently."
+        },
+        "proposal_type": {
+          "type": "string",
+          "enum": [
+            "component",
+            "manifest"
+          ],
+          "definition": "ENC-TSK-U25-0F. component (default): one component. manifest: all ownership of one repository, approved or rejected as one decision (ruled by io 2026-12-23)."
+        },
+        "ownership_claims": {
+          "type": "array",
+          "definition": "Claims a proposal of type component asks for. Judged when proposed; an overlap with a standing component is stored in review.conflicts and refuses at approval."
+        },
+        "repo": {
+          "type": "string",
+          "definition": "owner/repo of a manifest proposal."
+        },
+        "changes": {
+          "type": "array",
+          "definition": "Manifest proposal: at most 95 entries, each {action: create | set_claims, component_id, ownership_claims, ...}. create also takes the fields of a new component; set_claims replaces the claims of an existing one."
+        },
+        "review": {
+          "type": "object",
+          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
+        },
+        "base_claims": {
+          "type": "object",
+          "definition": "Per repository, the manifest claims the review was taken against; the full file list is computed again from them. Storage only, not in the proposal view."
         }
       }
     },
@@ -11489,6 +11529,62 @@
           "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration (the guard names no address; a function's own CORS_ORIGIN value, default included, counts); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
         }
       }
+    },
+    "component_registry.ownership": {
+      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. Nothing here gates a task yet: the checkout verdict is stage S3.",
+      "fields": {
+        "claim": {
+          "type": "string",
+          "definition": "One claim, naming its repository. owner/repo:dir/** is every file under dir at any depth (owner/repo:** the whole repository); owner/repo:dir/* only the files directly in dir (owner/repo:* the root files); owner/repo:path/file one exact file. Two components' claims never overlap and there is no precedence rule.",
+          "example": "NX-2021-L/enceladus:backend/lambda/checkout_service/**"
+        },
+        "ownership_manifest": {
+          "type": "object",
+          "definition": "Row ownership-manifest#{owner/repo in lower case}, record_kind ownership_manifest: the compiled ownership of one repository and the lock of every claim write. Fields: repo; claims [{claim, component_id}]; companions [path]; manifest_hash; compiled_at (absent on a manifest that was compiled for a read and never stored)."
+        },
+        "companion_list": {
+          "type": "object",
+          "definition": "Row ownership-companions#{owner/repo in lower case}, record_kind companion_list: files another file's change forces, so any task of the repository may carry them. Fields: repo; version (If-Match); entries [{path (one exact file), rule (what forces it, required), added_by, added_at}]. Written only by PATCH /api/v1/coordination/components/companion-list with the human decider guard."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "CLAIM_SYNTAX",
+            "CLAIM_REPO_UNKNOWN",
+            "CLAIM_SELF_OVERLAP",
+            "CLAIM_OVERLAP",
+            "CLAIM_PATH_NOT_FOUND",
+            "CLAIMS_REQUIRED",
+            "DOCUMENTATION_CLAIM",
+            "DOCUMENTATION_DUPLICATE",
+            "OWNERSHIP_TREE_UNAVAILABLE",
+            "OWNERSHIP_CHANGED",
+            "MANIFEST_TOO_LARGE"
+          ],
+          "definition": "Refusals of an ownership write. 400: CLAIM_SYNTAX (not one of the three forms, or a manifest change naming another repository). 422: CLAIM_REPO_UNKNOWN (not in the code registry), CLAIM_SELF_OVERLAP (two claims of one component overlap), CLAIM_PATH_NOT_FOUND (matches no tracked file), CLAIMS_REQUIRED (a code component without a claim), DOCUMENTATION_CLAIM (a documentation component with one), MANIFEST_TOO_LARGE (over 95 component changes, or over the item limit). 409: CLAIM_OVERLAP (another component holds the files), DOCUMENTATION_DUPLICATE (a second documentation component in one project), OWNERSHIP_CHANGED (the registry moved during the write; read again and retry). 503: OWNERSHIP_TREE_UNAVAILABLE (the repository's file list could not be read; fails closed)."
+        },
+        "warning_code": {
+          "type": "string",
+          "enum": [
+            "REPO_DIR_UNCLAIMED",
+            "EXISTENCE_NOT_CHECKED"
+          ],
+          "definition": "Returned in warnings[] of an accepted write or in review.warnings. REPO_DIR_UNCLAIMED: component_repo_dir lies outside the component's claims. EXISTENCE_NOT_CHECKED: the repository's read_class is excluded, so its files were never read; syntax and overlap were checked (ruled by io 2026-12-23)."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "component_id_taken",
+            "component_not_found",
+            "companion_list_changed"
+          ],
+          "definition": "Reason on refusals without an ownership code: a create names an id in use (409); set_claims names a component that does not exist (422); the companion list has another version than If-Match (412)."
+        },
+        "read_route": {
+          "type": "string",
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
@@ -12975,6 +13071,11 @@
       "version": "2026-12-24.20",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U43: with several writable repos on a project, a desk call by a task without github_repo uses the repo the project record's own repo field names, when that is one of the project's writable repos. REPO_AMBIGUOUS stays when the field is absent, unclear or names a repo that is not one of them; an unread project record answers 503 REGISTRY_UNAVAILABLE. The task's github_repo still wins; one writable repo behaves as before. No new field or grant."
+    },
+    {
+      "version": "2026-12-24.22",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0J (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg of ENC-TSK-U25-0A to 0H, server half: registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule."
     }
   ]
 }
