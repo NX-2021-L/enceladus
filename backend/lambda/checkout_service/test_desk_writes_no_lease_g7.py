@@ -66,8 +66,19 @@ def test_update_still_refuses_a_production_base_and_another_tasks_pull_request()
 
 
 def test_the_lease_stays_required_for_the_other_verbs():
-    for verb, extra in (("pr_update_branch", {}), ("pr_close", {}), ("pr_reopen", {}), ("pr_merge", {})):
+    for verb, extra in (("pr_update_branch", {}), ("pr_close", {}), ("pr_reopen", {}), ("pr_merge", {})):  # pr_ready: see below
         env = penv(lease_body=NO)
         st, out = run(verb, env, **extra)
         assert st == 403 and out["code"] == "WRITE_VERB_NOT_ALLOWED" and out["lease_reason"] == "no_lease", verb
         assert not env.patches and not [c for c in env.calls if c[0] in ("PUT", "PATCH", "POST")], verb
+
+
+def test_ready_of_the_tasks_own_pull_request_needs_no_lease_but_not_on_a_production_base():
+    env = penv(lease_body=NO)
+    env.pr = dict(env.pr, draft=True, node_id="PR_node")
+    st, out = run("pr_ready", env)
+    assert out.get("code") != "WRITE_VERB_NOT_ALLOWED"  # reaches the GraphQL call, which this fake does not serve
+    env = penv(lease_body=NO)
+    env.pr = dict(env.pr, draft=True, node_id="PR_node", base={"ref": "main", "repo": {"full_name": "NX-2021-L/enceladus", "default_branch": "main"}})
+    st, out = run("pr_ready", env)
+    assert st == 403 and out["code"] == "PRODUCTION_IS_IOS"

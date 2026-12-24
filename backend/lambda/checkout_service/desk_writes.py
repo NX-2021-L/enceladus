@@ -1179,7 +1179,8 @@ def _check_head(pr: Mapping[str, Any], asked_head: str) -> str:
 def ready_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """github.pr.ready: take a draft pull request out of draft (ENC-TSK-U07, DOC-0084FDA399CA G1)."""
     on_io_word, asked_head = _io_word_args(body)
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_io_word)
+    # G7: the task's own pull request (checked below by _own_pr: its CCI, this repo, not a production base) needs no lease either.
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
     number = _pr_number(body)
     if on_io_word:
         pr = _load_pr(deps, caller, number, "", on_io_word=True)
