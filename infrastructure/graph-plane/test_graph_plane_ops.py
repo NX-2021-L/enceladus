@@ -1186,14 +1186,50 @@ class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vect
                     raise RuntimeError(self.fail[(label, prop)])
                 if any(i["label"] == label and prop in i["properties"] for i in self.indexes):
                     raise RuntimeError("Attribute '" + prop + "' is already indexed")
-                self.indexes.append({"label": label, "properties": [prop], "types": {prop: ["RANGE"]},
-                                     "status": "UNDER CONSTRUCTION" if self.polls else "OPERATIONAL"})
+                # the engine returns ONE row per label: properties a list, types a map by property; a new index on the label sets the
+                # whole row back to under construction (the vector index on it included)
+                row = next((i for i in self.indexes if i["label"] == label), None)
+                if row is None:
+                    row = {"label": label, "properties": [], "types": {}, "status": "OPERATIONAL"}
+                    self.indexes.append(row)
+                row["properties"] = list(row["properties"]) + [prop]
+                row["types"] = {**row["types"], prop: ["RANGE"]}
+                if self.polls:
+                    row["status"] = "UNDER CONSTRUCTION"
+                    self._left.pop((row["label"], tuple(row["properties"][:-1])), None)
                 return []
             if cypher.startswith("MATCH (n:") and "IS NOT NULL" in cypher:
                 return [{"v": "T1"}]
             if cypher.startswith("MATCH (n:") and "RETURN count(n) AS c" in cypher:
                 return [{"c": 1}]
             raise AssertionError(cypher)
+
+    def test_one_merged_row_per_label_each_function_judges_its_own_property(self):
+        row = {"label": "Task", "properties": ["embedding", "record_id"],
+               "types": {"embedding": ["VECTOR"], "record_id": ["RANGE"]}, "status": "OPERATIONAL"}
+        vec_only = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        both = {"label": "Task", "properties": ["x"], "types": {"x": ["RANGE", "VECTOR"]}, "status": "OPERATIONAL"}
+        self.assertIs(ops._covers([row], "Task", "record_id"), row)            # (a) both found on the same row
+        self.assertIs(ops._vector_row([row], "Task", "embedding"), row)
+        self.assertIsNone(ops._vector_row([row], "Task", "record_id"))
+        self.assertIsNone(ops._covers([row], "Task", "embedding"))
+        self.assertIsNone(ops._covers([vec_only], "Task", "record_id"))        # (b) a vector index alone does not cover a lookup
+        self.assertIs(ops._covers([both], "Task", "x"), both)                  # (d) one property with both types
+        self.assertIs(ops._vector_row([both], "Task", "x"), both)
+
+    def test_apply_on_a_graph_that_already_has_the_vector_index_ends_green_and_a_dry_run_sees_the_missing_one(self):
+        vec = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        e = self._E(existing=[vec], indexing_polls=1)
+        dry = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in dry["missing_before"]])      # the vector index is not mistaken for a record_id index
+        ft = _FakeTime()
+        e2 = self._E(existing=[vec], indexing_polls=1)
+        ev = ops.ensure_indexes(e2, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)   # (c)
+        self.assertTrue(ev["passed"], ev.get("not_operational_after_wait"))
+        task_rows = [r for r in ev["indexes_after"] if r["label"] == "Task"]
+        self.assertEqual(len(task_rows), 1)
+        self.assertEqual(task_rows[0]["properties"], ["embedding", "record_id"])
+        self.assertEqual(task_rows[0]["types"], {"embedding": ["VECTOR"], "record_id": ["RANGE"]})
 
     SHAPES = [{"text": "MERGE (n:Task {record_id: $rid}) SET n.x = $x", "params": [], "callers": ["gs.a"]},
               {"text": "MATCH (p:Project {project_id: $p}) RETURN p", "params": [], "callers": ["gs.b"]}]

@@ -976,13 +976,27 @@ def wait_until_operational(fn: "GraphFunction", not_ready: Callable[[List[Dict[s
         sleep(min(step_s, max(wait_s - waited, 0.0)))
 
 
+def _prop_types(row: Dict[str, Any], prop: str) -> Optional[str]:
+    """The engine returns ONE row per label: `properties` is a list and `types` a map by property (e.g. {"embedding": ["VECTOR"],
+    "record_id": ["RANGE"]}). Returns the lower-cased types of THIS property, or None when the engine gives none for it."""
+    types = row.get("types")
+    if isinstance(types, dict) and prop in types:
+        return json.dumps(types[prop]).lower()
+    return None
+
+
 def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
     for r in rows:
         labels = r.get("label")
         labels = labels if isinstance(labels, list) else [labels]
         props = r.get("properties") or []
         props = props if isinstance(props, list) else [props]
-        if label in labels and prop in props and "vector" in json.dumps(r.get("types") or {}).lower():
+        if label not in labels or prop not in props:
+            continue
+        kind = _prop_types(r, prop)
+        if kind is None:
+            kind = json.dumps(r.get("types") or {}).lower()
+        if "vector" in kind:
             return r
     return None
 
@@ -1846,9 +1860,14 @@ def _covers(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[
         labels = labels if isinstance(labels, list) else [labels]
         props = r.get("properties") or r.get("fields") or []
         props = props if isinstance(props, list) else [props]
-        types = r.get("types") or {}
-        kind = json.dumps(types).lower() if types else ""
-        if label in labels and prop in props and "vector" not in kind and "fulltext" not in kind:
+        if label not in labels or prop not in props:
+            continue
+        kind = _prop_types(r, prop)
+        if kind is None:  # the engine gave no type for this property: judge as before, by the row as a whole
+            whole = json.dumps(r.get("types") or {}).lower()
+            if "vector" not in whole and "fulltext" not in whole:
+                return r
+        elif "range" in kind:  # judge THIS property: a vector or full-text entry on the same label row does not cover a lookup
             return r
     return None
 
@@ -1871,7 +1890,9 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
                    clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
     """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
     exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
-    timed before and after, when the graph holds data."""
+    timed before and after, when the graph holds data.
+    The engine returns one row per label (properties a list, types a map by property) and an ordinary index on a label may set the whole
+    row, a vector index included, back to under construction: run this BEFORE ensure_vector_indexes after a load."""
     golden, unlabelled = derived_lookup_keys(shapes)
     wanted: Dict[Tuple[str, str], List[str]] = {k: list(v) for k, v in golden.items()}
     for k, src in source_lookup_keys(source_summary or {}).items():
@@ -2086,7 +2107,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     se.add_argument("--evidence-log-group", default="")
     se.add_argument("--evidence-stream", default="")
     se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
-    si = sub.add_parser("ensure-indexes")
+    si = sub.add_parser("ensure-indexes", help="ordinary indexes. ORDER after a load: ensure-indexes FIRST, then ensure-vector-indexes: an ordinary "
+                        "index on a label may set the whole label row (a vector index on it included) back to under construction, and a vector "
+                        "search counts only after its row is OPERATIONAL again")
     si.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
     si.add_argument("--graph", required=True, help="graph key whose ordinary indexes are ensured")
     si.add_argument("--apply", action="store_true", help="create the missing indexes; without it the command only reports (the default)")
