@@ -33,9 +33,9 @@ const LEFT_OUT: Record<string, [times: number, why: string]> = {
   'routes/RecipeDetailRoute.tsx: recipeId': [2, 'the title of the start form, and a missing recipe name; the Record line has the button'],
   'routes/RecipesRoute.tsx: r.recipe_id': [1, 'stands in for a missing recipe name in a link'],
   'routes/SkillLibraryRoute.tsx: item.document_id': [1, 'stands in for a missing title in a link'],
-  'shell/HeaderSearch.tsx: nav.id': [1, 'a suggestion, drawn by the search launcher of @io-kit/shell'],
-  'shell/HeaderSearch.tsx: escalationId': [1, 'a suggestion, drawn by the search launcher of @io-kit/shell'],
-  'shell/HeaderSearch.tsx: row.id': [1, 'a suggestion, drawn by the search launcher of @io-kit/shell'],
+  'shell/HeaderSearch.tsx: nav.id': [1, 'a suggestion; renderRecordId below draws its id with the button'],
+  'shell/HeaderSearch.tsx: escalationId': [1, 'a suggestion; renderRecordId below draws its id with the button'],
+  'shell/HeaderSearch.tsx: row.id': [1, 'a suggestion; renderRecordId below draws its id with the button'],
   'shell/PhoneBubble.tsx: item.recordId': [1, 'a suggestion; BubbleMenu draws its id with the button'],
 }
 
