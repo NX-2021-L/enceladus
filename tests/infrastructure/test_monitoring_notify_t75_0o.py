@@ -1,8 +1,12 @@
-"""ENC-TSK-T75-0O: production alarms that notify, without a flood.
+"""ENC-TSK-T75-0O / T75-0Q: production alarms that notify, without a flood, and to a topic that delivers.
 
-error-rate is sustained (3 of 3 five-minute periods); the graph-sync dead-letter queue has an alarm of its own
-(production only); the unguarded codesize alarm is gone; every production alarm takes its action from the SnsTopicArn
-parameter; gamma renders exactly as before; the monitoring workflow resolves the topic from the plane's env file.
+Every production alarm of 05-monitoring takes its action from the template itself: the topic coordination-dead-letter of the
+plane (defined in 01-data.yaml: one confirmed mail subscription, NO filter policy), built from region and account. The
+parameter SnsTopicArn is only an override. It is NEVER devops-feed-alerts (ENC-ISS-A01: its mail subscription filters on
+message attributes, CloudWatch alarm messages carry none, SNS drops them silently) and never enceladus-deploy-alerts (a
+topic that has never existed). error-rate is sustained (3 of 3); the graph-sync dead-letter queue has an alarm of its own
+(production only); the unguarded codesize alarm is gone; gamma has no alarm that notifies anybody. The monitoring workflow
+passes only EnvironmentSuffix (no topic step, no resolver tool, no file under envs/).
 """
 import sys
 import unittest
@@ -14,7 +18,8 @@ import cfn_env_resolver as r  # noqa: E402
 
 TEMPLATE = ROOT / "infrastructure" / "cloudformation" / "05-monitoring.yaml"
 WORKFLOW = ROOT / ".github" / "workflows" / "cloudformation-monitoring-stack-deploy.yml"
-ARN = "arn:aws:sns:us-west-2:356364570033:devops-feed-alerts"
+TOPIC_NAME = "coordination-dead-letter"
+OVERRIDE = "arn:aws:sns:us-west-2:123456789012:some-other-topic"
 
 
 def _render(suffix, topic=""):
@@ -31,48 +36,57 @@ def _render(suffix, topic=""):
     return out
 
 
+def _alarms(suffix, topic=""):
+    return {k: v[1] for k, v in _render(suffix, topic).items() if v[0] == "AWS::CloudWatch::Alarm"}
+
+
 class MonitoringNotifyTest(unittest.TestCase):
     def test_error_rate_needs_three_of_three(self):
         props = _render("")["LambdaErrorRateAlarm"][1]
         self.assertEqual((props["EvaluationPeriods"], props["DatapointsToAlarm"], props["Period"]), (3, 3, 300))
 
-    def test_dlq_alarm_production_only_with_action(self):
-        p = _render("", ARN)
-        self.assertIn("GraphSyncDlqMessagesAlarm", p)
+    def test_dlq_alarm_production_only(self):
+        p = _render("")
         props = p["GraphSyncDlqMessagesAlarm"][1]
         self.assertEqual(props["AlarmName"], "enceladus-prod-graph-sync-dlq-messages")
         self.assertEqual(props["Dimensions"], [{"Name": "QueueName", "Value": "devops-graph-sync-dlq.fifo"}])
-        self.assertEqual(props["AlarmActions"], [ARN])
         self.assertNotIn("GraphSyncDlqMessagesAlarm", _render("-gamma"))
 
     def test_codesize_alarm_gone_everywhere(self):
         self.assertNotIn("CodeSizeMinimumAlarm", _render(""))
         self.assertNotIn("CodeSizeMinimumAlarm", _render("-gamma"))
 
-    def test_every_production_alarm_takes_the_topic(self):
-        p = _render("", ARN)
-        alarms = {k: v[1] for k, v in p.items() if v[0] == "AWS::CloudWatch::Alarm"}
+    def test_every_production_alarm_has_exactly_the_one_default_action(self):
+        alarms = _alarms("")
         self.assertEqual(len(alarms), 14)
+        want = [f"arn:aws:sns:us-west-2:{r.DEFAULT_ACCOUNT_ID}:{TOPIC_NAME}"]
         for name, props in alarms.items():
-            self.assertEqual(props.get("AlarmActions"), [ARN], name)
+            self.assertEqual(props.get("AlarmActions"), want, name)
 
-    def test_no_topic_no_action(self):
-        for suffix in ("", "-gamma"):
-            for name, (typ, props) in _render(suffix).items():
-                if typ == "AWS::CloudWatch::Alarm" and name != "Neo4jSnapshotFreshnessAlarm":
-                    self.assertFalse(props.get("AlarmActions"), name)
-        # Neo4jSnapshotFreshnessAlarm falls back to a literal topic name that does not exist in the account
-        # (enceladus-deploy-alerts): it alarms into a void until a topic is set.
-        self.assertEqual(_render("")["Neo4jSnapshotFreshnessAlarm"][1]["AlarmActions"],
-                         ["arn:aws:sns:us-west-2:356364570033:enceladus-deploy-alerts"])
+    def test_no_production_alarm_points_at_a_topic_that_drops_or_does_not_exist(self):
+        for name, props in _alarms("").items():
+            joined = " ".join(props.get("AlarmActions") or [])
+            self.assertNotIn("devops-feed-alerts", joined, name)
+            self.assertNotIn("enceladus-deploy-alerts", joined, name)
 
-    def test_workflow_resolves_topic_from_the_env_file_and_passes_it(self):
+    def test_gamma_has_no_alarm_that_notifies_anybody(self):
+        for name, props in _alarms("-gamma").items():
+            self.assertFalse(props.get("AlarmActions"), name)
+
+    def test_the_parameter_still_overrides(self):
+        for name, props in _alarms("", OVERRIDE).items():
+            self.assertEqual(props.get("AlarmActions"), [OVERRIDE], name)
+
+    def test_template_never_names_the_dropping_topic_as_an_action(self):
+        text = TEMPLATE.read_text()
+        self.assertNotIn(":devops-feed-alerts\"", text)
+        self.assertNotIn(":enceladus-deploy-alerts\"", text)
+
+    def test_workflow_passes_only_the_environment_suffix(self):
         w = WORKFLOW.read_text()
-        self.assertIn("tools/resolve_monitoring_alarm_topic.py", w)
-        self.assertIn('SnsTopicArn="${ALARM_TOPIC_ARN}"', w)
-        self.assertIn("envs/gamma.yaml", w)
-        self.assertIn("envs/prod.yaml", w)
-        self.assertNotIn("arn:aws:sns", w)
+        self.assertNotIn("SnsTopicArn", w)
+        self.assertNotIn("resolve_monitoring_alarm_topic", w)
+        self.assertNotIn("envs/", w)
 
 
 if __name__ == "__main__":
