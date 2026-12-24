@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.13",
-  "updated_at": "2026-12-24T09:30:00Z",
-  "last_change_summary": "ENC-TSK-U40 (production leg of ENC-TSK-U30, ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so.",
+  "version": "2026-12-24.15",
+  "updated_at": "2026-12-24T08:01:31Z",
+  "last_change_summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12961,9 +12961,9 @@
       "summary": "ENC-TSK-U31 (production leg of ENC-TSK-U19, ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration and feed_query: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
     },
     {
-      "version": "2026-12-24.13",
+      "version": "2026-12-24.15",
       "date": "2026-12-24",
-      "summary": "ENC-TSK-U40 (production leg of ENC-TSK-U30, ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
+      "summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
     }
   ]
 }
