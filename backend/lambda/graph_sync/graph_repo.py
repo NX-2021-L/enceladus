@@ -800,9 +800,10 @@ def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
 # header + rows, graph values as {"$graph": "node" | "relationship" | "path", ...} with ids, counters on every reply,
 # {"error": "reply_too_large"} instead of a cut list.
 # ----------------------------------------------------------------------------------------------------------------
-GRAPH_MARKER = "__t"   # reserved key of a graph value in a function reply (DOC-8522F1D7D3E8, agreed with ENC-TSK-T87-0E)
+GRAPH_MARKER = "$graph"   # marker key of a graph value in a function reply (DOC-8522F1D7D3E8, the lead's final format)
 MIN_VECTOR_MODULE = 60000
 FUNCTION_CALL_TIMEOUT_S = 15.0   # the engine ends a statement after 10 s on gamma (TIMEOUT_DEFAULT); a call over this raises, it is never cut. Check against each caller's own timeout.
+DEFAULT_RESULT_CAP = 10000        # the engine's own RESULTSET_SIZE default, checked against when the function does not report one
 FUNCTION_PAGE_SIZE = 200         # nodes per vector_neighbors page; setting GRAPH_FUNCTION_PAGE_SIZE (measure on the host)
 _COUNTER_KEYS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -859,9 +860,9 @@ def _value_classes() -> Tuple[Any, Any, Any]:
 
 
 def decode_graph_value(v: Any) -> Any:
-    """A function-reply value to a contract value. Only a map that carries the marker key "__t" is a graph value (node:
-    id, labels, props; rel: id, type, src, dst, props; path: nodes, rels in order); any other map, even one with a key
-    "kind" equal to "node", stays a plain map. A plain map that itself has a "__t" key is not supported."""
+    """A function-reply value to a contract value. Only a map that carries the marker key "$graph" is a graph value (node:
+    id, labels, properties; relationship: id, type, start, end, properties; path: nodes, relationships in order); any other
+    map, even one with a key "kind" equal to "node", stays a plain map."""
     if isinstance(v, list):
         return [decode_graph_value(x) for x in v]
     if not isinstance(v, dict):
@@ -870,16 +871,16 @@ def decode_graph_value(v: Any) -> Any:
     if kind is None:
         return {k: decode_graph_value(x) for k, x in v.items()}
     node_cls, rel_cls, path_cls = _value_classes()
-    props = {k: decode_graph_value(x) for k, x in (v.get("props") or {}).items()}
+    props = {k: decode_graph_value(x) for k, x in (v.get("properties") or {}).items()}
     if kind == "node":
         return node_cls(props, list(v.get("labels") or []), v.get("id"))
-    if kind == "rel":
-        return rel_cls(props, v.get("type"), v.get("src"), v.get("dst"), v.get("id"))
+    if kind == "relationship":
+        return rel_cls(props, v.get("type"), v.get("start"), v.get("end"), v.get("id"))
     if kind == "path":
         nodes = [decode_graph_value(n) for n in v.get("nodes") or []]
         by_id = {n.id: n for n in nodes}
         rels = []
-        for r in v.get("rels") or []:
+        for r in v.get("relationships") or []:
             rel = decode_graph_value(r)
             rel.start_node = by_id.get(rel.start_node, rel.start_node)
             rel.end_node = by_id.get(rel.end_node, rel.end_node)
@@ -959,7 +960,7 @@ class FunctionEngine:
         self.last_response_bytes = len(raw)
         if resp.get("FunctionError"):
             text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-            if "reply_too_large" in text or "payload size exceeded" in text.lower() or "response size" in text.lower():
+            if "payload size exceeded" in text.lower() or "response size" in text.lower():  # Lambda's own limit, not a name of ours
                 raise GraphReplyTooLarge(f"graph function reply passed the invoke limit: {text[:200]}")
             raise GraphFunctionError(f"graph function error: {text[:300]}")
         body = json.loads(raw)
@@ -974,7 +975,7 @@ class FunctionEngine:
     # -- the five engine methods --
     def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> _ExecuteResult:
         body = self._invoke("query", graph=self.graph, cypher=q, params=params or {}, read_only=bool(read_only))
-        return _ExecuteResult(_decode_rows(body), body.get("stats"))
+        return _ExecuteResult(_decode_rows(body), body.get("counters"))
 
     def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
         rows = self.execute(q, params, read_only=read_only).rows
@@ -984,19 +985,20 @@ class FunctionEngine:
         return rows
 
     def result_cap(self) -> Optional[int]:
-        """RESULTSET_SIZE as the function reports it (health "result_cap"; -1 or 0 = unlimited), else the optional setting
-        GRAPH_FUNCTION_RESULT_CAP, else None (unknown: no check, and page sizes use their defaults)."""
+        """RESULTSET_SIZE as the function reports it (health config); -1 or 0 = unlimited (None here). Unknown is NOT 'no
+        check': when health gives no value the optional setting GRAPH_FUNCTION_RESULT_CAP, else the engine's own default
+        10000, is checked against."""
         try:
             v = self.graph_config("RESULTSET_SIZE")
             if v is None:
-                v = os.environ.get("GRAPH_FUNCTION_RESULT_CAP")
-            v = int(v) if v is not None else None
+                v = os.environ.get("GRAPH_FUNCTION_RESULT_CAP", DEFAULT_RESULT_CAP)
+            v = int(v)
         except (TypeError, ValueError):
-            return None
-        return v if v and v > 0 else None
+            v = DEFAULT_RESULT_CAP
+        return v if v > 0 else None
 
     def transaction(self, statements: Iterable[Tuple[str, Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
-        stmts = [{"cypher": q, "params": p or {}} for q, p in statements]
+        stmts = [{"query": q, "params": p or {}} for q, p in statements]
         if not stmts:
             return []
         body = self._invoke("transaction", graph=self.graph, statements=stmts)
@@ -1027,10 +1029,8 @@ class FunctionEngine:
             return None
 
     def graph_config(self, name: str) -> Any:
-        """A server setting from the function's health reply: RESULTSET_SIZE as "result_cap"; None when it does not report it."""
-        body = self._health_body()
-        key = {"RESULTSET_SIZE": "result_cap"}.get(name, name)
-        return body.get(key)
+        """A server setting from the function's health reply (config: RESULTSET_SIZE, TIMEOUT_DEFAULT); None when absent."""
+        return (self._health_body().get("config") or {}).get(name)
 
     def ping(self) -> None:
         self._health = None
