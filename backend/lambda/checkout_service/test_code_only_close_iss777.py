@@ -15,6 +15,7 @@ non-empty string).
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import json
 import os
@@ -245,6 +246,7 @@ class CodeOnlyCloseMalformedTests(unittest.TestCase):
               return_value={"comp-docs": {"lifecycle_status": "active"}})
 @patch.object(checkout_service, "_get_component_required_transition_types", return_value=set())
 @patch.object(checkout_service, "_get_required_transition_type", return_value=None)
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class NoCodeCloseEnvelopeTests(unittest.TestCase):
     """no_code closed gate: unchanged accepted input, consistent rejection envelope."""
 

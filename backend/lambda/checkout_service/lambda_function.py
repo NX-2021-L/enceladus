@@ -2011,10 +2011,9 @@ def _scope_call(hook: str, *args: Any, **kwargs: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 def _required_checks_deps() -> "_required_checks.Deps":
-    ddb = _scope_deps().ddb if _scope_gate is not None else boto3.client(
-        "dynamodb", region_name=CHECKOUT_TOKENS_REGION,
-        config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2}),
-    )
+    # The service's own client, as the older component gates use: required_checks bounds how long it waits, and a
+    # second client built here reached DynamoDB from tests that fake this one (ENC-TSK-U46 live-request guard).
+    ddb = _ddb
     table = _scope_registry_table()
 
     def component(component_id: str) -> Optional[Dict[str, Any]]:
