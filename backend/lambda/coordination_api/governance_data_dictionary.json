@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.10",
-  "updated_at": "2026-12-24T05:17:00Z",
-  "last_change_summary": "ENC-TSK-U22 (ENC-ISS-976): PUT /api/v1/governance/{file_name} and the MCP server's governance_update tool take if_match, the SHA256 of the live content the writer started from. An update of an existing file without it is refused 428 PRECONDITION_REQUIRED and one whose value is not the live version's is refused 412 PRECONDITION_FAILED; a refusal archives and writes nothing. A new file needs none. The read route returns content_hash, the value to send. governance.resource gains if_match and content_hash.",
+  "version": "2026-12-24.15",
+  "updated_at": "2026-12-24T08:01:31Z",
+  "last_change_summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13025,6 +13025,31 @@
       "version": "2026-12-24.08",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.10",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.11",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.13",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. The compute template's GraphEngineStage is written into GRAPH_ENGINE as is: at the stage dual-write Neo4j stays the primary engine (every read and write unchanged) and the replay turns on, with the function taken from FALKORDB_FUNCTION_NAME and the graph from GRAPH_DUAL_WRITE_GRAPH; GRAPH_DUAL_WRITE=on does the same by hand. The secondary wait is bounded: one budget (GRAPH_DUAL_WRITE_WAIT_S, default 2.0) per invocation, the sink never retries, stops before the next statement once the budget is used up, marks a record cut off midway failed, and its read timeout equals the wait, so the worst case added is the wait plus one statement call. The four secondary_* marker names are also listed as projection-only in governance_audit, convergence_telemetry and opensearch_indexer, which have no write_kind event-source filter (graph_sync, feed_publisher and appsync_feed_publisher are shielded by theirs). Off, nothing changes."
+    },
+    {
+      "version": "2026-12-24.14",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
+    },
+    {
+      "version": "2026-12-24.15",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
     }
   ]
 }

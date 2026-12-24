@@ -167,7 +167,7 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets."
+      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets. Part ops (ENC-TSK-U35, replaces the former graph-plane-ops.yml): job ops runs only for part ops on plane gamma from v4/main, Environment gamma, deploy role; it runs the graph plane ops script (probe, statement-run, export-load, ensure-vector-indexes), which invokes the gamma graph function and reads the export; refused on plane prod and on any other ref in the first step of prepare; plan, apply and health_gate skip ops; no stack, no change set, nothing billed is created."
     },
     "iam-agent-cli-s3-boundary-fix.yml": {
       "class": "prod-mutating",
@@ -355,12 +355,9 @@
       "class": "inert",
       "notes": "ENC-TSK-Q21 FR-8: relay -- fires on merge of an auto/promote-v4main-to-main-* PR to main and dispatches _deploy.yml (target_environment=prod) whose prod lane is environment-gated; also deletes the merged promote branch (a contents write, not a runtime mutation). Performs no AWS mutation itself."
     },
-    "s3-lifecycle-apply.yml": {
-      "class": "prod-mutating",
-      "gated_jobs": [
-        "apply"
-      ],
-      "notes": "ENC-TSK-R18/R19/R20 (ENC-PLN-100, ruling P100-R16): environment: prod on the apply job; applies repo-declared, merge-preserving lifecycle specs (infrastructure/s3-lifecycle/*.json) to unmanaged prod buckets via the shared CFN deploy role. The plan job is read-only."
+    "requirements-pin-guard.yml": {
+      "class": "inert",
+      "notes": "guard (ENC-TSK-Q42): fails PRs with bare requirement lines or an unpinned mcp"
     },
     "s3-governance-notification-wire.yml": {
       "class": "conditional",
@@ -369,9 +366,12 @@
       ],
       "notes": "ENC-TSK-J65: environment chosen from environment_suffix input (-gamma -> gamma, '' -> prod). Caught by the guard's own first fail-closed run."
     },
-    "requirements-pin-guard.yml": {
-      "class": "inert",
-      "notes": "guard (ENC-TSK-Q42): fails PRs with bare requirement lines or an unpinned mcp"
+    "s3-lifecycle-apply.yml": {
+      "class": "prod-mutating",
+      "gated_jobs": [
+        "apply"
+      ],
+      "notes": "ENC-TSK-R18/R19/R20 (ENC-PLN-100, ruling P100-R16): environment: prod on the apply job; applies repo-declared, merge-preserving lifecycle specs (infrastructure/s3-lifecycle/*.json) to unmanaged prod buckets via the shared CFN deploy role. The plan job is read-only."
     },
     "secrets-guardrail.yml": {
       "class": "inert",
