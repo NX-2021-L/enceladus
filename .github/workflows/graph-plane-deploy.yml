@@ -472,7 +472,15 @@ jobs:
           # The runner's daemon must accept the archive and report the same id, the way the host's `docker load` will.
           docker load -i "${tarfile}" > /dev/null
           loaded=$(docker image inspect --format '{{.Id}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
-          [ "${loaded}" = "${image_id}" ] || { echo "::error::docker load reports ${loaded}, the archive says ${image_id}"; exit 1; }
+          if [ "${loaded}" != "${image_id}" ]; then
+            # ENC-TSK-T84-1D: the runner's containerd image store reports the index/manifest id for a foreign-architecture image, not the
+            # config id the archive names (first gamma image run 51491654740: 4237dd8e... against 61ecbd97...). The id the host sees is the
+            # config id, and the host stack compares it itself at first boot (graph-host.yaml), so here the runner only has to accept the
+            # archive as an arm64 image of the pinned tag.
+            larch=$(docker image inspect --format '{{.Architecture}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
+            [ "${larch}" = "arm64" ] || { echo "::error::docker load reports ${loaded} (architecture ${larch}), the archive says ${image_id}"; exit 1; }
+            echo "::notice::runner docker store reports ${loaded}; the archive config id ${image_id} is what the arm64 host will see"
+          fi
           gzip -n "${tarfile}"
           sha=$(python3 "${HELPER}" sha256 "${tarfile}.gz")
           account="$(aws sts get-caller-identity --query Account --output text)"
