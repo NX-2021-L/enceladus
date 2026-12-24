@@ -98,7 +98,7 @@ describe('review screen', () => {
   })
 
   it('approves a manifest with an empty body and lists what was applied', async () => {
-    const f = vi.fn(async (url: string, init?: RequestInit) => (init?.method === 'POST'
+    const f = vi.fn(async (_url: string, init?: RequestInit) => (init?.method === 'POST'
       ? json({ success: true, proposal_status: 'approved', repo: REPO, components: [{ component_id: 'comp-new', action: 'create' }] })
       : json({ success: true, proposal: MANIFEST })))
     vi.stubGlobal('fetch', f)
