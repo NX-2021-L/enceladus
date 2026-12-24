@@ -38,6 +38,27 @@ def neighbors_cypher(left: str, right: str, type_union: Optional[str], depth: in
     )
 
 
+# Flow weights (ENC-TSK-T85-0K). The pre-seam statements match relationships by elementId(r), which FalkorDB does not have; these
+# forms match the stable triple "source|TYPE|target" that the pathway telemetry already carries. Parameters only.
+REINFORCEMENT_TRIPLES_CYPHER = (
+    "UNWIND $rows AS row "
+    "MATCH (a {record_id: row.src})-[r]->(b {record_id: row.dst}) WHERE type(r) = row.rtype "
+    "WITH DISTINCT r, row "
+    "SET r.flow_weight = coalesce(r.flow_weight, $default) "
+    "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
+)
+
+
+def decay_cypher(edge_union: str) -> str:
+    """Decay every eligible edge NOT touched this cycle; $touched holds the triples reinforced in the same cycle."""
+    return (
+        f"MATCH (s)-[r:{edge_union}]->(d) "
+        "WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched "
+        "WITH DISTINCT r "
+        "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
+    )
+
+
 Edge = Tuple[str, str, str]  # (type, start record_id, end record_id)
 
 

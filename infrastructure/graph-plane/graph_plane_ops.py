@@ -159,6 +159,8 @@ PATH_STATEMENT = (
     "WHERE path IS NOT NULL "
     "RETURN length(path) AS hops, [n IN nodes(path) | n.record_id] AS ids"
 )
+# the same form at the bound the API allows as its largest depth (ENC-TSK-T85-0K): the shortest path is still 2 hops
+PATH_STATEMENT_DEPTH_9 = PATH_STATEMENT.replace("*..5", "*..9")
 # the non-Neo4j branch of the pathway walk (about line 2800)
 WALK_STATEMENT = (
     "MATCH (anchor {record_id: $rid, project_id: $pid}) "
@@ -561,6 +563,11 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(neighbors_check(fn, forms, "outgoing", ["RELATES_TO", "PARENT_OF"], 2,
                                       "neighbors_falkordb_outgoing_typed"))
         checks.append(watermark_check(fn, forms))
+        checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
+        checks.append(_check(
+            "path_search_depth_9", PATH_STATEMENT_DEPTH_9,
+            lambda: fn.query(PATH_STATEMENT_DEPTH_9, {"from_id": "A", "to_id": "C", "project_id": "x"}),
+            lambda rows: len(rows) == 1 and rows[0]["hops"] == 2 and "P" not in rows[0]["ids"]))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
         try:
@@ -843,6 +850,69 @@ def watermark_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
 
     return _check("watermark_write_without_datetime", stmt, run,
                   lambda rows: len(rows) == 1 and rows[0].get("wm") == 1234567890123 and rows[0].get("lr") == 1234567890123)
+
+
+FLOW_SEED = ("CREATE (:FlowT {record_id: 'FA'}), (:FlowT {record_id: 'FB'}), (:FlowT {record_id: 'FC'}), (:FlowT {record_id: 'FD'}), "
+             "(:FlowT {record_id: 'FE'}), (:FlowT {record_id: 'FF'})")
+FLOW_EDGES = ("MATCH (a:FlowT {record_id: 'FA'}), (b:FlowT {record_id: 'FB'}), (c:FlowT {record_id: 'FC'}), (d:FlowT {record_id: 'FD'}), "
+              "(e:FlowT {record_id: 'FE'}), (f:FlowT {record_id: 'FF'}) "
+              "CREATE (a)-[:RELATED_TO]->(b), (c)-[:RELATED_TO]->(d), (e)-[:OTHER_KIND]->(f)")
+FLOW_READ = ("MATCH (a:FlowT)-[r]->(b:FlowT) RETURN a.record_id AS s, type(r) AS t, b.record_id AS e, r.flow_weight AS w")
+
+
+def flow_weight_check(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
+    """The FalkorDB forms of the flow-weight writes, with a read-back of every weight (ENC-TSK-T85-0K): the reinforcement by triple
+    changes only the touched edge to default + delta*flow - mu*default; the decay changes every eligible edge that was NOT touched
+    to default*(1-mu), and leaves the touched edge and an edge of a type outside the eligible set alone."""
+    delta, mu, default, flow = 0.5, 0.1, 1.0, 2.0
+    decay_q = forms.decay_cypher("RELATED_TO")
+
+    def seed() -> None:
+        fn.query("MATCH (n:FlowT) DETACH DELETE n")
+        fn.query(FLOW_SEED)
+        fn.query(FLOW_EDGES)
+
+    def weights() -> Dict[Tuple[str, str, str], Any]:
+        return {(r["s"], r["t"], r["e"]): r["w"] for r in fn.query(FLOW_READ)}
+
+    def close(a: Any, b: float) -> bool:
+        return isinstance(a, (int, float)) and abs(float(a) - b) < 1e-9
+
+    def reinforce() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(forms.REINFORCEMENT_TRIPLES_CYPHER,
+                 {"rows": [{"src": "FA", "rtype": "RELATED_TO", "dst": "FB", "flow": flow},
+                           {"src": "NOPE", "rtype": "RELATED_TO", "dst": "FB", "flow": flow}],  # an unmatched triple changes nothing
+                  "delta": delta, "mu": mu, "default": default})
+        return [{"w": {"|".join(k): v for k, v in weights().items()}}]
+
+    want_touched = default + delta * flow - mu * default
+
+    def expect_reinforce(rows: List[Dict[str, Any]]) -> bool:
+        w = rows[0]["w"]
+        return (close(w.get("FA|RELATED_TO|FB"), want_touched) and w.get("FC|RELATED_TO|FD") is None
+                and w.get("FE|OTHER_KIND|FF") is None)
+
+    def decay() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(forms.REINFORCEMENT_TRIPLES_CYPHER,
+                 {"rows": [{"src": "FA", "rtype": "RELATED_TO", "dst": "FB", "flow": flow}], "delta": delta, "mu": mu, "default": default})
+        fn.query(decay_q, {"touched": ["FA|RELATED_TO|FB"], "mu": mu, "default": default})
+        return [{"w": {"|".join(k): v for k, v in weights().items()}}]
+
+    def expect_decay(rows: List[Dict[str, Any]]) -> bool:
+        w = rows[0]["w"]
+        return (close(w.get("FA|RELATED_TO|FB"), want_touched)            # touched: NOT decayed
+                and close(w.get("FC|RELATED_TO|FD"), default * (1 - mu))  # untouched and eligible: decayed
+                and w.get("FE|OTHER_KIND|FF") is None)                    # not an eligible type: untouched
+
+    out = [_check("flow_weight_reinforcement_by_triple_readback", forms.REINFORCEMENT_TRIPLES_CYPHER, reinforce, expect_reinforce),
+           _check("flow_weight_decay_untouched_only_readback", decay_q, decay, expect_decay)]
+    try:
+        fn.query("MATCH (n:FlowT) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
 
 
 def derived_index_spec() -> List[Tuple[str, str, int]]:

@@ -394,6 +394,35 @@ class StatementRunTests(unittest.TestCase):
                                                       for p in sorted(v["paths"])]}
                 for k, v in sorted(want.items(), key=lambda kv: (kv[1]["dist"], kv[0]))]
         return self.neighbor_tamper(rows) if self.neighbor_tamper else rows
+    flow_state = None
+    flow_decays_touched = False  # a broken engine/statement for the negative test
+
+    def flow_engine(self, cypher, params):
+        """The flow-weight statements on a tiny model of the FlowT scratch edges; None for any other statement."""
+        if cypher == ops.FLOW_EDGES:
+            self.flow_state = {("FA", "RELATED_TO", "FB"): None, ("FC", "RELATED_TO", "FD"): None, ("FE", "OTHER_KIND", "FF"): None}
+            return []
+        if cypher in (ops.FLOW_SEED, "MATCH (n:FlowT) DETACH DELETE n"):
+            return []
+        forms = ops._falkordb_forms()
+        if cypher == forms.REINFORCEMENT_TRIPLES_CYPHER:
+            for r in params["rows"]:
+                k = (r["src"], r["rtype"], r["dst"])
+                if k in self.flow_state:
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w + params["delta"] * r["flow"] - params["mu"] * w
+            return []
+        if cypher == forms.decay_cypher("RELATED_TO"):
+            for k in self.flow_state:
+                triple = "|".join(k)
+                if k[1] == "RELATED_TO" and (self.flow_decays_touched or triple not in params["touched"]):
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w * (1 - params["mu"])
+            return []
+        if cypher == ops.FLOW_READ:
+            return [{"s": k[0], "t": k[1], "e": k[2], "w": v} for k, v in self.flow_state.items()]
+        return None
+
     GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
                  {"etype": "RELATES_TO", "s": "A", "e": "D"}]
     left = 0
@@ -406,8 +435,11 @@ class StatementRunTests(unittest.TestCase):
 
         def q(cypher, params=None, graph=None):
             seen.append(cypher)
-            if cypher == ops.PATH_STATEMENT:
+            if cypher in (ops.PATH_STATEMENT, ops.PATH_STATEMENT_DEPTH_9):
                 return path_rows
+            flow = outer.flow_engine(cypher, params)
+            if flow is not None:
+                return flow
             if cypher == ops.WALK_STATEMENT:
                 return walk_rows
             if cypher.startswith("MATCH p = (start)"):
@@ -447,6 +479,36 @@ class StatementRunTests(unittest.TestCase):
         names = {c["name"]: c["ok"] for c in ev["checks"]}
         for n in ("neighbors_falkordb_both", "neighbors_falkordb_outgoing_typed", "watermark_write_without_datetime"):
             self.assertTrue(names[n], n)
+
+    def test_flow_weight_and_depth_9_checks_pass_on_the_reference_model(self):
+        ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        names = {c["name"]: c for c in ev["checks"]}
+        for n in ("flow_weight_reinforcement_by_triple_readback", "flow_weight_decay_untouched_only_readback", "path_search_depth_9"):
+            self.assertTrue(names[n]["ok"] and names[n]["required"], n)
+        self.assertTrue(ev["passed"])
+
+    def test_a_decay_that_hits_the_touched_edge_fails_the_run(self):
+        self.flow_decays_touched = True
+        try:
+            ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        finally:
+            self.flow_decays_touched = False
+        names = {c["name"]: c["ok"] for c in ev["checks"]}
+        self.assertFalse(names["flow_weight_decay_untouched_only_readback"])
+        self.assertTrue(names["flow_weight_reinforcement_by_triple_readback"])
+        self.assertFalse(ev["passed"])
+
+    def test_the_code_sends_the_texts_the_plane_proves(self):
+        import importlib.util
+        import os
+        here = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_query_api")
+        forms = ops._falkordb_forms()
+        src = open(os.path.join(here, "flow_weight_refresh.py")).read()
+        self.assertIn("_fforms.REINFORCEMENT_TRIPLES_CYPHER", src)
+        self.assertIn("_fforms.decay_cypher(edge_union)", src)
+        self.assertIn("decay(", "decay(")  # the texts themselves live in falkordb_forms only
+        self.assertNotIn("(s.record_id + '|' + type(r)", src)
+        self.assertIn("WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched", forms.decay_cypher("X"))
 
     def test_a_wrong_neighbours_answer_fails_the_run(self):
         def extra_path(rows):
