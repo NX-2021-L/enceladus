@@ -6,6 +6,38 @@ import json
 import pathlib
 import types
 import unittest
+from unittest import mock
+
+
+def load_template_refusing_duplicate_keys(text):
+    """Parse a CloudFormation template; a mapping that repeats a key is an error (PyYAML keeps the last one silently, and so does CloudFormation's
+    reading of a hand-merged file: that is how a second GraphFunction block would have made the deploy keep the OLD function)."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+
+    def mapping(loader, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ValueError(f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
+            seen.add(key)
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+    Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    Loader.add_multi_constructor("!", lambda loader, suffix, node: (
+        loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+        else loader.construct_sequence(node, deep=True) if isinstance(node, yaml.SequenceNode)
+        else loader.construct_mapping(node, deep=True)))
+    return yaml.load(text, Loader=Loader)
+
+
+def graph_function_code(root):
+    """The graph function's inline code, taken from the PARSED resource (not by splitting the text)."""
+    template = load_template_refusing_duplicate_keys((root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text())
+    return template["Resources"]["GraphFunction"]["Properties"]["Code"]["ZipFile"]
 
 _spec = importlib.util.spec_from_file_location("gpd", pathlib.Path(__file__).with_name("graph_plane_deploy.py"))
 gpd = importlib.util.module_from_spec(_spec)
@@ -41,6 +73,26 @@ class ValidateTests(unittest.TestCase):
         for tag in ("6.0.3", "v6.0.3", "6.1.0", "7.0.0"):
             a = ns(part="image", engine_image_tag=tag, image_sha256=SHA, release_tag="r", asset_name="x.tar.gz")
             self.assertEqual(run(gpd.validate, a)[0], 0, tag)
+
+    def test_host_with_both_image_values_empty_reads_them_from_the_pointer(self):
+        a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz")
+        self.assertEqual(run(gpd.validate, a)[0], 0)
+
+    def test_host_with_only_one_image_value_is_refused(self):
+        for kw in (dict(image_sha256=SHA), dict(expected_image_id=IMG)):
+            a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz", **kw)
+            self.assertNotEqual(run(gpd.validate, a)[0], 0, kw)
+
+    def test_host_with_both_values_still_validates_them(self):
+        a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz", image_sha256="zz", expected_image_id=IMG)
+        self.assertNotEqual(run(gpd.validate, a)[0], 0)
+
+    def test_the_image_part_writes_the_pointer_and_the_plan_job_reads_it(self):
+        import pathlib
+        wf = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        self.assertIn('"s3://${bucket}/image/latest.json"', wf)
+        self.assertIn("Read the image values from the pointer object", wf)
+        self.assertIn("inputs.image_sha256 == '' && inputs.expected_image_id == ''", wf)
 
     def test_function_wants_names_not_arns(self):
         ok = ns(part="function", layer_arn=LAYER, caller_roles="a-role,b-role")
@@ -109,6 +161,502 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("CallerRoleName1=x", out)
         self.assertIn("CallerRoleName2=y", out)
         self.assertIn("HostEndpoint=h.internal", out)
+
+
+class OpsWorkflowTests(unittest.TestCase):
+    """ENC-TSK-T84-1F: the ops workflow is gamma only, gated by the gamma Environment, and writes to a log group the network stack owns."""
+
+    @classmethod
+    def setUpClass(cls):
+        import pathlib
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cls.root = root
+        # the ops job of graph-plane-deploy.yml (the former graph-plane-ops.yml was removed in ENC-TSK-U35)
+        text = (root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        cls.wf = text.split("\n  ops:\n", 1)[1]
+
+    def test_gamma_only_and_v4_main_only(self):
+        self.assertIn("environment: gamma", self.wf)
+        self.assertNotIn("environment: prod", self.wf)
+        self.assertIn('refs/heads/v4/main', self.wf)
+        self.assertIn("--plane gamma", self.wf)
+        self.assertNotIn("inputs.plane ==", self.wf.split("steps:", 1)[1])
+
+    def test_evidence_goes_through_the_function_and_the_function_logs_what_it_serves(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        self.assertIn("--evidence-sink function", self.wf)
+        self.assertNotIn("evidence-log-group", self.wf)
+        self.assertIn('GRAPH_EVIDENCE ', fn)
+        self.assertIn('[GRAPH-OP]', fn)
+        self.assertIn("_MAX_EVIDENCE", fn)
+        self.assertIn("bad evidence chunk", fn)
+
+    def test_the_backup_function_gets_the_graph_key_only_where_the_other_two_sites_do(self):
+        """ENC-TSK-T85-0J: production and gamma at stage neo4j render the backup function exactly as before (the new key is absent there)."""
+        template = load_template_refusing_duplicate_keys((self.root / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text())
+        res = template["Resources"]
+
+        def site(name):
+            return res[name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
+
+        backup = site("Neo4jBackupFunction")
+        for other in ("GraphSyncFunction", "GraphHealthMetricsFunction"):
+            self.assertEqual(backup, site(other), other)  # the identical !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref AWS::NoValue]
+        self.assertEqual(backup[0], "FalkorDBStageOn")
+        cond = template["Conditions"]["FalkorDBStageOn"]
+        # the tags are dropped by the loader: !And [ !Not [ !Equals [ !Ref A, "" ] ], !Not [ !Equals [ !Ref B, "neo4j" ] ] ] reads as
+        # [ [ ["A", ""] ], [ ["B", "neo4j"] ] ]: true when every referenced parameter differs from its value
+        terms = [(x[0][0], x[0][1]) for x in cond]
+        self.assertEqual(terms, [("EnvironmentSuffix", ""), ("GraphEngineStage", "neo4j")])
+
+        def stage_on(suffix, stage):
+            vals = {"EnvironmentSuffix": suffix, "GraphEngineStage": stage}
+            return all(vals[ref] != value for ref, value in terms)
+
+        self.assertFalse(stage_on("", "neo4j"))            # production now: key absent
+        self.assertFalse(stage_on("", "dual-write"))       # production never carries the stage conditions
+        self.assertFalse(stage_on("-gamma", "neo4j"))      # gamma at stage neo4j: key absent, the function renders as before
+        self.assertTrue(stage_on("-gamma", "dual-write"))  # gamma with dual-write on: key present
+
+    def test_the_second_nightly_rule_and_its_permission_exist_only_while_the_stage_is_not_neo4j(self):
+        """ENC-TSK-T85-0J: production and gamma at stage neo4j render no new resource; at dual-write exactly one rule and one permission more."""
+        template = load_template_refusing_duplicate_keys((self.root / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text())
+        res = template["Resources"]
+        rule, perm = res["Neo4jBackupSecondSchedule"], res["Neo4jBackupSecondPermission"]
+        self.assertEqual((rule["Condition"], perm["Condition"]), ("FalkorDBStageOn", "FalkorDBStageOn"))
+        self.assertEqual(rule["Type"], "AWS::Events::Rule")
+        self.assertEqual(perm["Type"], "AWS::Lambda::Permission")
+        self.assertEqual(perm["Properties"]["Principal"], "events.amazonaws.com")
+        self.assertEqual(perm["Properties"]["SourceArn"], "Neo4jBackupSecondSchedule.Arn")  # exactly this rule, like the existing one
+        self.assertEqual(res["Neo4jBackupPermission"]["Properties"]["SourceArn"], "Neo4jBackupSchedule.Arn")
+        self.assertEqual(rule["Properties"]["ScheduleExpression"], "cron(20 4 * * ? *)")  # an hour after gamma's 03:20 nightly
+        target = rule["Properties"]["Targets"][0]
+        self.assertEqual(target["Input"][1:], ['{"source_engine": "neo4j"}', '{"source_engine": "falkordb"}'])
+        self.assertEqual(target["Input"][0], "FalkorDBStageIsPrimary")
+        self.assertEqual(template["Conditions"]["FalkorDBStageIsPrimary"], ["GraphEngineStage", "falkordb"])
+        # the existing rule is unchanged and unconditional
+        self.assertNotIn("Condition", res["Neo4jBackupSchedule"])
+        self.assertNotIn("Condition", res["Neo4jBackupPermission"])
+        # the rule names stay inside the deploy role's events:PutRule pattern rule/enceladus-*
+        self.assertTrue(str(rule["Properties"]["Name"][0] if isinstance(rule["Properties"]["Name"], list) else rule["Properties"]["Name"]).startswith("enceladus-"))
+
+    def test_the_template_has_one_graph_function_and_no_repeated_key(self):
+        text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        template = load_template_refusing_duplicate_keys(text)  # raises on any repeated key at any level
+        self.assertEqual(text.count("\n  GraphFunction:\n"), 1)
+        self.assertEqual(text.count("ZipFile:"), 1)
+        self.assertIn("GraphFunction", template["Resources"])
+
+    def test_the_loader_refuses_a_repeated_key(self):
+        with self.assertRaises(ValueError):
+            load_template_refusing_duplicate_keys("Resources:\n  A:\n    Type: X\n  A:\n    Type: Y\n")
+
+    def test_the_parsed_function_is_the_new_one(self):
+        code = graph_function_code(self.root)
+        self.assertIn("GRAPH-COLD", code)
+        for command in ("ensure-vector-indexes", "empty-graph"):
+            self.assertIn(command, code)
+
+    def test_the_inline_function_code_fits_the_lambda_limit(self):
+        self.assertLess(len(graph_function_code(self.root)), 4096)
+
+    def _ns(self, falkordb=None):
+        """The function's inline code, executed with stand-ins for boto3 and falkordb (it imports both at module level now)."""
+        import sys
+        import types
+
+        code = graph_function_code(self.root)
+        calls = []
+        fake_boto3 = types.ModuleType("boto3")
+        fake_boto3.client = lambda name, **kw: calls.append(("client", name)) or types.SimpleNamespace(
+            get_object=lambda **k: calls.append(("get_object", k)) or {"Body": io.BytesIO(b"secret\n")})
+        fake_falkor = types.ModuleType("falkordb")
+        fake_falkor.FalkorDB = falkordb or (lambda **kw: calls.append(("FalkorDB", kw)) or types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True)))
+        saved = {k: sys.modules.get(k) for k in ("boto3", "falkordb")}
+        sys.modules["boto3"], sys.modules["falkordb"] = fake_boto3, fake_falkor
+        try:
+            ns = {}
+            exec(code, ns)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        ns["_calls"] = calls
+        return ns
+
+    ENV = {"AUTH_BUCKET": "b", "AUTH_KEY": "k", "GRAPH_HOST": "h", "GRAPH_PORT": "6379"}
+
+    def _handler(self):
+        return self._ns()["handler"]
+
+    def test_the_function_command_list_the_script_list_and_the_workflow_list_are_one_list(self):
+        import pathlib
+        import yaml
+        script = pathlib.Path(__file__).with_name("graph_plane_ops.py")
+        # loaded by path: CI runs this file with `python -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py` from the repo root
+        spec = importlib.util.spec_from_file_location("graph_plane_ops_for_deploy_test", script)
+        ops = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ops)
+        wf = yaml.safe_load((self.root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+        inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
+        function_list = tuple(self._ns()["_COMMANDS"])
+        self.assertEqual(function_list, tuple(ops.EVIDENCE_COMMANDS))
+        self.assertEqual(set(function_list), set(inputs["command"]["options"]))
+        # and the function really accepts each of them (an evidence chunk for each is printed, not refused)
+        import contextlib
+        h = self._handler()
+        for command in ops.EVIDENCE_COMMANDS:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                h({"op": "evidence", "doc": "{}", "seq": 0, "total": 1, "run_id": "a" * 32, "command": command}, None)
+            self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
+        self.assertTrue(script.exists())
+
+    def test_op_memory_returns_the_five_numbers_only(self):
+        info = {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000,
+                "mem_fragmentation_ratio": 1.5, "used_memory_human": "100B", "secret_like": "x"}
+        seen = []
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: seen.append(section) or info))
+
+        import types
+        ns = self._ns(falkordb=falkor)
+        with mock.patch.dict("os.environ", self.ENV):
+            out = ns["handler"]({"op": "memory"}, None)
+        self.assertEqual(seen, ["memory"])
+        self.assertEqual(out, {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000})
+
+    def test_a_missing_number_is_zero_not_an_error(self):
+        import types
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: {"used_memory": 5}))
+
+        with mock.patch.dict("os.environ", self.ENV):
+            out = self._ns(falkordb=falkor)["handler"]({"op": "memory"}, None)
+        self.assertEqual(out["used_memory_rss"], 0)
+        self.assertEqual(out["total_system_memory"], 0)
+
+    def test_the_imports_and_the_s3_client_are_built_at_start_and_the_connection_stays_lazy(self):
+        ns = self._ns()
+        names = [c[0] for c in ns["_calls"]]
+        self.assertEqual(names, ["client"])  # the S3 client exists after the start phase; no secret read, no connection yet
+        self.assertIn("_IMPORT_MS", ns)
+        self.assertIn("_S3_MS", ns)
+
+    def test_an_unreachable_host_breaks_the_call_and_not_the_start(self):
+        def boom(**kw):
+            raise OSError("host unreachable")
+
+        ns = self._ns(falkordb=boom)  # the start phase did not connect
+        with mock.patch.dict("os.environ", self.ENV):
+            with self.assertRaises(OSError):
+                ns["handler"]({"op": "health"}, None)
+
+    def test_the_first_call_logs_one_line_of_numbers_only(self):
+        import contextlib
+        import json as _json
+        ns = self._ns()
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(buf):
+            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True})
+            ns["handler"]({"op": "health"}, None)
+        cold = [line for line in buf.getvalue().splitlines() if line.startswith("[GRAPH-COLD]")]
+        self.assertEqual(len(cold), 1)  # once per container, not once per call
+        doc = _json.loads(cold[0].split(" ", 1)[1])
+        self.assertEqual(sorted(doc), ["connect_ms", "import_ms", "s3_client_ms", "secret_ms"])
+        self.assertTrue(all(isinstance(v, int) for v in doc.values()))
+
+    def test_the_evidence_op_prints_one_prefixed_line_and_refuses_bad_chunks(self):
+        import contextlib
+        h = self._handler()
+        good = {"op": "evidence", "doc": '{"a":1}', "seq": 0, "total": 1, "run_id": "a" * 32, "command": "probe"}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(h(dict(good), None), {"ok": True})
+        self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"))
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
+        for bad in (dict(good, doc={"a": 1}), dict(good, seq=1), dict(good, doc="x" * 200001), dict(good, run_id="zz"), dict(good, command="query")):
+            with self.assertRaises(ValueError):
+                h(bad, None)
+
+    def test_the_function_never_logs_parameters_or_rows(self):
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        served = fn.split("def _served", 1)[1].split("def handler", 1)[0]
+        served = "\n".join(line for line in served.splitlines() if not line.strip().startswith("#"))
+        for forbidden in ("params", "cypher", "rows", "result_set"):
+            self.assertNotIn(forbidden, served)
+
+    def test_a_real_load_needs_a_vector_mode(self):
+        self.assertIn("a real export-load needs vectors", self.wf)
+
+
+class OpsPartRoutingTests(unittest.TestCase):
+    """ENC-TSK-U35: part ops of graph-plane-deploy.yml. GitHub dispatches only a workflow whose file is on the default branch, and
+    graph-plane-deploy.yml is on main while graph-plane-ops.yml is on v4/main only. The ops part is gamma only and v4/main only, runs the
+    same steps as graph-plane-ops.yml inline, and every other part skips it."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import yaml
+        except ImportError:  # pragma: no cover
+            raise unittest.SkipTest("PyYAML not installed")
+        root = pathlib.Path(__file__).resolve().parents[2]
+        cls.wf = yaml.safe_load((root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+        cls.jobs = cls.wf["jobs"]
+        cls.inputs = cls.wf[True]["workflow_dispatch"]["inputs"] if True in cls.wf else cls.wf["on"]["workflow_dispatch"]["inputs"]
+
+    def test_the_dispatch_stays_inside_github_limit_of_25_inputs(self):
+        # docs.github.com, workflow syntax, on.workflow_dispatch.inputs: at most 25 top-level properties, 65,535 characters of payload
+        self.assertLessEqual(len(self.inputs), 25)
+        for name in ("command", "graph", "dry_run", "vectors", "confirm_graph", "trial"):
+            self.assertIn(name, self.inputs)
+            self.assertFalse(self.inputs[name]["required"], name)
+        self.assertIn("ops", self.inputs["part"]["options"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export"])
+        self.assertEqual(self.inputs["confirm_graph"]["default"], "")
+        self.assertIs(self.inputs["trial"]["default"], False)
+        self.assertEqual(self.inputs["trial"]["type"], "boolean")
+        self.assertEqual(self.inputs["vectors"]["options"], ["none", "vecf32", "plain", "skip"])
+        # GitHub (and actionlint) reject an empty choice option: nothing in the dispatch block may offer one
+        for name, spec in self.inputs.items():
+            for option in spec.get("options", []):
+                self.assertTrue(str(option), name)
+
+    def _first_step(self):
+        steps = self.jobs["prepare"]["steps"]
+        first = steps[0]
+        self.assertEqual(first["if"], "inputs.part == 'ops'")
+        return first
+
+    def _run_refusal(self, plane, ref):
+        import subprocess
+        first = self._first_step()
+        r = subprocess.run(["bash", "-c", first["run"]], env={"PLANE": plane, "GITHUB_REF": ref, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_ops_on_production_is_refused_in_the_first_step(self):
+        code, out = self._run_refusal("prod", "refs/heads/v4/main")
+        self.assertNotEqual(code, 0)
+        self.assertIn("gamma plane only", out)
+
+    def test_ops_on_any_ref_but_v4_main_is_refused_in_the_first_step(self):
+        for ref in ("refs/heads/main", "refs/heads/agent/x", "refs/tags/v1"):
+            code, out = self._run_refusal("gamma", ref)
+            self.assertNotEqual(code, 0, ref)
+            self.assertIn("v4/main only", out)
+
+    def test_ops_on_gamma_from_v4_main_passes_the_first_step(self):
+        self.assertEqual(self._run_refusal("gamma", "refs/heads/v4/main")[0], 0)
+
+    def test_the_first_step_runs_before_anything_that_touches_the_repository_or_aws(self):
+        steps = self.jobs["prepare"]["steps"]
+        self.assertNotIn("uses", steps[0])
+        self.assertNotIn("aws", steps[0]["run"].lower().replace("::error::", ""))
+
+    def test_stack_steps_of_prepare_skip_ops(self):
+        gated = ("Resolve the engine image pin", "Validate every input", "Refuse production while", "Persistent-cost scan", "Lint the graph plane", "Resolve stack, template")
+        for name in gated:
+            step = next(s for s in self.jobs["prepare"]["steps"] if s.get("name", "").startswith(name))
+            self.assertIn("inputs.part != 'ops'", str(step["if"]), name)
+
+    def test_health_gate_plan_and_apply_skip_ops(self):
+        for name in ("health_gate", "plan", "apply"):
+            self.assertIn("inputs.part != 'ops'", str(self.jobs[name]["if"]), name)
+
+    def test_the_ops_job_runs_only_for_ops_on_gamma_in_the_gamma_environment(self):
+        job = self.jobs["ops"]
+        cond = str(job["if"])
+        self.assertIn("inputs.part == 'ops'", cond)
+        self.assertIn("inputs.plane == 'gamma'", cond)
+        self.assertEqual(job["environment"], "gamma")
+        self.assertEqual(job["needs"], "prepare")
+        self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertNotIn("prod", str(job).replace("production", ""))
+        self.assertEqual([j for j in self.jobs if "'ops'" in str(self.jobs[j].get("if", "")) and "== 'ops'" in str(self.jobs[j]["if"])], ["ops"])
+
+    def test_the_ops_job_refuses_other_refs_again_and_validates_the_inputs(self):
+        names = [s.get("name") for s in self.jobs["ops"]["steps"]]
+        self.assertEqual(names[0], "Refuse refs other than v4/main")
+        self.assertIn("refs/heads/v4/main", self.jobs["ops"]["steps"][0]["run"])
+        validate = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
+        for must in ("probe|statement-run|export-load", "^[A-Za-z0-9._-]{1,64}$", "a real export-load needs vectors"):
+            self.assertIn(must, validate)
+
+    def test_the_ops_job_runs_the_script_for_gamma_only_with_the_function_sink(self):
+        mine = {s["name"]: s for s in self.jobs["ops"]["steps"]}
+        run = mine["Run the script"]["run"]
+        self.assertIn("graph_plane_ops.py", run)
+        self.assertIn("--plane gamma", run)
+        self.assertIn("--evidence-sink function", run)
+        self.assertNotIn("inputs.plane", run)
+        self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME", "UPDATES_DIGEST"})
+        # every command the workflow offers is a command the script has
+        script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
+        for command in self.inputs["command"]["options"]:
+            self.assertIn(f'"{command}"', script, command)
+
+    def _validate(self, command, graph, dry_run, vectors, confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
+        import subprocess
+        run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Validate inputs")["run"]
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode,
+                                                     "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True)
+        return r.returncode
+
+    def _args(self, command, graph, dry_run, vectors="none", confirm_graph="", trial="false", flow_weight_mode="strict", switch_time="", updates_digest=""):
+        """The argument line the 'Run the script' step builds: python3 is replaced by a printf, so nothing runs."""
+        import subprocess
+        run = next(s for s in self.jobs["ops"]["steps"] if s["name"] == "Run the script")["run"]
+        run = run.replace("python3 infrastructure/graph-plane/graph_plane_ops.py", "printf '%s\\n'")
+        r = subprocess.run(["bash", "-c", run], env={"COMMAND": command, "GRAPH": graph, "DRY_RUN": dry_run, "VECTORS": vectors,
+                                                     "CONFIRM_GRAPH": confirm_graph, "TRIAL": trial, "FLOW_WEIGHT_MODE": flow_weight_mode, "SWITCH_TIME": switch_time, "UPDATES_DIGEST": updates_digest, "GITHUB_RUN_ID": "1",
+                                                     "PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+        return r.stdout.split()
+
+    def test_updates_digest_is_a_writing_repair_input_checked_and_passed_on(self):
+        self.assertEqual(self.inputs["updates_digest"]["default"], "")
+        h = "ab" * 32
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest=h), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z", updates_digest="abc"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", switch_time="20261225T001500Z", updates_digest=h), 0)  # a dry run prints it
+        self.assertNotEqual(self._validate("compare-graphs", "enceladus", "true", "none", updates_digest=h), 0)
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z", updates_digest=h)[-5:],
+                         ["--updates-digest", h, "--confirm-graph", "enceladus", "--apply"])
+
+    def test_flow_weight_mode_is_a_compare_graphs_option_strict_by_default(self):
+        self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")
+        self.assertEqual(self.inputs["flow_weight_mode"]["options"], ["strict", "info"])
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="info"), 0)
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="strict"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="info"), 0)  # refused elsewhere
+        self.assertIn("--flow-weight-mode", self._args("compare-graphs", "enceladus", "true", flow_weight_mode="info"))
+        self.assertEqual(self._args("compare-graphs", "enceladus", "true", flow_weight_mode="info")[-1], "info")
+        self.assertNotIn("--flow-weight-mode", self._args("probe", "ops-scratch", "true"))
+
+    def test_empty_graph_inputs(self):
+        # dry run (the default) counts; the key must be typed twice
+        self.assertEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "true", "none", "enceladus2"), 0)
+        self.assertEqual(self._validate("empty-graph", "enceladus", "false", "none", "enceladus"), 0)
+        # a trial deletes what it seeds: refused together with dry_run true, allowed with dry_run false
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "true", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        self.assertEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "s-t83-0d-8bf8a61e", "true"), 0)
+        # confirm_graph and trial belong to empty-graph only, the same way vectors belongs to export-load
+        for command, dry in (("probe", "true"), ("statement-run", "true"), ("export-load", "true"), ("ensure-vector-indexes", "false")):
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "g"), 0, command)
+            self.assertNotEqual(self._validate(command, "g", dry, "none", "", "true"), 0, command)
+        # injection through any new value is not a path to the shell
+        self.assertNotEqual(self._validate("empty-graph", "g", "true", "none", "g;rm -rf /"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "g;rm", "true", "none", "g;rm"), 0)
+
+    def test_repair_from_export_inputs_and_arguments(self):
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none"), 0)  # a dry run needs no confirmation
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none"), 0)  # writing needs the key typed twice
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "other"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus"), 0)  # writing also needs the switch time
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="2026-12-25"), 0)
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none", switch_time="20261225T001500Z"), 0)  # a dry run may state it
+        self.assertNotEqual(self._validate("compare-graphs", "enceladus", "true", "none", switch_time="20261225T001500Z"), 0)  # other commands refuse it
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "vecf32"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", "", "true"), 0)
+        base = ["repair-from-export", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+                "--evidence-stream", "repair-from-export/1"]
+        self.assertEqual(self._args("repair-from-export", "enceladus", "true"), base)
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z"),
+                         base + ["--switch-time", "20261225T001500Z", "--confirm-graph", "enceladus", "--apply"])
+
+    def test_ensure_indexes_inputs_and_arguments(self):
+        # dry run (the default) reports; false applies; the other commands' inputs are refused
+        self.assertEqual(self._validate("ensure-indexes", "enceladus", "true", "none"), 0)
+        self.assertEqual(self._validate("ensure-indexes", "enceladus", "false", "none"), 0)
+        self.assertNotEqual(self._validate("ensure-indexes", "enceladus", "true", "vecf32"), 0)
+        self.assertNotEqual(self._validate("ensure-indexes", "enceladus", "true", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("ensure-indexes", "enceladus", "true", "none", "", "true"), 0)
+        self.assertNotEqual(self._validate("ensure-indexes", "bad key", "true", "none"), 0)
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none"), 0)
+        self.assertEqual(self._args("compare-graphs", "enceladus", "true"),
+                         ["compare-graphs", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+                          "--evidence-stream", "compare-graphs/1", "--flow-weight-mode", "strict"])  # strict is the input's default
+        self.assertEqual(self._args("compare-graphs", "enceladus", "false"), self._args("compare-graphs", "enceladus", "true"))  # read only: no --apply
+        base = ["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+                "--evidence-stream", "ensure-indexes/1"]
+        self.assertEqual(self._args("ensure-indexes", "enceladus", "true"), base)
+        self.assertEqual(self._args("ensure-indexes", "enceladus", "false"), base + ["--apply"])
+        for command in ("probe", "export-load", "ensure-vector-indexes"):
+            self.assertNotIn("--apply", self._args(command, "g", "true"))
+
+    def test_empty_graph_arguments(self):
+        g = ["empty-graph", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+             "--evidence-stream", "empty-graph/1", "--confirm-graph", "enceladus"]
+        self.assertEqual(self._args("empty-graph", "enceladus", "true", "none", "enceladus"), g)  # counts only: no --apply
+        self.assertEqual(self._args("empty-graph", "enceladus", "false", "none", "enceladus"), g + ["--apply"])
+        t = self._args("empty-graph", "enceladus", "false", "none", "enceladus", "true")
+        self.assertEqual(t, g + ["--trial"])  # a trial is not an apply
+        self.assertNotIn("--apply", t)
+        # the other commands never get the new flags
+        for command in ("probe", "statement-run"):
+            line = self._args(command, "g", "true")
+            self.assertNotIn("--confirm-graph", line)
+            self.assertNotIn("--trial", line)
+            self.assertNotIn("--apply", line)
+
+    def test_empty_graph_is_refused_in_validate_before_aws_credentials_are_taken(self):
+        names = [st["name"] for st in self.jobs["ops"]["steps"]]
+        self.assertLess(names.index("Validate inputs"), names.index("Configure AWS credentials (CloudFormation deploy role)"))
+        # a real empty (dry_run false) without the key typed twice dies in that step, and so does a trial without it
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", ""), 0)
+        self.assertNotEqual(self._validate("empty-graph", "enceladus", "false", "none", "other"), 0)
+        self.assertNotEqual(self._validate("empty-graph", "s-t83-0d-8bf8a61e", "false", "none", "", "true"), 0)
+
+    def test_the_input_descriptions_name_empty_graph(self):
+        for name in ("graph", "dry_run", "command", "confirm_graph", "trial"):
+            self.assertIn("empty-graph", self.inputs[name]["description"], name)
+
+    def test_the_new_values_reach_the_shell_only_through_env(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        ops_block = text.split("\n  ops:\n", 1)[1]
+        for expr in ("github.event.inputs.confirm_graph", "github.event.inputs.trial"):
+            self.assertEqual(ops_block.count(expr), 1, expr)  # once, in the env block
+        for step in self.jobs["ops"]["steps"]:
+            self.assertNotIn("github.event.inputs", step.get("run", ""), step["name"])
+            self.assertNotIn("inputs.confirm_graph", step.get("run", ""), step["name"])
+
+    def test_the_input_checks_behave(self):
+        self.assertEqual(self._validate("probe", "ops-scratch", "true", ""), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "true", ""), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "true", "none"), 0)
+        self.assertNotEqual(self._validate("export-load", "enceladus-trial", "false", "none"), 0)
+        self.assertEqual(self._validate("export-load", "enceladus-trial", "false", "vecf32"), 0)
+        self.assertNotEqual(self._validate("export-load", "enceladus-trial", "false", ""), 0)
+        self.assertNotEqual(self._validate("", "ops-scratch", "true", ""), 0)
+        self.assertNotEqual(self._validate("drop", "ops-scratch", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "bad graph;rm", "true", ""), 0)
+        self.assertNotEqual(self._validate("probe", "x" * 65, "true", ""), 0)
+        # ensure-vector-indexes WRITES and has no dry run: a true dry_run would be silently ignored, so it is refused
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "true", "none"), 0)
+        self.assertEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "none"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "vecf32"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "bad key", "false", "none"), 0)
+        # vectors belongs to export-load only
+        self.assertNotEqual(self._validate("probe", "ops-scratch", "true", "skip"), 0)
+        self.assertNotEqual(self._validate("statement-run", "ops-scratch", "true", "plain"), 0)
+
+    def test_no_new_grant_and_no_billed_resource(self):
+        text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        ops_block = text.split("\n  ops:\n", 1)[1]
+        for forbidden in ("cloudformation deploy", "create-stack", "put-role-policy", "attach-role-policy", "create-function", "run-instances"):
+            self.assertNotIn(forbidden, ops_block)
 
 
 class WorkflowConditionTests(unittest.TestCase):

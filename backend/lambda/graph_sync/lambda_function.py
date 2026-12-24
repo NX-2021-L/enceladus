@@ -242,6 +242,9 @@ class _WaTimedSession:
 PROJECTION_ONLY_ATTRS = frozenset({
     "projection_status", "projected_version_seq", "t_projected", "feed_published_version_seq",
     "write_kind",  # ENC-TSK-S47-0B: marker writers flip it to "marker"; governed writes set "governed"
+    # ENC-TSK-T85-0C: the secondary engine's own marker (dual-write); consumer-owned like the primary's
+    "secondary_projection_status", "secondary_projected_version_seq", "t_secondary_projected",
+    "secondary_projection_error",
 })
 TRACKER_TABLE = os.environ.get("TRACKER_TABLE", "devops-project-tracker")
 DOCUMENTS_TABLE = os.environ.get("DOCUMENTS_TABLE", "documents")
@@ -302,6 +305,44 @@ def _mark_source_projected(new_image: Dict[str, Any], vseq: int, ddb: Any = None
         code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
         if code != "ConditionalCheckFailedException":
             logger.warning("[WARN] projection_status update failed (non-fatal): %s", exc)
+        return False
+
+
+def _mark_source_secondary(new_image: Dict[str, Any], vseq: int, ok: bool, error: Optional[str] = None,
+                           ddb: Any = None) -> bool:
+    """ENC-TSK-T85-0C: the secondary engine's own marker on the source item. Never raises and never
+    touches the primary marker (projection_status / projected_version_seq)."""
+    try:
+        if "document_id" in new_image and "record_id" not in new_image:
+            table, key, pk = DOCUMENTS_TABLE, {"document_id": new_image["document_id"]}, "document_id"
+        elif "project_id" in new_image and "record_id" in new_image:
+            table, key, pk = TRACKER_TABLE, {"project_id": new_image["project_id"], "record_id": new_image["record_id"]}, "record_id"
+        else:
+            return False
+        values: Dict[str, Any] = {":v": {"N": str(int(vseq))}, ":t": {"N": str(_wa_now_ms())},
+                                  ":wk": {"S": "marker"}}
+        if ok:
+            expr = ("SET secondary_projection_status = :p, secondary_projected_version_seq = :v, "
+                    "t_secondary_projected = :t, write_kind = :wk REMOVE secondary_projection_error")
+            cond = (f"attribute_exists({pk}) AND version_seq = :v AND "
+                    "(attribute_not_exists(secondary_projected_version_seq) OR secondary_projected_version_seq < :v)")
+            values[":p"] = {"S": "projected"}
+        else:
+            expr = ("SET secondary_projection_status = :p, t_secondary_projected = :t, write_kind = :wk, "
+                    "secondary_projection_error = :e")
+            cond = (f"attribute_exists({pk}) AND version_seq = :v AND "
+                    "(attribute_not_exists(secondary_projected_version_seq) OR secondary_projected_version_seq < :v)")
+            values[":p"] = {"S": "failed"}
+            values[":e"] = {"S": (error or "unknown")[:300]}
+        (ddb or _get_s28_ddb()).update_item(
+            TableName=table, Key=key, UpdateExpression=expr, ConditionExpression=cond,
+            ExpressionAttributeValues=values,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - a stale marker or a DDB hiccup never fails the primary
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+        if code != "ConditionalCheckFailedException":
+            logger.warning("[WARN] secondary projection marker update failed (non-fatal): %s", exc)
         return False
 
 
@@ -1886,6 +1927,13 @@ EDGE_OWNERSHIP = {
 }
 
 
+def _edge_end_label(node_id: str) -> str:
+    """ENC-TSK-T85-0P: ':Label' for an edge end whose label _infer_label_from_id knows, '' otherwise
+    (the match then stays label-less, as before). The label comes from a fixed map, never from input."""
+    label = _infer_label_from_id(node_id)
+    return f":{label}" if label else ""
+
+
 def _upsert_relationship_edge(tx, record: Dict[str, Any]) -> None:
     """MERGE a typed relationship edge with properties from a DynamoDB relationship record."""
     rel_type = record.get("relationship_type", "")
@@ -1913,8 +1961,13 @@ def _upsert_relationship_edge(tx, record: Dict[str, Any]) -> None:
         if n_label:
             _merge_placeholder(tx, n_label, nid, record.get("project_id"))
 
+    # ENC-TSK-T85-0P: name the label of each end when it is known (it is the label the placeholder above
+    # just guaranteed), so the lookup can use an index instead of scanning every node. An end whose label
+    # is not known keeps the label-less match it always had.
+    s_label = _edge_end_label(source_id)
+    t_label = _edge_end_label(target_id)
     cypher = (
-        f"MATCH (s {{record_id: $source_id}}), (t {{record_id: $target_id}}) "
+        f"MATCH (s{s_label} {{record_id: $source_id}}), (t{t_label} {{record_id: $target_id}}) "
         f"MERGE (s)-[r:{edge_label} {{source_id: $source_id, target_id: $target_id}}]->(t) "
         "SET r += $props "
         "RETURN count(*) AS n"
@@ -1938,9 +1991,10 @@ def _delete_relationship_edge(tx, record_id_sk: str) -> None:
     cypher = (
         # ENC-TSK-S33 (spec 2.4): match only the edge this relationship record owns, so the
         # field-projection edge of the same type between the same nodes survives.
-        f"MATCH (s {{record_id: $source_id}})-[r:{edge_label} "
+        # ENC-TSK-T85-0P: the labels of both ends when known, as in _upsert_relationship_edge.
+        f"MATCH (s{_edge_end_label(source_id)} {{record_id: $source_id}})-[r:{edge_label} "
         "{source_id: $source_id, target_id: $target_id}]->"
-        "(t {record_id: $target_id}) "
+        f"(t{_edge_end_label(target_id)} {{record_id: $target_id}}) "
         "DELETE r"
     )
     tx.run(cypher, source_id=source_id, target_id=target_id)
@@ -2577,7 +2631,26 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # ENC-TSK-S47-0C: one repository per invocation over the module-level driver (built once per
     # container); entity upserts of the batch commit in one UNWIND transaction.
+    def _on_secondary(outcomes: List[Any]) -> None:
+        """ENC-TSK-T85-0C: record each record's secondary outcome as its own marker."""
+        for o in outcomes:
+            if o.record is None:  # a direct-session write has no source-item marker; the failure is logged
+                continue
+            try:
+                srec = o.record.meta[2]
+                new_image = (srec.get("dynamodb") or {}).get("NewImage") or {}
+                vseq = _image_version_seq(new_image)
+                if vseq is not None:
+                    _mark_source_secondary(new_image, vseq, o.ok, o.error)
+            except Exception:  # noqa: BLE001
+                logger.exception("[ERROR] secondary marker for one record failed (primary unaffected)")
+
+    def _time_left_ms() -> float:
+        return float(context.get_remaining_time_in_millis())  # ENC-TSK-T85-0R: the second engine is skipped when too little is left
+
     repo = _graph_repo.bind_repository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
+                                       on_secondary=_on_secondary,
+                                       time_left_ms=_time_left_ms if hasattr(context, "get_remaining_time_in_millis") else None,
                                        batching=_GRAPH_BATCH_TX, state_property_hash=EMBEDDING_HASH_PROPERTY)
     if repo.batching:
         repo.prefetch_node_state(_wa_prefetch_keys(records))

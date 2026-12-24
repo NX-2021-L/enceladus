@@ -79,6 +79,8 @@ import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
+import graph_repo as _graph_repo  # ENC-TSK-T83-0D: repository seam
+
 logger = logging.getLogger(__name__)
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO)
@@ -132,7 +134,7 @@ def _get_watermark(driver) -> int:
     cycle instead of silently reprocessing).
     """
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             rec = session.run(
                 f"MATCH (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) "
                 "RETURN m.last_watermark_epoch_ms AS wm",
@@ -147,11 +149,16 @@ def _get_watermark(driver) -> int:
 
 def _set_watermark(driver, epoch_ms: int) -> None:
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
+            if _is_neo4j(driver):
+                set_clause = ("SET m.last_watermark_epoch_ms = $epoch_ms, "
+                              "m.last_refresh = datetime()")
+            else:  # ENC-TSK-T85-0I: datetime() is unknown to FalkorDB, so the watermark could never advance there
+                import falkordb_forms as _fforms
+
+                set_clause = _fforms.WATERMARK_FALKORDB_SET
             session.run(
-                f"MERGE (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) "
-                "SET m.last_watermark_epoch_ms = $epoch_ms, "
-                "m.last_refresh = datetime()",
+                f"MERGE (m:{FLOW_WEIGHT_META_LABEL} {{name: $name}}) " + set_clause,
                 name=FLOW_WEIGHT_META_NAME,
                 epoch_ms=int(epoch_ms),
             ).consume()
@@ -260,6 +267,10 @@ def _aggregate_hit_flow(
 # Batched Cypher writes
 # ---------------------------------------------------------------------------
 
+def _is_neo4j(driver) -> bool:
+    return getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") == "neo4j"
+
+
 def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu: float,
                          chunk_size: int = FLOW_WEIGHT_WRITE_CHUNK_SIZE) -> List[str]:
     """Batched UNWIND write of the full reinforcement/decay formula for every
@@ -267,10 +278,16 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
     wave never becomes one oversized transaction. Never issues a per-edge
     transaction. Returns the list of edge_ids submitted (used to exclude them
     from the decay-only pass below, regardless of whether the relationship
-    still existed to be matched)."""
+    still existed to be matched).
+
+    ENC-TSK-T83-0F (DOC-3E8A49AA7305 section 4): with the engine at neo4j this is the pre-seam
+    statement, byte for byte (edge ids are elementId strings). Another engine matches the
+    stable triple "source|TYPE|target" that its pathway telemetry carries."""
     edge_ids = list(flow_by_edge.keys())
     if not edge_ids:
         return []
+    if not _is_neo4j(driver):
+        return _apply_reinforcement_triples(driver, flow_by_edge, edge_ids, delta, mu, chunk_size)
     cypher = (
         "UNWIND $rows AS row "
         "MATCH ()-[r]-() WHERE elementId(r) = row.edge_id "
@@ -279,7 +296,7 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
         "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
     )
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             for i in range(0, len(edge_ids), chunk_size):
                 chunk = edge_ids[i:i + chunk_size]
                 rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in chunk]
@@ -292,24 +309,61 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
     return edge_ids
 
 
+def _apply_reinforcement_triples(driver, flow_by_edge, edge_ids, delta, mu, chunk_size) -> List[str]:
+    """Non-neo4j engines: match each relationship on (source id, type, target id)."""
+    import falkordb_forms as _fforms  # ENC-TSK-T85-0K: the text the plane script proves on the engine
+
+    cypher = _fforms.REINFORCEMENT_TRIPLES_CYPHER
+    triples = []
+    for eid in edge_ids:
+        parts = str(eid).split("|")
+        if len(parts) == 3 and all(parts):
+            triples.append((eid, parts))
+    matched = 0
+    try:
+        with _graph_repo.as_repository(driver).session() as session:
+            for i in range(0, len(triples), chunk_size):
+                rows = [{"src": p[0], "rtype": p[1], "dst": p[2], "flow": flow_by_edge[eid]}
+                        for eid, p in triples[i:i + chunk_size]]
+                summary = session.run(cypher, rows=rows, delta=delta, mu=mu,
+                                      default=FLOW_WEIGHT_DEFAULT).consume()
+                try:
+                    matched += int(getattr(getattr(summary, "counters", None), "properties_set", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+        logger.info("[INFO] flow_weight reinforcement: triple_submitted=%d triple_matched=%d "
+                    "unmatched=%d skipped_unrecognised=%d",
+                    len(triples), matched, max(0, len(triples) - matched), len(edge_ids) - len(triples))
+    except Exception:
+        logger.exception("[ERROR] flow_weight reinforcement batch write failed")
+        return []
+    return edge_ids
+
+
 def _apply_decay(driver, touched_edge_ids: List[str], mu: float, edge_types: List[str]) -> None:
     """Single full-corpus decay-only pass (mu term) over every eligible edge
     NOT touched this cycle. One Cypher statement, not a per-edge loop --
     matches the _refresh_standing_projection precedent. edge_types is the
     GRAPH_EDGE_WEIGHTS key set (the existing weighted topology); telemetry-
     only edges (PATHWAY_TRAVERSED/TRAVERSED_BY) are never in that set, so
-    they are correctly never written here."""
+    they are correctly never written here. With the engine at neo4j the statement is the
+    pre-seam one, byte for byte (ENC-TSK-T83-0F)."""
     if not edge_types:
         return
     edge_union = "|".join(edge_types)
-    cypher = (
-        f"MATCH ()-[r:{edge_union}]-() "
-        "WHERE NOT elementId(r) IN $touched "
-        "WITH DISTINCT r "
-        "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
-    )
+    if _is_neo4j(driver):
+        cypher = (
+            f"MATCH ()-[r:{edge_union}]-() "
+            "WHERE NOT elementId(r) IN $touched "
+            "WITH DISTINCT r "
+            "SET r.flow_weight = coalesce(r.flow_weight, $default) * (1 - $mu)"
+        )
+    else:
+        import falkordb_forms as _fforms  # ENC-TSK-T85-0K
+
+        cypher = _fforms.decay_cypher(edge_union)
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             session.run(
                 cypher, touched=touched_edge_ids, mu=mu, default=FLOW_WEIGHT_DEFAULT,
             ).consume()

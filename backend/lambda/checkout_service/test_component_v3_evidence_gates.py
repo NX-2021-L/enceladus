@@ -7,7 +7,7 @@ import json
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared_layer", "python"))
 
@@ -18,6 +18,8 @@ _SPEC = importlib.util.spec_from_file_location(
 checkout_service = importlib.util.module_from_spec(_SPEC)
 assert _SPEC and _SPEC.loader
 _SPEC.loader.exec_module(checkout_service)
+# ENC-TSK-U27: the scope check runs in these tests too. It reads an empty registry here, never AWS.
+checkout_service._scope_ddb = Mock(**{"get_item.return_value": {}, "scan.return_value": {}})
 
 
 def _deploy_evidence() -> dict:
