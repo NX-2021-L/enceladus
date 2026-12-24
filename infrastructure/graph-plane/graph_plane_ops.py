@@ -641,20 +641,90 @@ def _ident(value: str) -> str:
     return f"`{value}`"
 
 
+# The format is the WRITER's (backend/lambda/neo4j_backup/lambda_function.py: node_record, relationship_record, _run_export), read
+# exactly. An unknown format fails with a clear message and is never guessed (the first dry run, 51563622623, failed because this
+# loader guessed names the writer does not use). The tests build their files with the writer's own functions.
+EXPORT_VERSION = 1
+NODE_KEYS = ("eid", "labels", "properties")
+REL_KEYS = ("eid", "type", "start_eid", "end_eid", "properties")
+LATEST_KEYS = ("export_version", "env", "manifest_key", "manifest_sha256")
+MANIFEST_KEYS = ("export_version", "env", "node_count", "rel_count", "per_label_counts", "per_type_counts", "files", "bucket", "prefix")
+FILE_KEYS = ("key", "bytes", "sha256", "lines")
+
+
+class ExportFormatError(ValueError):
+    """The export is not in the format the writer produces; nothing was read past the point of the mismatch."""
+
+
 def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
-    nid = row.get("id", row.get("element_id", row.get("elementId")))
-    labels = row.get("labels") or []
-    if nid in (None, "None", ""):
-        raise ValueError(f"export node row has no id (keys: {sorted(row)})")
-    return str(nid), list(labels), dict(row.get("properties") or row.get("props") or {})
+    missing = [k for k in NODE_KEYS if k not in row]
+    if missing:
+        raise ExportFormatError(f"export node row lacks {missing} (the writer's node_record has {list(NODE_KEYS)}; row keys: {sorted(row)})")
+    if not isinstance(row["eid"], str) or not row["eid"]:
+        raise ExportFormatError(f"export node row has no eid (row keys: {sorted(row)})")
+    return row["eid"], list(row["labels"] or []), dict(row["properties"] or {})
 
 
 def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
-    start = row.get("start", row.get("start_id", row.get("startNode")))
-    end = row.get("end", row.get("end_id", row.get("endNode")))
-    if row.get("type") is None or start is None or end is None:
-        raise ValueError(f"export relationship row lacks type or endpoints (keys: {sorted(row)})")
-    return str(row.get("type")), str(start), str(end), dict(row.get("properties") or row.get("props") or {})
+    missing = [k for k in REL_KEYS if k not in row]
+    if missing:
+        raise ExportFormatError(
+            f"export relationship row lacks {missing} (the writer's relationship_record has {list(REL_KEYS)}; row keys: {sorted(row)})")
+    if not row["type"] or not row["start_eid"] or not row["end_eid"]:
+        raise ExportFormatError(f"export relationship row has an empty type or endpoint (row keys: {sorted(row)})")
+    return str(row["type"]), str(row["start_eid"]), str(row["end_eid"]), dict(row["properties"] or {})
+
+
+def _need(doc: Dict[str, Any], keys: Tuple[str, ...], what: str) -> None:
+    missing = [k for k in keys if k not in doc]
+    if missing:
+        raise ExportFormatError(f"{what} lacks {missing} (the writer writes {list(keys)}; keys present: {sorted(doc)})")
+
+
+def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
+    """latest.json -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
+    manifest's sha256 against latest.json's, each file's size and sha256 against manifest.files. Returns the evidence block,
+    the nodes bytes and the relationships bytes."""
+    import hashlib
+
+    latest_raw = s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read()
+    latest = json.loads(latest_raw)
+    _need(latest, LATEST_KEYS, "latest.json")
+    if latest["export_version"] != EXPORT_VERSION:
+        raise ExportFormatError(f"latest.json export_version is {latest['export_version']!r}, this loader reads {EXPORT_VERSION}")
+    if latest["env"] != plane:
+        raise ExportFormatError(f"latest.json is for env {latest['env']!r}, not {plane!r}")
+    manifest_raw = s3.get_object(Bucket=bucket, Key=latest["manifest_key"])["Body"].read()
+    manifest_ok = hashlib.sha256(manifest_raw).hexdigest() == latest["manifest_sha256"]
+    if not manifest_ok:
+        raise ExportFormatError("the manifest's sha256 does not match latest.json's manifest_sha256 (the run changed or is torn)")
+    manifest = json.loads(manifest_raw)
+    _need(manifest, MANIFEST_KEYS, "manifest.json")
+    if manifest["export_version"] != EXPORT_VERSION or manifest["env"] != plane:
+        raise ExportFormatError(f"manifest export_version {manifest['export_version']!r} env {manifest['env']!r} is not {EXPORT_VERSION}/{plane!r}")
+    if manifest["bucket"] != bucket:
+        raise ExportFormatError(f"manifest names bucket {manifest['bucket']!r}, the loader reads {bucket!r}")
+    files = manifest["files"]
+    for name in ("nodes", "relationships"):
+        if name not in files:
+            raise ExportFormatError(f"manifest.files has no {name!r} (has {sorted(files)})")
+        _need(files[name], FILE_KEYS, f"manifest.files.{name}")
+    blobs: Dict[str, bytes] = {}
+    integrity: Dict[str, Any] = {"manifest_sha256_matches_latest": manifest_ok}
+    for name in ("nodes", "relationships"):
+        meta = files[name]
+        raw = s3.get_object(Bucket=bucket, Key=meta["key"])["Body"].read()
+        ok_size = len(raw) == meta["bytes"]
+        ok_sha = hashlib.sha256(raw).hexdigest() == meta["sha256"]
+        integrity[name] = {"key": meta["key"], "bytes": len(raw), "size_matches": ok_size, "sha256_matches": ok_sha,
+                           "lines_in_manifest": meta["lines"]}
+        if not (ok_size and ok_sha):
+            raise ExportFormatError(f"{name} file {meta['key']} does not match the manifest (bytes {len(raw)} vs {meta['bytes']}, "
+                                    f"sha256 match {ok_sha}): not counting any row")
+        blobs[name] = raw
+    block = {"latest": {k: latest.get(k) for k in ("run_ts", "finished_at", "node_count", "rel_count", "manifest_key")},
+             "integrity": integrity, "manifest": manifest}
+    return block, blobs["nodes"], blobs["relationships"]
 
 
 VECTOR_MIN_DIM = 32  # a list of at least this many numbers is treated as an embedding
@@ -769,24 +839,24 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     if vectors not in ("", "vecf32", "plain", "skip"):
         raise ValueError(f"unknown --vectors mode {vectors!r}")
     prefix = prefix.rstrip("/") + "/"
-    latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
-    run_prefix = (latest.get("prefix") or latest.get("run_prefix") or latest.get("key") or "").rstrip("/") + "/"
-    if run_prefix == "/":
-        raise RuntimeError(f"latest.json names no run prefix (keys: {sorted(latest)})")
-    manifest = json.loads(s3.get_object(Bucket=bucket, Key=run_prefix + "manifest.json")["Body"].read())
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma")
+    manifest = block["manifest"]
+    run_prefix = manifest["prefix"]
     evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
-                                "run_prefix": run_prefix, "manifest_counts": {
+                                "run_prefix": run_prefix, "latest": block["latest"], "integrity": block["integrity"],
+                                "source": manifest.get("source"),
+                                "manifest_counts": {
                                     "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
                                     "per_label": manifest.get("per_label_counts"),
                                     "per_type": manifest.get("per_type_counts")}}
-    nodes_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "nodes.ndjson.gz")["Body"].read()
-    rels_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "relationships.ndjson.gz")["Body"].read()
 
     by_labels: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], List[Dict[str, Any]]] = collections.defaultdict(list)
     first_label: Dict[str, str] = {}
     unlabeled: List[Dict[str, Any]] = []
     vector_fields: Dict[str, Dict[str, Any]] = {}
     n_total = 0
+    node_labels: Dict[str, List[str]] = {}
+    label_mismatch = {"count": 0, "examples": []}
     np_nodes: Dict[str, int] = {}
     np_rels: Dict[str, int] = {}
     np_examples: List[Dict[str, Any]] = []
@@ -804,6 +874,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         elif vectors == "skip":
             vecs = {}
         n_total += 1
+        node_labels[nid] = list(key)
         first_label[nid] = key[0] if key else ""
         if not key:  # "CREATE (n:)" is a syntax error; list the node with its reason instead
             unlabeled.append({"id": nid, "reason": "node has no label"})
@@ -817,6 +888,13 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         rtype, start, end, props = _rel_fields(row)
         _count_non_primitive(np_rels, np_examples, rtype, f"{start}->{end}", props)
         r_total += 1
+        # the writer also records each end's labels on the relationship row: a disagreement with the node rows is a torn export
+        for end_name, eid, recorded in (("start", start, row.get("start_labels")), ("end", end, row.get("end_labels"))):
+            if eid in node_labels and sorted(recorded or []) != node_labels[eid]:
+                label_mismatch["count"] += 1
+                if len(label_mismatch["examples"]) < 3:
+                    label_mismatch["examples"].append({"relationship": f"{start}->{end}", "end": end_name,
+                                                       "node_rows_say": node_labels[eid], "relationship_row_says": recorded})
         if start not in first_label:
             not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "start node missing from export"})
         elif end not in first_label:
@@ -826,6 +904,15 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         else:
             by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
     evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    # the export agrees with itself: rows read = lines the writer counted = counts it wrote into the manifest and latest.json
+    consistency = {
+        "nodes": [n_total, block["integrity"]["nodes"]["lines_in_manifest"], manifest.get("node_count"), block["latest"].get("node_count")],
+        "relationships": [r_total, block["integrity"]["relationships"]["lines_in_manifest"], manifest.get("rel_count"),
+                          block["latest"].get("rel_count")]}
+    evidence["export_consistent"] = (len(set(consistency["nodes"])) == 1 and len(set(consistency["relationships"])) == 1
+                                     and label_mismatch["count"] == 0)
+    evidence["consistency_rows_lines_manifest_latest"] = consistency
+    evidence["endpoint_label_mismatches"] = label_mismatch
     evidence["non_primitive_properties"] = {"nodes": np_nodes, "relationships": np_rels,
                                             "total": sum(np_nodes.values()) + sum(np_rels.values()),
                                             "examples": np_examples}
@@ -841,6 +928,9 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         existing = None
         evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
         evidence["target_is_empty"] = None
+    if not evidence["export_consistent"] and not dry_run:
+        raise ExportFormatError("the export does not agree with itself (rows, lines, manifest counts, latest.json counts, endpoint "
+                                "labels); nothing is loaded; the dry run lists the numbers")
     if evidence["non_primitive_properties"]["total"] and not dry_run:
         raise ValueError("the export carries " + str(evidence["non_primitive_properties"]["total"])
                          + " map or nested-list property value(s) that the second engine refuses (the dry run lists them); "

@@ -20,30 +20,87 @@ def _gz(rows):
 
 
 class _S3:
-    def __init__(self, files):
-        self.files = files
+    """An in-memory bucket that answers what the loader calls (get_object) and what the WRITER calls (upload_fileobj, put_object)."""
+
+    def __init__(self, files=None):
+        self.files = files if files is not None else {}
 
     def get_object(self, Bucket, Key):
         return {"Body": io.BytesIO(self.files[Key])}
 
+    def upload_fileobj(self, Fileobj, Bucket, Key, ExtraArgs=None, Config=None):
+        self.files[Key] = Fileobj.read()
 
-def _export(extra_rel=None):
-    nodes = [{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1"}},
-             {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
-             {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}]
-    rels = [{"type": "BELONGS_TO", "start": "1", "end": "3", "properties": {}},
-            {"type": "RELATES_TO", "start": "1", "end": "2", "properties": {"w": 1}}]
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.files[Key] = Body
+
+
+def _writer():
+    """The real writer, backend/lambda/neo4j_backup/lambda_function.py, loaded by path under its own name: the export in these
+    tests is produced by ITS node_record, relationship_record, GzipNdjsonSpool, _put_json and _run_export, so a change of the writer
+    turns the loader's tests red (the first dry run failed because an invented format passed here)."""
+    import importlib.util
+    import os
+
+    path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "backend", "lambda",
+                                         "neo4j_backup", "lambda_function.py"))
+    spec = importlib.util.spec_from_file_location("neo4j_backup_writer", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _nrow(eid, labels, props):
+    return {"eid": eid, "labels": labels, "props": props}
+
+
+def _rrow(eid, rtype, start, end, props, slabels, elabels):
+    return {"eid": eid, "type": rtype, "props": props, "start_eid": start, "end_eid": end, "start_labels": slabels,
+            "end_labels": elabels, "start_key": "k", "end_key": "k"}
+
+
+EID = {"1": "4:abc:1", "2": "4:abc:2", "3": "4:abc:3", "4": "4:abc:4"}
+
+
+def _default_nodes():
+    return [_nrow(EID["1"], ["Task"], {"record_id": "T1"}), _nrow(EID["2"], ["Task"], {"record_id": "T2"}),
+            _nrow(EID["3"], ["Project"], {"project_id": "P"})]
+
+
+def _default_rels(extra_rel=None):
+    rels = [_rrow("5:abc:1", "BELONGS_TO", EID["1"], EID["3"], {}, ["Task"], ["Project"]),
+            _rrow("5:abc:2", "RELATES_TO", EID["1"], EID["2"], {"w": 1}, ["Task"], ["Task"])]
     if extra_rel:
         rels.append(extra_rel)
-    pre = "neo4j-backups/gamma/"
-    run = pre + "2026/12/24/r1/"
-    manifest = {"node_count": 3, "rel_count": len(rels), "per_label_counts": {"Task": 2, "Project": 1},
-                "per_type_counts": {"BELONGS_TO": 1, "RELATES_TO": 1}}
-    if extra_rel:
-        manifest["per_type_counts"]["RELATES_TO"] = 2
-    return _S3({pre + "latest.json": json.dumps({"prefix": run}).encode(),
-                run + "manifest.json": json.dumps(manifest).encode(),
-                run + "nodes.ndjson.gz": _gz(nodes), run + "relationships.ndjson.gz": _gz(rels)})
+    return rels
+
+
+def _export(extra_rel=None, node_rows=None, rel_rows=None, env="gamma", bucket="b"):
+    """A complete run as the writer's own _run_export lays it out in the bucket, returned as the in-memory bucket."""
+    from unittest import mock
+
+    w = _writer()
+    s3 = _S3()
+    nodes = node_rows if node_rows is not None else _default_nodes()
+    rels = rel_rows if rel_rows is not None else _default_rels(extra_rel)
+
+    class _Stage:
+        def set(self, name):
+            pass
+
+    def pages(driver, cypher, page_size=None, database=None, max_pages=None):
+        return iter([nodes if cypher == w.NODE_PAGE_CYPHER else rels])
+
+    with mock.patch.object(w, "_get_s3", return_value=s3), mock.patch.object(w, "iter_pages", side_effect=pages), \
+            mock.patch.object(w, "collect_schema", return_value={"server": {"version": "5.26"}}), \
+            mock.patch.object(w, "_emit_metrics"):
+        w._run_export(None, {"prefix": "neo4j-backups/", "env": env, "bucket": bucket}, {"NEO4J_URI": "neo4j+s://h.example"}, None,
+                      _Stage())
+    return s3
+
+
+def _run_prefix(s3):
+    return next(k for k in s3.files if k.endswith("/manifest.json"))[: -len("manifest.json")]
 
 
 class _Fn(ops.GraphFunction):
@@ -74,22 +131,144 @@ class _Fn(ops.GraphFunction):
 GOOD = {"labels": {"Task": 2, "Project": 1}, "types": {"BELONGS_TO": 1, "RELATES_TO": 1}, "nodes": 3, "rels": 2}
 
 
+class WriterFormatTests(unittest.TestCase):
+    """The loader reads the WRITER's format exactly (ENC-TSK-T85-0N; the first dry run, 51563622623, failed on invented names)."""
+
+    def test_the_names_the_loader_reads_are_the_names_the_writer_writes(self):
+        w = _writer()
+        node = w.node_record({"eid": "e", "labels": ["L"], "props": {"record_id": "r"}})
+        rel = w.relationship_record(_rrow("r1", "T", "a", "b", {}, ["A"], ["B"]))
+        for k in ops.NODE_KEYS:
+            self.assertIn(k, node, k)
+        for k in ops.REL_KEYS:
+            self.assertIn(k, rel, k)
+        s3 = _export()
+        pre = "neo4j-backups/gamma/"
+        latest = json.loads(s3.files[pre + "latest.json"])
+        manifest = json.loads(s3.files[latest["manifest_key"]])
+        for k in ops.LATEST_KEYS:
+            self.assertIn(k, latest, k)
+        for k in ops.MANIFEST_KEYS:
+            self.assertIn(k, manifest, k)
+        for name in ("nodes", "relationships"):
+            for k in ops.FILE_KEYS:
+                self.assertIn(k, manifest["files"][name], (name, k))
+        self.assertEqual(manifest["export_version"], ops.EXPORT_VERSION)
+        self.assertEqual(w.EXPORT_VERSION, ops.EXPORT_VERSION)
+        self.assertEqual(manifest["prefix"], _run_prefix(s3))
+
+    def test_the_first_runs_latest_json_names_a_manifest_key_and_no_prefix(self):
+        # the exact key list the failed run reported
+        keys = ["env", "export_version", "finished_at", "manifest_key", "manifest_sha256", "node_count", "rel_count", "run_ts"]
+        s3 = _export()
+        latest = json.loads(s3.files["neo4j-backups/gamma/latest.json"])
+        self.assertEqual(sorted(latest), keys)
+        # and the loader follows manifest_key and reads the run prefix from the manifest
+        ev = ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["run_prefix"], _run_prefix(s3))
+
+    def test_guessed_names_are_refused_with_a_clear_message(self):
+        with self.assertRaises(ops.ExportFormatError) as cm:
+            ops._node_fields({"id": "1", "labels": ["Task"], "properties": {}})
+        self.assertIn("eid", str(cm.exception))
+        with self.assertRaises(ops.ExportFormatError) as cm:
+            ops._rel_fields({"type": "T", "start": "1", "end": "2", "properties": {}})
+        self.assertIn("start_eid", str(cm.exception))
+        with self.assertRaises(ops.ExportFormatError):
+            ops._node_fields({"eid": "", "labels": [], "properties": {}})
+        with self.assertRaises(ops.ExportFormatError):
+            ops._rel_fields({"eid": "x", "type": "", "start_eid": "a", "end_eid": "b", "properties": {}})
+
+    def test_a_latest_json_in_another_shape_is_refused_naming_what_it_lacks(self):
+        s3 = _export()
+        s3.files["neo4j-backups/gamma/latest.json"] = json.dumps({"prefix": "x/"}).encode()
+        with self.assertRaises(ops.ExportFormatError) as cm:
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertIn("manifest_key", str(cm.exception))
+
+    def test_other_env_other_version_other_bucket_are_refused(self):
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), _export(env="prod"), "b", "neo4j-backups/prod/", "r", dry_run=True)
+        s3 = _export()
+        latest = json.loads(s3.files["neo4j-backups/gamma/latest.json"])
+        latest["export_version"] = 2
+        s3.files["neo4j-backups/gamma/latest.json"] = json.dumps(latest).encode()
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), _export(bucket="other"), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+
+    # integrity: the writer's own sha256 and size, checked before a row is counted
+    def test_the_evidence_carries_the_integrity_result(self):
+        ev = ops.export_load(_Fn(GOOD), _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        integ = ev["integrity"]
+        self.assertTrue(integ["manifest_sha256_matches_latest"])
+        for name in ("nodes", "relationships"):
+            self.assertTrue(integ[name]["size_matches"] and integ[name]["sha256_matches"], name)
+        self.assertEqual(integ["nodes"]["lines_in_manifest"], 3)
+        self.assertTrue(ev["export_consistent"])
+        self.assertEqual(ev["endpoint_label_mismatches"]["count"], 0)
+
+    def test_a_changed_manifest_is_refused(self):
+        s3 = _export()
+        key = _run_prefix(s3) + "manifest.json"
+        s3.files[key] = s3.files[key] + b" "
+        with self.assertRaises(ops.ExportFormatError) as cm:
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertIn("sha256", str(cm.exception))
+
+    def test_a_changed_data_file_is_refused_before_any_row_is_counted(self):
+        for name in ("nodes", "relationships"):
+            s3 = _export()
+            key = _run_prefix(s3) + f"{name}.ndjson.gz"
+            s3.files[key] = s3.files[key][:-1] + bytes([s3.files[key][-1] ^ 1])  # one flipped bit, same size
+            fn = _Fn(GOOD)
+            with self.assertRaises(ops.ExportFormatError) as cm:
+                ops.export_load(fn, s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+            self.assertIn("not counting any row", str(cm.exception))
+            self.assertEqual(fn.log, [], name)  # nothing was asked of the target graph
+
+    def test_a_truncated_data_file_is_refused(self):
+        s3 = _export()
+        key = _run_prefix(s3) + "nodes.ndjson.gz"
+        s3.files[key] = s3.files[key][:-5]
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
+
+    def test_a_relationship_row_that_disagrees_with_its_node_rows_makes_the_export_inconsistent(self):
+        rels = [_rrow("5:abc:1", "BELONGS_TO", EID["1"], EID["3"], {}, ["Issue"], ["Project"])]  # node 1 is a Task
+        ev = ops.export_load(_Fn(GOOD), _export(rel_rows=rels), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["endpoint_label_mismatches"]["count"], 1)
+        self.assertFalse(ev["export_consistent"])
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), _export(rel_rows=rels), "b", "neo4j-backups/gamma/", "r")  # a real load refuses
+
+    # special values: what the writer's _dumps makes of them
+    def test_dates_become_iso_strings_bytes_become_a_map_sets_become_lists(self):
+        class _Date:
+            def iso_format(self):
+                return "2026-12-24T10:00:00.000000000+00:00"
+
+        w = _writer()
+        out = json.loads(w._dumps({"d": _Date(), "b": b"\x00\x01", "s": {"b", "a"}, "o": object.__new__(type("X", (), {"__str__": lambda s: "x"}))}))
+        self.assertEqual(out["d"], "2026-12-24T10:00:00.000000000+00:00")  # a STRING in FalkorDB too
+        self.assertEqual(out["b"], {"$base64": "AAE="})  # a MAP: the dry run counts it, a real load refuses it
+        self.assertEqual(out["s"], ["a", "b"])
+        self.assertEqual(out["o"], "x")
+        ev = ops.export_load(_Fn(GOOD), _export(node_rows=[_nrow(EID["1"], ["Task"], {"record_id": "T1", "blob": out["b"]})],
+                                                  rel_rows=[]), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["non_primitive_properties"]["nodes"], {"Task.blob": 1})
+
+
 class NonPrimitiveTests(unittest.TestCase):
     """ENC-TSK-T85-0N: the dry run counts property values the second engine refuses (a map, a list that holds a map or a list)."""
 
-    NODES = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
-    RELS = "neo4j-backups/gamma/2026/12/24/r1/relationships.ndjson.gz"
-
     def _s3(self, node_props=None, rel_props=None):
-        s3 = _export()
-        s3.files[self.NODES] = _gz([
-            {"id": "1", "labels": ["Task"], "properties": dict({"record_id": "T1", "tags": ["a", "b"]}, **(node_props or {}))},
-            {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
-            {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}])
-        s3.files[self.RELS] = _gz([
-            {"type": "BELONGS_TO", "start": "1", "end": "3", "properties": {}},
-            {"type": "RELATES_TO", "start": "1", "end": "2", "properties": dict({"w": 1}, **(rel_props or {}))}])
-        return s3
+        nodes = [_nrow(EID["1"], ["Task"], dict({"record_id": "T1", "tags": ["a", "b"]}, **(node_props or {}))),
+                 _nrow(EID["2"], ["Task"], {"record_id": "T2"}), _nrow(EID["3"], ["Project"], {"project_id": "P"})]
+        rels = [_rrow("5:abc:1", "BELONGS_TO", EID["1"], EID["3"], {}, ["Task"], ["Project"]),
+                _rrow("5:abc:2", "RELATES_TO", EID["1"], EID["2"], dict({"w": 1}, **(rel_props or {})), ["Task"], ["Task"])]
+        return _export(node_rows=nodes, rel_rows=rels)
 
     def test_a_clean_export_counts_zero(self):
         ev = ops.export_load(_Fn(GOOD), self._s3(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
@@ -103,8 +282,8 @@ class NonPrimitiveTests(unittest.TestCase):
         self.assertEqual(npp["nodes"], {"Task.meta": 1, "Task.grid": 1})
         self.assertEqual(npp["relationships"], {"RELATES_TO.extra": 1})
         self.assertEqual(npp["total"], 3)
-        self.assertIn({"where": "Task.meta", "id": "1"}, npp["examples"])
-        self.assertIn({"where": "RELATES_TO.extra", "id": "1->2"}, npp["examples"])
+        self.assertIn({"where": "Task.meta", "id": EID["1"]}, npp["examples"])
+        self.assertIn({"where": "RELATES_TO.extra", "id": f"{EID['1']}->{EID['2']}"}, npp["examples"])
         self.assertTrue(ev["dry_run"])  # a dry run only reports
 
     def test_a_real_load_refuses_to_start_when_one_exists_and_writes_nothing(self):
@@ -132,7 +311,7 @@ class ExportLoadTests(unittest.TestCase):
         self.assertTrue(any(c.startswith("CREATE INDEX") for c, _ in fn.log))
 
     def test_relationship_with_missing_start_is_listed_with_reason(self):
-        extra = {"type": "RELATES_TO", "start": "999", "end": "2", "properties": {}}
+        extra = _rrow("5:abc:9", "RELATES_TO", "4:abc:999", EID["2"], {}, ["Task"], ["Task"])
         fn = _Fn(GOOD)  # graph has 2 relationships; the export has 3, one unloadable
         ev = ops.export_load(fn, _export(extra), "b", "neo4j-backups/gamma/", "r")
         self.assertEqual(ev["not_loaded_count"], 1)
@@ -163,15 +342,7 @@ class ExportLoadTests(unittest.TestCase):
         self.assertIs(ev["target_is_empty"], False)
 
     def test_unsafe_label_is_refused(self):
-        s3 = _export()
-        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
-        s3.files[key] = _gz([{"id": "1", "labels": ["Task`) DETACH DELETE (n"], "properties": {}}])
-        with self.assertRaises(ValueError):
-            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
-
-    def test_row_without_id_is_refused(self):
-        s3 = _export()
-        s3.files["neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"] = _gz([{"labels": ["Task"], "properties": {}}])
+        s3 = _export(node_rows=[_nrow(EID["1"], ["Task`) DETACH DELETE (n"], {"record_id": "T1"})], rel_rows=[])
         with self.assertRaises(ValueError):
             ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
 
@@ -287,12 +458,9 @@ VEC = [0.5] * 40
 
 
 def _export_with_vectors():
-    s3 = _export()
-    key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
-    s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1", "embedding": VEC}},
-                         {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
-                         {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}])
-    return s3
+    nodes = [_nrow(EID["1"], ["Task"], {"record_id": "T1", "embedding": VEC}), _nrow(EID["2"], ["Task"], {"record_id": "T2"}),
+             _nrow(EID["3"], ["Project"], {"project_id": "P"})]
+    return _export(node_rows=nodes)
 
 
 class LoadSafetyTests(unittest.TestCase):
@@ -322,16 +490,11 @@ class LoadSafetyTests(unittest.TestCase):
         self.assertTrue(str(ev["existing_nodes_in_target"]).startswith("unknown"))
 
     def test_a_node_without_labels_is_listed_and_the_count_accounts_for_it(self):
-        s3 = _export()
-        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
-        s3.files[key] = _gz([{"id": "1", "labels": ["Task"], "properties": {}}, {"id": "2", "labels": ["Task"], "properties": {}},
-                             {"id": "3", "labels": ["Project"], "properties": {}}, {"id": "4", "labels": [], "properties": {"x": 1}}])
-        man = json.loads(s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"])
-        man["node_count"] = 4
-        s3.files["neo4j-backups/gamma/2026/12/24/r1/manifest.json"] = json.dumps(man).encode()
+        nodes = _default_nodes() + [_nrow(EID["4"], [], {"x": 1})]
+        s3 = _export(node_rows=nodes)
         fn = _Fn(GOOD)
         ev = ops.export_load(fn, s3, "b", "neo4j-backups/gamma/", "r")
-        self.assertEqual(ev["nodes_not_loaded"], [{"id": "4", "reason": "node has no label"}])
+        self.assertEqual(ev["nodes_not_loaded"], [{"id": EID["4"], "reason": "node has no label"}])
         self.assertFalse(any("CREATE (n:)" in c for c, _ in fn.log))
         self.assertTrue(ev["passed"])
 
