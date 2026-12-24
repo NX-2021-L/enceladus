@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import types
 
 import pytest
 
@@ -125,3 +126,19 @@ def test_stored_anchor_set_is_forty_ids_with_known_projects():
     with open(os.path.join(os.path.dirname(__file__), "aura_capture_anchors.json")) as fh:
         anchors = json.load(fh)
     assert len(set(anchors["ids"])) == 40 and all(ac.project_of(i) for i in anchors["ids"])
+
+
+def test_capture_command_runs_through_the_graph_adapter(tmp_path, monkeypatch):
+    stub = StubDriver()
+    stub.verify_connectivity = stub.close = lambda: None
+    neo4j = types.ModuleType("neo4j")
+    neo4j.GraphDatabase = types.SimpleNamespace(driver=lambda *a, **k: stub)
+    monkeypatch.setitem(sys.modules, "neo4j", neo4j)
+    for key in ("NEO4J_URI", "NEO4J_PASSWORD"):
+        monkeypatch.setenv(key, "stub")
+    anchors, out = tmp_path / "a.json", tmp_path / "out.json"
+    anchors.write_text(json.dumps({"ids": ["ENC-TSK-009"]}))
+    assert ac.main(["capture", "--anchors", str(anchors), "--export-id", "e",
+                    "--engine", "stub", "--out", str(out)]) == 0
+    assert "AccessMode" in json.loads(out.read_text())["write_refused_with"]
+    assert set(stub.modes) == {"READ"}

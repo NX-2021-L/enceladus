@@ -223,6 +223,16 @@ def _credentials(secret_id: Optional[str]) -> Dict[str, str]:
         "NEO4J_USERNAME": os.environ.get("NEO4J_USERNAME", "neo4j")}
 
 
+def _open_repository(creds: Dict[str, str]):
+    """ENC-TSK-T83-0A: drivers are opened only by the graph adapter."""
+    seam = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend", "lambda", "graph_sync")
+    if seam not in sys.path:
+        sys.path.insert(0, seam)
+    import graph_repo
+
+    return graph_repo.open_repository(creds, engine="neo4j")
+
+
 def _read_session(driver, cypher: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
     with driver.session(default_access_mode="READ") as session:  # neo4j.READ_ACCESS
         return [dict(r) for r in session.run(cypher, **params)]
@@ -267,18 +277,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(rescore(json.load(a), json.load(b)), indent=2))
         return 0
 
-    import neo4j
-
     with open(args.anchors) as fh:
         anchors = json.load(fh)
     creds = _credentials(args.secret_id)
-    with neo4j.GraphDatabase.driver(
-        creds["NEO4J_URI"], auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"])
-    ) as driver:
+    driver = _open_repository(creds).driver
+    try:
         driver.verify_connectivity()
         refusal = require_server_refuses_writes(driver)
         result = capture(_driver_run(driver), anchors, args.export_id, args.engine)
         result["write_refused_with"] = refusal
+    finally:
+        driver.close()
     with open(args.out, "w") as fh:
         json.dump(result, fh, indent=1, default=str)
     print(json.dumps({"out": args.out, "found": result["found"], "anchors": len(result["anchors"]),
