@@ -329,11 +329,15 @@ jobs:
           CCI_ID: ${{ steps.extract_cci.outputs.cci_id }}
           CHECKOUT_SERVICE_BASE: https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com/api/v1/checkout
           COORDINATION_INTERNAL_API_KEY: ${{ secrets.COORDINATION_INTERNAL_API_KEY }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
         run: |
           VALIDATE_URL="${CHECKOUT_SERVICE_BASE}/validate/commit-complete/${CCI_ID}"
           echo "Validating: $VALIDATE_URL"
 
-          HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" \
+          HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" --get \
+            --data-urlencode "repo=${REPO}" --data-urlencode "head=${HEAD_SHA}" --data-urlencode "base=${BASE_REF}" \
             -H "X-Coordination-Internal-Key: ${COORDINATION_INTERNAL_API_KEY}" \
             -H "Accept: application/json" \
             "$VALIDATE_URL")
@@ -346,6 +350,19 @@ jobs:
           if [ "$HTTP_CODE" = "200" ]; then
             VALID=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(str(d.get('valid',False)).lower())" 2>/dev/null || echo "false")
             if [ "$VALID" = "true" ]; then
+              # ENC-TSK-U27-0F: the component scope verdict of this head. Only the server's enforce mode refuses.
+              SCOPE=$(printf '%s' "$HTTP_BODY" | python3 -c "
+          import sys, json
+          s = json.load(sys.stdin).get('scope') or {}
+          refuse = bool(s.get('would_refuse'))
+          print('refuse' if refuse and s.get('mode') == 'enforce' else 'notice' if refuse else 'ok')
+          print(' '.join(str(s.get('message') or '').split()).replace('%', '%25'))
+          " 2>/dev/null || echo "ok")
+              SCOPE_MESSAGE=$(printf '%s\n' "$SCOPE" | sed -n 2p)
+              case "$(printf '%s\n' "$SCOPE" | sed -n 1p)" in
+                refuse) echo "::error::Component scope: $SCOPE_MESSAGE"; exit 1 ;;
+                notice) echo "::notice::Component scope (observe, not refused): $SCOPE_MESSAGE" ;;
+              esac
               TASK_ID=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('task_id','unknown'))" 2>/dev/null || echo "unknown")
               echo "✅ commit-complete-id is valid. Associated task: $TASK_ID"
               echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
