@@ -31,6 +31,10 @@ def _create_simple_table(ddb, table, key):
 
 
 def _create_tracker_table(ddb):
+    # ENC-TSK-T76: retirement enumerates project partitions from the projects table.
+    _create_simple_table(ddb, config.PROJECTS_TABLE, "project_id")
+    for pid in ("enceladus", "devops"):
+        ddb.put_item(TableName=config.PROJECTS_TABLE, Item={"project_id": {"S": pid}})
     ddb.create_table(
         TableName=config.TRACKER_TABLE,
         AttributeDefinitions=[
@@ -1007,3 +1011,45 @@ class UnclaimAndRevocationSweepTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@mock_aws
+class CheckedOutTasksQueryNotScanTest(unittest.TestCase):
+    """ENC-TSK-T76 (ENC-PLN-110 E-B3 c): retirement reads tasks by key, never a tracker Scan."""
+
+    def setUp(self):
+        self.ddb = boto3.client("dynamodb", region_name="us-west-2")
+        _create_tracker_table(self.ddb)
+        for pid, rid, sid in (
+            ("enceladus", "task#ENC-TSK-001", "ENC-SES-001"),
+            ("enceladus", "task#ENC-TSK-002", "ENC-SES-002"),
+            ("enceladus", "issue#ENC-ISS-001", "ENC-SES-001"),
+            ("devops", "task#DVP-TSK-001", "ENC-SES-001"),
+        ):
+            self.ddb.put_item(TableName=config.TRACKER_TABLE, Item={
+                "project_id": {"S": pid}, "record_id": {"S": rid},
+                "active_agent_session_id": {"S": sid}, "active_agent_session": {"BOOL": True},
+            })
+
+    def test_uses_key_condition_query_and_no_tracker_scan(self):
+        calls = {"query": [], "scan": []}
+        real = self.ddb
+
+        class Spy:
+            def query(self, **kw):
+                calls["query"].append(kw)
+                return real.query(**kw)
+
+            def scan(self, **kw):
+                calls["scan"].append(kw)
+                return real.scan(**kw)
+
+        with mock.patch.object(alloc, "_get_ddb", return_value=Spy()):
+            tasks = alloc._checked_out_tasks_for_session("ENC-SES-001")
+        self.assertEqual(sorted(t["record_id"] for t in tasks), ["task#DVP-TSK-001", "task#ENC-TSK-001"])
+        self.assertEqual(len(calls["query"]), 2)
+        for kw in calls["query"]:
+            self.assertIn("project_id = :pid", kw["KeyConditionExpression"])
+            self.assertIn("begins_with", kw["KeyConditionExpression"])
+        self.assertTrue(all(kw["TableName"] == config.PROJECTS_TABLE for kw in calls["scan"]))
+        self.assertFalse(any(kw["TableName"] == config.TRACKER_TABLE for kw in calls["scan"]))
