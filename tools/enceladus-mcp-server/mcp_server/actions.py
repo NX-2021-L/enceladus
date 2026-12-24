@@ -434,6 +434,10 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     )
     # ENC-TSK-S82 AC7: proposal/component read (a cprop- ref returns proposal status).
     search_actions["component.get"] = _entry("component_get", "Get component or proposal", READ)
+    # ENC-TSK-U25-0E (R2.5): who owns what.
+    search_actions["component.list"] = _entry("component_list", "List a project's components and claims", READ)
+    search_actions["component.owner"] = _entry("component_owner", "Find the component that owns a path", READ)
+    search_actions["component.manifest"] = _entry("component_manifest", "Get a repository's ownership manifest", READ)
 
     # ENC-FTR-058 / ENC-TSK-A97 / ENC-TSK-C09: Plan action aliases in code-mode surface
     search_actions["plan.objectives_status"] = _entry("plan_objectives_status", "Get plan objectives status", READ)

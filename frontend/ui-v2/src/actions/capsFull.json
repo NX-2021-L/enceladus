@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T02:34:42Z",
+  "generatedAt": "2026-12-24T05:52:19Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -965,6 +965,104 @@
       "via": "search"
     },
     {
+      "name": "component.list",
+      "title": "List a project's components and claims",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "string",
+            "description": "Project whose components to list."
+          },
+          "lifecycle_status": {
+            "type": "string",
+            "description": "Only components with this lifecycle status, for example production."
+          }
+        },
+        "required": [
+          "project_id"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "component.manifest",
+      "title": "Get a repository's ownership manifest",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name."
+          }
+        },
+        "required": [
+          "repo"
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
+      "name": "component.owner",
+      "title": "Find the component that owns a path",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name."
+          },
+          "path": {
+            "type": "string",
+            "description": "One file path in the repository. Give path or paths."
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "File paths in the repository, at most 50. Give path or paths."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "repo",
+              "path"
+            ]
+          },
+          {
+            "required": [
+              "repo",
+              "paths"
+            ]
+          }
+        ]
+      },
+      "outputSchema": null,
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true
+      },
+      "requiresGovernanceHash": false,
+      "via": "search"
+    },
+    {
       "name": "component.propose",
       "title": "Propose component",
       "inputSchema": {
@@ -1083,6 +1181,32 @@
               "type": "string"
             },
             "description": "Deploy targets of the component."
+          },
+          "ownership_claims": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."
+          },
+          "proposal_type": {
+            "type": "string",
+            "description": "component (default) proposes one component. manifest proposes a whole repository's ownership as one decision: give repo and changes.",
+            "enum": [
+              "component",
+              "manifest"
+            ]
+          },
+          "repo": {
+            "type": "string",
+            "description": "Repository as owner/name, for a manifest proposal."
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Changes of a manifest proposal. action create: every field a single proposal has, component_id required. action set_claims: component_id and ownership_claims (replaces its claims in this repository)."
           }
         },
         "required": [
