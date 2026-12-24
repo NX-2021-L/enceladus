@@ -159,5 +159,95 @@ class DualWriteTests(unittest.TestCase):
             sink([("RETURN 1", {})])
 
 
+def _rel_img(status="archived", vseq=3):
+    return {"project_id": {"S": "enceladus"}, "record_id": {"S": "rel#ENC-TSK-1#related_to#ENC-TSK-2"},
+            "record_type": {"S": "relationship"}, "status": {"S": status}, "version_seq": {"N": str(vseq)},
+            "relationship_type": {"S": "related_to"}, "source_id": {"S": "ENC-TSK-1"},
+            "target_id": {"S": "ENC-TSK-2"}}
+
+
+class SessionWriteReplayTests(unittest.TestCase):
+    """Direct-session writes (relationship records, archive deletes, recipes, agents) replay too."""
+
+    def test_archived_relationship_record_replays_its_delete(self):
+        sink = _Sink()
+        out, mark, smark = _run([_rec("1", _rel_img())], _Store(), env=ON, sink=sink)
+        self.assertNotIn("batchItemFailures", out)
+        flat = [q for call in sink.calls for q, _ in call]
+        self.assertTrue(any("DELETE" in q for q in flat), flat)
+
+    def test_relationship_record_replay_failure_never_fails_the_primary(self):
+        base, _, _ = _run([_rec("1", _rel_img())], _Store(), env={})
+        out, _, _ = _run([_rec("1", _rel_img())], _Store(), env=ON, sink=_Sink(fail=True))
+        self.assertEqual(out, base)
+
+    def test_off_replays_nothing_for_sessions(self):
+        sink = _Sink()
+        _run([_rec("1", _rel_img())], _Store(), env={}, sink=sink)
+        self.assertEqual(sink.calls, [])
+
+    def _repo(self, sink, store=None):
+        outs = []
+        repo = graph_repo.DualWriteNeo4jRepository(store or _Store(), secondary_sink=sink, on_secondary=outs.extend)
+        return repo, outs
+
+    def test_only_a_committed_write_is_replayed_and_reads_are_not(self):
+        sink = _Sink()
+        repo, outs = self._repo(sink)
+        with repo.session() as s:
+            s.execute_read(lambda tx: tx.run("MATCH (n) RETURN n"))
+            s.execute_write(lambda tx: tx.run("MERGE (n:X {k: $k})", k=1))
+        self.assertEqual(sink.calls, [[("MERGE (n:X {k: $k})", {"k": 1})]])
+        self.assertTrue(outs[0].ok and outs[0].record is None)
+
+    def test_a_write_that_raises_is_not_replayed(self):
+        sink = _Sink()
+        repo, outs = self._repo(sink)
+
+        def boom(tx):
+            tx.run("MERGE (n:X)")
+            raise RuntimeError("primary failed")
+
+        with self.assertRaises(RuntimeError):
+            with repo.session() as s:
+                s.execute_write(boom)
+        self.assertEqual(sink.calls, [])
+
+    def test_a_retried_transaction_function_is_replayed_once(self):
+        store = _Store()
+        sink = _Sink()
+        repo, _ = self._repo(sink, store)
+        with repo.session() as s:
+            inner = s._s  # the driver retries the function: run it twice, as the driver would
+            orig = inner.execute_write
+
+            def twice(fn, *a, **k):
+                orig(fn, *a, **k)
+                return orig(fn, *a, **k)
+
+            inner.execute_write = twice
+            s.execute_write(lambda tx: tx.run("MERGE (n:X {k: $k})", k=2))
+        self.assertEqual(len(sink.calls), 1)
+        self.assertEqual(len(sink.calls[0]), 1)
+
+    def test_one_budget_covers_staged_and_session_replays(self):
+        sink = _Sink(delay=0.05)
+        outs = []
+        repo = graph_repo.DualWriteNeo4jRepository(_Store(), secondary_sink=sink, wait_s=0.01,
+                                                   on_secondary=outs.extend)
+        for i in range(2):
+            with repo.session() as s:
+                s.execute_write(lambda tx: tx.run("MERGE (n:X)"))
+        self.assertEqual([o.ok for o in outs], [True, False])
+        self.assertEqual(outs[1].error, "secondary wait exceeded")
+
+    def test_session_failure_is_a_failed_outcome_not_an_exception(self):
+        repo, outs = self._repo(_Sink(fail=True))
+        with repo.session() as s:
+            s.execute_write(lambda tx: tx.run("MERGE (n:X)"))
+        self.assertFalse(outs[0].ok)
+        self.assertEqual(outs[0].what, "session write")
+
+
 if __name__ == "__main__":
     unittest.main()
