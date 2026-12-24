@@ -31,6 +31,13 @@ describe('HeaderSearch (kit SearchLauncher)', () => {
     expect(s).toEqual([expect.objectContaining({ id: 'ENC-TSK-12', title: 'Pager fix', href: '/enceladus/task/ENC-TSK-12' })])
   })
 
+  it('ENC-ISS-992: a whole escalation id opens its page, also when no row holds it', () => {
+    expect(buildHeaderSuggestions(' enc-esc-164 ', rows, [])).toEqual([
+      expect.objectContaining({ title: 'Open ENC-ESC-164', kind: 'escalation', href: '/escalations/ENC-ESC-164' }),
+    ])
+    expect(buildHeaderSuggestions('enc-esc-', rows, [])).toEqual([])
+  })
+
   it('DVP-TSK-B11: rows carry structured record meta (id + type), not an "ID · type" string', () => {
     const [s] = buildHeaderSuggestions('pager', rows, [])
     expect(s).toEqual(expect.objectContaining({ recordId: 'ENC-TSK-12', kind: 'task' }))

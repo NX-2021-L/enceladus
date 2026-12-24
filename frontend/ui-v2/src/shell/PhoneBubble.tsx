@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import type { IndexRow } from '@io-kit/search'
 import type { ProjectSummary } from '../api/projects'
-import { documentHref, recordHrefForType } from '../routes/recordLink'
+import { feedRecordHref } from '../routes/feedRecordTypes'
 import { useUiStore } from '../store/uiStore'
 import { BubbleMenu, type BubbleSuggestion } from './BubbleMenu'
 import { buildHeaderSuggestions } from './HeaderSearch'
@@ -78,16 +78,11 @@ export function PhoneBubble({
     retry: false,
   })
   const recents = (): BubbleSuggestion[] =>
-    recentItems.slice(0, RECENTS_SHOWN).map((item) => ({
-      id: item.recordId,
-      title: item.title || item.recordId,
-      recordId: item.recordId,
-      kind: item.recordType,
-      href:
-        item.recordType === 'document'
-          ? documentHref(item.recordId)
-          : recordHrefForType(item.projectId, item.recordType, item.recordId),
-    }))
+    recentItems.slice(0, RECENTS_SHOWN).flatMap((item) => {
+      const href = feedRecordHref(item.projectId, item.recordType, item.recordId)
+      if (!href) return []
+      return [{ id: item.recordId, title: item.title || item.recordId, recordId: item.recordId, kind: item.recordType, href }]
+    })
   return (
     <BubbleMenu
       pathname={pathname}

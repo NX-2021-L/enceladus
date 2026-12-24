@@ -23,7 +23,7 @@ import { useCanExecute } from '../auth/useCan'
 import { useEscalationRealtimeNonce } from './GateInboxPanel'
 import {
   batchOrder, bulkEligible, decideCard, describeError, describeReceipt, EscalationDecisionError, escalationAdapter,
-  fetchCockpitFeed, hubVerdict, normalizeCard, replaceCard, reviewOrder,
+  ESCALATION_FEED_KEY, fetchCockpitFeed, hubVerdict, normalizeCard, replaceCard, reviewOrder,
   type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
@@ -37,7 +37,7 @@ import './escalations.css'
 
 const POLL_INTERVAL_MS = 30_000
 const COMPACT_LIMIT = 8
-const FEED_KEY = 'escalation-cockpit'
+const FEED_KEY = ESCALATION_FEED_KEY
 
 export function EscalationsCockpit({ compact = false, onPendingCount, focusId }: { compact?: boolean; onPendingCount?: (n: number) => void; focusId?: string }) {
   const queryClient = useQueryClient()
@@ -577,7 +577,8 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
   )
 }
 
-function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
+/** The card's full data, read by the cockpit's modal and by the feed's reading pane (EscalationPane.tsx). */
+export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
   row: EscalationRow
   candidateId: string | undefined
   onCandidate: (id: string) => void
