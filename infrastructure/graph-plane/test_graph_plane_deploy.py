@@ -152,16 +152,37 @@ class OpsWorkflowTests(unittest.TestCase):
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
         self.assertIn("--evidence-sink function", self.wf)
         self.assertNotIn("evidence-log-group", self.wf)
-        self.assertIn('[GRAPH-EVIDENCE]', fn)
+        self.assertIn('GRAPH_EVIDENCE ', fn)
         self.assertIn('[GRAPH-OP]', fn)
         self.assertIn("_MAX_EVIDENCE", fn)
-        self.assertIn("doc must be a JSON object", fn)
+        self.assertIn("bad evidence chunk", fn)
 
     def test_the_inline_function_code_fits_the_lambda_limit(self):
         import textwrap
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
         code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
         self.assertLess(len(textwrap.dedent(code)), 4096)
+
+    def _handler(self):
+        import textwrap
+        fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]).replace("import boto3", "boto3 = None")
+        ns = {}
+        exec(code, ns)
+        return ns["handler"]
+
+    def test_the_evidence_op_prints_one_prefixed_line_and_refuses_bad_chunks(self):
+        import contextlib
+        h = self._handler()
+        good = {"op": "evidence", "doc": '{"a":1}', "seq": 0, "total": 1, "run_id": "a" * 32, "command": "probe"}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(h(dict(good), None), {"ok": True})
+        self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"))
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
+        for bad in (dict(good, doc={"a": 1}), dict(good, seq=1), dict(good, doc="x" * 200001), dict(good, run_id="zz"), dict(good, command="query")):
+            with self.assertRaises(ValueError):
+                h(bad, None)
 
     def test_the_function_never_logs_parameters_or_rows(self):
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()

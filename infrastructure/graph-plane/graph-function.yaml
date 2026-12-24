@@ -166,14 +166,17 @@ Resources:
               event = event or {}
               op = event.get("op", "health")
               if op == "evidence":
-                  # A JSON document only, size capped, one fixed prefix: it cannot pass for the engine's own record.
-                  doc = event.get("doc")
-                  if not isinstance(doc, dict):
-                      raise ValueError("doc must be a JSON object")
-                  line = json.dumps(doc, sort_keys=True, default=str)
-                  if len(line) > _MAX_EVIDENCE:
-                      raise ValueError("doc too large")
-                  print("[GRAPH-EVIDENCE] run=%s chunk=%s %s" % (str(event.get("run_id", ""))[:40], str(event.get("chunk", 0))[:8], line))
+                  # One chunk of an evidence document (JSON text) from the ops script: validated fields, size capped, one fixed prefix, so it
+                  # cannot pass for the engine's own record. A reader sorts the lines by run_id and seq and joins the doc strings.
+                  doc, seq, total = event.get("doc"), event.get("seq"), event.get("total")
+                  run_id, command = str(event.get("run_id", "")), str(event.get("command", ""))
+                  ok = isinstance(doc, str) and len(doc) <= _MAX_EVIDENCE
+                  ok = ok and isinstance(seq, int) and isinstance(total, int) and 0 <= seq < total <= 1000
+                  ok = ok and len(run_id) == 32 and all(c in "0123456789abcdef" for c in run_id)
+                  ok = ok and command in ("probe", "statement-run", "export-load")
+                  if not ok:
+                      raise ValueError("bad evidence chunk")
+                  print("GRAPH_EVIDENCE " + json.dumps({"run_id": run_id, "seq": seq, "total": total, "command": command, "doc": doc}))
                   return {"ok": True}
               t0 = time.time()
               graph = str(event.get("graph", ""))[:80] if op == "query" else ""
