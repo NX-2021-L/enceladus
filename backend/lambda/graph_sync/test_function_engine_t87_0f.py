@@ -446,3 +446,19 @@ def test_a_top_level_error_body_still_raises_with_the_index_although_the_functio
     e3, _ = engine(lambda op, p: {"error": "engine unreachable"})
     with pytest.raises(graph_repo.GraphFunctionError):
         e3.query("RETURN 1")
+
+
+def test_an_embedding_assignment_is_sent_as_vecf32_and_every_other_statement_unchanged():
+    """graph_sync at the stage falkordb writes SET n.embedding = $embedding; a plain list is an ordinary array no vector index sees."""
+    sent = []
+
+    def h(op, p):
+        sent.append(p)
+        return {"header": [], "rows": [], "counters": {}} if op == "query" else {"results": [{"header": [], "rows": [], "counters": {}}] * len(p["statements"])}
+    e, _ = engine(h)
+    e.execute("MATCH (n:Task {record_id: $rid}) SET n.embedding = $embedding, n.embedding_text_hash = $hash", {"rid": "x"})
+    e.transaction([("MATCH (n:Task {record_id: $r}) SET n.embedding = $v RETURN count(n) AS updated", {}), ("MATCH (n) RETURN n.embedding AS e", {})])
+    q1 = [x for x in sent if x["op"] == "query"][0]["cypher"]
+    assert "n.embedding = vecf32($embedding)" in q1 and "n.embedding_text_hash = $hash" in q1
+    t = [x for x in sent if x["op"] == "transaction"][0]["statements"]
+    assert "n.embedding = vecf32($v)" in t[0]["query"] and t[1]["query"] == "MATCH (n) RETURN n.embedding AS e"

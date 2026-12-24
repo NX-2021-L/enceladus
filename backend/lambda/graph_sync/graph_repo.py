@@ -980,7 +980,9 @@ class FunctionEngine:
 
     # -- the five engine methods --
     def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> _ExecuteResult:
-        body = self._invoke("query", graph=self.graph, cypher=q, params=params or {}, read_only=bool(read_only))
+        # An embedding assignment is stored as vecf32(...) on FalkorDB, as the dual-write replay does (a plain list is an ordinary array that
+        # no vector index sees); every other statement is sent unchanged.
+        body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only))
         return _ExecuteResult(_decode_rows(body), body.get("counters"))
 
     def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
@@ -1004,7 +1006,7 @@ class FunctionEngine:
         return v if v > 0 else None
 
     def transaction(self, statements: Iterable[Tuple[str, Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
-        stmts = [{"query": q, "params": p or {}} for q, p in statements]
+        stmts = [{"query": to_secondary_dialect(q), "params": p or {}} for q, p in statements]
         if not stmts:
             return []
         body = self._invoke("transaction", graph=self.graph, statements=stmts)
