@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: CI
+  ci-static:
+    name: "CI part: lint, architecture and deploy tools"
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -324,6 +324,34 @@ jobs:
           # The graph plane deploy lane's helper and the static assertions on its job conditions.
           python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
 
+      - name: CI parts and the required check (ENC-TSK-U07-0V)
+        run: python3 -m unittest tools.test_ci_split
+
+  ci-graph:
+    name: "CI part: graph, pipeline guards and MCP tools"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml
+
       # ENC-ISS-958 (b): the unit suites of the six graph callers (graph_sync, graph_query_api,
       # neo4j_backup, prod_health_monitor, graph_health_metrics, titan_embedding_backfill) ran in no CI
       # job, so a stale test (ENC-TSK-T83-0J) and the seam's behaviour went unchecked. graph_sync is on
@@ -427,6 +455,31 @@ jobs:
                 f\"overall={fn['overall']!r} (never a fabricated pass)\")
           "
 
+  ci-services-a:
+    name: "CI part: service suites A"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml boto3 numpy scipy pytest certifi
+
       # DVP-TSK-843 (DVP-PLN-008 E0 / S6): unwrapped action registry. Nothing in
       # CI or _build.yml ran the enceladus-mcp-server tests before this step
       # (git grep pytest .github/workflows -> only the tool installs above), so
@@ -506,6 +559,31 @@ jobs:
           (cd backend/lambda/coordination_api && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
           python3 -m pytest tests/infrastructure/test_delivery_lease_stream_readers_t66_0a.py -q -p no:cacheprovider
 
+  ci-services-b:
+    name: "CI part: service suites B"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml boto3 numpy scipy pytest certifi mcp==1.26.0 jsonschema pyjwt cryptography moto
+
       # ENC-TSK-U25 and ENC-TSK-U27 (ENC-PLN-116, BRD DOC-1CF837073748): file ownership in the component
       # registry, the ownership mode only io may write, and the component scope check of the tracker.
       # Fakes only; no AWS, no network.
@@ -543,6 +621,7 @@ jobs:
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
           AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_*_t66_*.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+
       # ENC-TSK-T66-0R: the Actions run desk (rerun, start, dispatch) and the run reads. Fakes only; no AWS or GitHub call.
       - name: Actions run desk (ENC-TSK-T66-0R)
         run: |
@@ -551,12 +630,34 @@ jobs:
           (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
           (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
           (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+
       # ENC-TSK-T66-0X: github.pr.status merged fields (github_integration); the preflight table test runs with the MCP parity step above.
       - name: pull request merged fields (ENC-TSK-T66-0X)
         run: |
           set -euo pipefail
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_merged_t66_0x.py -q -p no:cacheprovider)
+
+  # The required check. It runs even when a part fails or is skipped, because GitHub counts a skipped required check as passed.
+  ci:
+    name: CI
+    needs: [ci-static, ci-graph, ci-services-a, ci-services-b]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Every CI part succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          parts = json.loads(os.environ["NEEDS"])
+          for name, part in sorted(parts.items()):
+              print(f"{name}: {part['result']}")
+          sys.exit(0 if parts and all(p["result"] == "success" for p in parts.values()) else 1)
+          PY
 
   frontend-ui-tests:
     name: Frontend UI Tests
