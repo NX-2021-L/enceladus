@@ -124,6 +124,11 @@ on:
         required: false
         default: "strict"
         options: [strict, info]
+      switch_time:
+        description: "ops, repair-from-export only: when dual-write was switched on, UTC, YYYYMMDDTHHMMSSZ (the form of an export's run_ts). A repair that WRITES needs it and is refused when the export started earlier; a dry run with it prints whether the export starts after the switch. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
       confirm_graph:
         description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
         type: string
@@ -596,6 +601,7 @@ jobs:
       DRY_RUN: ${{ github.event.inputs.dry_run }}
       VECTORS: ${{ github.event.inputs.vectors }}
       CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
+      SWITCH_TIME: ${{ github.event.inputs.switch_time }}
       FLOW_WEIGHT_MODE: ${{ github.event.inputs.flow_weight_mode }}
       TRIAL: ${{ github.event.inputs.trial }}
     steps:
@@ -624,6 +630,15 @@ jobs:
           fi
           if [ "${COMMAND}" != "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ]; then
             echo "::error::flow_weight_mode applies to compare-graphs only; it would be ignored for ${COMMAND}, so a value other than strict is refused"; exit 1
+          fi
+          if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
+            echo "::error::switch_time applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ -n "${SWITCH_TIME:-}" ]; then
+            printf '%s' "${SWITCH_TIME}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "::error::switch_time must be UTC as YYYYMMDDTHHMMSSZ"; exit 1; }
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${SWITCH_TIME:-}" ]; then
+            echo "::error::a repair-from-export that writes needs switch_time (when dual-write was switched on)"; exit 1
           fi
           if [ "${COMMAND}" != "empty-graph" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${CONFIRM_GRAPH}" ]; then
             echo "::error::confirm_graph applies to empty-graph and repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
@@ -661,6 +676,9 @@ jobs:
           fi
           if [ "${COMMAND}" = "ensure-indexes" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--apply)
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
+            args+=(--switch-time "${SWITCH_TIME}")
           fi
           if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--confirm-graph "${CONFIRM_GRAPH}" --apply)
