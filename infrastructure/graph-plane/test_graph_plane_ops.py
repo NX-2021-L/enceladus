@@ -413,11 +413,10 @@ class ExportLoadTests(unittest.TestCase):
 class NoSinkLineTests(unittest.TestCase):
     def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
         got = ops.no_sink_functions()
-        self.assertEqual(got["writes_not_replayed_known_gap"], ["GraphQueryApiFunction"])
+        self.assertEqual(got["writes_not_replayed_known_gap"], [])  # ENC-TSK-T85-0K: graph_query_api's writes are replayed now
         self.assertEqual(got["no_writes"], ["ProdHealthMonitorFunction"])
-        self.assertEqual(got["known_gap_owner"], "ENC-TSK-T85-0K")
-        self.assertIn("graph_query_api/lambda_function.py:2109", got["known_gap_sites"])
-        self.assertIn("known gap, owner ENC-TSK-T85-0K", got["line"])
+        self.assertNotIn("known gap", got["line"])
+        self.assertIn("no writes: ProdHealthMonitorFunction", got["line"])
 
     def test_compare_graphs_leaves_the_flow_weight_properties_out_and_says_so(self):
         a = ops.property_digest({"title": "t", "flow_weight": 0.7})
