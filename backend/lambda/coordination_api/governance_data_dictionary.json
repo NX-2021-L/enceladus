@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.10",
-  "updated_at": "2026-12-24T05:17:48Z",
+  "version": "2026-12-24.11",
+  "updated_at": "2026-12-24T05:44:42Z",
   "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
@@ -13028,6 +13028,11 @@
     },
     {
       "version": "2026-12-24.10",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.11",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
