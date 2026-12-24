@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.30",
-  "updated_at": "2026-12-24T20:15:00Z",
-  "last_change_summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key.",
+  "version": "2026-12-24.31",
+  "updated_at": "2026-12-24T22:00:00Z",
+  "last_change_summary": "ENC-TSK-T84-0B (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. Read-only merge; nothing new is written and no version is assigned.",
   "owners": [
     "enceladus-platform"
   ],
@@ -1761,7 +1761,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B)."
         }
       }
     },
