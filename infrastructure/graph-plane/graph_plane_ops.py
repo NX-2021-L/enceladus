@@ -617,6 +617,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
         checks.extend(export_page_checks(fn))  # ENC-TSK-T85-0J: the exporter's page statements, proven on the engine before any export
         checks.extend(repair_shape_checks(fn))  # ENC-TSK-T85-0R: the repair's write shapes, proven on the engine before any apply
+        checks.extend(read_flip_checks(fn))  # ENC-TSK-T87-0E: typed values, counters, version and the transaction op of the graph function
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
@@ -1827,6 +1828,81 @@ def repair_rel_update_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -
 
 REPAIR_PROPERTIES_READ = "MATCH (n:`RepairA` {record_id: $rid}) RETURN properties(n) AS pr"
 REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`]->(:`RepairA` {record_id: $b}) RETURN properties(r) AS pr"
+
+
+READ_FLIP_SEED = ("CREATE (a:RfA {k: 1, title: 't'})-[:RF_REL {w: 2}]->(b:RfA {k: 2})")
+READ_FLIP_VALUES = "MATCH p = (a:RfA {k: 1})-[r:RF_REL]->(b:RfA {k: 2}) RETURN a, r, p, 1 AS one, [a.k] AS ks, {m: a.k} AS mp"
+
+
+def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
+    """What the read flip needs of the function (ENC-TSK-T87-0E), proven on the engine on the run's scratch key: a node, a relationship and a
+    path come back as tagged values and plain values stay plain; write counters; the module version; an op transaction keeps all its
+    statements, and a failing one leaves nothing of the list behind (read back). These use the function's raw replies, not fn.query."""
+    out: List[Dict[str, Any]] = []
+    run_graph = fn.graph
+    key = f"{run_graph}-rf"
+
+    def call(op: str, **kw: Any) -> Dict[str, Any]:
+        body = fn._invoke({"op": op, "graph": key, **kw})
+        if not isinstance(body, dict):
+            raise RuntimeError(f"op {op} did not return an object")
+        return body
+
+    def q(cypher: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return call("query", cypher=cypher, params=params or {})
+
+    def count(label: str) -> int:
+        return int(q(f"MATCH (n:{label}) RETURN count(n) AS c")["rows"][0][0])
+
+    def values() -> List[Dict[str, Any]]:
+        q("MATCH (n) DETACH DELETE n")
+        seeded = q(READ_FLIP_SEED)
+        read = q(READ_FLIP_VALUES)
+        return [{"seeded": seeded, "read": read}]
+
+    def values_ok(r: List[Dict[str, Any]]) -> bool:
+        s, rd = r[0]["seeded"], r[0]["read"]
+        row = rd["rows"][0]
+        a, rel, path = row[0], row[1], row[2]
+        return (s["stats"].get("nodes_created") == 2 and s["stats"].get("relationships_created") == 1 and s["stats"].get("properties_set", 0) >= 3
+                and isinstance(a, dict) and a.get("__t") == "node" and a.get("labels") == ["RfA"] and a.get("props", {}).get("k") == 1
+                and isinstance(rel, dict) and rel.get("__t") == "rel" and rel.get("type") == "RF_REL" and rel.get("props", {}).get("w") == 2
+                and isinstance(rel.get("src"), int) and rel.get("src") == a.get("id")
+                and isinstance(path, dict) and path.get("__t") == "path" and [n.get("id") for n in path["nodes"]][0] == a.get("id")
+                and len(path["nodes"]) == 2 and len(path["rels"]) == 1 and path["rels"][0].get("type") == "RF_REL"
+                and row[3] == 1 and row[4] == [1] and row[5] == {"m": 1} and rd["stats"].get("nodes_created") == 0)
+
+    out.append(_check("function_typed_values_and_counters", READ_FLIP_VALUES, values, values_ok))
+
+    def version() -> List[Dict[str, Any]]:
+        return [fn._invoke({"op": "health"})]
+
+    out.append(_check("function_health_reports_module_version", "health", version,
+                      lambda r: r[0].get("ok") is True and isinstance(r[0].get("module_version"), int) and r[0]["module_version"] >= 60000))
+
+    def transaction() -> List[Dict[str, Any]]:
+        q("MATCH (n) DETACH DELETE n")
+        kept = call("transaction", statements=[
+            {"cypher": "UNWIND $rows AS r MERGE (n:RfT {k: r.k}) SET n += r.props", "params": {"rows": [{"k": 1, "props": {"a": 1}}, {"k": 2, "props": {"a": 2}}]}},
+            {"cypher": "MATCH (a:RfT {k: $x}), (b:RfT {k: $y}) MERGE (a)-[:RF_T]->(b)", "params": {"x": 1, "y": 2}}])
+        before = count("RfT")
+        failed, error = False, ""
+        try:
+            call("transaction", statements=[{"cypher": "CREATE (:RfZ {k: $x})", "params": {"x": 1}},
+                                            {"cypher": "MATCH (a:RfT {k: $x}) SET a.q = 1 / 0", "params": {"x": 1}}])
+        except Exception as exc:  # noqa: BLE001 - the refusal is what is proven
+            failed, error = True, str(exc)[:200]
+        return [{"kept": kept, "kept_nodes": before, "failed": failed, "error": error, "left_behind": count("RfZ"), "after": count("RfT")}]
+
+    out.append(_check("function_transaction_keeps_all_or_nothing", "op transaction", transaction,
+                      lambda r: r[0]["kept"].get("stats", {}).get("nodes_created") == 2 and r[0]["kept"]["stats"].get("relationships_created") == 1
+                      and len(r[0]["kept"].get("results", [])) == 2 and r[0]["kept_nodes"] == 2
+                      and r[0]["failed"] and r[0]["left_behind"] == 0 and r[0]["after"] == 2))
+    try:
+        q("MATCH (n) DETACH DELETE n")
+    except Exception as exc:  # noqa: BLE001
+        out.append({"name": "function_read_flip_cleanup", "required": False, "ok": False, "error": str(exc)[:200]})
+    return out
 
 
 def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:

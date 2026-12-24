@@ -407,6 +407,9 @@ class StatementRunTests(unittest.TestCase):
         p2 = mock.patch.object(ops, "export_page_checks", lambda fn: [])  # ENC-TSK-T85-0J: its own class runs them against an emulated engine
         p2.start()
         self.addCleanup(p2.stop)
+        p3 = mock.patch.object(ops, "read_flip_checks", lambda fn: [])  # ENC-TSK-T87-0E: its own class runs them against an emulated function
+        p3.start()
+        self.addCleanup(p3.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
@@ -2416,6 +2419,76 @@ class ExportPageChecksTests(unittest.TestCase):
         with mock.patch.object(ops, "export_page_checks", lambda f: red):
             ev = ops.statement_run(fn, "abcdef123456")
         self.assertIn("exporter_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
+
+
+class ReadFlipChecksTests(unittest.TestCase):
+    """ENC-TSK-T87-0E: the function's read-flip cases as statement-run cases, against canned replies of the function."""
+
+    STATS0 = {"nodes_created": 0, "nodes_deleted": 0, "relationships_created": 0, "relationships_deleted": 0, "properties_set": 0}
+
+    @classmethod
+    def node(cls, i, k):
+        return {"__t": "node", "id": i, "labels": ["RfA"], "props": {"k": k}}
+
+    def _invoke(self, typed=True, version=60003, atomic=True):
+        rel = {"__t": "rel", "id": 5, "type": "RF_REL", "src": 1, "dst": 2, "props": {"w": 2}}
+        state = {"tx": 0}
+
+        def invoke(p):
+            op = p["op"]
+            if op == "health":
+                return {"ok": True, "module_version": version}
+            if op == "transaction":
+                state["tx"] += 1
+                if state["tx"] == 2:
+                    if atomic:
+                        raise RuntimeError("Division by zero")
+                    state["leak"] = 1
+                    return {"results": [[], []], "stats": self.STATS0}
+                return {"results": [[], []], "stats": dict(self.STATS0, nodes_created=2, relationships_created=1)}
+            c = p["cypher"]
+            if c == ops.READ_FLIP_SEED:
+                return {"header": [], "rows": [], "stats": dict(self.STATS0, nodes_created=2, relationships_created=1, properties_set=4)}
+            if c == ops.READ_FLIP_VALUES:
+                a = self.node(1, 1) if typed else "(:RfA {k: 1})"
+                path = {"__t": "path", "nodes": [self.node(1, 1), self.node(2, 2)], "rels": [rel]} if typed else "<path>"
+                return {"header": [], "rows": [[a, rel if typed else "[:RF_REL]", path, 1, [1], {"m": 1}]], "stats": self.STATS0}
+            if "count(n)" in c:
+                n = 2 if "RfT" in c else state.get("leak", 0)
+                return {"header": [], "rows": [[n]], "stats": self.STATS0}
+            return {"header": [], "rows": [], "stats": self.STATS0}
+        return invoke
+
+    def cases(self, **kw):
+        fn = ops.GraphFunction("gamma", "scratch", invoke=self._invoke(**kw))
+        return {c["name"]: c for c in ops.read_flip_checks(fn)}
+
+    def test_all_three_cases_pass_on_a_function_that_does_what_the_task_says(self):
+        got = self.cases()
+        self.assertEqual(sorted(got), ["function_health_reports_module_version", "function_transaction_keeps_all_or_nothing", "function_typed_values_and_counters"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in got.values()), got)
+
+    def test_a_function_that_still_returns_text_for_graph_values_is_red(self):
+        self.assertFalse(self.cases(typed=False)["function_typed_values_and_counters"]["ok"])
+
+    def test_a_missing_or_low_module_version_is_red(self):
+        self.assertFalse(self.cases(version=None)["function_health_reports_module_version"]["ok"])
+        self.assertFalse(self.cases(version=50000)["function_health_reports_module_version"]["ok"])
+
+    def test_a_failing_transaction_that_leaves_a_statement_behind_is_red(self):
+        self.assertFalse(self.cases(atomic=False)["function_transaction_keeps_all_or_nothing"]["ok"])
+
+    def test_the_cases_gate_the_statement_run(self):
+        from unittest import mock
+        t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        red = [{"name": "function_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "read_flip_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("function_x", [c["name"] for c in ev["checks"]])
         self.assertFalse(ev["passed"])
 
 
