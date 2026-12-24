@@ -74,7 +74,7 @@ def test_refresh_foreign_origin_is_403():
 
 def test_legacy_refresh_without_kit_header_is_unchanged(monkeypatch):
     monkeypatch.setattr(lf, "_refresh_tokens", lambda rt: {"id_token": "i", "access_token": "a"})
-    r = lf.lambda_handler(_event(cookies=RT), None)
+    r = lf.lambda_handler(_event(headers={"content-type": "application/json"}, cookies=RT), None)
     assert r["statusCode"] == 200 and json.loads(r["body"]) == {"success": True, "expires_in": lf.ID_TOKEN_MAX_AGE}
 
 

@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,12 @@ from enceladus_shared.github_app_auth import (
     get_installation_token as _shared_get_installation_token,
     github_request as _shared_github_request,
 )
+
+try:  # ENC-TSK-U15: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 try:
     import jwt
@@ -124,6 +131,7 @@ _ERROR_CODE_MAP = {
     401: "PERMISSION_DENIED",
     403: "PERMISSION_DENIED",
     404: "NOT_FOUND",
+    415: "INVALID_INPUT",
     409: "CONFLICT",
     429: "RATE_LIMITED",
 }
@@ -149,6 +157,12 @@ def _error(status_code: int, message: str, **extra) -> dict:
     }
     body.update(extra)
     return {"statusCode": status_code, "headers": _CORS_HEADERS, "body": json.dumps(body)}
+
+
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U15)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("APP_BASE_URL"), os.environ.get("HUB_SHELL_ORIGINS"))
 
 
 def _options() -> dict:
@@ -621,6 +635,13 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict:
             401,
             "Cognito authentication required. Deploy decisions are human-only actions.",
         )
+
+    # ENC-TSK-U15 / ENC-ISS-963: the session cookie is this route's only credential, so every
+    # authenticated POST must show it was not forged by another site.
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is not None:
+        logger.warning("cookie write refused method=%s reason=%s", method, refused[1])
+        return _error(refused[0], refused[2], reason=refused[1])
 
     user_sub = claims.get("sub", "unknown")
     user_email = claims.get("email", user_sub)

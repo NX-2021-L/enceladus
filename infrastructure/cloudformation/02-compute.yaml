@@ -411,6 +411,15 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: Gamma search indexing and keyword arm (feeders, search Lambdas, graph query VPC attachment).
+  # ENC-TSK-T73 E-B1 Part B1 (DOC-B9467D8033FB): EnableSearchSubnetRoute governs ONLY the route table association
+  # of subnet-0a27ee72. "false" removes the association, so the subnet returns to the VPC main route table (default
+  # route: the internet gateway), BEFORE the NAT and its route go in Part B2. Undo: set "true" (re-creates the
+  # association with rtb-05e5e0eba89728305), or aws ec2 associate-route-table by hand.
+  EnableSearchSubnetRoute:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Route table association of the search subnet (io-graph's render tasks run there).
   EnableSearchNetwork:
     Type: String
     Default: "true"
@@ -470,6 +479,10 @@ Conditions:
   SearchIndexingOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Equals [!Ref EnableSearchIndexing, "true"]
+  SearchSubnetRouteOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Equals [!Ref EnableSearchNetwork, "true"]
+    - !Equals [!Ref EnableSearchSubnetRoute, "true"]
   SearchNetworkOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Equals [!Ref EnableSearchNetwork, "true"]
@@ -8836,7 +8849,7 @@ Resources:
 
   OpenSearchIndexerSubnetRouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: SearchNetworkOn
+    Condition: SearchSubnetRouteOn
     Properties:
       SubnetId: !Select [0, !Ref OpenSearchIndexerSubnetIds]
       RouteTableId: !Ref OpenSearchIndexerSubnetRouteTable

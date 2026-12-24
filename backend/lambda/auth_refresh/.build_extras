@@ -1,0 +1,3 @@
+# ENC-TSK-U15: the cookie-authenticated write rule, vendored to the function root by
+# .github/workflows/_build.yml from its one source beside coordination_api.
+backend/lambda/coordination_api/cookie_write_guard.py
