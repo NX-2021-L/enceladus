@@ -1,7 +1,7 @@
 name: Sync main to v4/main
 
-# When main gains content v4/main lacks, open a DRAFT PR carrying it to v4/main
-# for a person to merge. This workflow never merges anything.
+# When main gains content v4/main lacks, open a PR (ready for review, ENC-TSK-U07-0F) carrying it to
+# v4/main for a person or the desk to merge. This workflow never merges anything.
 #
 # Why it exists: gamma deploys from v4/main, so a v4/main that lags main rolls
 # gamma back to older code (ENC-ISS-927). _deploy.yml's promote_preflight job
@@ -9,7 +9,7 @@ name: Sync main to v4/main
 #
 # History: ENC-TSK-G71 auto-merged these PRs. ENC-TSK-H63 switched the job off
 # while v4/main was ahead of main. ENC-TSK-T41 turned it back on with io's
-# approval (2026-12-21), as draft PRs, and dropped the `-s ours` path, which
+# approval (2026-12-21), as draft PRs (ENC-TSK-U07-0F opened them ready instead: the desk cannot merge a draft), and dropped the `-s ours` path, which
 # could have discarded v4/main's own work.
 #
 # Merge sync PRs with a merge commit. Squash and rebase give v4/main commits
@@ -26,7 +26,7 @@ on:
 permissions:
   actions: write        # dispatch pr-commit-gate.yml against the PR
   contents: write       # create the sync branch
-  pull-requests: write  # open the draft PR, close superseded ones
+  pull-requests: write  # open the PR, close superseded ones
 
 concurrency:
   group: sync-main-to-v4main
@@ -42,11 +42,11 @@ jobs:
           fetch-depth: 0
           ref: main
 
-      - name: Open a draft sync PR if v4/main lacks content from main
+      - name: Open a sync PR if v4/main lacks content from main
         env:
           # A PR opened with GITHUB_TOKEN does not fire pull_request checks
           # (ENC-ISS-307), so the script dispatches PR Commit Gate itself. The other
-          # required checks carry over from main's push run on the same SHA.
+          # required checks are started with github.run.start (desk) or a push from a session.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
