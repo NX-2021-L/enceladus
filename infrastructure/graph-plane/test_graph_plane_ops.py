@@ -380,6 +380,24 @@ class ExportLoadTests(unittest.TestCase):
             ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
 
 
+class NoSinkLineTests(unittest.TestCase):
+    def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
+        got = ops.no_sink_functions()
+        self.assertEqual(got["writes_not_replayed_known_gap"], ["GraphQueryApiFunction"])
+        self.assertEqual(got["no_writes"], ["ProdHealthMonitorFunction"])
+        self.assertEqual(got["known_gap_owner"], "ENC-TSK-T85-0K")
+        self.assertIn("graph_query_api/lambda_function.py:2109", got["known_gap_sites"])
+        self.assertIn("known gap, owner ENC-TSK-T85-0K", got["line"])
+
+    def test_compare_graphs_leaves_the_flow_weight_properties_out_and_says_so(self):
+        a = ops.property_digest({"title": "t", "flow_weight": 0.7})
+        self.assertEqual(a, ops.property_digest({"title": "t", "flow_weight": 0.1}))   # a nightly refresh difference is not a difference
+        self.assertEqual(ops.property_digest({"name": "m", "last_watermark_epoch_ms": 1, "last_refresh": "a"}),
+                         ops.property_digest({"name": "m", "last_watermark_epoch_ms": 2, "last_refresh": "b"}))
+        self.assertNotEqual(a, ops.property_digest({"title": "u", "flow_weight": 0.7}))  # every other property still counts
+        self.assertEqual(sorted(ops.COMPARE_LEFT_OUT_PROPERTIES), ["flow_weight", "last_refresh", "last_watermark_epoch_ms"])
+
+
 class StatementRunTests(unittest.TestCase):
     def setUp(self):
         from unittest import mock
@@ -1524,6 +1542,33 @@ class CompareGraphsTests(unittest.TestCase):
 
     def _run(self, fn, s3=None, page=2000):
         return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page, node_page=page)
+
+    def _s3_flow(self, export_weight):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", ({"flow_weight": export_weight} if n == 0 else {}),
+                       self.NODES[a][0], self.NODES[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
+        return _export(node_rows=rows, rel_rows=rrows)
+
+    def test_the_flow_properties_are_counted_apart_strict_decides_info_does_not(self):
+        fn = self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.9}})
+        strict = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")           # default is strict
+        self.assertEqual(strict["flow_properties"]["mode"], "strict")
+        self.assertEqual(strict["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)
+        self.assertEqual(strict["flow_properties"]["per_property"]["last_refresh"]["differing"], 0)
+        self.assertFalse(strict["passed"])                       # a load against its export must read 0
+        self.assertTrue(strict["values_agree"] and strict["nodes_agree"] and strict["relationships_agree"])  # the main digest leaves it out
+        info = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="info")
+        self.assertEqual(info["flow_properties"]["per_property"]["flow_weight"]["differing"], 1)   # still counted
+        self.assertTrue(info["passed"])                          # the nightly comparison is not decided by it
+        same = ops.compare_graphs(self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.5}}),
+                                  self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")
+        self.assertTrue(same["passed"])
+        self.assertEqual(same["flow_properties"]["per_property"]["flow_weight"]["differing"], 0)
+        with self.assertRaises(ValueError):
+            ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r", flow_weight_mode="loose")
+
+    def test_the_cli_option_defaults_to_strict(self):
+        self.assertIn('"--flow-weight-mode", default="strict"', open(ops.__file__).read())
 
     def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
         fn = self._same()
