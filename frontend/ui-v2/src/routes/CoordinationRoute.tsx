@@ -206,7 +206,7 @@ export function CoordinationRoute() {
           columns={2}
           cardDefinition={{
             // ENC-TSK-P59 (obs 7): escalation cards open the decision cockpit.
-            header: (row) => <span className="enc-record-link-copyable"><Link to="/escalations">{row.item_id ?? row.record_id ?? '(unknown)'}</Link><CopyIdButton id={row.item_id ?? row.record_id ?? ''} /></span>,
+            header: (row) => <span className="enc-record-link-copyable"><Link to="/escalations">{row.item_id ?? row.record_id ?? '(unknown)'}</Link><CopyIdButton id={row.item_id ?? row.record_id} /></span>,
             sections: [
               { id: 'status', header: 'Status', content: (row) => <StatusPill status={row.status} kind="escalation" /> },
               { id: 'target', header: 'Target record', content: (row) => (row.target_record_id ? <RecordLink id={row.target_record_id} /> : '—') },

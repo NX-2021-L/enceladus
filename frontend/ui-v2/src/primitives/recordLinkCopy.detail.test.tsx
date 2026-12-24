@@ -35,6 +35,7 @@ import { FeaturePrimitive } from './FeaturePrimitive'
 import { PlanPrimitive } from './PlanPrimitive'
 import { LessonPrimitive } from './LessonPrimitive'
 import { DocumentPrimitive } from './DocumentPrimitive'
+import { CopyIdButton } from '../components/CopyIdButton'
 import KitMarkdownContent from '../components/KitMarkdownContent'
 import { TypedRelationshipSection } from '../components/TypedRelationshipSection'
 
@@ -267,5 +268,14 @@ describe('markdown bodies on detail pages (description, worklog, evidence, docum
   })
   it('stays off by default so the legacy parity oracle sees identical DOM', () => {
     expect(renderToStaticMarkup(<KitMarkdownContent text={md} projectId="enceladus" />)).not.toContain('enc-record-link-copyable')
+  })
+})
+
+describe('a missing id', () => {
+  it('has no copy button, nested or not', () => {
+    for (const id of ['', undefined]) {
+      expect(renderToStaticMarkup(<CopyIdButton id={id} />)).toBe('')
+      expect(renderToStaticMarkup(<CopyIdButton id={id} nested />)).toBe('')
+    }
   })
 })

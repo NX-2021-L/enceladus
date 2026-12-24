@@ -20,7 +20,7 @@ export const COPIED_CONFIRMATION_MS = 1500
  * The hit area is >= 32px (see copyIdButton.css) via negative margins, so it
  * adds no height/width to the row and cannot wrap or shift layout.
  */
-export function CopyIdButton({ id, nested = false }: { id: string; nested?: boolean }) {
+export function CopyIdButton({ id, nested = false }: { id: string | undefined; nested?: boolean }) {
   const [copied, setCopied] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -30,6 +30,9 @@ export function CopyIdButton({ id, nested = false }: { id: string; nested?: bool
     },
     [],
   )
+
+  // No id, nothing to copy: no button. Callers may pass an id the server left out.
+  if (!id) return null
 
   const doCopy = async () => {
     const ok = await copyText(id)
