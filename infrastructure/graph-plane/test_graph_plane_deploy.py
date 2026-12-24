@@ -139,14 +139,16 @@ class OpsWorkflowTests(unittest.TestCase):
         import pathlib
         root = pathlib.Path(__file__).resolve().parents[2]
         cls.root = root
-        cls.wf = (root / ".github" / "workflows" / "graph-plane-ops.yml").read_text()
+        # the ops job of graph-plane-deploy.yml (the former graph-plane-ops.yml was removed in ENC-TSK-U35)
+        text = (root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        cls.wf = text.split("\n  ops:\n", 1)[1]
 
     def test_gamma_only_and_v4_main_only(self):
         self.assertIn("environment: gamma", self.wf)
         self.assertNotIn("environment: prod", self.wf)
         self.assertIn('refs/heads/v4/main', self.wf)
         self.assertIn("--plane gamma", self.wf)
-        self.assertNotIn("inputs.plane", self.wf)
+        self.assertNotIn("inputs.plane ==", self.wf.split("steps:", 1)[1])
 
     def test_evidence_goes_through_the_function_and_the_function_logs_what_it_serves(self):
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
@@ -208,7 +210,6 @@ class OpsPartRoutingTests(unittest.TestCase):
             raise unittest.SkipTest("PyYAML not installed")
         root = pathlib.Path(__file__).resolve().parents[2]
         cls.wf = yaml.safe_load((root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
-        cls.ops_wf = yaml.safe_load((root / ".github" / "workflows" / "graph-plane-ops.yml").read_text())
         cls.jobs = cls.wf["jobs"]
         cls.inputs = cls.wf[True]["workflow_dispatch"]["inputs"] if True in cls.wf else cls.wf["on"]["workflow_dispatch"]["inputs"]
 
@@ -219,7 +220,7 @@ class OpsPartRoutingTests(unittest.TestCase):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes"])
         self.assertEqual(self.inputs["vectors"]["options"], ["none", "vecf32", "plain", "skip"])
         # GitHub (and actionlint) reject an empty choice option: nothing in the dispatch block may offer one
         for name, spec in self.inputs.items():
@@ -286,19 +287,19 @@ class OpsPartRoutingTests(unittest.TestCase):
         for must in ("probe|statement-run|export-load", "^[A-Za-z0-9._-]{1,64}$", "a real export-load needs vectors"):
             self.assertIn(must, validate)
 
-    def test_the_ops_job_keeps_every_check_and_the_script_call_of_graph_plane_ops_yml(self):
+    def test_the_ops_job_runs_the_script_for_gamma_only_with_the_function_sink(self):
         mine = {s["name"]: s for s in self.jobs["ops"]["steps"]}
-        theirs = {s["name"]: s for s in self.ops_wf["jobs"]["ops"]["steps"]}
-        norm = lambda text: text.replace('[ "${VECTORS}" != "none" ] || VECTORS=""\n', "")
-        self.assertEqual(norm(mine["Run the script"]["run"]), theirs["Run the script"]["run"])
-        self.assertEqual(mine["Refuse refs other than v4/main"]["run"], theirs["Refuse refs other than v4/main"]["run"])
-        for line in theirs["Validate inputs"]["run"].splitlines():
-            if line.strip():
-                self.assertIn(line.strip(), norm(mine["Validate inputs"]["run"]) + "\n" + mine["Validate inputs"]["run"])
-        self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"], theirs["Configure AWS credentials (CloudFormation deploy role)"]["with"])
-        self.assertEqual(self.jobs["ops"]["env"], self.ops_wf["jobs"]["ops"]["env"])
-        self.assertIn("--plane gamma", mine["Run the script"]["run"])
-        self.assertNotIn("inputs.plane", mine["Run the script"]["run"])
+        run = mine["Run the script"]["run"]
+        self.assertIn("graph_plane_ops.py", run)
+        self.assertIn("--plane gamma", run)
+        self.assertIn("--evidence-sink function", run)
+        self.assertNotIn("inputs.plane", run)
+        self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS"})
+        # every command the workflow offers is a command the script has
+        script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
+        for command in self.inputs["command"]["options"]:
+            self.assertIn(f'"{command}"', script, command)
 
     def _validate(self, command, graph, dry_run, vectors):
         import subprocess
@@ -318,6 +319,14 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertNotEqual(self._validate("probe", "", "true", ""), 0)
         self.assertNotEqual(self._validate("probe", "bad graph;rm", "true", ""), 0)
         self.assertNotEqual(self._validate("probe", "x" * 65, "true", ""), 0)
+        # ensure-vector-indexes WRITES and has no dry run: a true dry_run would be silently ignored, so it is refused
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "true", "none"), 0)
+        self.assertEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "none"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "enceladus-trial", "false", "vecf32"), 0)
+        self.assertNotEqual(self._validate("ensure-vector-indexes", "bad key", "false", "none"), 0)
+        # vectors belongs to export-load only
+        self.assertNotEqual(self._validate("probe", "ops-scratch", "true", "skip"), 0)
+        self.assertNotEqual(self._validate("statement-run", "ops-scratch", "true", "plain"), 0)
 
     def test_no_new_grant_and_no_billed_resource(self):
         text = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
