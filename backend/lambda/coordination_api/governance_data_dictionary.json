@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.52",
-  "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens; query pieces are OR-ed terms, no phrase path, as in the reference bm25f_ref.py; one row per record id, the node with the newer updated_at wins) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged.",
+  "version": "2026-12-24.01",
+  "updated_at": "2026-12-24T01:12:52Z",
+  "last_change_summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12952,6 +12952,11 @@
       "version": "2026-12-23.52",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens; query pieces are OR-ed terms, no phrase path, as in the reference bm25f_ref.py; one row per record id, the node with the newer updated_at wins) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-24.01",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
     }
   ]
 }
