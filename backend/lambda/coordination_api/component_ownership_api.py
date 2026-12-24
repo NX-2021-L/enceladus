@@ -38,6 +38,7 @@ VALIDATED_FIELDS = (
 JUDGED_PATCH_FIELDS = frozenset(VALIDATED_FIELDS) | {"component_repo_dir"}
 
 COMPANION_ROUTE = "/api/v1/coordination/components/companion-list"
+SCOPE_MODE_ROUTE = "/api/v1/coordination/components/scope-mode"
 MAX_TRANSACT_ITEMS = 100
 PAGE_SIZE = 500
 MAX_PATHS = 50
@@ -314,8 +315,8 @@ def transact(host: Any, build: Callable[[], Tuple[List[Dict[str, Any]], List[str
     writes its own single row. On a failed condition everything is read and judged
     once more; a second failure answers OWNERSHIP_CHANGED. Nothing is half written.
 
-    Tags name each item: ``new:<component_id>``, ``row``, ``proposal``, ``companions``
-    or ``manifest``.
+    Tags name each item: ``new:<component_id>``, ``row``, ``proposal``, ``companions``,
+    ``manifest`` or ``scope_mode``.
     """
     ddb = host._get_ddb()
     for _attempt in (1, 2):
@@ -1230,6 +1231,7 @@ def ownership_read(host: Any, params: Mapping[str, Any]) -> Dict[str, Any]:
             "success": True,
             "repo": manifest["repo"] if manifest else repo,
             "manifest_hash": manifest["manifest_hash"] if manifest else None,
+            "scope_mode": store.load_scope_mode(ddb, host.COMPONENTS_TABLE, repo),
         }
         if paths is not None:
             answer["owners"] = rules.owners_of(manifest or {"claims": [], "companions": []}, paths)
@@ -1312,3 +1314,67 @@ def write_companion_list(host: Any, event: Dict[str, Any], claims: Dict[str, Any
     except Exception as exc:
         logger.exception("companion list write failed")
         return host._error(500, f"Failed to write the companion list: {exc}")
+
+
+def write_scope_mode(host: Any, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
+    """PATCH /components/scope-mode (ENC-TSK-U27-0H/0K; contract DOC-BAB9E188BDBD section 6):
+    io sets the mode and stage of one repository, or of ``*``, the checks without one.
+
+    The same human-principal guard as component approval (R4.10); no agent action exists.
+    """
+    denied = host._require_component_decider(claims)
+    if denied:
+        return denied
+    try:
+        body = json.loads(event.get("body") or "{}")
+    except json.JSONDecodeError:
+        return host._error(400, "Invalid JSON body")
+    if not isinstance(body, dict):
+        return host._error(400, "Invalid JSON body")
+    repo = _text(body.get("repo"))
+    if not repo:
+        return host._error(400, "repo is required", field="repo")
+    mode, stage = body.get("mode"), body.get("stage")
+    for name, value, allowed in (("mode", mode, store.SCOPE_MODES), ("stage", stage, store.SCOPE_STAGES)):
+        if value not in allowed:
+            return host._error(400, f"{name} must be one of {', '.join(allowed)}", field=name,
+                               code="SCOPE_MODE_INVALID", allowed_values=list(allowed))
+    expected, error = host._proposal_expected_version(event, body)
+    if error:
+        return error
+    actor = host._resolve_decider_identity(claims)
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    try:
+        name = store.SCOPE_MODE_ALL
+        if repo != store.SCOPE_MODE_ALL:
+            entry = _entry(known_repos(host), repo)
+            if not entry:
+                raise refuse("CLAIM_REPO_UNKNOWN", f"{repo} is not in the code registry", "repo")
+            name = entry.get("repo") or repo
+        ddb = host._get_ddb()
+
+        def build():
+            current = store.read_scope_mode(ddb, host.COMPONENTS_TABLE, name)
+            current["repo"] = name
+            if current["version"] != expected:
+                raise Refused(412, "The scope mode changed; re-read it and retry.",
+                              reason="scope_mode_changed", expected_version=expected,
+                              version=current["version"])
+            items = store.scope_mode_transact_items(current, mode, stage, actor, now,
+                                                    table=host.COMPONENTS_TABLE)
+            stored = host._ddb_to_py(items[0]["Put"]["Item"]) if items else current
+            answer = {"success": True, "repo": name, "mode": mode, "stage": stage,
+                      "version": int(stored["version"]), "updated_at": stored.get("updated_at"),
+                      "updated_by": stored.get("updated_by")}
+            return items, ["scope_mode"] * len(items), answer
+
+        result = transact(host, build)
+        logger.info("[SCOPE] mode write repo=%s mode=%s stage=%s version=%s by=%s",
+                    name, mode, stage, result["version"], actor)
+        return host._response(200, result)
+    except Refused as refused:
+        return refused.response(host)
+    except Exception as exc:
+        logger.exception("scope mode write failed")
+        return host._error(500, f"Failed to write the scope mode: {exc}")

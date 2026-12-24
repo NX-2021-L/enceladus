@@ -9,7 +9,7 @@
  * without a certain pair is `unmatched`: no text and no editing.
  */
 import type { DocumentOutlineEntry } from '../api/documentManifest'
-import { parseHeadings, type MarkdownHeading } from './markdownHeadings'
+import { normalizeBlanks, parseHeadings, type MarkdownHeading } from './markdownHeadings'
 
 export interface DocumentSection {
   entry: DocumentOutlineEntry
@@ -151,7 +151,7 @@ export function textOutsideSections(
   }
 }
 
-const normalPath = (path: string[]) => JSON.stringify(path.map((p) => p.trim().replace(/\s+/g, ' ')))
+const normalPath = (path: string[]) => JSON.stringify(path.map(normalizeBlanks))
 
 /** The stored text the server would replace for `anchor`, or null when the
  *  anchor does not point at exactly one section below an H1. */
