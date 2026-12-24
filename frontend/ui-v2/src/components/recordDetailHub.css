@@ -126,6 +126,27 @@
   max-width: 100%;
 }
 
+/* ENC-TSK-U41: the same buttons, one per row, in the panel above the phone bubble. */
+.ev2-rdh__bubble-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+.ev2-rdh__bubble-actions .ev2-rdh__action {
+  flex: none;
+}
+/* Copy is on the bubble itself. */
+.ev2-rdh__bubble-actions .ev2-rdh__action--copy {
+  display: none;
+}
+/* The shell already leaves room for the bubble. */
+@media (max-width: 48rem) {
+  .ev2-shell .ev2-rdh {
+    padding-bottom: var(--space-0);
+  }
+}
+
 .ev2-rdh__action {
   flex: 1 1 0;
   min-width: 0;
