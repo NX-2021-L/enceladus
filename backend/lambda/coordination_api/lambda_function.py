@@ -1103,10 +1103,14 @@ def _get_cognito():
 # layer version that carries the scoped mint is pinned, the vendored line goes and
 # the fallback import below takes over. Source tree and tests use the fallback.
 try:
+    from github_app_auth import CREATE_REPOSITORY_SCOPE as _CREATE_REPOSITORY_SCOPE
     from github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from github_app_auth import ScopedMintRefusedError as _ScopedMintRefusedError
     from github_app_auth import get_installation_token as _shared_get_installation_token
 except ImportError:  # source tree, tests, or after the layer carries the scoped mint
+    from enceladus_shared.github_app_auth import CREATE_REPOSITORY_SCOPE as _CREATE_REPOSITORY_SCOPE
     from enceladus_shared.github_app_auth import GitHubAppConfig as _GitHubAppConfig
+    from enceladus_shared.github_app_auth import ScopedMintRefusedError as _ScopedMintRefusedError
     from enceladus_shared.github_app_auth import get_installation_token as _shared_get_installation_token
 
 
@@ -1124,6 +1128,12 @@ try:
     import delivery_lease as _delivery_lease
 except ImportError:  # source tree, tests, or once a layer carrying it is pinned
     from enceladus_shared import delivery_lease as _delivery_lease
+
+# ENC-TSK-U34: the repo_add card. Same packaging.
+try:
+    import repo_add as _repo_add
+except ImportError:  # source tree, tests, or once a layer carrying it is pinned
+    from enceladus_shared import repo_add as _repo_add
 
 
 def _github_queue_scope() -> Dict[str, Any]:
@@ -11461,6 +11471,10 @@ def _render_escalation_diff(
             held = None
         if held and not held.get("revoked_at"):
             diff["current"] = {"session_id": held.get("session_id"), "deadline": held.get("deadline")}
+    elif mutation_type == _repo_add.MUTATION_TYPE:  # ENC-TSK-U34
+        diff["field"] = "repo_add"
+        diff["current"] = None
+        diff["requested"] = _repo_add.card_text(payload, str(escalation.get("project_id") or ""))
     if diff.get("field"):
         diff["before"] = {diff["field"]: diff.get("current")}
         diff["after"] = {diff["field"]: diff.get("requested")}
@@ -12311,7 +12325,7 @@ def _apply_escalation_via_tracker(project_id: str, escalation_id: str,
     )
 
 
-for _legacy_subject_type in ("deploy_arc_change", "direct_state_override", "delivery_lease"):  # delivery_lease: ENC-TSK-T66-0A
+for _legacy_subject_type in ("deploy_arc_change", "direct_state_override", "delivery_lease", "repo_add"):  # delivery_lease: ENC-TSK-T66-0A; repo_add: ENC-TSK-U34
     register_escalation_applier(_legacy_subject_type, _apply_escalation_via_tracker)
 
 
@@ -17772,12 +17786,147 @@ def _write_project_code_repos(project_id: str, entries: List[Dict[str, Any]], cl
     )
 
 
+def _repo_add_card_problem(card: Optional[Dict[str, Any]]) -> str:
+    """'' only when io approved exactly this card and it is being applied right now.
+
+    The card is not trusted for its status alone: the decision log must verify, its decision must be a human
+    approval by an allow-listed person, and the fingerprint io's click recorded must still match the payload."""
+    if not card:
+        return "the card was not found on this project"
+    if card.get("mutation_type") != _repo_add.MUTATION_TYPE:
+        return "the card is not a repo_add card"
+    if card.get("status") != "applying" or card.get("applied_at"):
+        return "the card is not an approved card being applied"
+    log = _escalation_decision_log(card)
+    decided = [e for e in log if e.get("event") == "decided"]
+    if not _verify_decision_chain(log)[0] or len(decided) != 1:
+        return "the card's decision log does not verify"
+    actor = decided[0].get("actor") if isinstance(decided[0].get("actor"), dict) else {}
+    if decided[0].get("verdict") != "approve" or actor.get("type") != "human":
+        return "the card carries no human approval"
+    approver = card.get("approved_by") if isinstance(card.get("approved_by"), dict) else {}
+    if not _is_allowlisted_escalation_decider(approver):
+        return "the card's approver is not on the approver allowlist"
+    if decided[0].get("callHash") != _gate_call_hash(_escalation_call_basis(card, None)[0]):
+        return "the card changed after it was approved"
+    return ""
+
+
+def _repo_add_github_call(token: str) -> Callable[[str, str, Any], Tuple[int, Any]]:
+    """GitHub calls of one repo_add apply, with the one token minted for it."""
+    def call(method: str, path: str, body: Any) -> Tuple[int, Any]:
+        req = urllib.request.Request(
+            f"https://api.github.com{path}", method=method,
+            data=json.dumps(body).encode("utf-8") if body is not None else None,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "User-Agent": "enceladus-repo-add",
+                     "X-GitHub-Api-Version": "2022-11-28"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return resp.status, json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read().decode() or "{}")
+            except ValueError:
+                return exc.code, {}
+        except (OSError, ValueError) as exc:  # no answer, or not JSON: the outcome is unknown, a retry checks first
+            return 503, {"error": type(exc).__name__}
+    return call
+
+
+def _add_repo_from_approved_card(project_id: str, escalation_id: str) -> Dict[str, Any]:
+    """Create or adopt the repository an approved card names, then add its entry to this project record."""
+    ddb = _get_ddb()
+    try:
+        card = _read_escalation_item(project_id, escalation_id)
+        problem = _repo_add_card_problem(card)
+        if problem:
+            logger.warning("repo_add refused card=%s project=%s reason=%s", escalation_id, project_id, problem)
+            return _error(403, f"No repository was added: {problem}.", code="REPO_ADD_NOT_APPROVED")
+        payload = _escalation_payload_dict(card)
+        problem = _repo_add.validate_payload(payload)
+        if problem:
+            return _error(400, f"No repository was added: {problem}.", code="REPO_ADD_INVALID")
+        raw = ddb.get_item(TableName=PROJECTS_TABLE, Key={"project_id": _serialize(project_id)}, ConsistentRead=True).get("Item")
+        if not raw:
+            return _error(404, f"Project '{project_id}' not found")
+        project = _deserialize(raw)
+        stored = project.get("code_repos")
+        if not isinstance(stored, (list, type(None))):
+            return _error(409, "No repository was added: this project's repository list is not a list.", code="REPO_ADD_REFUSED")
+        # The raw list of this one consistent read, not the computed registry: that is a scan, and it drops
+        # entries that are invalid or listed twice.
+        for row in stored or []:
+            name = str(row.get("repo") or "") if isinstance(row, dict) else ""
+            if name.lower() == str(payload["repo"]).lower():  # an earlier run of this card got this far
+                return _response(200, {"project_id": project_id, "added": {
+                    "repo": name, "created": False, "already_registered": True}})
+        registry = _code_repos.load_registry(ddb, PROJECTS_TABLE)
+        problem = _repo_add.placement_problem(payload, GITHUB_QUEUE_REPO.split("/")[0], registry)
+        if problem:
+            return _error(409, f"No repository was added: {problem}.", code="REPO_ADD_REFUSED")
+        token = _shared_get_installation_token(_GitHubAppConfig(
+            app_id=GITHUB_APP_ID, installation_id=GITHUB_INSTALLATION_ID,
+            private_key_secret=GITHUB_PRIVATE_KEY_SECRET, region=SECRETS_REGION,
+        ), scope=_CREATE_REPOSITORY_SCOPE)
+        made = _repo_add.ensure(_repo_add_github_call(token), payload)
+    except _repo_add.RepoAddError as exc:
+        logger.warning("repo_add failed card=%s project=%s code=%s", escalation_id, project_id, exc.code)
+        return _error(409, str(exc), code=exc.code)
+    except Exception as exc:
+        logger.exception("repo_add stopped card=%s project=%s", escalation_id, project_id)
+        if isinstance(exc, _ScopedMintRefusedError) and "(422)" in str(exc):
+            # GitHub's answer to a token request for a permission the installation does not hold.
+            return _error(409, "No repository was added: the Enceladus GitHub App does not have the \"Repository creation\" "
+                               "permission.", code="REPO_CREATION_PERMISSION_MISSING")
+        return _error(502, f"No repository was registered: the apply stopped on {type(exc).__name__}; a retry is safe.",
+                      code="REPO_ADD_FAILED")
+
+    entry, problems = _code_repos.validate_entry(_repo_add.registry_entry(payload, made["repo"]))
+    outcome = "created" if made["created"] else "found"
+    if problems:
+        return _error(500, f"{made['repo']} was {outcome} on GitHub but its registry entry is not valid.", code="REPO_ADD_NOT_REGISTERED")
+    values = {
+        ":v": _serialize(list(stored or []) + [entry]), ":t": _serialize(_now_z()),
+        ":a": _serialize(_code_repos_actor(card.get("approved_by") or {})),
+    }
+    if "code_repos" in raw:
+        values[":b"] = raw["code_repos"]
+    try:
+        ddb.update_item(
+            TableName=PROJECTS_TABLE,
+            Key={"project_id": _serialize(project_id)},
+            UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+            ExpressionAttributeValues=values,
+            # nothing io changed on the list since it was read may be lost
+            ConditionExpression="attribute_exists(project_id) AND "
+                                + ("code_repos = :b" if "code_repos" in raw else "attribute_not_exists(code_repos)"),
+        )
+    except Exception as exc:
+        logger.exception("repo_add registry write failed card=%s project=%s", escalation_id, project_id)
+        return _error(409, f"{made['repo']} was {outcome} on GitHub but not registered ({type(exc).__name__}); retry the apply, "
+                           "it does not create it twice.", code="REPO_ADD_NOT_REGISTERED")
+    logger.info("[SUCCESS] repo_add card=%s project=%s repo=%s created=%s", escalation_id, project_id, made["repo"], made["created"])
+    return _response(200, {"project_id": project_id, "added": {**made, "already_registered": False}})
+
+
 def _handle_project_code_repos_put(project_id: str, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """PUT /api/v1/coordination/projects/{id}/code-repos -- replace this record's list.
 
     io only (D-23, D-25, D-27: after the seed a mark changes only by io). The list is validated
     whole; a readable mark on an entry tied to other people needs a scan run id.
+
+    ENC-TSK-U34: io's word can also reach this record as an approved repo_add card. The apply of that card
+    sends {"escalation_id"} and nothing else; what is added is read from the card, never from the caller.
     """
+    if (claims or {}).get("auth_mode") == "internal-key":
+        try:
+            card_body = _json_body(event)
+        except ValueError:
+            card_body = {}
+        if isinstance(card_body, dict) and set(card_body) == {"escalation_id"}:
+            return _add_repo_from_approved_card(project_id, str(card_body["escalation_id"] or ""))
     denied = _require_component_decider(claims)
     if denied:
         return denied

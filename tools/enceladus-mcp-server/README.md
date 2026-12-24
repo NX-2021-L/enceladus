@@ -60,3 +60,8 @@ The delivery lease belongs to one session and one repo. A session asks for it by
 on the escalations page (`/escalations/<id>`) and can end it there at any time with "End this permission".
 It also ends when the session is idle for 2 hours or retires, and at most 24 hours after the claim.
 Merging into production is never part of it.
+
+A repository that does not exist yet, or is not registered, is asked for the same way: an escalation with
+`mutation_type` `repo_add` and payload `{repo, private, description, tied_to_other_people}` against the task that
+needs it. io's approval creates it (private unless the card says public) and registers it on the project. It
+starts with a README on its default branch, so code arrives by pull request. Nothing here deletes a repository or changes its visibility or settings.
