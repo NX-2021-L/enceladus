@@ -343,7 +343,7 @@ class OpsPartRoutingTests(unittest.TestCase):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export"])
         self.assertEqual(self.inputs["confirm_graph"]["default"], "")
         self.assertIs(self.inputs["trial"]["default"], False)
         self.assertEqual(self.inputs["trial"]["type"], "boolean")
@@ -461,6 +461,19 @@ class OpsPartRoutingTests(unittest.TestCase):
         # injection through any new value is not a path to the shell
         self.assertNotEqual(self._validate("empty-graph", "g", "true", "none", "g;rm -rf /"), 0)
         self.assertNotEqual(self._validate("empty-graph", "g;rm", "true", "none", "g;rm"), 0)
+
+    def test_repair_from_export_inputs_and_arguments(self):
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none"), 0)  # a dry run needs no confirmation
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none"), 0)  # writing needs the key typed twice
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "other"), 0)
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "vecf32"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", "", "true"), 0)
+        base = ["repair-from-export", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+                "--evidence-stream", "repair-from-export/1"]
+        self.assertEqual(self._args("repair-from-export", "enceladus", "true"), base)
+        self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus"),
+                         base + ["--confirm-graph", "enceladus", "--apply"])
 
     def test_ensure_indexes_inputs_and_arguments(self):
         # dry run (the default) reports; false applies; the other commands' inputs are refused
