@@ -884,9 +884,9 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
     canon, listed = _load_read_statements()
     wanted = event.get("statements")
     if wanted is None:
-        wanted = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT"))
-    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] not in ("RUN", "DIALECT") for i in wanted):
-        raise ReadCompareRefused("statements must name ids of RUN or DIALECT statements of the shipped list")
+        wanted = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT", "HELPER"))
+    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] not in ("RUN", "DIALECT", "HELPER") for i in wanted):
+        raise ReadCompareRefused("statements must name ids of RUN, DIALECT or HELPER statements of the shipped list")
     session_kwargs = {"database": database} if database else {}
     started = time.time()
     docs = {}

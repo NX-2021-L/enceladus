@@ -2786,7 +2786,7 @@ def _neo4j_doc(s3: Any, reply: Dict[str, Any]) -> Dict[str, Any]:
 def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) -> Dict[str, Any]:
     canon = _canon_module()
     listed = read_statements()
-    run_ids = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT"))  # a DIALECT statement runs its Neo4j text on Neo4j, its FalkorDB form on FalkorDB
+    run_ids = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT", "HELPER"))  # DIALECT and HELPER: Neo4j text on Neo4j, the FalkorDB form on FalkorDB
     health = fn._invoke({"op": "health"})
     cap = (health.get("config") or {}).get("RESULTSET_SIZE")
     row_cap = cap if isinstance(cap, int) and cap > 0 else None
@@ -2807,10 +2807,13 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
         out = canon.compare_statement(rule, neo_doc, fal_doc)
         if out["result"] != "equal" and rule not in ("meta", "row_exists", "flow") and detail is not None:
             out = canon.compare_statement(rule, detail, fal_doc)
+        if out["result"] == "differs" and i in canon.INFORMATIVE_IDS:
+            out = dict(out, result="informative_difference",
+                       note="each engine picks its own shortest path; the helper statement %s decides" % next(h for h, s in listed.items() if s.get("helper_for") == i))
         return out
 
     first_pass = {i: verdict(i, neo[i], fal[i], None) for i in run_ids}
-    differing = [i for i in run_ids if first_pass[i]["result"] not in ("equal", "expected_difference")]
+    differing = [i for i in run_ids if first_pass[i]["result"] not in ("equal", "expected_difference", "informative_difference")]
     detail_error = ""
     if differing:
         try:
@@ -2828,7 +2831,7 @@ def read_compare(fn: GraphFunction, lambda_client: Any, s3: Any, run_id: str) ->
         fal2 = _falkordb_side(fn, canon, listed, differing, row_cap)
         for i in differing:
             second_pass[i] = verdict(i, neo2[i], fal2[i], None)
-            if second_pass[i]["result"] not in ("equal", "expected_difference"):
+            if second_pass[i]["result"] not in ("equal", "expected_difference", "informative_difference"):
                 persistent.append(i)
         if persistent:
             try:

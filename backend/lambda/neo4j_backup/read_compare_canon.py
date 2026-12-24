@@ -33,13 +33,23 @@ PAGE_SIZES = {"ids_limit": 500, "ranked_limit": 20, "adjacency_limit": 5000}
 RESULT_ORDERED = ("ranked",)
 # The seven statements FalkorDB rejects in their Neo4j text (class DIALECT in the list have no rule of their own): the Neo4j text runs on Neo4j, the
 # FalkorDB form (DOC-6605B603BA99) runs on FalkorDB, and the two are compared by these rules.
-DIALECT_RULES = {"R12": "ids", "R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels"}
-SPECIAL_RULES = ("neighbors", "path", "pathway", "export_nodes", "export_rels")
+DIALECT_RULES = {"R12": "ids", "R02": "neighbors", "R03": "path", "R16": "path", "R26": "pathway", "R51": "export_nodes", "R52": "export_rels",
+                 "R62": "pathlen"}
+SPECIAL_RULES = ("neighbors", "path", "pathway", "pathlen", "export_nodes", "export_rels")
+# What the statement fixes, and only that, is compared (a statement whose engines may legitimately choose differently is not a difference):
+#  * R04 and R17 have LIMIT and no ORDER BY, so their rows are a set, not a ranking;
+#  * a LIMIT that may cut an unordered or tied result is lifted above the whole result (LIMIT_ALL); a result that reaches it fails as a cap;
+#  * R26's edges depend on which shortest path an engine picks: its difference is informative, and the helper R62 (targets reached and the
+#    length of a shortest path) is the statement that decides.
+RULE_OVERRIDES = {"R04": "ids", "R17": "ids"}
+LIMIT_ALL = 10000
+LIMIT_ALL_IDS = ("R02", "R04", "R12", "R17", "R19", "R20", "R24")
+INFORMATIVE_IDS = ("R26",)
 EXPORT_PAGES = {"neo4j": {"export_nodes": 500, "export_rels": 500}, "falkordb": {"export_nodes": 200, "export_rels": 1000}}
 
 
 def rule_of(stmt):
-    return stmt.get("rule") or DIALECT_RULES[stmt["id"]]
+    return RULE_OVERRIDES.get(stmt.get("id")) or stmt.get("rule") or DIALECT_RULES[stmt["id"]]
 
 
 def paging_for(engine, rule):
@@ -120,7 +130,9 @@ def canon(v):
         return {str(k): canon(v[k]) for k in sorted(v, key=str)}
     if isinstance(v, (list, tuple, set, frozenset)):
         items = [canon(x) for x in v]
-        return sorted(items, key=_dump) if isinstance(v, (set, frozenset)) else items
+        if isinstance(v, (set, frozenset)) or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in items):
+            return sorted(items, key=_dump)   # a collected list has no order; only a vector (all numbers) keeps its own
+        return items
     for attr in ("iso_format", "isoformat"):
         if hasattr(v, attr):
             return getattr(v, attr)()
@@ -151,8 +163,8 @@ def _special_row(rule, row):
     """(key, cells) of one row of a DIALECT statement, engine-independent: sets of record ids, path length and ends, stable triples."""
     if rule == "neighbors":
         n, s = canon(row["neighbor"]), canon(row["start"])
-        paths = sorted({_dump(canon(p)) for p in row["path_lists"]})
-        return n[1], [n[1], s[1], paths]
+        shortest = min((len(p) for p in row["path_lists"]), default=0)   # the listed paths are an arbitrary eight; their shortest length is compared
+        return n[1], [n[1], s[1], shortest]
     if rule == "path":
         p = canon(row["path"])
         nodes = p[1]
@@ -160,6 +172,8 @@ def _special_row(rule, row):
         return "%s|%s" % (nodes[0][1], nodes[-1][1]), [len(p[2]), nodes[0][1], nodes[-1][1], no_project]
     if rule == "pathway":
         return "%s|%s|%s" % (row["s"], row["etype"], row["e"]), [row["etype"], row["s"], row["e"]]
+    if rule == "pathlen":
+        return str(row["target"]), [row["target"], row["hops"]]
     if rule == "export_nodes":
         key = stable_key(row["props"])
         return key or "#", ["N", key, sorted(row["labels"])]
@@ -249,7 +263,9 @@ def bind_runs(stmt, titles=None):
         base["pid"] = PROJECT_ID
     if "name" in names:
         base["name"] = META_NAME
-    if "limit" in names:
+    if "limit" in names and stmt.get("id") in LIMIT_ALL_IDS:
+        base["limit"] = LIMIT_ALL
+    elif "limit" in names:
         base["limit"] = PAGE_SIZES["ranked_limit"] if rule in ("ranked", "neighbors") else (
             PAGE_SIZES["adjacency_limit"] if "offset" in names else PAGE_SIZES["ids_limit"])
     if "rids" in names:
@@ -305,7 +321,7 @@ def run_statement(stmt, execute, titles=None, row_cap=None, text=None, paging=No
             columns, rows = execute(text, params)
             run = digest_run(rule, columns, rows)
             run["label"] = label
-            if row_cap and len(rows) >= row_cap:
+            if (row_cap and len(rows) >= row_cap) or (params.get("limit") == LIMIT_ALL and len(rows) >= LIMIT_ALL):
                 capped.append(label)
             runs.append(run)
     doc = {"id": stmt["id"], "rule": rule, "runs": runs, "n": sum(r["n"] for r in runs), "d": _h([r["d"] for r in runs])}
@@ -377,5 +393,6 @@ def compare_statement(rule, a, b):
 
 def decide(per_statement):
     """The run's verdict from the per-statement comparisons."""
-    bad = [s["id"] for s in per_statement if s["result"] not in ("equal", "expected_difference", "refused_as_expected", "rejected_as_expected")]
+    bad = [s["id"] for s in per_statement if s["result"] not in ("equal", "expected_difference", "informative_difference", "refused_as_expected",
+                                                               "rejected_as_expected")]
     return {"passed": not bad, "differing_statements": bad}

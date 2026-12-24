@@ -73,6 +73,8 @@ def dialect_rows(stmt_id, params, engine):
         p = {"$graph": "path", "nodes": [_gnode(1, a), _gnode(2, params["to_id"])],
              "relationships": [{"$graph": "relationship", "id": 9, "type": "R", "start": 1, "end": 2, "properties": {}}]}
         return ["path"], [{"path": p}]
+    if rule == "pathlen":
+        return ["target", "hops"], [{"target": "T1", "hops": 2}, {"target": "T2", "hops": 1}]
     if rule == "pathway":
         cols = ["edge_id", "etype", "s", "e"] if engine == "neo4j" else ["etype", "s", "e"]
         return cols, [dict({"edge_id": "5:x:1", "etype": "R", "s": a, "e": "T1"} if engine == "neo4j" else {"etype": "R", "s": a, "e": "T1"})]
@@ -94,6 +96,8 @@ def rows_for(stmt_id, params, engine="neo4j"):
         return dialect_rows(stmt_id, params, engine)
     anchor = params.get("record_id") or params.get("rid") or "ALL"
     rule = canon.rule_of(LISTED[stmt_id])
+    if stmt_id in ("R04", "R17"):
+        return ["n", "neighbors"], [{"n": _gnode(1, anchor), "neighbors": [_gnode(2, "B-" + anchor), _gnode(3, "C-" + anchor)]}]
     if rule == "ranked":
         return ["rid", "score"], [{"rid": "ENC-TSK-%s-%d" % (anchor[-3:], i), "score": 3.0 if i < 2 else 1.0 / (i + 1)} for i in range(5)]
     if rule == "count":
@@ -110,6 +114,8 @@ def rows_for(stmt_id, params, engine="neo4j"):
 def to_neo4j_cell(v):
     if isinstance(v, dict) and v.get("$graph") == "node":
         return Neo4jNode(dict(v["properties"]), "4:x:%d" % v["id"])
+    if isinstance(v, list):
+        return [to_neo4j_cell(x) for x in v]
     if isinstance(v, dict) and v.get("$graph") == "path":
         nodes = [to_neo4j_cell(n) for n in v["nodes"]]
         return Neo4jPath(nodes, [Neo4jRel(r["type"], nodes[i], nodes[i + 1]) for i, r in enumerate(v["relationships"])])
@@ -216,7 +222,7 @@ def test_bind_runs_follows_the_parameters_of_the_list():
     assert len(canon.bind_runs(by["R10"])) == 2 and canon.bind_runs(by["R10"])[1][1]["offset"] == 5000   # adjacency pages
     assert canon.bind_runs(by["R25"])[0][1]["rids"] == list(canon.ANCHORS) and len(canon.bind_runs(by["R25"])) == 1
     assert canon.bind_runs(by["R19"], {"ENC-TSK-C64": "Fix The Parser"})[0][1]["tokens"] == ["fix", "the", "parser"]
-    assert canon.bind_runs(by["R19"])[0][1]["limit"] == 20 and canon.bind_runs(by["R06"])[0][1]["limit"] == 500
+    assert canon.bind_runs(by["R19"])[0][1]["limit"] == 10000 and canon.bind_runs(by["R06"])[0][1]["limit"] == 500
     assert canon.bind_runs(by["R33"])[0][1] == {"name": canon.META_NAME}
     assert len(canon.ANCHORS) == 20
 
@@ -316,8 +322,8 @@ def _fake_form_exec(text, params):
 
 
 FORMS = ops.FalkorForms(_fake_form_exec, canon)
-TEXT_TO_ID = {FORMS.text(LISTED[i]): i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT")}
-ALL_IDS = sorted(i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT"))
+TEXT_TO_ID = {FORMS.text(LISTED[i]): i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT", "HELPER")}
+ALL_IDS = sorted(i for i in LISTED if LISTED[i]["class"] in ("RUN", "DIALECT", "HELPER"))
 
 
 class FakeFunction:
@@ -373,7 +379,7 @@ def run_command(neo_tamper=None, fal_tamper=None, cap=None, too_large=None, s3=N
 def test_equal_engines_pass_and_every_statement_is_accounted_for():
     ev, lam = run_command()
     assert ev["passed"] is True and ev["differing_statements"] == []
-    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 49
+    assert [s["id"] for s in ev["statements"]] == ALL_IDS and len(RUN_IDS) == 42 and len(ALL_IDS) == 50
     assert len(ev["refused_by_design"]) == 12 and all(not r["sent_to_engine"] for r in ev["refused_by_design"])
     assert len(ev["dialect"]) == 7 and ev["dialect_forms_compared"] is True
     assert {s["id"] for s in ev["statements"] if s["class"] == "DIALECT"} == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"}
@@ -495,7 +501,7 @@ def test_the_parameters_the_list_adds_to_a_falkordb_form_are_sent_with_it():
 
     fn = ops.GraphFunction("gamma", "enceladus", invoke=invoke)
     ops._falkordb_side(fn, canon, LISTED, ["R12"], None, forms=FORMS)
-    assert seen and all(p["params"]["embedding_dim"] == 256 and p["params"]["limit"] == 500 for p in seen)
+    assert seen and all(p["params"]["embedding_dim"] == 256 and p["params"]["limit"] == 10000 for p in seen)
     assert LISTED["R12"]["falkordb_params_added"] == {"embedding_dim": 256}
 
 
@@ -528,4 +534,68 @@ def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkey
 def test_the_evidence_names_where_each_falkordb_form_came_from():
     ev, _ = run_command()
     src = {s["id"]: s["falkordb_form_from"] for s in ev["statements"] if "falkordb_form_from" in s}
-    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52", "R62"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+
+
+# ---- compare only what the statement fixes -----------------------------------------------------------------------------------------
+
+def different_but_right(sid, params, rows):
+    """What a correct engine may do differently: another order, other rows at a tie, another collected-list order, another arbitrary eight
+    paths of the same shortest length, another shortest path between the same pair of ends."""
+    if sid in ("R19", "R20", "R24"):
+        return [rows[1], rows[0]] + rows[2:]            # only the rows that tie at the top swap places; a ranking keeps the order of its scores
+    rows = list(reversed(rows))
+    if sid in ("R04", "R17"):
+        rows = [dict(r, neighbors=list(reversed(r["neighbors"]))) for r in rows]
+    if sid == "R02":
+        extra = [{"type": "R", "start": "x", "end": "y"}, {"type": "R", "start": "y", "end": "z"}]
+        rows = [dict(r, path_lists=[extra] + r["path_lists"]) for r in rows]      # a longer path first: the shortest length is the same
+    if sid == "R26":
+        rows = [dict(r, e="T9") for r in rows]                                     # a different shortest path, same ends and length
+    return rows
+
+
+def test_engines_that_answer_correctly_but_differently_pass_the_run():
+    ev, lam = run_command(fal_tamper=different_but_right)
+    bad = [(s["id"], s["result"]) for s in ev["statements"] if s["result"] not in ("equal", "expected_difference", "informative_difference")]
+    assert bad == [] and ev["passed"] is True
+    r26 = next(s for s in ev["statements"] if s["id"] == "R26")
+    assert r26["result"] == "informative_difference" and "R62" in r26["note"]
+    assert len(lam.events) == 1                                                  # nothing differed, so there was no second read
+
+
+def test_one_row_that_is_really_missing_fails_the_run_in_every_kind_of_statement():
+    for sid in ("R06", "R04", "R12", "R19", "R02", "R62", "R51", "R52"):
+        def drop(s, params, rows, _sid=sid):
+            return rows[:-1] if s == _sid else rows
+
+        ev, _ = run_command(fal_tamper=drop)
+        assert ev["passed"] is False and sid in ev["differing_statements"], sid
+
+
+def test_limits_that_could_cut_an_unordered_or_tied_result_are_lifted_and_a_full_result_fails_as_a_cap():
+    for sid in ("R02", "R04", "R12", "R17", "R19", "R20", "R24"):
+        assert canon.bind_runs(LISTED[sid])[0][1]["limit"] == canon.LIMIT_ALL == 10000, sid
+    assert canon.bind_runs(LISTED["R06"])[0][1]["limit"] == 500            # an ordered, deterministic cut keeps its limit
+    assert canon.rule_of(LISTED["R04"]) == canon.rule_of(LISTED["R17"]) == "ids"
+    stmt = LISTED["R12"]
+
+    def full(text, params):
+        return ["record_id", "status", "embedding_dim"], [{"record_id": "N%d" % i, "status": "x", "embedding_dim": 0} for i in range(10000)]
+
+    assert canon.run_statement(stmt, full)["capped"]
+
+
+def test_a_collected_list_has_no_order_but_a_vector_keeps_its_own():
+    assert canon.canon(["b", "a"]) == canon.canon(["a", "b"])
+    assert canon.canon([{"k": 2}, {"k": 1}]) == canon.canon([{"k": 1}, {"k": 2}])
+    assert canon.canon([0.1, 0.2]) != canon.canon([0.2, 0.1])
+
+
+def test_the_helper_is_listed_runs_on_both_engines_and_the_backup_function_accepts_it(monkeypatch):
+    assert LISTED["R62"]["class"] == "HELPER" and LISTED["R62"]["helper_for"] == "R26" and "falkordb_form" in LISTED["R62"]
+    reply = run_neo4j(FakeNeo4j(), {"statements": ["R62"]})
+    assert [s["id"] for s in reply["statements"]] == ["R62"]
+    ev, _ = run_command()
+    r62 = next(s for s in ev["statements"] if s["id"] == "R62")
+    assert r62["class"] == "HELPER" and r62["result"] == "equal"
