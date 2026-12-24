@@ -33,7 +33,7 @@ export function PlansList({ corpus, now, loading, error, project, onProjectChang
   const count = paged.project === project ? paged.count : PLAN_PAGE_SIZE
   const selection = selectPlans(corpus, { project, count })
   const views = planViewsOf(selection.plans, corpus, now)
-  const updated = new Map(selection.plans.map((p) => [p.item_id, p.updated_at]))
+  const updated = new Map(corpus.map((r) => [r.item_id, r.updated_at]))
   const projects = [...new Set(corpus.filter((r) => r.record_type.toLowerCase() === 'plan' && r.project_id).map((r) => r.project_id as string))].sort()
   const options = [ALL, ...projects.map((p) => ({ label: p, value: p }))]
 
