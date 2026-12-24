@@ -62,6 +62,7 @@ try:  # DVP-TSK-A23 (E4-R29): web push primitives; absent -> notification routes
 except Exception:  # noqa: BLE001
     _webpush = None  # type: ignore[assignment]
 import notify_v2  # ENC-TSK-Q83: notify v2 routes + sender (no import of this module)
+import notification_answers  # ENC-TSK-U10: notification button answers
 import pings  # ENC-FTR-154 / ENC-TSK-T48: governed ping rows, checker and sender
 # ENC-TSK-S94 (ENC-ISS-908): the one sequencing rule for this lambda's status writes.
 from version_seq_ops import (
@@ -12509,14 +12510,14 @@ def _log_escalation_refusal(
 
 def _handle_escalation_decision(
     project_id: str, escalation_id: str, decision: str,
-    event: Dict[str, Any], claims: Dict[str, Any],
+    event: Dict[str, Any], claims: Dict[str, Any], proof_method: str = "",
 ) -> Dict[str, Any]:
     """POST /api/v1/coordination/escalations/{projectId}/{escalationId}/approve|deny.
 
     Decides through _decide_escalation and logs every refusal (ENC-TSK-R50 AC7):
     before R50 a 4xx left only the route line in CloudWatch (ENC-ISS-864).
     """
-    resp = _decide_escalation(project_id, escalation_id, decision, event, claims)
+    resp = _decide_escalation(project_id, escalation_id, decision, event, claims, proof_method)
     if int(resp.get("statusCode") or 0) >= 400:
         _log_escalation_refusal(project_id, escalation_id, decision, event, resp)
     return resp
@@ -12524,7 +12525,7 @@ def _handle_escalation_decision(
 
 def _decide_escalation(
     project_id: str, escalation_id: str, decision: str,
-    event: Dict[str, Any], claims: Dict[str, Any],
+    event: Dict[str, Any], claims: Dict[str, Any], proof_method: str = "",
 ) -> Dict[str, Any]:
     """Decide one escalation (approve|deny); see _handle_escalation_decision.
 
@@ -12603,6 +12604,10 @@ def _decide_escalation(
     if evidence is None:
         return _error(403, str(proof_error),
                       reason=getattr(proof_error, "reason", "step_up_rejected"))
+    # ENC-TSK-U10-0C: how the verdict was given, for the log only. Set after the evidence
+    # checks, so it can never satisfy a step-up; the inbox routes pass nothing.
+    if proof_method:
+        evidence["proof_method"] = proof_method
 
     # (2) no-self-review: the decider differs from requestedBy, the source
     # principal and every principal in distinct_from.
@@ -19851,6 +19856,9 @@ def lambda_handler(event: Dict[str, Any], _context: Any) -> Dict[str, Any]:
         return pings.handle(sys.modules[__name__], method, path, event, claims or {})
     if method == "POST" and path == "/api/v1/coordination/notifications/anomaly":
         return notify_v2.handle_anomaly_push(sys.modules[__name__], event, claims or {})
+    # ENC-TSK-U10-0C: before the notify v2 prefix match; gateway authorizer in 03-api.yaml.
+    if method == "POST" and path == notification_answers.ROUTE:
+        return notification_answers.handle(sys.modules[__name__], event, claims or {})
     if path.startswith("/api/v1/coordination/notifications/"):
         return notify_v2.handle(sys.modules[__name__], method, path, event, claims or {})
 

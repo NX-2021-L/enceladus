@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.41",
+  "version": "2026-12-23.42",
   "updated_at": "2026-12-23T20:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive.",
+  "last_change_summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11503,9 +11503,50 @@
           "definition": "/escalations/<escalation id>, opened on a plain tap."
         }
       }
+    },
+    "notifications.answer": {
+      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, then decides through the existing decide function with the server-read etag, callHash and subject version. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing.",
+      "fields": {
+        "action_id": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "deny",
+            "deny_with_note"
+          ],
+          "definition": "deny_with_note sends text as the guidance note; empty text is refused."
+        },
+        "proof_method": {
+          "type": "string",
+          "definition": "notification_action:<action id> on the decision log entry and decision record of a decision made from a notification; the inbox routes are unchanged."
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "apply_failed",
+            "denied",
+            "denied_with_note",
+            "card_changed",
+            "already_decided",
+            "choose_in_app",
+            "self_review",
+            "step_up_required",
+            "note_required",
+            "expired",
+            "not_found",
+            "unknown_action",
+            "unknown_notification",
+            "open_app",
+            "error"
+          ],
+          "definition": "Machine word beside the shown line."
+        }
+      },
+      "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive.",
+  "change_summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12959,6 +13000,11 @@
       "version": "2026-12-23.41",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive."
+    },
+    {
+      "version": "2026-12-23.42",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive."
     }
   ]
 }
