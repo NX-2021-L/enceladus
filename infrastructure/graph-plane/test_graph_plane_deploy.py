@@ -1,6 +1,7 @@
 """Tests for graph_plane_deploy.py (ENC-TSK-T84-0M). Run: python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py"""
 import importlib.util
 import io
+import os
 import contextlib
 import json
 import pathlib
@@ -163,6 +164,12 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("HostEndpoint=h.internal", out)
 
 
+def _fake_execute(*a):
+    if a[:2] == ("GRAPH.CONFIG", "GET"):
+        return [a[2], {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}[a[2]]]
+    return [["name", "vectorset", "ver", 1], ["name", "graph", "ver", 60003]]
+
+
 class OpsWorkflowTests(unittest.TestCase):
     """ENC-TSK-T84-1F: the ops workflow is gamma only, gated by the gamma Environment, and writes to a log group the network stack owns."""
 
@@ -257,8 +264,11 @@ class OpsWorkflowTests(unittest.TestCase):
         for command in ("ensure-vector-indexes", "empty-graph"):
             self.assertIn(command, code)
 
-    def test_the_inline_function_code_fits_the_lambda_limit(self):
-        self.assertLess(len(graph_function_code(self.root)), 4096)
+    def test_the_inline_function_code_fits_the_limits(self):
+        # AWS accepts up to 4 MB of inline zip text (the 4096-character limit is gone, ENC-TSK-T87-0E); the template sent as text is limited to
+        # 51200 bytes, and 16000 characters of code keeps the whole template far inside that with room for what is added later.
+        self.assertLess(len(graph_function_code(self.root)), 16000)
+        self.assertLess(len((self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_bytes()), 51200)
 
     def _ns(self, falkordb=None):
         """The function's inline code, executed with stand-ins for boto3 and falkordb (it imports both at module level now)."""
@@ -272,7 +282,7 @@ class OpsWorkflowTests(unittest.TestCase):
             get_object=lambda **k: calls.append(("get_object", k)) or {"Body": io.BytesIO(b"secret\n")})
         fake_falkor = types.ModuleType("falkordb")
         fake_falkor.FalkorDB = falkordb or (lambda **kw: calls.append(("FalkorDB", kw)) or types.SimpleNamespace(
-            connection=types.SimpleNamespace(ping=lambda: True)))
+            connection=types.SimpleNamespace(ping=lambda: True, execute_command=_fake_execute)))
         saved = {k: sys.modules.get(k) for k in ("boto3", "falkordb")}
         sys.modules["boto3"], sys.modules["falkordb"] = fake_boto3, fake_falkor
         try:
@@ -363,7 +373,7 @@ class OpsWorkflowTests(unittest.TestCase):
         ns = self._ns()
         buf = io.StringIO()
         with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(buf):
-            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True})
+            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}})
             ns["handler"]({"op": "health"}, None)
         cold = [line for line in buf.getvalue().splitlines() if line.startswith("[GRAPH-COLD]")]
         self.assertEqual(len(cold), 1)  # once per container, not once per call
@@ -386,13 +396,258 @@ class OpsWorkflowTests(unittest.TestCase):
 
     def test_the_function_never_logs_parameters_or_rows(self):
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        served = fn.split("def _served", 1)[1].split("def handler", 1)[0]
+        served = fn.split("def _served", 1)[1].split("def _value", 1)[0]
         served = "\n".join(line for line in served.splitlines() if not line.strip().startswith("#"))
         for forbidden in ("params", "cypher", "rows", "result_set"):
             self.assertNotIn(forbidden, served)
 
     def test_a_real_load_needs_a_vector_mode(self):
         self.assertIn("a real export-load needs vectors", self.wf)
+
+
+class GraphFunctionReadsTests(OpsWorkflowTests):
+    """ENC-TSK-T87-0E: typed graph values, write counters, engine version, the transaction op and the reply limit, against a fake client."""
+
+    COUNTERS0 = {"nodes_created": 0, "nodes_deleted": 0, "relationships_created": 0, "relationships_deleted": 0, "properties_set": 0}
+
+    @staticmethod
+    def _result(rows, header=None, **counters):
+        return types.SimpleNamespace(header=header if header is not None else [[1, "x"]], result_set=rows, **counters)
+
+    def _client(self, result=None, seen=None, pipeline_replies=None, pipe_seen=None):
+        class _Graph:
+            name = "g"
+
+            def _build_params_header(self, params):
+                return "CYPHER " + " ".join("%s=%r" % kv for kv in sorted(params.items())) + " " if params else ""
+
+            def _answer(self, kind, cypher, params):
+                if seen is not None:
+                    seen.append((kind, cypher, params))
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            def query(self, cypher, params=None):
+                return self._answer("query", cypher, params)
+
+            def ro_query(self, cypher, params=None):
+                return self._answer("ro_query", cypher, params)
+
+        class _Pipe:
+            def execute_command(self, *cmd):
+                pipe_seen.append(cmd)
+
+            def execute(self, raise_on_error=True):
+                assert raise_on_error is False
+                return pipeline_replies
+
+        return lambda **kw: types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True, execute_command=_fake_execute, pipeline=lambda transaction: _Pipe() if transaction else None),
+            select_graph=lambda name: _Graph())
+
+    def _run(self, event, **kw):
+        ns = self._ns(falkordb=self._client(**kw))
+        with mock.patch.dict("os.environ", self.ENV):
+            return ns["handler"](event, None)
+
+    def test_plain_rows_keep_their_old_keys_and_values(self):
+        out = self._run({"op": "query", "graph": "g", "cypher": "RETURN 1"}, result=self._result([[1, "a", None, [1, 2], {"k": 1.5}]]))
+        self.assertEqual(out["header"], [[1, "x"]])
+        self.assertEqual(out["rows"], [[1, "a", None, [1, 2], {"k": 1.5}]])
+        self.assertEqual(sorted(out), ["counters", "header", "rows"])
+
+    def test_write_counters_are_returned_and_default_to_zero(self):
+        out = self._run({"op": "query", "graph": "g", "cypher": "x"}, result=self._result([], nodes_created=2, properties_set=5))
+        self.assertEqual(out["counters"], dict(self.COUNTERS0, nodes_created=2, properties_set=5))
+
+    def test_node_relationship_and_path_come_back_as_structured_values_and_a_plain_map_stays_a_map(self):
+        Node, Edge, Path = (type(n, (), {}) for n in ("Node", "Edge", "Path"))
+        a, b, e = Node(), Node(), Edge()
+        a.id, a.labels, a.properties = 1, ["Task"], {"k": "v"}
+        b.id, b.labels, b.properties = 2, [], {}
+        e.id, e.relation, e.src_node, e.dest_node, e.properties = 7, "R", 1, b, {"w": 2}
+        p = Path()
+        p.nodes, p.edges = (lambda: [a, b]), (lambda: [e])
+        lookalike = {"kind": "node", "id": 9, "labels": ["X"], "properties": {}}
+        out = self._run({"op": "query", "graph": "g", "cypher": "x"}, result=self._result([[a, e, p, [a], {"m": b}, lookalike]]))
+        na = {"$graph": "node", "id": 1, "labels": ["Task"], "properties": {"k": "v"}}
+        nb = {"$graph": "node", "id": 2, "labels": [], "properties": {}}
+        rel = {"$graph": "relationship", "id": 7, "type": "R", "properties": {"w": 2}, "start": 1, "end": 2}
+        self.assertEqual(out["rows"], [[na, rel, {"$graph": "path", "nodes": [na, nb], "relationships": [rel]}, [na], {"m": nb}, lookalike]])
+
+    def test_health_returns_the_module_version_and_the_two_limits(self):
+        self.assertEqual(self._run({"op": "health"}), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}})
+
+    def test_a_read_only_query_runs_as_ro_query(self):
+        seen = []
+        self._run({"op": "query", "graph": "g", "cypher": "MATCH (n) RETURN n", "read_only": True}, result=self._result([]), seen=seen)
+        self._run({"op": "query", "graph": "g", "cypher": "CREATE (n)"}, result=self._result([]), seen=seen)
+        self.assertEqual([s[0] for s in seen], ["ro_query", "query"])
+
+    def test_a_reply_over_the_limit_is_an_error_body_never_a_cut_result(self):
+        out = self._run({"op": "query", "graph": "g", "cypher": "x"}, result=self._result([["x" * 5500001]]))
+        self.assertEqual(out["error"], "reply_too_large")
+        self.assertGreater(out["bytes"], 5500000)
+        self.assertNotIn("rows", out)
+
+    def test_a_transaction_is_one_pipeline_and_answers_per_statement(self):
+        pipe_seen = []
+        import sys
+        fake_mod = types.ModuleType("falkordb.query_result")
+        fake_mod.QueryResult = lambda graph, reply: self._result([[reply]], nodes_created=1) if reply != "bad" else (_ for _ in ()).throw(RuntimeError("bad reply"))
+        saved = sys.modules.get("falkordb.query_result")
+        sys.modules["falkordb.query_result"] = fake_mod
+        try:
+            out = self._run({"op": "transaction", "graph": "g", "statements": [
+                {"query": "CREATE (:A {k: $k})", "params": {"k": 1}}, {"cypher": "CREATE (:B)"}, {"query": "CREATE (:C)"}]},
+                pipeline_replies=["r1", RuntimeError("Division by zero"), "r3"], pipe_seen=pipe_seen)
+        finally:
+            if saved is None:
+                sys.modules.pop("falkordb.query_result", None)
+            else:
+                sys.modules["falkordb.query_result"] = saved
+        self.assertEqual(len(pipe_seen), 3)
+        self.assertEqual(pipe_seen[0][:2], ("GRAPH.QUERY", "g"))
+        self.assertIn("CREATE (:A {k: $k})", pipe_seen[0][2])
+        self.assertEqual(out["failed_index"], 1)
+        self.assertEqual([("error" in r) for r in out["results"]], [False, True, False])  # later statements still ran
+        self.assertEqual(out["results"][1]["error"], "Division by zero")
+        self.assertEqual(out["results"][0]["rows"], [["r1"]])
+        self.assertEqual(out["results"][0]["counters"]["nodes_created"], 1)
+
+    def test_a_transaction_without_statements_is_refused(self):
+        for bad in (None, [], [{"params": {}}]):
+            with self.assertRaises(ValueError):
+                self._run({"op": "transaction", "graph": "g", "statements": bad}, pipeline_replies=[], pipe_seen=[])
+
+    # The shared sample file (one request and reply per kind, the same bytes on the seam side): the real inline code must give exactly these replies.
+    SAMPLES = pathlib.Path(__file__).with_name("graph-function-samples.json")
+
+    @staticmethod
+    def _engine_value(v):
+        """The client object the engine's driver would hand the function for a tagged reply value (the inverse of the function's encoding)."""
+        if isinstance(v, dict) and "$graph" in v:
+            kind = v["$graph"]
+            if kind == "node":
+                n = type("Node", (), {})()
+                n.id, n.labels, n.properties = v["id"], v["labels"], v["properties"]
+                return n
+            if kind == "relationship":
+                e = type("Edge", (), {})()
+                e.id, e.relation, e.src_node, e.dest_node, e.properties = v["id"], v["type"], v["start"], v["end"], v["properties"]
+                return e
+            p = type("Path", (), {})()
+            nodes = [GraphFunctionReadsTests._engine_value(x) for x in v["nodes"]]
+            edges = [GraphFunctionReadsTests._engine_value(x) for x in v["relationships"]]
+            p.nodes, p.edges = (lambda: nodes), (lambda: edges)
+            return p
+        if isinstance(v, dict):
+            return {k: GraphFunctionReadsTests._engine_value(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [GraphFunctionReadsTests._engine_value(x) for x in v]
+        return v
+
+    def _engine_result(self, entry):
+        return self._result(self._engine_value(entry["rows"]), header=entry["header"], **entry["counters"])
+
+    def test_the_real_function_gives_exactly_the_sample_replies(self):
+        import sys
+        cases = json.loads(self.SAMPLES.read_text())["cases"]
+        self.assertEqual([c["name"] for c in cases], [
+            "query_rows_and_counters", "query_graph_values", "transaction_ok", "transaction_entry_error_later_statements_still_ran", "reply_too_large", "health"])
+        for case in cases:
+            with self.subTest(case["name"]):
+                req, reply = case["request"], case["reply"]
+                if req["op"] == "query" and "error" in reply:
+                    filler = {"header": [[1, "x"]], "rows": [[""]], "counters": dict(self.COUNTERS0)}
+                    row = "x" * (reply["bytes"] - len(json.dumps(filler)))
+                    got = self._run(req, result=self._result([[row]], header=[[1, "x"]]))
+                elif req["op"] == "query":
+                    seen = []
+                    got = self._run(req, result=self._engine_result(reply), seen=seen)
+                    self.assertEqual(seen[0][0], "ro_query" if req.get("read_only") else "query")
+                    self.assertEqual((seen[0][1], seen[0][2]), (req["cypher"], req["params"]))
+                elif req["op"] == "transaction":
+                    entries = reply["results"]
+                    replies = [RuntimeError(e["error"]) if "error" in e else ("ok", i) for i, e in enumerate(entries)]
+                    fake_mod = types.ModuleType("falkordb.query_result")
+                    fake_mod.QueryResult = lambda graph, r: self._engine_result(entries[r[1]])
+                    pipe_seen = []
+                    saved = sys.modules.get("falkordb.query_result")
+                    sys.modules["falkordb.query_result"] = fake_mod
+                    try:
+                        got = self._run(req, pipeline_replies=replies, pipe_seen=pipe_seen)
+                    finally:
+                        if saved is None:
+                            sys.modules.pop("falkordb.query_result", None)
+                        else:
+                            sys.modules["falkordb.query_result"] = saved
+                    self.assertEqual(len(pipe_seen), len(req["statements"]))
+                else:
+                    cfg = reply["config"]
+
+                    def execute(*a, _cfg=cfg):
+                        if a[:2] == ("GRAPH.CONFIG", "GET"):
+                            return [a[2], _cfg[a[2]]]
+                        return [["name", "graph", "ver", reply["module_version"]]]
+
+                    ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(
+                        connection=types.SimpleNamespace(ping=lambda: True, execute_command=execute)))
+                    with mock.patch.dict("os.environ", self.ENV):
+                        got = ns["handler"](req, None)
+                self.assertEqual(got, reply)
+
+    def test_health_is_not_kept_while_a_value_is_missing_and_is_kept_when_complete(self):
+        answers = {"RESULTSET_SIZE": None}
+        calls = []
+
+        def execute(*a):
+            calls.append(a)
+            if a[:2] == ("GRAPH.CONFIG", "GET"):
+                if answers.get(a[2], 1) is None:
+                    raise RuntimeError("unknown config")
+                return [a[2], 7]
+            return [["name", "graph", "ver", 60003]]
+
+        ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, execute_command=execute)))
+        with mock.patch.dict("os.environ", self.ENV):
+            first = ns["handler"]({"op": "health"}, None)
+            self.assertEqual(first["config"], {"RESULTSET_SIZE": None, "TIMEOUT_DEFAULT": 7})
+            answers.clear()
+            second = ns["handler"]({"op": "health"}, None)  # asked again: the incomplete answer was not kept
+            self.assertEqual(second["config"], {"RESULTSET_SIZE": 7, "TIMEOUT_DEFAULT": 7})
+            n = len(calls)
+            ns["handler"]({"op": "health"}, None)
+            self.assertEqual(len(calls), n)  # the complete answer is kept for the life of the container
+
+    @unittest.skipUnless(os.environ.get("T87_SCRATCH_ENGINE_PORT"), "needs a scratch engine on loopback (T87_SCRATCH_ENGINE_PORT)")
+    def test_on_a_scratch_engine_the_transaction_keeps_what_the_engine_keeps_and_values_are_typed(self):
+        from falkordb import FalkorDB
+        db = FalkorDB(host="127.0.0.1", port=int(os.environ["T87_SCRATCH_ENGINE_PORT"]))
+        ns = self._ns(falkordb=lambda **kw: db)
+        graph = "t87_" + os.urandom(4).hex()
+        try:
+            with mock.patch.dict("os.environ", self.ENV):
+                h = ns["handler"]
+                done = h({"op": "transaction", "graph": graph, "statements": [
+                    {"query": "UNWIND $rows AS r MERGE (n:N {k: r.k}) SET n += r.props", "params": {"rows": [{"k": 1, "props": {"a": 1}}, {"k": 2, "props": {"a": 2}}]}},
+                    {"query": "CREATE (:Z {k: 1})"},
+                    {"query": "MATCH (a:N {k: 1}) SET a.q = 1 / 0"},
+                    {"query": "MATCH (a:N {k: $x}), (b:N {k: $y}) MERGE (a)-[:R]->(b)", "params": {"x": 1, "y": 2}}]}, None)
+                self.assertEqual(done["failed_index"], 2)
+                self.assertEqual(done["results"][0]["counters"]["nodes_created"], 2)
+                self.assertIn("error", done["results"][2])
+                self.assertEqual(done["results"][3]["counters"]["relationships_created"], 1)  # the statement after the failure still ran
+                self.assertEqual(h({"op": "query", "graph": graph, "cypher": "MATCH (n:Z) RETURN count(n) AS c", "read_only": True}, None)["rows"], [[1]])
+                got = h({"op": "query", "graph": graph, "cypher": "MATCH p = (a:N)-[r:R]->(b:N) RETURN a, r, p, {kind: 'node'} AS m"}, None)["rows"][0]
+                self.assertEqual(got[0]["$graph"], "node")
+                self.assertEqual((got[1]["$graph"], got[1]["type"]), ("relationship", "R"))
+                self.assertEqual([x["$graph"] for x in got[2]["nodes"]], ["node", "node"])
+                self.assertEqual(got[3], {"kind": "node"})
+                self.assertGreaterEqual(h({"op": "health"}, None)["module_version"], 60000)
+        finally:
+            db.select_graph(graph).delete()
 
 
 class OpsPartRoutingTests(unittest.TestCase):

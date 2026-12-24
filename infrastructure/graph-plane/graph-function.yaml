@@ -111,7 +111,7 @@ Resources:
     DependsOn: FunctionLogGroup
     Properties:
       FunctionName: !Sub "enceladus-graph-${Plane}-fn"
-      Description: In-network graph function. Direct invoke only. Ops health and query.
+      Description: In-network graph function. Direct invoke only. Ops health, query and transaction.
       Runtime: python3.12
       Architectures: [arm64]
       Handler: index.handler
@@ -129,10 +129,23 @@ Resources:
           GRAPH_PORT: "6379"
           AUTH_BUCKET: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
           AUTH_KEY: auth/engine
+      # Ops (ENC-TSK-T87-0E). Inline code limit: AWS allows up to 4 MB of inline zip text; the template as text is limited to 51200 bytes.
+      #   health      -> {"ok": true, "module_version": <int, e.g. 60003, or null>, "config": {"RESULTSET_SIZE": int|null, "TIMEOUT_DEFAULT": int|null}}
+      #   query       -> {"header", "rows", "counters": {nodes_created, nodes_deleted, relationships_created, relationships_deleted, properties_set}}
+      #                  request {graph, cypher, params, read_only}: read_only true runs it as GRAPH.RO_QUERY
+      #                  graph values in rows: {"$graph": "node", id, labels, properties} | {"$graph": "relationship", id, type, properties, start, end}
+      #                  (start and end are node ids) | {"$graph": "path", nodes: [...], relationships: [...]} in path order; an ordinary map
+      #                  (even one with kind = "node") stays an ordinary map; every other value is plain JSON as before
+      #   transaction -> request {graph, statements: [{query, params}]} (cypher is accepted for query). One MULTI/EXEC, the engine's own order and
+      #                  isolation, NO rollback: a failed statement does not undo or stop the others. Reply {"results": [{header, rows, counters}
+      #                  | {"error": text}, ...], "failed_index": <first failed index or null>}; the function does not raise for a failed statement.
+      #   evidence, memory as before.
+      # A reply over 5,500,000 characters is {"error": "reply_too_large", "bytes": n}, never a cut result (a transaction's writes have happened).
       Code:
         ZipFile: |
           import json
           import os
+          import re
           import time
 
           # Imports and the S3 client are built here, in the start phase (more CPU than a 256 MB invoke gets); the secret read and the
@@ -146,8 +159,10 @@ Resources:
           _S3_MS = int((time.time() - _T0) * 1000) - _IMPORT_MS
           _state = {}
           _MAX_EVIDENCE = 200000
+          _MAX_REPLY = 5500000  # Lambda's reply limit is 6 MB; a reply over this is refused whole, never cut
           # Must equal the ops script's EVIDENCE_COMMANDS and the workflow's command options (a test compares the three).
           _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export")
+          _COUNTERS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
 
 
           def _db():
@@ -172,6 +187,71 @@ Resources:
               print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err}))
 
 
+          def _value(x):
+              # A node, relationship or path becomes an object that carries the marker key "$graph" (no property is named so by accident);
+              # an ordinary map stays an ordinary map. Everything else is left to json default=str, as before.
+              kind = type(x).__name__
+              if kind == "Node":
+                  return {"$graph": "node", "id": x.id, "labels": list(x.labels or []), "properties": _value(x.properties)}
+              if kind == "Edge":
+                  s, d = x.src_node, x.dest_node
+                  return {"$graph": "relationship", "id": x.id, "type": x.relation, "properties": _value(x.properties),
+                          "start": getattr(s, "id", s), "end": getattr(d, "id", d)}
+              if kind == "Path":
+                  return {"$graph": "path", "nodes": _value(x.nodes()), "relationships": _value(x.edges())}
+              if isinstance(x, dict):
+                  return {k: _value(v) for k, v in x.items()}
+              if isinstance(x, (list, tuple)):
+                  return [_value(v) for v in x]
+              return x
+
+
+          def _result(res):
+              return {
+                  "header": res.header,
+                  "rows": _value(res.result_set),
+                  "counters": {name: int(getattr(res, name, 0) or 0) for name in _COUNTERS},
+              }
+
+
+          def _statements(statements):
+              if not isinstance(statements, list) or not statements:
+                  raise ValueError("statements must be a non-empty list")
+              out = []
+              for s in statements:
+                  q = s.get("query") if s.get("query") is not None else s.get("cypher")
+                  if not isinstance(q, str):
+                      raise ValueError("every statement needs a query")
+                  out.append((q, s.get("params") or {}))
+              return out
+
+
+          def _transaction(db, graph_name, statements):
+              # One MULTI/EXEC with the engine's own order and isolation. The engine does not roll a failed list back: statements before and after a
+              # failed one are kept. Every statement runs; each answer is its rows and counters, or its error text; failed_index names the first failure.
+              from falkordb.query_result import QueryResult
+
+              graph = db.select_graph(graph_name)
+              pipe = db.connection.pipeline(transaction=True)
+              for q, params in statements:
+                  pipe.execute_command("GRAPH.QUERY", graph.name, graph._build_params_header(params) + q, "--compact")
+              replies = pipe.execute(raise_on_error=False)
+              results, failed = [], None
+              for i, reply in enumerate(replies):
+                  try:
+                      if isinstance(reply, Exception):
+                          raise reply
+                      results.append(_result(QueryResult(graph, reply)))
+                  except Exception as exc:
+                      results.append({"error": str(exc)[:300]})
+                      if failed is None:
+                          failed = i
+              out = {"results": results}
+              if failed is not None:
+                  out["failed_index"] = failed
+              return out
+
+
           def handler(event, context):
               event = event or {}
               op = event.get("op", "health")
@@ -189,25 +269,47 @@ Resources:
                   print("GRAPH_EVIDENCE " + json.dumps({"run_id": run_id, "seq": seq, "total": total, "command": command, "doc": doc}))
                   return {"ok": True}
               t0 = time.time()
-              graph = str(event.get("graph", ""))[:80] if op == "query" else ""
+              graph = str(event.get("graph", ""))[:80] if op in ("query", "transaction") else ""
               try:
                   db = _db()
                   if op == "health":
                       db.connection.ping()
-                      out = {"ok": True}
+                      out = _state.get("info")
+                      if out is None:
+                          # The engine's module version (an integer such as 60003) and the two limits a reader needs. A value the engine does not
+                          # answer is null and health still answers; only a complete answer (no null) is kept for the life of the container.
+                          mods = db.connection.execute_command("MODULE", "LIST")
+                          version = next((m[3] for m in mods if m[1] in ("graph", b"graph")), None)
+                          config = {}
+                          for key in ("RESULTSET_SIZE", "TIMEOUT_DEFAULT"):
+                              try:
+                                  config[key] = int(db.connection.execute_command("GRAPH.CONFIG", "GET", key)[1])
+                              except Exception:
+                                  config[key] = None
+                          out = {"ok": True, "module_version": version, "config": config}
+                          if version is not None and None not in config.values():
+                              _state["info"] = out
                   elif op == "memory":
                       # Numbers only (the engine's INFO memory): the host's memory headroom, read without a shell or a new right.
                       info = db.connection.info("memory")
                       out = {k: int(info.get(k) or 0) for k in ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")}
                   elif op == "query":
-                      res = db.select_graph(event["graph"]).query(event["cypher"], event.get("params") or {})
-                      out = json.loads(json.dumps({"header": res.header, "rows": res.result_set}, default=str))
+                      g = db.select_graph(event["graph"])
+                      run = g.ro_query if event.get("read_only") else g.query
+                      out = _result(run(event["cypher"], event.get("params") or {}))
+                  elif op == "transaction":
+                      out = _transaction(db, event["graph"], _statements(event.get("statements")))
                   else:
                       raise ValueError("unknown op: %s" % op)
+                  out = json.loads(json.dumps(out, default=str))
+                  size = len(json.dumps(out))
+                  if size > _MAX_REPLY:
+                      # Never a cut result. A transaction's writes have already happened when this fires.
+                      out = {"error": "reply_too_large", "bytes": size}
               except Exception as exc:
                   _served(op, graph, False, t0, type(exc).__name__)
                   raise
-              _served(op, graph, True, t0)
+              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "")
               return out
       Tags:
         - { Key: plane, Value: !Ref Plane }
