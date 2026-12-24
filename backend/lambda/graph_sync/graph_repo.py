@@ -55,6 +55,12 @@ VECTOR_INDEXES = {
 }
 
 
+# The length of every stored embedding (graph_sync/embedding.py EMBEDDING_DIMENSIONS rejects any other; a test pins the two). FalkorDB has no
+# function for the dimension of a vecf32 value (size() refuses it: "expected List, String, or Null but was VecF32"), so a reader on that
+# engine passes this number where the Neo4j statement computes size(n.embedding).
+EMBEDDING_DIMENSIONS = 256
+
+
 def vector_index_name(label: str, prop: str) -> str:
     try:
         return VECTOR_INDEXES[(label, prop)]
