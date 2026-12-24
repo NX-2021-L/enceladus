@@ -228,7 +228,7 @@ jobs:
             --only-binary=:all: \
             --no-deps \
             --target "$BUILD/_kit030" \
-            io-kit-mcp-edge==0.3.0 \
+            io-kit-mcp-edge==0.4.0 \
             --quiet
           ZIP="/tmp/enceladus-mcp-code.zip"
           (cd "$BUILD" && zip -qrX "$ZIP" .)

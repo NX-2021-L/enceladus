@@ -25,16 +25,17 @@ GAMMA = "https://mcp-gamma.jreese.net"
 PROD = "https://mcp.jreese.net"
 GAMMA_SIGNIN_CLIENT = "4r6e9pfkccv050akrcu2ihlen4"
 PROD_SIGNIN_CLIENT = "4c366av0vc1530di5a4illnap"
+KIT_EDITION = "0.4.0"  # the edition the build installs under _kit030 (ENC-TSK-U56: 0.3.0 before; the directory keeps its name)
 PROD_ENV_CLIENT = "4nufml87gba9ht95g89rg46if7"  # the old CONFIDENTIAL env client; stays accepted during the overlap
 
 
 def _kit030_dir():
     raw = os.environ.get("S57C_KIT030_DIR", "")
     if not raw or not (pathlib.Path(raw) / "io_kit_mcp_edge" / "__init__.py").exists():
-        pytest.skip("S57C_KIT030_DIR does not hold a 0.3.0 io_kit_mcp_edge")
-    dists = list(pathlib.Path(raw).glob("io_kit_mcp_edge-0.3.0.dist-info"))
+        pytest.skip("S57C_KIT030_DIR does not hold an io_kit_mcp_edge")
+    dists = list(pathlib.Path(raw).glob(f"io_kit_mcp_edge-{KIT_EDITION}.dist-info"))
     if not dists:
-        pytest.skip("S57C_KIT030_DIR is not an io-kit-mcp-edge 0.3.0 install")
+        pytest.skip(f"S57C_KIT030_DIR is not an io-kit-mcp-edge {KIT_EDITION} install")
     return raw
 
 
@@ -236,7 +237,7 @@ def prod_run():
 def test_gamma_loads_030_from_the_kit030_dir_before_any_kit_import(gamma_run):
     assert gamma_run["kit_before"] is False
     assert gamma_run["path0"] == os.environ["S57C_KIT030_DIR"]
-    assert gamma_run["kit_version"] == "0.3.0"
+    assert gamma_run["kit_version"] == KIT_EDITION
     assert gamma_run["kit_file"].startswith(os.environ["S57C_KIT030_DIR"])
     assert gamma_run["import_failed"] is False and gamma_run["kit_edges"] == 1
 
@@ -251,7 +252,7 @@ def test_gamma_edge_config_is_the_explicit_sign_in_form(gamma_run):
 def test_gamma_prm_names_the_base_and_carries_the_version_header(gamma_run, path):
     r = gamma_run["res"]["prm" + path]
     assert r["status"] == 200
-    assert r["headers"]["x-io-kit-mcp"] == "0.3.0"
+    assert r["headers"]["x-io-kit-mcp"] == KIT_EDITION
     body = json.loads(r["body"])
     assert body["resource"] == GAMMA
     assert body["authorization_servers"] == [GAMMA]
@@ -262,7 +263,7 @@ def test_gamma_tokenless_post_is_401_with_a_challenge(gamma_run):
     assert r["status"] == 401
     assert r["headers"]["www-authenticate"].startswith("Bearer ")
     assert f'resource_metadata="{GAMMA}/.well-known/oauth-protected-resource"' in r["headers"]["www-authenticate"]
-    assert r["headers"]["x-io-kit-mcp"] == "0.3.0"
+    assert r["headers"]["x-io-kit-mcp"] == KIT_EDITION
 
 
 @pytest.mark.parametrize("path", ["/register", "/authorize", "/callback", "/.well-known/oauth-authorization-server"])
@@ -279,7 +280,7 @@ def test_gamma_host_still_serves_oauth_token_and_oauth_register(gamma_run):
 def test_prod_loads_030_from_the_kit030_dir_before_any_kit_import(prod_run):
     assert prod_run["kit_before"] is False
     assert prod_run["path0"] == os.environ["S57C_KIT030_DIR"]
-    assert prod_run["kit_version"] == "0.3.0"
+    assert prod_run["kit_version"] == KIT_EDITION
     assert prod_run["import_failed"] is False and prod_run["kit_edges"] == 1
 
 
@@ -293,7 +294,7 @@ def test_prod_edge_accepts_both_the_sign_in_client_and_the_old_confidential_clie
 def test_prod_prm_header_resource_and_authorization_server(prod_run, path):
     r = prod_run["res"]["prm" + path]
     assert r["status"] == 200
-    assert r["headers"]["x-io-kit-mcp"] == "0.3.0"
+    assert r["headers"]["x-io-kit-mcp"] == KIT_EDITION
     body = json.loads(r["body"])
     assert body["resource"] == PROD  # no trailing slash, no /mcp: the form existing registrations hold
     assert body["authorization_servers"] == [PROD]
@@ -303,7 +304,7 @@ def test_prod_tokenless_post_is_401_with_a_challenge(prod_run):
     r = prod_run["res"]["mcp"]
     assert r["status"] == 401
     assert f'resource_metadata="{PROD}/.well-known/oauth-protected-resource"' in r["headers"]["www-authenticate"]
-    assert r["headers"]["x-io-kit-mcp"] == "0.3.0"
+    assert r["headers"]["x-io-kit-mcp"] == KIT_EDITION
 
 
 @pytest.mark.parametrize("path", ["/register", "/authorize", "/callback", "/.well-known/oauth-authorization-server"])
@@ -371,15 +372,15 @@ def test_requirements_stay_on_013_and_only_workflows_name_030():
         path = REPO_ROOT / "backend" / "lambda" / fn / "requirements.txt"
         if path.exists():
             text = path.read_text()
-            assert "io-kit-mcp-edge==0.1.3" in text and "0.3.0" not in text
+            assert "io-kit-mcp-edge==0.1.3" in text and KIT_EDITION not in text
 
 
 @pytest.mark.parametrize("rel", [".github/workflows/_build.yml", ".github/workflows/build-lambda-artifacts.yml"])
 def test_every_mcp_packaging_site_installs_030_into_kit030_without_deps(rel):
     text = (REPO_ROOT / rel).read_text()
-    assert text.count("io-kit-mcp-edge==0.3.0") >= 1
-    for chunk in text.split("io-kit-mcp-edge==0.3.0")[:-1]:
+    assert text.count(f"io-kit-mcp-edge=={KIT_EDITION}") >= 1
+    for chunk in text.split(f"io-kit-mcp-edge=={KIT_EDITION}")[:-1]:
         assert "--no-deps" in chunk[-400:] and "_kit030" in chunk[-400:]
     import re
     pins = set(re.findall(r"io-kit-mcp-edge==([0-9.]+)", text))
-    assert pins == {"0.3.0"}  # 0.1.3 reaches the zip through requirements.txt only
+    assert pins == {KIT_EDITION}  # 0.1.3 reaches the zip through requirements.txt only
