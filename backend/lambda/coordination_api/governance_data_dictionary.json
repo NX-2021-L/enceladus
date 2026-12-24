@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.45",
+  "version": "2026-12-23.46",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high).",
+  "last_change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
   "owners": [
     "enceladus-platform"
   ],
@@ -7841,6 +7841,14 @@
         "ESCALATION_MACHINE_EMAIL_DOMAINS": {
           "type": "string",
           "definition": "ENC-TSK-M12 / ENC-ISS-501. Optional env var: comma-separated email domains marking machine-operated Cognito principals (default 'enceladus.internal'). An otherwise-valid human-shaped ID token whose email falls under one of these domains is rejected 403 on the decision routes even if that email appears on the approver allowlist -- the allowlist must never be the only barrier between a machine principal and an escalation approval (the ENC-ISS-501 attacker identity terminal-agent@enceladus.internal is exactly this class)."
+        },
+        "decide_request_guard": {
+          "type": "rule",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
         }
       },
       "pwa_surface": "Escalations item in the PWA hamburger menu -> /escalations page: pending feed newest-first (target id/title, mutation type, requesting session, justification, fresh diff, prominent drift warning that still permits informed approve/deny), Approve / Deny / Deny-with-Guidance actions, terminal escalations in a collapsed History section. Ships via the comp-enceladus-pwa gamma pipeline.",
@@ -11556,7 +11564,7 @@
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high).",
+  "change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13030,6 +13038,11 @@
       "version": "2026-12-23.45",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high)."
+    },
+    {
+      "version": "2026-12-23.46",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
     }
   ]
 }
