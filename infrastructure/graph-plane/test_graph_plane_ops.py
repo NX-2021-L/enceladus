@@ -1877,8 +1877,32 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False):
-        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply)
+    def _run(self, eng, s3, apply=False, switch_time=None):
+        if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
+            import datetime as dt
+            switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time)
+
+    def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
+        import datetime as dt
+        eng, s3 = self._build()
+        start = self._start(s3)
+        with self.assertRaises(ops.EmptyRefused) as e:
+            ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True)               # no switch time at all
+        self.assertIn("switch time", str(e.exception))
+        before = (start + dt.timedelta(minutes=1)).strftime("%Y%m%dT%H%M%SZ")                            # the switch came AFTER the export started
+        with self.assertRaises(ops.EmptyRefused) as e2:
+            ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True, switch_time=before)
+        self.assertIn("before dual-write was switched on", str(e2.exception))
+        self.assertEqual(eng.writes if hasattr(eng, "writes") else [], [])                               # nothing was written
+        ok = ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=True,
+                                    switch_time=(start - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertTrue(ok["export_starts_after_switch"])
+        dry = ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", switch_time=before)       # a dry run only says so
+        self.assertFalse(dry["export_starts_after_switch"])
+        self.assertEqual(dry["switch_time"], (start + dt.timedelta(minutes=1)).isoformat())
+        with self.assertRaises(ops.EmptyRefused):
+            ops.parse_switch_time("yesterday")
 
     def test_an_identical_graph_has_nothing_to_write(self):
         eng, s3 = self._build()
@@ -1899,6 +1923,32 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(ev["would_write"]["relationships"], 1)
         self.assertEqual(eng.writes, [])
         self.assertIsNone(ev["passed"])
+
+    def test_a_bare_placeholder_is_completed_from_the_export_and_counted_apart(self):
+        """An edge write for a node dual-write never saw makes a bare placeholder (graph_sync _merge_placeholder: is_placeholder true, no
+        updated_at). The repair used to skip it as 'no time property' for ever; now it completes it from the export."""
+        def drift(eng, old, new):
+            eng.nodes[1] = (eng.nodes[1][0], {"record_id": eng.nodes[1][1]["record_id"], "is_placeholder": True,
+                                              "project_id": "enceladus", "placeholder_created_at": new})
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("placeholder_completed"), 1)
+        self.assertNotIn("no_time_property_not_repaired", ev["totals"]["nodes"])
+        self.assertEqual(ev["would_write"]["nodes"], 1)
+        done = self._run(eng, s3, apply=True)
+        self.assertTrue(done["passed"])
+        self.assertEqual(done["written"]["nodes"], 1)
+        self.assertEqual(done["after"]["would_write"], {"nodes": 0, "relationships": 0})
+        self.assertNotIn("is_placeholder", [k for k, v in eng.nodes[1][1].items() if v is True])
+
+    def test_a_node_without_updated_at_that_is_not_a_placeholder_is_still_not_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1].pop("updated_at", None)
+            eng.nodes[1][1]["title"] = "other"
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
 
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
