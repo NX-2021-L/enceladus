@@ -309,7 +309,8 @@ def seed_statements(shapes: List[Dict[str, Any]]) -> List[str]:
 
 def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
                rewrite: Optional[Callable[[str], str]] = None,
-               between: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+               between: Optional[Callable[[], None]] = None,
+               after_delete: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
     """Each shape once. A WRITE shape is sent in the form the dual-write replay sends (``rewrite`` is
     graph_repo.to_secondary_dialect; it changes only the embedding SET, so every other write is identical to the pre-seam
     text). A write rejected from a caller that has a sink (gs, backfill, ghm) is ``gating_rejected`` and fails the run; writes
@@ -351,7 +352,8 @@ def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
         else:
             live.append(sh)
     first = [sh for sh in live if not _is_delete(sh["text"])]
-    last = sorted((sh for sh in live if _is_delete(sh["text"])), key=lambda sh: sh["text"].startswith("MATCH (n) DETACH"))
+    wipe = [sh for sh in live if _is_delete(sh["text"]) and sh["text"].startswith("MATCH (n) DETACH")]
+    last = [sh for sh in live if _is_delete(sh["text"]) and sh not in wipe]
     for sh in first:
         one(sh)
     if between is not None:
@@ -366,6 +368,10 @@ def run_shapes(fn: GraphFunction, shapes: List[Dict[str, Any]],
             except Exception as exc:  # noqa: BLE001
                 probe.append({"callers": sh["callers"], "rejected": True, "error": str(exc)[:200]})
     for sh in last:
+        one(sh)
+    if after_delete is not None:  # before the wipe-everything shape, so "gone" is the effect of the delete shapes
+        after_delete()
+    for sh in wipe:
         one(sh)
     return {"distinct_statements": len(shapes), "accepted": len(ok), "rejected": len(rejected),
             "neo4j_only_refused_by_design": len(neo4j_only), "rejections": rejected, "neo4j_only": neo4j_only,
@@ -386,6 +392,8 @@ READBACKS: List[Dict[str, Any]] = [
      "n.is_placeholder AS ph", "good": [{"title": "t", "ph": False}]},
     {"name": "recipe_run", "cypher": "MATCH (n:RecipeRun {record_id: 'x'}) RETURN n.title AS title, "
      "n.gate_escalation_id AS gesc, n.gate_step_id AS gstep", "good": [{"title": "t", "gesc": "x", "gstep": "x"}]},
+    {"name": "embedding_set", "cypher": "MATCH (n:Task {record_id: 'x'}) RETURN n.embedding IS NOT NULL AS has, "
+     "n.embedding_text_hash AS hash", "good": [{"has": True, "hash": "x"}]},
     {"name": "batched_upsert_property", "cypher": "MATCH (n:Task {record_id: 'y'}) RETURN n.title AS title, "
      "n.status AS status", "good": [{"title": "batched", "status": "x"}]},
     {"name": "batched_edges_present", "cypher": "MATCH (n:Task {record_id: 'y'})-[:BELONGS_TO]->(:Project {project_id: 'x'}) "
@@ -393,7 +401,11 @@ READBACKS: List[Dict[str, Any]] = [
      "RETURN belongs AS belongs, count(*) AS child_of", "good": None},
 ]
 READBACKS[1]["good"] = [{"c": 144, "title": "t"}]
-READBACKS[5]["good"] = [{"belongs": 1, "child_of": 1}]
+READBACKS[6]["good"] = [{"belongs": 1, "child_of": 1}]
+# after the DELETE shapes: the node the upsert read-back found is gone
+DELETE_READBACK = {"name": "delete_effect", "cypher": "MATCH (n) WHERE n.record_id = 'x' AND (n:Task OR n:Issue OR "
+                   "n:Feature OR n:Plan OR n:Lesson OR n:Document OR n:Generation OR n:Recipe OR n:RecipeRun OR "
+                   "n:AgentIdentity OR n:AgentSession OR n:AgentCredential) RETURN count(n) AS c", "good": [{"c": 0}]}
 
 
 def _readback_ok(name: str, rows: List[Dict[str, Any]]) -> bool:
@@ -401,13 +413,13 @@ def _readback_ok(name: str, rows: List[Dict[str, Any]]) -> bool:
         return len(rows) == 1 and rows[0].get("c", 0) >= 1 and rows[0].get("title") == "t"
     if name == "batched_edges_present":
         return len(rows) == 1 and rows[0].get("belongs", 0) >= 1 and rows[0].get("child_of", 0) >= 1
-    good = [r for r in READBACKS if r["name"] == name][0]["good"]
+    good = [r for r in READBACKS + [DELETE_READBACK] if r["name"] == name][0]["good"]
     return rows == good
 
 
-def run_readbacks(fn: GraphFunction) -> List[Dict[str, Any]]:
+def run_readbacks(fn: GraphFunction, which: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     out = []
-    for rb in READBACKS:
+    for rb in (which if which is not None else READBACKS):
         try:
             rows = fn.query(rb["cypher"])
             out.append({"name": rb["name"], "ok": _readback_ok(rb["name"], rows), "rows": rows})
@@ -498,7 +510,8 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             evidence["seeded_labels"] = len(seed_statements(shapes))
             evidence["statement_shapes"] = run_shapes(
                 fn, shapes, rewrite=_seam_modules()[0].to_secondary_dialect,
-                between=lambda: evidence.__setitem__("readbacks", run_readbacks(fn)))
+                between=lambda: evidence.__setitem__("readbacks", run_readbacks(fn)),
+                after_delete=lambda: evidence.__setitem__("delete_readback", run_readbacks(fn, [DELETE_READBACK])))
         except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
     finally:
@@ -521,7 +534,9 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     # a write shape the seam would replay (a caller with a sink) and the engine rejects fails the run; a run whose shape
     # step could not run at all (no dual_write_form) fails too, since the writes are then unproven
     readbacks = evidence.get("readbacks") or []
-    evidence["readbacks_ok"] = bool(readbacks) and all(r["ok"] for r in readbacks)
+    deleted = evidence.get("delete_readback") or []
+    evidence["readbacks_ok"] = (bool(readbacks) and all(r["ok"] for r in readbacks)
+                                and bool(deleted) and all(r["ok"] for r in deleted))
     evidence["dual_write_writes_ok"] = dw is not None and not dw["gating_rejected"] and evidence["readbacks_ok"]
     evidence["passed"] = (all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
                           and evidence["scratch_empty"] and "cleanup_error" not in evidence

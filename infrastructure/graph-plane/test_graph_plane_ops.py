@@ -148,7 +148,7 @@ class StatementRunTests(unittest.TestCase):
                 return walk_rows
             if "queryNodes" in cypher:
                 return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
-            for rb in ops.READBACKS:
+            for rb in ops.READBACKS + [ops.DELETE_READBACK]:
                 if cypher == rb["cypher"]:
                     return outer.readback_rows.get(rb["name"], rb["good"])
             if cypher == "MATCH (n) RETURN count(n) AS c" or cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
@@ -508,6 +508,8 @@ class DualWriteFormTests(unittest.TestCase):
     def test_accepted_without_a_matching_read_back_fails_the_run(self):
         t = StatementRunTests()
         for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
+                          ("embedding_set", [{"has": False, "hash": None}]),
+                          ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
                           ("batched_edges_present", [{"belongs": 0, "child_of": 1}]),
                           ("relationship_upsert", [{"c": 0, "title": None}]), ("recipe_run", [])):
             t.readback_rows = {name: bad}
@@ -515,6 +517,33 @@ class DualWriteFormTests(unittest.TestCase):
             ev = ops.statement_run(fn, "abcdef123456")
             self.assertFalse(ev["readbacks_ok"], name)
             self.assertFalse(ev["passed"], name)
+
+    def test_an_engine_that_accepts_everything_and_stores_nothing_fails(self):
+        class Amnesiac(ops.GraphFunction):
+            """Answers the checks it can compute from the statement, accepts every write, remembers nothing."""
+
+            def __init__(self):
+                super().__init__("gamma", "s", invoke=lambda p: {})
+
+            def query(self, cypher, params=None, graph=None):
+                if cypher == ops.PATH_STATEMENT:
+                    return [{"hops": 2, "ids": ["A", "B", "C"]}]
+                if cypher == ops.WALK_STATEMENT:
+                    return [{"etype": t, "s": a, "e": b} for t, a, b in sorted(ops.WALK_EXPECTED)]
+                if "queryNodes" in cypher:
+                    return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
+                if cypher == ops.ID_PROBE:
+                    return [{"rid": 7}]
+                if "count(n) AS c" in cypher or "count(r) AS c" in cypher:
+                    return [{"c": 0}]
+                return []  # every write accepted, every read-back empty: nothing was stored
+
+        ev = ops.statement_run(Amnesiac(), "abcdef123456")
+        self.assertFalse(ev["readbacks_ok"])
+        self.assertFalse(ev["dual_write_writes_ok"])
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["statement_shapes"]["dual_write_form"]["gating_rejected"], [])  # no write was rejected
+        self.assertFalse(all(r["ok"] for r in ev["readbacks"]))
 
     def test_seeds_exist_before_the_shapes_and_deletes_run_last(self):
         import os
