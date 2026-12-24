@@ -1764,6 +1764,9 @@ def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str
     return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
 
 
+REL_UPDATE_LIST_MAX = 50
+
+
 def repair_rel_update_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
     """ENC-TSK-T85-0W: the properties of the ONE existing edge of a type between two ends are set from the export (SET x += r.props, never a
     removal), only while both ends are older than $start (or without updated_at), as in the other repair writes."""
@@ -1979,6 +1982,7 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             c["extra_counted_not_deleted"] += 1
     rel_creates: List[Dict[str, Any]] = []
     rel_updates: List[Dict[str, Any]] = []
+    rel_prop_only_fk: List[Dict[str, Any]] = []
     for rk in sorted(set(ex_rels) | set(fk_rels)):
         rtype, sl, sk, el, ek = rk
         c = cls["relationships"][rtype]
@@ -2006,14 +2010,26 @@ def _plan_repair(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, node_pa
             c["extra_counted_not_deleted"] += max(len(f) - len(e), 0)
         elif len(e) == 1 and len(f) == 1:
             # ENC-TSK-T85-0W: one edge on each side, other properties differ (weight, confidence, reason, provenance, is_inverse): the export's
-            # values are set on it (the left-out flow-weight properties are not sent), only while both ends are older than the export start
-            keep = {k: v for k, v in e[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
-            rel_updates.append({"rk": rk, "props": keep, "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
-                                "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
-            c["property_updated_from_export"] += 1
+            # values are set on it (the left-out flow-weight properties are not sent), only while both ends are older than the export start.
+            # graph_sync projects NO updated time on a relationship edge (only weight, confidence, reason, provenance, is_inverse, created_at),
+            # so an edge whose weight or confidence changed after the export start cannot be told from an old one: every planned update is
+            # listed in the evidence, so each can be checked against the log before the real run.
+            ex_p = {k: v for k, v in e[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
+            fk_p = {k: v for k, v in f[0]["props"].items() if k not in COMPARE_LEFT_OUT_PROPERTIES and v is not None}
+            only_fk = sorted(k for k in fk_p if k not in ex_p)
+            if only_fk:
+                # SET x += never removes a property: planning a write would leave the second pass red. Counted apart, with the names.
+                c["property_only_in_falkordb_not_planned"] += 1
+                rel_prop_only_fk.append({"type": rtype, "start": [sl, sk], "end": [el, ek], "properties": only_fk})
+            else:
+                names = sorted(k for k in ex_p if canonical_value(ex_p[k]) != canonical_value(fk_p.get(k)))
+                rel_updates.append({"rk": rk, "props": ex_p, "names": names,
+                                    "skp": ex_nodes[(sl, sk)][0]["kp"] if ex_nodes.get((sl, sk)) else "record_id",
+                                    "ekp": ex_nodes[(el, ek)][0]["kp"] if ex_nodes.get((el, ek)) else "record_id"})
+                c["property_updated_from_export"] += 1
         else:
             c["property_differences_counted_not_repaired"] += n_missing  # several edges of the type between the ends: counted only
-    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "rel_updates": rel_updates, "timing": timing,
+    return {"block": block, "start": start, "cls": cls, "node_repairs": node_repairs, "rel_creates": rel_creates, "rel_updates": rel_updates, "rel_prop_only_fk": rel_prop_only_fk, "timing": timing,
             "changed_since_export": {"nodes": len(changed_nodes)}}
 
 
@@ -2047,12 +2063,20 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                           "per_type": {k: dict(sorted(v.items())) for k, v in sorted(plan["cls"]["relationships"].items())},
                           "totals": _repair_totals(plan["cls"]), "would_write": {"nodes": len(plan["node_repairs"]),
                                                                                   "relationships": len(plan["rel_creates"])},
-                          "relationship_property_updates": {"would_write": len(plan["rel_updates"])},
+                          "relationship_property_updates": {
+                              "would_write": len(plan["rel_updates"]),
+                              "planned": [{"type": u["rk"][0], "start": [u["rk"][1], u["rk"][2]], "end": [u["rk"][3], u["rk"][4]], "differing_properties": u["names"]}
+                                          for u in plan["rel_updates"][:REL_UPDATE_LIST_MAX]],
+                              "planned_total": len(plan["rel_updates"]), "listed_max": REL_UPDATE_LIST_MAX,
+                              "property_only_in_falkordb_not_planned": {"total": len(plan["rel_prop_only_fk"]),
+                                                                        "listed": plan["rel_prop_only_fk"][:REL_UPDATE_LIST_MAX]}},
                           "deletes": 0, "timing": plan["timing"],
                           "rules": "export = truth; changed after the export START (nodes: updated_at; relationships: an end node changed, or created_at) "
                                    "is reported, not repaired; extra is counted, never deleted; no time property = not repaired; the flow-weight properties "
                                    "(flow_weight, last_watermark_epoch_ms, last_refresh) never make a node 'different' (the comparison counts them apart), "
-                                   "an existing relationship is never rewritten (flow_weight untouched), a relationship created because it was MISSING "
+                                   "an existing relationship is never rewritten EXCEPT a single edge whose non-flow properties differ (relationship_property_updates, "
+                                   "listed with its differing property names; graph_sync projects no updated time on an edge, so an edge changed after the "
+                                   "export start looks old: check the list against the log), a relationship created because it was MISSING "
                                    "carries the export's flow_weight, and a node repaired for another reason is written with ALL the export's properties, "
                                    "those three included"}
     if not apply:

@@ -1925,7 +1925,11 @@ class RepairFromExportTests(unittest.TestCase):
             ex_rels[0] = (t, a, b, dict(p, weight=0.8, flow_weight=0.2))
         eng, s3 = self._build(drift, export)
         dry = self._run(eng, s3)
-        self.assertEqual(dry["relationship_property_updates"], {"would_write": 1})
+        self.assertEqual(dry["relationship_property_updates"]["would_write"], 1)
+        self.assertEqual(dry["relationship_property_updates"]["planned_total"], 1)
+        item = dry["relationship_property_updates"]["planned"][0]
+        self.assertEqual(item["differing_properties"], ["weight"])                  # flow_weight is not among them
+        self.assertEqual((item["type"], len(item["start"]), len(item["end"])), ("RELATED_TO", 2, 2))
         self.assertEqual(dry["would_write"]["relationships"], 0)             # nothing is created
         done = self._run(eng, s3, apply=True)
         self.assertEqual(done["relationship_property_updates"]["written"], 1)
@@ -1933,6 +1937,22 @@ class RepairFromExportTests(unittest.TestCase):
         self.assertEqual(eng.rels[0][3]["weight"], 0.8)                      # the export's value is set
         self.assertEqual(eng.rels[0][3]["flow_weight"], 0.9)                 # the left-out property is not sent
         self.assertEqual(done["after"]["relationship_property_updates"], 0)
+
+    def test_a_property_only_on_the_engine_is_counted_apart_with_its_name_and_no_write_is_planned(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x"))                 # the engine holds a property the export does not have
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["relationship_property_updates"]["would_write"], 0)
+        only = ev["relationship_property_updates"]["property_only_in_falkordb_not_planned"]
+        self.assertEqual(only["total"], 1)
+        self.assertEqual(only["listed"][0]["properties"], ["stray"])
+        self.assertEqual(ev["totals"]["relationships"].get("property_only_in_falkordb_not_planned"), 1)
+        self.assertEqual(self._run(eng, s3, apply=True)["relationship_property_updates"]["written"], 0)
 
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
