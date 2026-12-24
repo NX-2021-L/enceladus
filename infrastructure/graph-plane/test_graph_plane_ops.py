@@ -261,6 +261,36 @@ class ShapesTests(unittest.TestCase):
         self.assertIn("syntax error", json.dumps(r))
 
 
+class FunctionSinkTests(unittest.TestCase):
+    def test_small_document_is_one_chunk_with_run_and_index(self):
+        sent = []
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: sent.append(p) or {"ok": True})
+        ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="function", fn=fn)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual((sent[0]["op"], sent[0]["seq"], sent[0]["total"], sent[0]["run_id"], sent[0]["command"]),
+                         ("evidence", 0, 1, "rid", "probe"))
+        self.assertEqual(json.loads(sent[0]["doc"]), {"a": 1})
+
+    def test_large_document_is_chunked_under_the_limit_and_reassembles(self):
+        sent = []
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: sent.append(p) or {"ok": True})
+        doc = {"rows": ["x" * 1000] * 400}
+        ops.emit("export-load", "rid", doc, None, out=io.StringIO(), sink="function", fn=fn)
+        self.assertGreater(len(sent), 2)
+        self.assertTrue(all(len(p["doc"]) <= 200_000 for p in sent))
+        self.assertEqual([p["seq"] for p in sent], list(range(len(sent))))
+        self.assertEqual(json.loads("".join(p["doc"] for p in sent)), doc)
+
+    def test_a_refused_chunk_raises(self):
+        fn = ops.GraphFunction("gamma", "s", invoke=lambda p: {"ok": False})
+        with self.assertRaises(RuntimeError):
+            ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="function", fn=fn)
+
+    def test_log_group_sink_needs_a_group(self):
+        with self.assertRaises(ValueError):
+            ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
+
+
 class EmitTests(unittest.TestCase):
     def test_log_events_written_to_stream(self):
         logs = MagicMock()

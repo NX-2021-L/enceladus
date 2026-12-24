@@ -77,12 +77,35 @@ class GraphFunction:
         self._invoke({"op": "health"})
 
 
+EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
+
+
+def send_evidence_via_function(fn: "GraphFunction", command: str, run_id: str, text: str) -> int:
+    """Send the evidence document through op=evidence of the graph function, which prints each chunk as one log line
+    (fixed prefix GRAPH_EVIDENCE) into its own log group. Returns the number of chunks. Raises when a chunk is refused."""
+    chunks = [text[i:i + EVIDENCE_CHUNK] for i in range(0, len(text), EVIDENCE_CHUNK)] or [""]
+    for seq, chunk in enumerate(chunks):
+        reply = fn._invoke({"op": "evidence", "doc": chunk, "seq": seq, "total": len(chunks),
+                            "run_id": run_id, "command": command})
+        if not (isinstance(reply, dict) and reply.get("ok")):
+            raise RuntimeError(f"evidence chunk {seq + 1}/{len(chunks)} was not accepted: {str(reply)[:200]}")
+    return len(chunks)
+
+
 def emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str],
-         logs_client: Any = None, out: Any = None, stream: Optional[str] = None) -> None:
+         logs_client: Any = None, out: Any = None, stream: Optional[str] = None,
+         sink: str = "stdout", fn: Optional["GraphFunction"] = None) -> None:
     text = json.dumps(evidence, indent=2, sort_keys=True, default=str)
     (out or sys.stdout).write(text + "\n")
-    if not log_group:
+    if sink == "function":
+        if fn is None:
+            raise ValueError("--evidence-sink function needs the graph function")
+        send_evidence_via_function(fn, command, run_id, text)
         return
+    if sink == "stdout" and not log_group:
+        return
+    if not log_group:
+        raise ValueError("--evidence-sink log-group needs --evidence-log-group")
     client = logs_client
     if client is None:
         import boto3
@@ -487,6 +510,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
         s.add_argument("--evidence-log-group", default="")
         s.add_argument("--evidence-stream", default="", help="default <command>/<run_id>")
+        s.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"],
+                       help="stdout always prints; function sends chunks through op=evidence of the graph function "
+                            "(its own log group, prefix GRAPH_EVIDENCE); log-group needs --evidence-log-group")
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -512,7 +538,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"could not run: {exc}", file=sys.stderr)
         return 2
-    emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None)
+    try:
+        emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
+             sink=a.evidence_sink, fn=fn)
+    except Exception as exc:  # noqa: BLE001 - the result was printed; a lost sink is an inability to report
+        print(f"evidence sink failed: {exc}", file=sys.stderr)
+        return 2
     return 0 if evidence.get("passed") in (True, None) else 1
 
 
