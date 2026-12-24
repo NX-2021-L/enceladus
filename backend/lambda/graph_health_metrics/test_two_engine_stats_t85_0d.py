@@ -7,8 +7,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 HERE = os.path.dirname(__file__)
+# This lambda's own folder comes FIRST so `lambda_function` is this one's; the modules it vendors through
+# .build_extras (graph_repo from graph_sync, dedup_convergence from graph_query_api) resolve from their owners,
+# appended LAST, as test_dedup_probe_i10 does. The file must pass alone, not only after another test loaded things.
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE, "..", "graph_sync"))
+sys.path.append(os.path.join(HERE, "..", "graph_sync"))
+sys.path.append(os.path.join(HERE, "..", "graph_query_api"))
 
 import graph_repo  # noqa: E402
 import lambda_function as lf  # noqa: E402
