@@ -59,6 +59,20 @@ def _rrow(eid, rtype, start, end, props, slabels, elabels):
             "end_labels": elabels, "start_key": "k", "end_key": "k"}
 
 
+# what the writer's collect_schema returns from Neo4j (SHOW CONSTRAINTS / SHOW INDEXES YIELD *), shortened to the fields that matter
+SOURCE_SCHEMA = {
+    "server": {"version": "5.26", "edition": "enterprise", "components": []},
+    "constraints": [{"name": "task_record_id", "type": "UNIQUENESS", "entityType": "NODE", "labelsOrTypes": ["Task"],
+                     "properties": ["record_id"]}],
+    "indexes": [{"name": "task_record_id", "type": "RANGE", "entityType": "NODE", "labelsOrTypes": ["Task"], "properties": ["record_id"]},
+                {"name": "issue_status", "type": "RANGE", "entityType": "NODE", "labelsOrTypes": ["Issue"], "properties": ["status"]},
+                {"name": "governed_task_embedding", "type": "VECTOR", "entityType": "NODE", "labelsOrTypes": ["Task"],
+                 "properties": ["embedding"]},
+                {"name": "governed_record_title_ft", "type": "FULLTEXT", "entityType": "NODE", "labelsOrTypes": ["Task", "Issue"],
+                 "properties": ["title"]}],
+    "vector_indexes": [], "labels": ["Task"], "relationship_types": [], "stable_key_order": [],
+}
+
 EID = {"1": "4:abc:1", "2": "4:abc:2", "3": "4:abc:3", "4": "4:abc:4"}
 
 
@@ -92,7 +106,7 @@ def _export(extra_rel=None, node_rows=None, rel_rows=None, env="gamma", bucket="
         return iter([nodes if cypher == w.NODE_PAGE_CYPHER else rels])
 
     with mock.patch.object(w, "_get_s3", return_value=s3), mock.patch.object(w, "iter_pages", side_effect=pages), \
-            mock.patch.object(w, "collect_schema", return_value={"server": {"version": "5.26"}}), \
+            mock.patch.object(w, "collect_schema", return_value=SOURCE_SCHEMA), \
             mock.patch.object(w, "_emit_metrics"):
         w._run_export(None, {"prefix": "neo4j-backups/", "env": env, "bucket": bucket}, {"NEO4J_URI": "neo4j+s://h.example"}, None,
                       _Stage())
@@ -208,6 +222,25 @@ class WriterFormatTests(unittest.TestCase):
         self.assertEqual(integ["nodes"]["lines_in_manifest"], 3)
         self.assertTrue(ev["export_consistent"])
         self.assertEqual(ev["endpoint_label_mismatches"]["count"], 0)
+
+    def test_the_dry_run_reports_what_the_source_graph_has_besides_data(self):
+        ev = ops.export_load(_Fn(GOOD), _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        sch = ev["source_schema"]
+        self.assertTrue(sch["available"])
+        self.assertEqual([c["name"] for c in sch["constraints"]], ["task_record_id"])
+        self.assertEqual(sch["vector_index_count"], 1)
+        self.assertEqual(sch["fulltext_index_count"], 1)
+        # the keys a constraint or a range index covers: what the second engine needs ordinary indexes on
+        self.assertEqual(sch["ordinary_lookup_keys"], [{"labels": ["Issue"], "properties": ["status"]},
+                                                        {"labels": ["Task"], "properties": ["record_id"]}])
+        self.assertTrue(ev["integrity"]["schema"]["size_and_sha256_match"])
+
+    def test_a_changed_schema_file_is_refused(self):
+        s3 = _export()
+        key = _run_prefix(s3) + "schema.json"
+        s3.files[key] = s3.files[key] + b" "
+        with self.assertRaises(ops.ExportFormatError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r", dry_run=True)
 
     def test_a_changed_manifest_is_refused(self):
         s3 = _export()

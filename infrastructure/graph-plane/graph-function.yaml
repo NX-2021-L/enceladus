@@ -135,6 +135,108 @@ Resources:
           import os
           import time
 
+          # Imports and the S3 client are built here, in the start phase (more CPU than a 256 MB invoke gets); the secret read and the
+          # connection stay lazy, so an unreachable host cannot break the start. Their milliseconds go out in one [GRAPH-COLD] line.
+          _T0 = time.time()
+          import boto3
+          from falkordb import FalkorDB
+
+          _IMPORT_MS = int((time.time() - _T0) * 1000)
+          _S3 = boto3.client("s3")
+          _S3_MS = int((time.time() - _T0) * 1000) - _IMPORT_MS
+          _state = {}
+          _MAX_EVIDENCE = 200000
+          # Must equal the ops script's EVIDENCE_COMMANDS and the workflow's command options (a test compares the three).
+          _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph")
+
+
+          def _db():
+              if "db" not in _state:
+                  t1 = time.time()
+                  body = _S3.get_object(Bucket=os.environ["AUTH_BUCKET"], Key=os.environ["AUTH_KEY"])["Body"].read()
+                  t2 = time.time()
+                  db = FalkorDB(
+                      host=os.environ["GRAPH_HOST"],
+                      port=int(os.environ["GRAPH_PORT"]),
+                      password=body.decode().strip(),
+                      socket_timeout=25,
+                  )
+                  db.connection.ping()
+                  print("[GRAPH-COLD] " + json.dumps({"import_ms": _IMPORT_MS, "s3_client_ms": _S3_MS, "secret_ms": int((t2 - t1) * 1000), "connect_ms": int((time.time() - t2) * 1000)}))
+                  _state["db"] = db
+              return _state["db"]
+
+
+          def _served(op, graph, ok, t0, err=""):
+              # The function's own record of every op it served: never parameters, never rows.
+              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err}))
+
+
+          def handler(event, context):
+              event = event or {}
+              op = event.get("op", "health")
+              if op == "evidence":
+                  # One chunk of an evidence document (JSON text) from the ops script: validated fields, size capped, one fixed prefix, so it
+                  # cannot pass for the engine's own record. A reader sorts the lines by run_id and seq and joins the doc strings.
+                  doc, seq, total = event.get("doc"), event.get("seq"), event.get("total")
+                  run_id, command = str(event.get("run_id", "")), str(event.get("command", ""))
+                  ok = isinstance(doc, str) and len(doc) <= _MAX_EVIDENCE
+                  ok = ok and isinstance(seq, int) and isinstance(total, int) and 0 <= seq < total <= 1000
+                  ok = ok and len(run_id) == 32 and all(c in "0123456789abcdef" for c in run_id)
+                  ok = ok and command in _COMMANDS
+                  if not ok:
+                      raise ValueError("bad evidence chunk")
+                  print("GRAPH_EVIDENCE " + json.dumps({"run_id": run_id, "seq": seq, "total": total, "command": command, "doc": doc}))
+                  return {"ok": True}
+              t0 = time.time()
+              graph = str(event.get("graph", ""))[:80] if op == "query" else ""
+              try:
+                  db = _db()
+                  if op == "health":
+                      db.connection.ping()
+                      out = {"ok": True}
+                  elif op == "query":
+                      res = db.select_graph(event["graph"]).query(event["cypher"], event.get("params") or {})
+                      out = json.loads(json.dumps({"header": res.header, "rows": res.result_set}, default=str))
+                  else:
+                      raise ValueError("unknown op: %s" % op)
+              except Exception as exc:
+                  _served(op, graph, False, t0, type(exc).__name__)
+                  raise
+              _served(op, graph, True, t0)
+              return out
+      Tags:
+        - { Key: plane, Value: !Ref Plane }
+
+  GraphFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: FunctionLogGroup
+    Properties:
+      FunctionName: !Sub "enceladus-graph-${Plane}-fn"
+      Description: In-network graph function. Direct invoke only. Ops health and query.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt FunctionRole.Arn
+      Layers: [!Ref ClientLayerArn]
+      VpcConfig:
+        SubnetIds: !Split [",", { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-FunctionSubnetIds" }]
+        SecurityGroupIds:
+          - { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-FunctionSecurityGroupId" }
+      Environment:
+        Variables:
+          GRAPH_HOST: !Ref HostEndpoint
+          GRAPH_PORT: "6379"
+          AUTH_BUCKET: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
+          AUTH_KEY: auth/engine
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import time
+
           import boto3
 
           _state = {}

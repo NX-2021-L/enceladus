@@ -6,6 +6,7 @@ import json
 import pathlib
 import types
 import unittest
+from unittest import mock
 
 _spec = importlib.util.spec_from_file_location("gpd", pathlib.Path(__file__).with_name("graph_plane_deploy.py"))
 gpd = importlib.util.module_from_spec(_spec)
@@ -165,13 +166,89 @@ class OpsWorkflowTests(unittest.TestCase):
         code = fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]
         self.assertLess(len(textwrap.dedent(code)), 4096)
 
-    def _handler(self):
+    def _ns(self, falkordb=None):
+        """The function's inline code, executed with stand-ins for boto3 and falkordb (it imports both at module level now)."""
+        import sys
         import textwrap
+        import types
+
         fn = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
-        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0]).replace("import boto3", "boto3 = None")
-        ns = {}
-        exec(code, ns)
-        return ns["handler"]
+        code = textwrap.dedent(fn.split("ZipFile: |\n", 1)[1].split("      Tags:", 1)[0])
+        calls = []
+        fake_boto3 = types.ModuleType("boto3")
+        fake_boto3.client = lambda name, **kw: calls.append(("client", name)) or types.SimpleNamespace(
+            get_object=lambda **k: calls.append(("get_object", k)) or {"Body": io.BytesIO(b"secret\n")})
+        fake_falkor = types.ModuleType("falkordb")
+        fake_falkor.FalkorDB = falkordb or (lambda **kw: calls.append(("FalkorDB", kw)) or types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True)))
+        saved = {k: sys.modules.get(k) for k in ("boto3", "falkordb")}
+        sys.modules["boto3"], sys.modules["falkordb"] = fake_boto3, fake_falkor
+        try:
+            ns = {}
+            exec(code, ns)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        ns["_calls"] = calls
+        return ns
+
+    ENV = {"AUTH_BUCKET": "b", "AUTH_KEY": "k", "GRAPH_HOST": "h", "GRAPH_PORT": "6379"}
+
+    def _handler(self):
+        return self._ns()["handler"]
+
+    def test_the_function_command_list_the_script_list_and_the_workflow_list_are_one_list(self):
+        import pathlib
+        import yaml
+        script = pathlib.Path(__file__).with_name("graph_plane_ops.py")
+        import graph_plane_ops as ops
+        wf = yaml.safe_load((self.root / ".github" / "workflows" / "graph-plane-deploy.yml").read_text())
+        inputs = wf.get(True, wf.get("on"))["workflow_dispatch"]["inputs"]
+        function_list = tuple(self._ns()["_COMMANDS"])
+        self.assertEqual(function_list, tuple(ops.EVIDENCE_COMMANDS))
+        self.assertEqual(set(function_list), set(inputs["command"]["options"]))
+        # and the function really accepts each of them (an evidence chunk for each is printed, not refused)
+        import contextlib
+        h = self._handler()
+        for command in ops.EVIDENCE_COMMANDS:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                h({"op": "evidence", "doc": "{}", "seq": 0, "total": 1, "run_id": "a" * 32, "command": command}, None)
+            self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
+        self.assertTrue(script.exists())
+
+    def test_the_imports_and_the_s3_client_are_built_at_start_and_the_connection_stays_lazy(self):
+        ns = self._ns()
+        names = [c[0] for c in ns["_calls"]]
+        self.assertEqual(names, ["client"])  # the S3 client exists after the start phase; no secret read, no connection yet
+        self.assertIn("_IMPORT_MS", ns)
+        self.assertIn("_S3_MS", ns)
+
+    def test_an_unreachable_host_breaks_the_call_and_not_the_start(self):
+        def boom(**kw):
+            raise OSError("host unreachable")
+
+        ns = self._ns(falkordb=boom)  # the start phase did not connect
+        with mock.patch.dict("os.environ", self.ENV):
+            with self.assertRaises(OSError):
+                ns["handler"]({"op": "health"}, None)
+
+    def test_the_first_call_logs_one_line_of_numbers_only(self):
+        import contextlib
+        import json as _json
+        ns = self._ns()
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(buf):
+            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True})
+            ns["handler"]({"op": "health"}, None)
+        cold = [line for line in buf.getvalue().splitlines() if line.startswith("[GRAPH-COLD]")]
+        self.assertEqual(len(cold), 1)  # once per container, not once per call
+        doc = _json.loads(cold[0].split(" ", 1)[1])
+        self.assertEqual(sorted(doc), ["connect_ms", "import_ms", "s3_client_ms", "secret_ms"])
+        self.assertTrue(all(isinstance(v, int) for v in doc.values()))
 
     def test_the_evidence_op_prints_one_prefixed_line_and_refuses_bad_chunks(self):
         import contextlib

@@ -43,6 +43,9 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+# The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
+# compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -681,6 +684,32 @@ def _need(doc: Dict[str, Any], keys: Tuple[str, ...], what: str) -> None:
         raise ExportFormatError(f"{what} lacks {missing} (the writer writes {list(keys)}; keys present: {sorted(doc)})")
 
 
+def summarize_schema(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the SOURCE graph has besides data, in the shape the engine side needs: constraints and indexes by name, type, label(s)
+    and properties. ``ordinary_lookup_keys`` are the (label, properties) that a constraint or a range index covers on the source:
+    the keys the second engine needs ordinary indexes on (the seam's MERGE and MATCH statements look nodes up by them)."""
+    if not schema:
+        return {"available": False}
+
+    def pick(rows: Any) -> List[Dict[str, Any]]:
+        out = []
+        for r in rows or []:
+            out.append({"name": r.get("name"), "type": r.get("type"), "entity": r.get("entityType"),
+                        "labels_or_types": r.get("labelsOrTypes"), "properties": r.get("properties")})
+        return out
+
+    constraints, indexes = pick(schema.get("constraints")), pick(schema.get("indexes"))
+    keys = sorted({(tuple(r["labels_or_types"] or []), tuple(r["properties"] or []))
+                   for r in constraints + indexes
+                   if str(r["type"] or "").upper() in ("UNIQUENESS", "NODE_KEY", "RANGE", "BTREE", "UNIQUE")
+                   and r["labels_or_types"] and r["properties"]})
+    return {"available": True, "constraints": constraints, "indexes": indexes,
+            "ordinary_lookup_keys": [{"labels": list(k[0]), "properties": list(k[1])} for k in keys],
+            "vector_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "VECTOR"),
+            "fulltext_index_count": sum(1 for r in indexes if str(r["type"] or "").upper() == "FULLTEXT"),
+            "server": schema.get("server", {}).get("version")}
+
+
 def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tuple[Dict[str, Any], bytes, bytes]:
     """latest.json -> manifest -> the two files, each checked against what the writer recorded BEFORE a row is counted: the
     manifest's sha256 against latest.json's, each file's size and sha256 against manifest.files. Returns the evidence block,
@@ -722,7 +751,16 @@ def read_export(s3: Any, bucket: str, prefix: str, plane: str = "gamma") -> Tupl
             raise ExportFormatError(f"{name} file {meta['key']} does not match the manifest (bytes {len(raw)} vs {meta['bytes']}, "
                                     f"sha256 match {ok_sha}): not counting any row")
         blobs[name] = raw
-    block = {"latest": {k: latest.get(k) for k in ("run_ts", "finished_at", "node_count", "rel_count", "manifest_key")},
+    schema = None
+    if "schema" in files:  # the writer records the source's constraints and indexes: read, verified, and reported (never loaded)
+        _need(files["schema"], ("key", "bytes", "sha256"), "manifest.files.schema")
+        sraw = s3.get_object(Bucket=bucket, Key=files["schema"]["key"])["Body"].read()
+        s_ok = len(sraw) == files["schema"]["bytes"] and hashlib.sha256(sraw).hexdigest() == files["schema"]["sha256"]
+        integrity["schema"] = {"key": files["schema"]["key"], "bytes": len(sraw), "size_and_sha256_match": s_ok}
+        if not s_ok:
+            raise ExportFormatError(f"schema file {files['schema']['key']} does not match the manifest: not reading it")
+        schema = json.loads(sraw)
+    block = {"schema": schema, "latest": {k: latest.get(k) for k in ("run_ts", "finished_at", "node_count", "rel_count", "manifest_key")},
              "integrity": integrity, "manifest": manifest}
     return block, blobs["nodes"], blobs["relationships"]
 
@@ -845,6 +883,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
                                 "run_prefix": run_prefix, "latest": block["latest"], "integrity": block["integrity"],
                                 "source": manifest.get("source"),
+                                "source_schema": summarize_schema(block["schema"]),
                                 "manifest_counts": {
                                     "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
                                     "per_label": manifest.get("per_label_counts"),
