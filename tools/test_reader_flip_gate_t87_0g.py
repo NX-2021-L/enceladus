@@ -149,16 +149,6 @@ class RenderedPlaneTests(unittest.TestCase):
         prod[v]["env"].update({"GRAPH_ENGINE": "falkordb", "GRAPH_DUAL_WRITE_GRAPH": "x", "FALKORDB_FUNCTION_NAME": "x"})
         self.assertTrue(G.evaluate_plane("prod", "neo4j", prod)[0])
 
-    def test_the_live_transition_accepts_a_flipped_reader_one_step_ahead_of_the_rest(self):
-        names = G.caller_function_names(G.COMPUTE_TEMPLATE, env_file(self.tmp.name, "dual-write"), self.empty)
-        live = {n: {"env": {"GRAPH_ENGINE": "dual-write"}, "layers": []} for n in names}
-        flips = frozenset({"devops-graph-query-api-gamma"})
-        live["devops-graph-query-api-gamma"]["env"]["GRAPH_ENGINE"] = "falkordb"
-        self.assertEqual(G.evaluate_gamma_transition("dual-write", names, live, [], flips)[0], [])
-        self.assertTrue(G.evaluate_gamma_transition("dual-write", names, live, [])[0])   # without the flip it is a mix of stages
-        live["devops-graph-query-api-gamma"]["env"]["GRAPH_ENGINE"] = "neo4j"           # the flipped reader two steps behind its declared stage
-        self.assertTrue(any("jump" in x for x in G.evaluate_gamma_transition("dual-write", names, live, [], flips)[0]))
-
     def test_the_shape_check_passes_on_the_real_template(self):
         import cfn_env_resolver as R
         self.assertEqual(G.check_template_shape(R.load_template(G.COMPUTE_TEMPLATE)), [])
@@ -166,3 +156,97 @@ class RenderedPlaneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReaderTransitionTests(unittest.TestCase):
+    """The compute plan job runs the live gate BEFORE the change set. A flip, a second flip and a flip back must all be deployable,
+    one reader per deploy, and never together with a stage move (ENC-TSK-T87-0G, the lead's rules)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.names = G.caller_function_names(G.COMPUTE_TEMPLATE)
+        cls.writer = "devops-graph-sync-gamma"
+        cls.readers = {k: G.reader_function_name(k) for k in G.READERS}
+
+    def live(self, stage, flipped=(), **at):
+        """Live gamma: every caller at `stage`; the readers in `flipped` at falkordb with both settings; `at` overrides a function's stage."""
+        def cfg(st, both=False):
+            env = {"GRAPH_ENGINE": st, "FALKORDB_FUNCTION_NAME": "enceladus-graph-gamma-fn"}
+            if both:
+                env["GRAPH_DUAL_WRITE_GRAPH"] = "enceladus"
+            return {"env": env, "layers": []} if st != "neo4j" else {"env": {}, "layers": []}
+        out = {n: cfg(stage) for n in self.names}
+        for k in flipped:
+            out[self.readers[k]] = cfg("falkordb", both=True)
+        for n, st in at.items():
+            out[n] = cfg(st)
+        return out
+
+    def judge(self, declared, live, flips=()):
+        return G.evaluate_gamma_transition(declared, self.names, live, [], frozenset(self.readers[k] for k in flips))
+
+    def test_the_first_flip_and_a_redeploy_while_flipped_pass(self):
+        f, line = self.judge("dual-write", self.live("dual-write"), flips=["graph_query_api"])
+        self.assertEqual(f, [])
+        self.assertIn("reader devops-graph-query-api-gamma flip", line)
+        f, line = self.judge("dual-write", self.live("dual-write", flipped=["graph_query_api"]), flips=["graph_query_api"])
+        self.assertEqual((f, line.endswith("move: no move")), ([], True))
+
+    def test_a_second_flip_passes_while_the_first_stays_flipped(self):
+        f, line = self.judge("dual-write", self.live("dual-write", flipped=["graph_query_api"]), flips=["graph_query_api", "graph_health_metrics"])
+        self.assertEqual(f, [])
+        self.assertIn("reader enceladus-graph-health-metrics-gamma flip", line)
+
+    def test_a_flip_back_passes_alone_and_with_the_other_reader_staying_flipped(self):
+        f, line = self.judge("dual-write", self.live("dual-write", flipped=["graph_query_api"]), flips=[])
+        self.assertEqual(f, [])
+        self.assertIn("reader devops-graph-query-api-gamma flip back", line)
+        live = self.live("dual-write", flipped=["graph_query_api", "graph_health_metrics"])
+        f, line = self.judge("dual-write", live, flips=["graph_health_metrics"])               # flip back of one of two
+        self.assertEqual(f, [])
+        self.assertIn("reader devops-graph-query-api-gamma flip back", line)
+
+    def test_two_readers_in_one_deploy_fail_and_the_line_names_them(self):
+        f, _ = self.judge("dual-write", self.live("dual-write"), flips=["graph_query_api", "neo4j_backup"])
+        self.assertTrue(any("more than one reader" in x and "devops-graph-query-api-gamma" in x and "enceladus-neo4j-backup-gamma" in x for x in f), f)
+        f, _ = self.judge("dual-write", self.live("dual-write", flipped=["graph_query_api", "neo4j_backup"]), flips=[])   # two flip backs
+        self.assertTrue(any("more than one reader" in x for x in f), f)
+
+    def test_the_stage_and_a_reader_in_one_deploy_fail(self):
+        f, _ = self.judge("dual-write", self.live("neo4j"), flips=["graph_query_api"])
+        self.assertTrue(any("plane stage neo4j->dual-write and also the reader" in x and "devops-graph-query-api-gamma" in x for x in f), f)
+        f, line = self.judge("dual-write", self.live("neo4j"), flips=["graph_query_api", "neo4j_backup"])   # the stage and two readers
+        self.assertTrue(any("and also the reader" in x and "enceladus-neo4j-backup-gamma" in x for x in f), f)
+        # not a conflict: at declared falkordb every reader is at the plane stage anyway, so a flip is redundant and moves nothing
+        self.assertEqual(self.judge("falkordb", self.live("dual-write", flipped=["graph_query_api"]), flips=["graph_health_metrics"])[0], [])
+        # the plane goes back a stage while a reader stays flipped: only the stage moves
+        f, line = self.judge("dual-write", self.live("falkordb"), flips=["graph_query_api"])
+        self.assertEqual(f, [])
+
+    def test_the_stage_alone_moves_with_readers_following_it_or_staying_flipped(self):
+        self.assertEqual(self.judge("dual-write", self.live("neo4j"))[0], [])
+        self.assertEqual(self.judge("falkordb", self.live("dual-write", flipped=["graph_query_api"]), flips=["graph_query_api"])[0], [])
+        f, line = self.judge("dual-write", self.live("falkordb"))                                 # the way back of the whole plane
+        self.assertEqual(f, [])
+        self.assertIn("stage falkordb->dual-write", line)
+
+    def test_an_incoherent_reader_fails(self):
+        f, _ = self.judge("dual-write", self.live("dual-write", **{self.readers["graph_query_api"]: "neo4j"}))
+        self.assertTrue(any("reader devops-graph-query-api-gamma is at 'neo4j' while graph_sync is at 'dual-write'" in x for x in f), f)
+        live = self.live("dual-write")
+        live[self.readers["neo4j_backup"]] = {"env": {"GRAPH_ENGINE": "falkordb"}, "layers": []}      # falkordb without both settings
+        f, _ = self.judge("dual-write", live)
+        self.assertTrue(any("needs both settings" in x for x in f), f)
+        live = self.live("dual-write")
+        live[self.writer] = {"env": {"GRAPH_ENGINE": "banana"}, "layers": []}
+        self.assertTrue(self.judge("dual-write", live)[0])
+
+    def test_graph_sync_alone_is_judged_against_the_declared_stage_by_one_step(self):
+        self.assertTrue(self.judge("falkordb", self.live("neo4j"))[0])                              # a jump over a stage
+        self.assertEqual(self.judge("falkordb", self.live("dual-write"))[0], [])
+
+    def test_the_strict_live_mode_after_the_apply_stays_exact(self):
+        fl = frozenset({self.readers["graph_query_api"]})
+        live = self.live("dual-write", flipped=["graph_query_api"])
+        self.assertEqual(G.evaluate_plane("gamma", "dual-write", live, fl)[0], [])
+        self.assertTrue(G.evaluate_plane("gamma", "dual-write", live, frozenset())[0])               # live flipped, file says nothing: exact mode fails

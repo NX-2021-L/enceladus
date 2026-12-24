@@ -348,18 +348,18 @@ class PreDeployTransitionTests(unittest.TestCase):
     def test_forward_declared_dual_write_live_still_neo4j_is_a_transition(self):
         f, line = self.judge("dual-write", self.live("neo4j"))
         self.assertEqual(f, [])
-        self.assertEqual(line, "TRANSITION gamma live=neo4j declared=dual-write")
+        self.assertEqual(line, "TRANSITION gamma live=neo4j declared=dual-write move: stage neo4j->dual-write")
 
     def test_backward_declared_neo4j_live_still_dual_write_is_a_transition(self):
         f, line = self.judge("neo4j", self.live("dual-write"))
         self.assertEqual(f, [])
-        self.assertEqual(line, "TRANSITION gamma live=dual-write declared=neo4j")
+        self.assertEqual(line, "TRANSITION gamma live=dual-write declared=neo4j move: stage dual-write->neo4j")
 
     def test_declared_equals_live_passes_at_every_stage(self):
         for st in G.STAGE_ORDER:
             f, line = self.judge(st, self.live(st))
             self.assertEqual(f, [], st)
-            self.assertEqual(line, f"TRANSITION gamma live={st} declared={st}")
+            self.assertEqual(line, f"TRANSITION gamma live={st} declared={st} move: no move")
 
     def test_the_next_step_from_dual_write_to_falkordb_is_a_transition_both_ways(self):
         self.assertEqual(self.judge("falkordb", self.live("dual-write"))[0], [])
@@ -371,8 +371,7 @@ class PreDeployTransitionTests(unittest.TestCase):
         for declared in ("neo4j", "dual-write"):
             f, line = self.judge(declared, live)
             self.assertTrue(f, declared)
-            self.assertIn("different stages", " ".join(f))
-            self.assertIn("live=mixed", line)
+            self.assertIn("while graph_sync is at 'neo4j'", " ".join(f))   # a reader that is not at the plane's live stage
 
     def test_a_jump_over_a_stage_fails_both_ways(self):
         self.assertTrue(self.judge("falkordb", self.live("neo4j"))[0])

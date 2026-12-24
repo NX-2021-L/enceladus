@@ -203,40 +203,64 @@ def caller_function_names(template_path: Path, env_file: Optional[Path] = None, 
 
 def evaluate_gamma_transition(declared: str, callers: List[str], live: Dict[str, Dict[str, Any]], missing: List[str],
                               flips: frozenset = frozenset()) -> Tuple[List[str], str]:
-    """PRE-DEPLOY, live GAMMA only (the compute plan job runs before the change set that moves the stage, so the live plane is allowed to
-    be one step away from the declared stage). Accepted: all graph callers at the declared stage, or all of them at the stage directly
-    before or after it. Fails: a mix of stages, an unknown value, a jump over a stage, a caller that cannot be read, a signal on any
-    other function. ENC-TSK-T87-0G: a reader the reader file flips is judged against falkordb (its own declared stage) and the rest
-    against the plane stage, each group coherent and at most one step away. Returns (failures, the one TRANSITION line)."""
+    """PRE-DEPLOY, live GAMMA only (the compute plan job runs before the change set, so the live plane may be one step from the declared
+    state). Rules (ENC-TSK-T87-0G, the lead's):
+      1. graph_sync alone gives the plane's live stage; it is judged against the declared stage: the same, or one step.
+      2. Each of the four readers is judged by itself. Live allowed: the plane's live stage, or falkordb WITH both settings (a flipped
+         reader, whether the reader file still names it or not). Anything else fails (a reader at neo4j while graph_sync is at dual-write).
+      3. One deploy moves EITHER the plane's stage OR at most ONE reader (a flip or a flip back), never both and never two readers. More fails
+         with a line that names them. A reader that follows the plane's own move is not a reader move.
+      4. The TRANSITION line names the reader that moves and its direction.
+    A signal on any other function fails, as does a caller that cannot be read. The strict --live mode after the apply stays exact."""
     failures: List[str] = []
     if declared not in STAGE_ORDER:
         return [f"gamma (live): the declared stage {declared!r} is not one of {', '.join(STAGE_ORDER)}"], f"TRANSITION gamma live=? declared={declared}"
-    stages = {}
+    readers = {reader_function_name(k): k for k in READERS}
+    writer = [n for n in callers if n not in readers]
+    stages: Dict[str, Optional[str]] = {}
     for name in callers:
         if name in missing or name not in live:
             failures.append(f"gamma (live): graph caller {name} cannot be read (not deployed), so the transition cannot be proven")
             continue
         stages[name] = live_stage_of(live[name])
-    unknown = sorted(n for n, st in stages.items() if st is None)
-    for n in unknown:
+    for n in sorted(n for n, st in stages.items() if st is None):
         failures.append(f"gamma (live): {n} carries an engine signal that is not a stage ({json.dumps(signals(live[n].get('env') or {}, live[n].get('layers') or []), sort_keys=True)})")
-    labels = []
-    for group, want, tag in ((sorted(n for n in stages if n not in flips), declared, ""), (sorted(n for n in stages if n in flips), "falkordb", " (flipped readers)")):
-        known = {stages[n] for n in group if stages[n] is not None}
-        if not group:
-            continue
-        if not unknown and len(known) > 1:
-            failures.append(f"gamma (live): the graph callers{tag} are at different stages: " + ", ".join(f"{n}={stages[n]}" for n in group))
-        label = next(iter(known)) if len(known) == 1 and not any(stages[n] is None for n in group) else ("mixed" if known else "unknown")
-        if len(known) == 1 and not any(stages[n] is None for n in group) and abs(STAGE_ORDER.index(label) - STAGE_ORDER.index(want)) > 1:
-            failures.append(f"gamma (live): the callers{tag} are at {label!r} and the declared stage is {want!r}: a jump over a stage is never a transition")
-        labels.append(label if not tag else f"flipped:{label}")
-    live_label = labels[0] if labels else "unknown"
+    # 1. the writer gives the plane's live stage
+    ls: Optional[str] = None
+    if len(writer) == 1 and stages.get(writer[0]) is not None:
+        ls = stages[writer[0]]
+        if abs(STAGE_ORDER.index(ls) - STAGE_ORDER.index(declared)) > 1:
+            failures.append(f"gamma (live): graph_sync is at {ls!r} and the declared stage is {declared!r}: a jump over a stage is never a transition")
+    elif len(writer) != 1:
+        failures.append(f"gamma (live): expected exactly one writer among the graph callers, found {sorted(writer)}")
+    stage_moves = ls is not None and ls != declared
+    # 2. each reader by itself
+    moves: List[Tuple[str, str]] = []
+    if ls is not None:
+        for name in sorted(n for n in callers if n in readers and stages.get(n) is not None):
+            st = stages[name]
+            env = (live.get(name) or {}).get("env") or {}
+            flipped_live = st == "falkordb" and ls != "falkordb"
+            if st != ls and not (st == "falkordb" and DUAL_WRITE_VAR in env and "FALKORDB_FUNCTION_NAME" in env):
+                failures.append(f"gamma (live): reader {name} is at {st!r} while graph_sync is at {ls!r}"
+                                + (" and a reader at falkordb needs both settings" if st == "falkordb" else ""))
+                continue
+            target = "falkordb" if name in flips else declared
+            follows_plane = stage_moves and st == ls and target == declared
+            if st != target and not follows_plane:
+                moves.append((name, "flip" if target == "falkordb" else "flip back"))
+    # 3. one deploy: the stage or at most one reader
+    if stage_moves and moves:
+        failures.append("gamma (live): this deploy moves the plane stage " + f"{ls}->{declared}" + " and also the reader(s) "
+                        + ", ".join(f"{n} ({d})" for n, d in moves) + ": one deploy moves the stage OR one reader, never both")
+    elif len(moves) > 1:
+        failures.append("gamma (live): this deploy moves more than one reader: " + ", ".join(f"{n} ({d})" for n, d in moves) + ": one reader per deploy")
     for name, fn in sorted(live.items()):
         if name not in callers and has_signal(signals(fn.get("env") or {}, fn.get("layers") or [])):
             failures.append(f"gamma (live): {name} is not a graph caller but carries {json.dumps(signals(fn.get('env') or {}, fn.get('layers') or []), sort_keys=True)}")
-    extra = (" flipped=" + ",".join(sorted(flips))) if flips else ""
-    return failures, f"TRANSITION gamma live={live_label} declared={declared}{extra}"
+    # 4. the line
+    what = ("stage " + f"{ls}->{declared}") if stage_moves else ("reader " + "; ".join(f"{n} {d}" for n, d in moves) if moves else "no move")
+    return failures, f"TRANSITION gamma live={ls if ls else 'unknown'} declared={declared} move: {what}"
 
 
 def evaluate_live_plane(plane: str, expected: Dict[str, str], live: Dict[str, Dict[str, Any]], missing: List[str], pre_deploy: bool,

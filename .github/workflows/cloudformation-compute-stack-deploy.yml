@@ -525,10 +525,11 @@ jobs:
             read_reader() {
               local key="$1" n val
               n="$(grep -c "^${key}:" "${READER_FILE}" || true)"
-              [ "${n}" = "1" ] || { echo "::error::${READER_FILE} must name ${key} exactly once (found ${n})"; exit 1; }
+              [ "${n}" = "1" ] || { echo "::error::${READER_FILE} must name ${key} exactly once (found ${n})" >&2; exit 1; }
+              grep -Eq "^${key}:[[:space:]]*(\"(falkordb)?\"|(falkordb)?)[[:space:]]*(#.*)?\$" "${READER_FILE}" || { echo "::error::${READER_FILE} ${key} is not empty or falkordb (line: $(grep "^${key}:" "${READER_FILE}"))" >&2; exit 1; }
               val="$(sed -n "s/^${key}:[[:space:]]*\"\{0,1\}\([A-Za-z0-9-]*\)\"\{0,1\}[[:space:]]*\(#.*\)\{0,1\}\$/\1/p" "${READER_FILE}" | head -1)"
-              case "${val}" in ""|falkordb) ;; *) echo "::error::${READER_FILE} ${key} is '${val}', not empty or falkordb"; exit 1;; esac
-              if [ "${val}" = "falkordb" ] && [ "${GRAPH_ENGINE_STAGE}" = "neo4j" ]; then echo "::error::${READER_FILE} flips ${key} while envs/gamma.yaml graph_engine_stage is neo4j"; exit 1; fi
+              case "${val}" in ""|falkordb) ;; *) echo "::error::${READER_FILE} ${key} is '${val}', not empty or falkordb" >&2; exit 1;; esac
+              if [ "${val}" = "falkordb" ] && [ "${GRAPH_ENGINE_STAGE}" = "neo4j" ]; then echo "::error::${READER_FILE} flips ${key} while envs/gamma.yaml graph_engine_stage is neo4j" >&2; exit 1; fi
               printf '%s' "${val}"
             }
             READER_GRAPH_QUERY_API="$(read_reader graph_query_api)"

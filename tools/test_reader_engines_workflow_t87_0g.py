@@ -60,6 +60,20 @@ class ReaderFileTests(unittest.TestCase):
         self.assertNotEqual(run(None, "-gamma")[0], 0)                                                  # no file on gamma
         self.assertNotEqual(run(file_with(prod_health_monitor="falkordb"), "-gamma", graph="")[0], 0)   # a flip without the graph key
 
+    def test_a_refusal_says_why_on_stderr_and_a_line_that_does_not_match_is_refused(self):
+        rc, out, both = run(file_with(graph_query_api="falkordb"), "-gamma", stage="neo4j")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("flips graph_query_api while envs/gamma.yaml graph_engine_stage is neo4j", both)
+        for bad in ('graph_query_api: "falkordb_x"\n', 'graph_query_api: falkordb_x\n', 'graph_query_api: "falkor"\n'):
+            text = bad + "".join(f'{k}: ""\n' for k in FIVE[1:])
+            rc, out, both = run(text, "-gamma")
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("graph_query_api is not empty or falkordb", both, bad)
+        rc, out, both = run(file_with(graph_query_api="dual-write"), "-gamma")
+        self.assertIn("not empty or falkordb", both)
+        rc, out, both = run(file_with() + 'graph_query_api: "falkordb"\n', "-gamma")
+        self.assertIn("exactly once", both)
+
     def test_all_four_parameters_are_passed_to_the_deploy(self):
         text = WORKFLOW.read_text()
         for name, var in (("GraphQueryApiReadEngine", "READER_GRAPH_QUERY_API"), ("GraphHealthMetricsReadEngine", "READER_GRAPH_HEALTH_METRICS"),
