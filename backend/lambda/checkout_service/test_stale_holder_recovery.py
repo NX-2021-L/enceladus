@@ -321,7 +321,8 @@ class RoutingWiringTests(RecoveryBase):
         event = {
             "requestContext": {"http": {"method": "POST", "path":
                                          "/api/v1/checkout/enceladus/task/ENC-TSK-999/recover"}},
-            "headers": {"x-internal-api-key": os.environ.get("INTERNAL_API_KEY", "")},
+            "headers": {"x-internal-api-key": os.environ.get("INTERNAL_API_KEY", ""),
+                        "content-type": "application/json"},
             "body": json.dumps({"provider": CALLER, "sci": VALID_SCI}),
         }
         with mock.patch.object(checkout_lambda, "_is_authenticated", return_value=True), \
