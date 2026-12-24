@@ -3,7 +3,7 @@ import type { ProjectSummary } from '../api/projects'
 import { OpChip, UrgencyBadge, isCheckedOut } from '../components/Pill'
 import { RecordCard } from '../components/RecordCard'
 import { formatRelativeTime } from '../format/relativeTime'
-import { documentHref, recordHrefForType } from '../routes/recordLink'
+import { feedRecordHref } from '../routes/feedRecordTypes'
 import type { SearchResultHit } from '../types/search'
 import { SignalReadout } from '@io-kit/search/react'
 import type { SignalAvailability, SignalEvidence } from '@io-kit/search'
@@ -28,8 +28,8 @@ export interface FeedRowContext {
  */
 export function renderFeedRow(hit: SearchResultHit, cx: FeedRowContext) {
   const project = hit.projectId || resolveProjectFromRecordId(hit.recordId, cx.projects) || 'enceladus'
-  const href =
-    hit.recordType === 'document' ? documentHref(hit.recordId) : recordHrefForType(project, hit.recordType, hit.recordId)
+  // ENC-ISS-992: null for a type without a page of its own; the card is then plain text, never a dead link.
+  const href = feedRecordHref(project, hit.recordType, hit.recordId)
   // Feed shows checked out only; checked in is the routine state and appears on the detail page (spec 6.3).
   const held = isCheckedOut(hit.checkoutState)
   const { isWide, selectedHit } = cx
@@ -53,7 +53,9 @@ export function renderFeedRow(hit: SearchResultHit, cx: FeedRowContext) {
       }
       {...(isWide
         ? { selected: selectedHit?.recordId === hit.recordId, onSelect: () => cx.onSelect(hit) }
-        : { href, onSelect: () => cx.onLeave() })}
+        : href
+          ? { href, onSelect: () => cx.onLeave() }
+          : {})}
     />
   )
   const evidence = cx.evidenceFor(hit.recordId)

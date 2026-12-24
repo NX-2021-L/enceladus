@@ -1,10 +1,15 @@
-import { Suspense, type ComponentType } from 'react'
+import { lazy, Suspense, type ComponentType } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { Container, Header, Box } from '../design-system'
+import { PaneErrorBoundary } from '../components/PaneErrorBoundary'
 import { SkeletonCard } from '../components/SkeletonCard'
 import { recordQueryOptions } from '../api/queryOptions'
 import { getPrimitive } from '../primitives/registry'
 import type { SearchResultHit } from '../types/search'
+import { FEED_RECORD_TYPES, feedRecordHref, isPrimitiveFeedType, knownFeedType } from './feedRecordTypes'
+
+const EscalationPane = lazy(() => import('./EscalationPane').then((m) => ({ default: m.EscalationPane })))
 
 /**
  * FeedReadingPane -- the wide-viewport master-detail hub (FTR-128 AC-18,
@@ -20,6 +25,9 @@ import type { SearchResultHit } from '../types/search'
  * because this pane reuses the primitives verbatim rather than re-rendering
  * the description itself, it inherits that upgrade automatically on the next
  * rebase with no changes needed here.
+ *
+ * ENC-ISS-992: a feed row can be any record type (see feedRecordTypes.ts). An escalation opens as its card, a type
+ * without a renderer as one plain line, and an error while drawing stays inside the pane.
  */
 export function FeedReadingPane({ hit }: { hit: SearchResultHit | null }) {
   if (!hit) {
@@ -30,7 +38,43 @@ export function FeedReadingPane({ hit }: { hit: SearchResultHit | null }) {
     )
   }
 
-  return <FeedReadingPaneRecord key={`${hit.recordType}:${hit.recordId}`} hit={hit} />
+  return (
+    <PaneErrorBoundary
+      key={`${hit.recordType}:${hit.recordId}`}
+      fallback={<PaneLine hit={hit} text={`${hit.recordId} can't be shown here.`} />}
+    >
+      <FeedReadingPaneRow hit={hit} />
+    </PaneErrorBoundary>
+  )
+}
+
+/** The row's type is an open string at run time, so it is looked up here before any per-type registry is touched. */
+function FeedReadingPaneRow({ hit }: { hit: SearchResultHit }) {
+  const type = knownFeedType(hit.recordType)
+  if (type && isPrimitiveFeedType(type)) return <FeedReadingPaneRecord hit={{ ...hit, recordType: type }} />
+  if (type === 'escalation') {
+    return (
+      <Suspense fallback={<SkeletonCard label="Loading escalation" />}>
+        <EscalationPane projectId={hit.projectId || 'enceladus'} escalationId={hit.recordId} />
+      </Suspense>
+    )
+  }
+  const noun = type ? FEED_RECORD_TYPES[type]!.noun : 'a kind of record this app does not know'
+  return <PaneLine hit={hit} text={`${hit.recordId} is ${noun}. It has no preview here.`} />
+}
+
+function PaneLine({ hit, text }: { hit: SearchResultHit; text: string }) {
+  const href = feedRecordHref(hit.projectId || 'enceladus', hit.recordType, hit.recordId)
+  return (
+    <Container header={<Header variant="h3">{hit.title || hit.recordId}</Header>}>
+      <Box variant="p">{text}</Box>
+      {href ? (
+        <Link to={href} className="feed-route__pane-link">
+          Open its page
+        </Link>
+      ) : null}
+    </Container>
+  )
 }
 
 function FeedReadingPaneRecord({ hit }: { hit: SearchResultHit }) {
