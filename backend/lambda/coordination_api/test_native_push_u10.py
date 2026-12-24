@@ -10,6 +10,7 @@ from botocore.exceptions import ClientError
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_notifications_v2_q83 import Base as _NotifyBase, lf  # noqa: E402
+from test_escalation_decision_j70 import _escalation_item  # noqa: E402
 import native_push  # noqa: E402
 import notify_v2  # noqa: E402
 
@@ -158,3 +159,117 @@ class TestRegistration(NativeBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEscalationFanout(NativeBase):
+    ENABLED = {"types": {"escalation": {"enabled": True, "min_risk": "low"}}, "detail": "detailed"}
+
+    def setUp(self):
+        super().setUp()
+        self.item = _escalation_item()
+        self.web_bytes = []
+        for patch in (
+            mock.patch.object(lf, "_read_escalation_item", side_effect=lambda p, e: dict(self.item)),
+            mock.patch.object(notify_v2, "_notify_pending_count", return_value=2),
+            mock.patch.object(lf._webpush, "encrypt_aes128gcm",
+                              side_effect=lambda data, *a: self.web_bytes.append(data) or b"x"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def enable(self, device_id, prefs=None):
+        code, out = self.call("PUT", f"devices/{device_id}/preferences", prefs or self.ENABLED)
+        self.assertEqual(200, code, out)
+
+    def push(self):
+        return notify_v2._handle_escalation_push_sns({"Records": [{"Sns": {"MessageAttributes": {
+            "escalation_event": {"Value": "requested"}, "escalation_id": {"Value": "ENC-ESC-001"},
+            "project_id": {"Value": "enceladus"}}}}]})["sent"]
+
+    def native_device(self, prefs=None, **over):
+        device_id = self.register(**over)
+        self.enable(device_id, prefs)
+        return device_id
+
+    def test_payload_shape(self):
+        etag = lf._gate_etag_norm(lf._escalation_etag(dict(self.item)))
+        self.native_device()
+        self.assertEqual(1, self.push())
+        (sent,) = self.sns.published
+        self.assertEqual("json", sent["MessageStructure"])
+        self.assertIn(":endpoint/APNS_SANDBOX/", sent["TargetArn"])
+        message = json.loads(sent["Message"])
+        self.assertEqual({"default", "APNS_SANDBOX"}, set(message))
+        apns = json.loads(message["APNS_SANDBOX"])
+        self.assertEqual({"space": "space-test", "category": "escalation",
+                          "notification_id": f"escalation:enceladus:ENC-ESC-001:{etag}",
+                          "open": "/escalations/ENC-ESC-001"}, apns["spaces"])
+        self.assertEqual("space-test.escalation", apns["aps"]["category"])
+        self.assertEqual("enceladus", apns["aps"]["thread-id"])
+        self.assertEqual("default", apns["aps"]["sound"])
+        self.assertEqual({"title", "body"}, set(apns["aps"]["alert"]))
+        attrs = sent["MessageAttributes"]
+        self.assertEqual("alert", attrs["AWS.SNS.MOBILE.APNS.PUSH_TYPE"]["StringValue"])
+        self.assertEqual("10", attrs["AWS.SNS.MOBILE.APNS.PRIORITY"]["StringValue"])
+
+    def test_production_device_uses_apns_key(self):
+        self.native_device(environment="production")
+        self.push()
+        self.assertEqual({"default", "APNS"}, set(json.loads(self.sns.published[0]["Message"])))
+
+    def test_generic_detail_hides_the_summary(self):
+        self.native_device({**self.ENABLED, "detail": "generic"})
+        self.push()
+        apns = json.loads(json.loads(self.sns.published[0]["Message"])["APNS_SANDBOX"])
+        self.assertEqual("New escalation awaiting your decision", apns["aps"]["alert"]["body"])
+
+    def test_disabled_risk_and_status_gates(self):
+        device_id = self.register()
+        self.assertEqual(0, self.push())                       # every type off
+        self.enable(device_id, {"types": {"escalation": {"enabled": True, "min_risk": "critical"}},
+                                "detail": "detailed"})
+        self.assertEqual(0, self.push())                       # below min_risk
+        self.enable(device_id)
+        self.item["status"] = "approved"
+        self.assertEqual(0, self.push())
+        self.assertEqual([], self.sns.published)
+
+    def test_web_payload_is_unchanged_byte_for_byte(self):
+        self.subscribe()
+        web_id = "dev-aaaaaaaa"
+        self.enable(web_id)
+        self.assertEqual(1, self.push())
+        alone = list(self.web_bytes)
+        self.web_bytes.clear()
+        self.native_device()
+        self.assertEqual(2, self.push())
+        self.assertEqual(alone, self.web_bytes)
+        expected = {"web_push": 8030, "notification": {
+            "title": "Escalation · high",
+            "body": json.loads(alone[0])["notification"]["body"],
+            "navigate": notify_v2.APP_BASE_URL.rstrip("/") + "/escalations/ENC-ESC-001",
+            "app_badge": 2}}
+        self.assertEqual(json.dumps(expected, separators=(",", ":")).encode("utf-8"), alone[0])
+
+    def test_dead_endpoint_is_pruned(self):
+        for code, message in (("EndpointDisabled", "Endpoint is disabled"), ("NotFound", "x"),
+                              ("InvalidParameter", "TargetArn Reason: No endpoint found")):
+            self.sns.publish_error = None
+            self.native_device()
+            self.sns.publish_error = _err(code, message)
+            self.sns.deleted.clear()
+            self.assertEqual(0, self.push())
+            self.assertEqual([], self.rows(), code)
+            self.assertEqual(1, len(self.sns.deleted), code)
+
+    def test_other_publish_errors_keep_the_device(self):
+        self.native_device()
+        self.sns.publish_error = _err("InvalidParameter", "Invalid parameter: Message too long")
+        self.assertEqual(0, self.push())
+        self.assertEqual(1, len(self.rows()))
+
+    def test_test_route_publishes_to_a_native_device(self):
+        device_id = self.register()
+        code, out = self.call("POST", f"devices/{device_id}/test")
+        self.assertEqual((200, {"sent": True, "status_code": 200}), (code, out))
+        self.assertEqual(1, len(self.sns.published))

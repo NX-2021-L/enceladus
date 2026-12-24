@@ -457,6 +457,12 @@ Parameters:
     Description: ENC-TSK-U10 - APNS platform application ARN (production-signed builds).
 
 Conditions:
+  # ENC-TSK-U10-0B: the native push policy exists only once a platform application ARN is set.
+  HasApnsSandboxApp: !Not [!Equals [!Ref NotifyApnsPlatformAppArnSandbox, ""]]
+  HasApnsProductionApp: !Not [!Equals [!Ref NotifyApnsPlatformAppArnProduction, ""]]
+  HasNativePush: !Or
+    - !Not [!Equals [!Ref NotifyApnsPlatformAppArnSandbox, ""]]
+    - !Not [!Equals [!Ref NotifyApnsPlatformAppArnProduction, ""]]
   HasRecipeMcpSecret: !Not [!Equals [!Ref RecipeMcpApiKeySecretArn, ""]]
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
@@ -5322,6 +5328,48 @@ Resources:
   # ---------------------------------------------------------------------------
   # IAM Roles (placeholder — full policies in each Lambda's deploy.sh)
   # ---------------------------------------------------------------------------
+
+  # ENC-TSK-U10-0B (ENC-PLN-115): native iPhone push. A managed policy because CoordinationApiRole's
+  # inline policies are at IAM's 10240 byte aggregate limit. Endpoint ARNs are derived from the
+  # application ARN (app/<platform>/<name> -> endpoint/<platform>/<name>/*).
+  CoordinationApiNativePushPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasNativePush
+    Properties:
+      ManagedPolicyName: !Sub "enceladus-coordination-native-push${EnvironmentSuffix}"
+      Roles:
+        - !Ref CoordinationApiRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: NativePushCreateEndpoint
+            Effect: Allow
+            Action: sns:CreatePlatformEndpoint
+            Resource:
+              - !If [HasApnsSandboxApp, !Ref NotifyApnsPlatformAppArnSandbox, !Ref "AWS::NoValue"]
+              - !If [HasApnsProductionApp, !Ref NotifyApnsPlatformAppArnProduction, !Ref "AWS::NoValue"]
+          - Sid: NativePushEndpoints
+            Effect: Allow
+            Action:
+              - sns:Publish
+              - sns:GetEndpointAttributes
+              - sns:SetEndpointAttributes
+              - sns:DeleteEndpoint
+            Resource:
+              - !If
+                - HasApnsSandboxApp
+                - !Join
+                  - ""
+                  - - !Join [":endpoint/", !Split [":app/", !Ref NotifyApnsPlatformAppArnSandbox]]
+                    - "/*"
+                - !Ref "AWS::NoValue"
+              - !If
+                - HasApnsProductionApp
+                - !Join
+                  - ""
+                  - - !Join [":endpoint/", !Split [":app/", !Ref NotifyApnsPlatformAppArnProduction]]
+                    - "/*"
+                - !Ref "AWS::NoValue"
 
   CoordinationApiRole:
     Type: AWS::IAM::Role

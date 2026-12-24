@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.40",
+  "version": "2026-12-23.41",
   "updated_at": "2026-12-23T20:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive.",
+  "last_change_summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11489,11 +11489,23 @@
         "NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION": {
           "type": "setting",
           "definition": "SNS APNS platform application ARN (stack parameter NotifyApnsPlatformAppArnProduction); empty = off."
+        },
+        "notification_id": {
+          "type": "string",
+          "definition": "escalation:<project id>:<escalation id>:<card etag, unquoted> at send time; at most 512 chars; opaque to the app."
+        },
+        "category": {
+          "type": "string",
+          "definition": "aps.category = <space id>.escalation; spaces.category = escalation."
+        },
+        "open": {
+          "type": "string",
+          "definition": "/escalations/<escalation id>, opened on a plain tap."
         }
       }
     }
   },
-  "change_summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive.",
+  "change_summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12942,6 +12954,11 @@
       "version": "2026-12-23.40",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive."
+    },
+    {
+      "version": "2026-12-23.41",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive."
     }
   ]
 }

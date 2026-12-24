@@ -365,6 +365,11 @@ def _handle_notifications(method: str, path: str, event: Dict[str, Any], claims:
             if sub_route == "test":
                 if method != "POST":
                     return d._error(405, "Method not allowed.")
+                if native_push.is_native(item):
+                    ok = _notify_send_native(item, {"aps": {"alert": {
+                        "title": "Enceladus test notification",
+                        "body": "Notifications are working on this device."}, "sound": "default"}})
+                    return d._response(200, {"sent": ok, "status_code": 200 if ok else None})
                 payload = {"web_push": 8030, "notification": {
                     "title": "Enceladus test notification",
                     "body": "Notifications are working on this device.",
@@ -394,11 +399,9 @@ def _handle_notifications(method: str, path: str, event: Dict[str, Any], claims:
                 return d._response(200, _notify_device_from_item(item))
             if method == "DELETE":
                 if native_push.is_native(item):
-                    try:
-                        d._get_sns().delete_endpoint(EndpointArn=item["endpoint"]["S"])
-                    except Exception as exc:  # noqa: BLE001 -- the row goes either way
-                        d.logger.warning("native endpoint delete failed: %s", native_push.error_code(exc))
-                ddb.delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
+                    _notify_delete_native(item)
+                else:
+                    ddb.delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
                 resp = d._response(204, None)
                 resp["body"] = ""
                 return resp
@@ -450,6 +453,47 @@ def _notify_render(escalation: Dict[str, Any], escalation_id: str, level: int,
     return {"web_push": 8030, "notification": notification}
 
 
+def _notify_send_native(item: Dict[str, Any], apns: Dict[str, Any]) -> bool:
+    """ENC-TSK-U10-0B: publish to one native row; a dead endpoint takes its row with it."""
+    device_hash = hashlib.sha256(item["sk"]["S"].encode()).hexdigest()[:8]
+    try:
+        native_push.publish(d._get_sns(), item, apns, PUSH_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        code = native_push.error_code(exc)
+        if native_push.is_dead_endpoint(exc):
+            d.logger.info("native endpoint pruned code=%s device-hash=%s", code, device_hash)
+            _notify_delete_native(item)
+        else:
+            d.logger.warning("native push failed code=%s device-hash=%s", code, device_hash)
+        return False
+    try:
+        _notify_mark_sent(item)
+    except Exception as exc:  # noqa: BLE001
+        d.logger.warning("push last_sent_at update failed: %s", exc)
+    return True
+
+
+def _notify_delete_native(item: Dict[str, Any]) -> None:
+    """Delete the row's SNS endpoint (best effort) and then the row."""
+    try:
+        d._get_sns().delete_endpoint(EndpointArn=item["endpoint"]["S"])
+    except Exception as exc:  # noqa: BLE001 -- the row goes either way
+        d.logger.warning("native endpoint delete failed: %s", native_push.error_code(exc))
+    d._get_ddb().delete_item(TableName=PUSH_SUBSCRIPTIONS_TABLE, Key={"pk": item["pk"], "sk": item["sk"]})
+
+
+def _native_escalation_payload(escalation: Dict[str, Any], escalation_id: str, project_id: str,
+                               etag: str, level: int) -> Optional[Dict[str, Any]]:
+    space = native_push.space_id()
+    notification_id = native_push.escalation_notification_id(project_id, escalation_id, etag)
+    if not space or not notification_id:
+        d.logger.warning("native push skipped: no space id or notification id too long")
+        return None
+    shown = _notify_render(escalation, escalation_id, level, None)["notification"]
+    return native_push.escalation_payload(space, project_id, escalation_id, notification_id,
+                                          shown["title"], shown["body"])
+
+
 def _notify_push_one(escalation_id: str, project_id: str) -> int:
     """Send the push for one new escalation, per approver device. Returns the number accepted.
 
@@ -464,6 +508,8 @@ def _notify_push_one(escalation_id: str, project_id: str) -> int:
     escalation = d._read_escalation_item(project_id, escalation_id)
     if not escalation or str(escalation.get("status") or "requested") != "requested":
         return 0
+    # ENC-TSK-U10-0B: the etag the decide path compares, taken from the record as read.
+    card_etag = d._gate_etag_norm(d._escalation_etag(escalation))
     d._escalation_gate_view(escalation)
     escalation.setdefault("project_id", project_id)
     kind, risk = str(escalation.get("kind") or "escalation"), str(escalation.get("risk") or "medium")
@@ -491,6 +537,15 @@ def _notify_push_one(escalation_id: str, project_id: str) -> int:
                 if not cfg or not cfg.get("enabled"):
                     continue
                 if risk_rank < _NOTIFY_RISKS.index(cfg.get("min_risk", "low")):
+                    continue
+                if native_push.is_native(item):
+                    apns = _native_escalation_payload(
+                        escalation, escalation_id, project_id, card_etag,
+                        1 if (cfg.get("detail") or prefs["detail"]) == "detailed" else 0)
+                    if apns and _notify_send_native(item, apns):
+                        sent += 1
+                        if ehash:
+                            sent_endpoints.add(ehash)
                     continue
                 payload = _notify_render(escalation, escalation_id, 1 if (cfg.get("detail") or prefs["detail"]) == "detailed" else 0, badge)
                 status = _notify_send_raw(item, payload, escalation_id)

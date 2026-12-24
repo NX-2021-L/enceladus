@@ -6,6 +6,7 @@ is empty until io creates the platform application, which keeps native push off.
 Device tokens and endpoint ARNs are never logged.
 """
 import hashlib
+import json
 import os
 import re
 from typing import Any, Dict
@@ -17,6 +18,9 @@ ENVIRONMENTS = {
     "development": ("NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX", "APNS_SANDBOX"),
     "production": ("NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION", "APNS"),
 }
+_DEAD_ENDPOINT_CODES = frozenset({"EndpointDisabled", "EndpointDisabledException",
+                                  "NotFound", "NotFoundException"})
+_NOTIFICATION_ID_MAX = 512
 _EXISTING_ARN_RE = re.compile(r"Endpoint (arn:[^\s]+) already exists")
 
 
@@ -59,3 +63,41 @@ def create_endpoint(sns: Any, app_arn: str, token: str) -> str:
         arn = match.group(1)
     sns.set_endpoint_attributes(EndpointArn=arn, Attributes={"Enabled": "true", "Token": token})
     return arn
+
+
+def is_dead_endpoint(exc: Exception) -> bool:
+    """True when the endpoint will never accept a publish again (disabled, deleted, bad token)."""
+    code = error_code(exc)
+    return code in _DEAD_ENDPOINT_CODES or (
+        code == "InvalidParameter" and "No endpoint found" in str(exc))
+
+
+def escalation_notification_id(project_id: str, escalation_id: str, etag: str) -> str:
+    """Contract section 2.2; "" when it would pass the 512 character limit."""
+    value = f"escalation:{project_id}:{escalation_id}:{etag}"
+    return value if len(value) <= _NOTIFICATION_ID_MAX else ""
+
+
+def escalation_payload(space: str, project_id: str, escalation_id: str, notification_id: str,
+                       title: str, body: str) -> Dict[str, Any]:
+    """Contract section 2.1."""
+    return {
+        "aps": {"alert": {"title": title, "body": body}, "category": f"{space}.escalation",
+                "thread-id": project_id, "sound": "default"},
+        "spaces": {"space": space, "category": "escalation", "notification_id": notification_id,
+                   "open": f"/escalations/{escalation_id}"},
+    }
+
+
+def publish(sns: Any, item: Dict[str, Any], apns: Dict[str, Any], ttl_seconds: int) -> None:
+    """One alert push to the row's endpoint; raises what SNS raises."""
+    key = ENVIRONMENTS[(item.get("environment") or {}).get("S")][1]
+    message = {"default": apns["aps"]["alert"]["body"],
+               key: json.dumps(apns, separators=(",", ":"), ensure_ascii=False)}
+    attributes = {
+        "AWS.SNS.MOBILE.APNS.PUSH_TYPE": {"DataType": "String", "StringValue": "alert"},
+        "AWS.SNS.MOBILE.APNS.PRIORITY": {"DataType": "String", "StringValue": "10"},
+        f"AWS.SNS.MOBILE.{key}.TTL": {"DataType": "Number", "StringValue": str(ttl_seconds)},
+    }
+    sns.publish(TargetArn=item["endpoint"]["S"], MessageStructure="json",
+                Message=json.dumps(message, ensure_ascii=False), MessageAttributes=attributes)
