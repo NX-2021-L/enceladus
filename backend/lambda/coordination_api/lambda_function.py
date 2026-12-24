@@ -12509,10 +12509,20 @@ def _log_escalation_refusal(
 
 
 def _decision_origins() -> Set[str]:
-    """Origins this plane lets decide: its own (CORS_ORIGIN) and the hub shells."""
+    """Origins this plane lets decide: the app's own (APP_BASE_URL), CORS_ORIGIN and the hub shells.
+
+    APP_BASE_URL is the plane's web app address. CORS_ORIGIN alone is not enough: a stack may
+    carry an older override that is not the address the app is served from.
+    """
+    own = {CORS_ORIGIN.rstrip("/")}
+    app = str(os.environ.get("APP_BASE_URL") or "").strip()
+    if app.startswith("https://"):
+        host = app[len("https://"):].split("/", 1)[0].strip()
+        if host and "@" not in host:
+            own.add(f"https://{host}")
     if _hub_exchange is None:
-        return {CORS_ORIGIN.rstrip("/")}
-    return _hub_exchange.shell_origins({CORS_ORIGIN})
+        return own
+    return _hub_exchange.shell_origins(own)
 
 
 def _decision_request_guard(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -167,7 +167,7 @@ def _get_neo4j_driver():
         user = creds.get("NEO4J_USERNAME", "neo4j")
         password = creds["NEO4J_PASSWORD"]
         _neo4j_driver = graph_repo.open_repository(
-            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password}).driver
+            {"NEO4J_URI": uri, "NEO4J_USERNAME": user, "NEO4J_PASSWORD": password})
     return _neo4j_driver
 
 

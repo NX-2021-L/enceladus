@@ -153,7 +153,7 @@ def _open_driver(creds):
     """Open a neo4j 5.x driver. Imported lazily so tests need no driver package."""
     import graph_repo
 
-    return graph_repo.open_repository(creds).driver
+    return graph_repo.open_repository(creds)
 
 
 def _config():

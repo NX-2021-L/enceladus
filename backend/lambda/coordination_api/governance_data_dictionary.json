@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.49",
-  "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods.",
+  "version": "2026-12-24.02",
+  "updated_at": "2026-12-24T01:00:00Z",
+  "last_change_summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11050,7 +11050,7 @@
       "fields": {
         "route": {
           "type": "string",
-          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (merge only, sent together; see merge_on_io_word)."
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen | pr_ready | pr_label. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (merge only, sent together; see merge_on_io_word)."
         },
         "caller_checks": {
           "type": "array",
@@ -11091,11 +11091,19 @@
         "pr_reopen": {
           "type": "object",
           "definition": "ENC-TSK-T66-0Q. Reopens the task's own closed pull request (PATCH state open). Refused 409 NOT_REOPENABLE for a merged pull request, or when GitHub will not reopen it (the head branch is gone, 422); an open one is 409 NOT_CLOSED. Same caller checks and CCI match as pr_update. If the head branch tip is no longer the task's validated commit the pull request is reopened anyway and the answer carries head_moved_since_validation true with head_sha and validated_commit (the merge gates read the live head). An older CCI matches only when the checkout service's token record says it was issued to this project and task (a history line, even one copying the service's sentence, never counts)."
+        },
+        "pr_ready": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G1). Takes a draft pull request out of draft with the GraphQL mutation markPullRequestReadyForReview (GitHub has no REST call for it), through a token with pull_requests write and nothing else (READY_PERMISSIONS). On the task's own pull request (matched by the task's CCI) into the working branch it needs no word from io; on any other pull request, or one whose base is the production branch, it needs io_word true with a 40-hex head_sha that equals the live head (HEAD_MOVED otherwise), and then writes the audit line '[IO-WORD-READY] ...' on the caller's task BEFORE the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Without the word the refusals are PR_NOT_THIS_TASKS or PRODUCTION_IS_IOS with the hint to send io_word. Not open is 409 NOT_OPEN; a pull request that is not a draft is a quiet 200 with already_ready true and no write. Answers carry numbers, state and head sha only; no title or body."
+        },
+        "pr_label": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G2). Adds (default) or removes (remove true) exactly one of the labels in ALLOWED_LABELS, cost-approved and cost-approved-prod, on an open pull request of the caller's repo, through a token with pull_requests write and nothing else (LABEL_PERMISSIONS). Any other label name is refused 403 LABEL_NOT_ALLOWED before any call; the call is refused 403 LABEL_NEEDS_IO_WORD unless io_word true with a head_sha equal to the live head is sent (always, also on the task's own pull request); the audit line '[IO-WORD-LABEL] ...' is written on the caller's task before the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Removing a label that is not there is a quiet success (already_absent true). The answer names only allow-listed labels."
         }
       }
     },
     "mcp_server.desk_write_actions": {
-      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind.",
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind. ENC-TSK-U07 added github.pr.ready (out of draft) and github.pr.label (cost-approved, cost-approved-prod; io's word always); both route to checkout_service /pr_ready and /pr_label.",
       "fields": {
         "github.pr.open": {
           "type": "execute_action",
@@ -11136,6 +11144,14 @@
         "github.commit.create": {
           "type": "execute_action",
           "definition": "execute(github.commit.create, {record_id, provider, sci, governance_hash, branch, base_sha, message, files | revert_of}) -> commit_sha and the fields of checkout_service.desk_commit.result. One POST on /commit_create (27 s timeout), never retried: no answer is WRITE_OUTCOME_UNKNOWN. Needs the task at coding-complete or later. Unknown arguments are refused with a hint (sha, base, parent -> base_sha; ref -> branch; msg -> message; content, changes -> files; revert -> revert_of). The limits (50 files, 512 KiB a file, 2 MiB in all, 200 revert paths) are in the action's schema description and in every size refusal; the client refuses a request over 5 MiB before sending it."
+        },
+        "github.pr.ready": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.ready, {record_id, pr_number, provider, sci, governance_hash, io_word?, head_sha?}) -> repo, pr_number, ready, already_ready, head_sha. Takes a draft pull request out of draft. The task's own pull request into the working branch needs no word; any other pull request, or one into main, needs io_word true with the head_sha you read (the desk cannot verify io's word, it records that you stated it)."
+        },
+        "github.pr.label": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.label, {record_id, pr_number, label, provider, sci, governance_hash, io_word, head_sha, remove?}) -> repo, pr_number, label, added|removed, head_sha. label is exactly cost-approved or cost-approved-prod; nothing else can be labelled or unlabelled (LABEL_NOT_ALLOWED). io_word true with head_sha is required every time (LABEL_NEEDS_IO_WORD); the desk writes an audit line first."
         }
       }
     },
@@ -11572,7 +11588,7 @@
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods.",
+  "change_summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13018,36 +13034,6 @@
       "summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table."
     },
     {
-      "version": "2026-12-23.40",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0A (ENC-PLN-115, DOC-E7C59DE2B722 2.5): POST notifications/subscribe also registers a native iPhone device (platform ios_native) as an SNS platform endpoint, stored beside web devices with every type off. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX, NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION (empty keeps native push off). Additive."
-    },
-    {
-      "version": "2026-12-23.41",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0B (ENC-PLN-115, DOC-E7C59DE2B722 2.1/2.2): the escalation fan-out also publishes to native devices through SNS, with category <space id>.escalation and notification_id escalation:<project>:<escalation>:<card etag>. Dead endpoints are pruned. Web push is unchanged. Additive."
-    },
-    {
-      "version": "2026-12-23.42",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0C (ENC-PLN-115, DOC-E7C59DE2B722 2.3/2.4): new route POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer. The escalation handler decides through the existing decide path and records proof_method notification_action:<action id>. Additive."
-    },
-    {
-      "version": "2026-12-23.43",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0A review: the platform application ARNs follow the name enceladus-notify<suffix> (no stack parameters); a missing application answers 503 'native push not configured'."
-    },
-    {
-      "version": "2026-12-23.44",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints."
-    },
-    {
-      "version": "2026-12-23.45",
-      "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high)."
-    },
-    {
       "version": "2026-12-23.46",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
@@ -13055,17 +13041,42 @@
     {
       "version": "2026-12-23.47",
       "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0A review: keep a shared SNS endpoint until its last device row goes; a refused device token answers 400, not 503."
+      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
     },
     {
       "version": "2026-12-23.48",
       "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *."
+      "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(). With the engine at neo4j every statement is byte-identical to the pre-seam text (proof: test_neo4j_noop_snapshot_t83, golden from v4/main 8b76abc4); the pathway-edge walk and _query_path keep their pre-seam Neo4j statements and elementId edge ids. Only other engines get the WITH-bound shortestPath pathway walk with stable triple ids and the Project-free relationship allowlist path search. Behaviour on Aura unchanged."
     },
     {
       "version": "2026-12-23.49",
       "date": "2026-12-23",
-      "summary": "ENC-TSK-U10-0C review: cross-site guard on the answer route; approve limit default critical on the server risk; second approver is told the status; gates schema accepts notification_action proof methods."
+      "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.50",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendments A3 and A4 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded), vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); statements are textually unchanged on Neo4j. _query_adjacency, _query_sheaf_cohomology, the laplacian reads, dedup_convergence, inproc_ppr and the flow_weight_refresh watermark read through repo.session(). flow_weight_refresh keeps its pre-seam reinforcement and decay statements byte for byte on Neo4j (elementId edge ids); only other engines match the stable triple source|TYPE|target. _query_path reads the relationship type as r.type (same value as the class name). Behaviour on Aura unchanged (test_neo4j_noop_snapshot_t83)."
+    },
+    {
+      "version": "2026-12-23.51",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.52",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens; query pieces are OR-ed terms, no phrase path, as in the reference bm25f_ref.py; one row per record id, the node with the newer updated_at wins) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-24.01",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.02",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U10 (ENC-PLN-115, DOC-E7C59DE2B722): native iPhone device registration and escalation push through SNS, and POST /api/v1/coordination/notifications/answer behind the escalation decision authorizer and the decide request guard. Approve checks the card etag and target version the push showed, limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default critical); proof_method notification_action:<action id>. New settings NOTIFY_SPACE_ID, NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX|PRODUCTION (applications named enceladus-notify<suffix>). Additive."
     }
   ]
 }

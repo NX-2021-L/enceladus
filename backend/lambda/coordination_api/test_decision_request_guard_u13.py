@@ -88,5 +88,15 @@ class TestDecisionRequestGuard(unittest.TestCase):
         self.assert_decides({"CONTENT-TYPE": "Application/JSON; charset=utf-8"})
 
 
+    def test_app_base_url_origin_is_allowed_when_cors_origin_differs(self):
+        # A stack can carry an older CORS_ORIGIN; the app's own address must still decide.
+        with mock.patch.dict(os.environ, {"APP_BASE_URL": "https://app.example/"}):
+            self.assertIn("https://app.example", lf._decision_origins())
+            self.assertIsNone(lf._decision_request_guard(
+                {"headers": {"Content-Type": "application/json", "Origin": "https://app.example"}}))
+            refused = lf._decision_request_guard(
+                {"headers": {"Content-Type": "application/json", "Origin": "https://app.example.evil.test"}})
+            self.assertEqual(refused["statusCode"], 403)
+
 if __name__ == "__main__":
     unittest.main()
