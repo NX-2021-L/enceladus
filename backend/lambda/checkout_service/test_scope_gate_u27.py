@@ -579,23 +579,64 @@ def test_the_client_for_scope_reads_gives_up_early(monkeypatch):
     assert config.retries["total_max_attempts"] == 2
 
 
-@pytest.mark.parametrize("env, gates, scope", [
-    ({}, "component-registry", "component-registry"),  # nothing set: both read the default
-    ({"SCOPE_REGISTRY_TABLE": "registry-g"}, "component-registry", "registry-g"),  # gamma: the older gates are left alone
-    ({"SCOPE_REGISTRY_TABLE": ""}, "component-registry", "component-registry"),
-    ({"COMPONENTS_TABLE": "registry-x"}, "registry-x", "registry-x"),
-])
-def test_the_scope_check_reads_its_own_table_setting(monkeypatch, env, gates, scope):
-    """ENC-TSK-U27-0N: gamma gives the scope check its table without switching the older component gates on."""
-    for name in ("COMPONENTS_TABLE", "SCOPE_REGISTRY_TABLE"):
+GAMMA, PROD = "enceladus-checkout-service-gamma", "enceladus-checkout-service"
+
+
+def service_with(monkeypatch, **env):
+    """The service module, loaded with exactly these settings of the ones that choose a registry table."""
+    for name in ("COMPONENTS_TABLE", "SCOPE_REGISTRY_TABLE", "ENVIRONMENT_SUFFIX", "ENV_SUFFIX", "AWS_LAMBDA_FUNCTION_NAME"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     spec = importlib.util.spec_from_file_location("checkout_service_u27_tables", os.path.join(HERE, "lambda_function.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.COMPONENTS_TABLE == gates
-    assert module._scope_deps().components_table == scope
+    return module
+
+
+@pytest.mark.parametrize("env, scope", [
+    ({"AWS_LAMBDA_FUNCTION_NAME": GAMMA, "SCOPE_REGISTRY_TABLE": "component-registry-gamma"}, "component-registry-gamma"),
+    ({"AWS_LAMBDA_FUNCTION_NAME": GAMMA}, ""),  # gamma without the setting: no table, never production's
+    ({"AWS_LAMBDA_FUNCTION_NAME": GAMMA, "SCOPE_REGISTRY_TABLE": " "}, ""),
+    ({"AWS_LAMBDA_FUNCTION_NAME": GAMMA, "COMPONENTS_TABLE": "x"}, ""),
+    ({"AWS_LAMBDA_FUNCTION_NAME": PROD, "SCOPE_REGISTRY_TABLE": "component-registry"}, "component-registry"),
+    ({"AWS_LAMBDA_FUNCTION_NAME": PROD}, "component-registry"),  # production falls back to the table its gates read
+])
+def test_the_scope_check_reads_its_own_table_setting(monkeypatch, env, scope):
+    assert service_with(monkeypatch, **env)._scope_deps().components_table == scope
+
+
+def test_the_older_gates_still_ask_for_their_own_table(monkeypatch):
+    """ENC-ISS-947: on gamma that table is production's, the role is denied there, and the gates pass as before."""
+    module = service_with(monkeypatch, AWS_LAMBDA_FUNCTION_NAME=GAMMA, SCOPE_REGISTRY_TABLE="component-registry-gamma")
+    asked = []
+
+    class Denied:
+        def get_item(self, **kw):
+            asked.append(kw["TableName"])
+            raise RuntimeError("AccessDeniedException")
+
+    module._ddb = Denied()
+    assert module._get_required_transition_type(["comp-a"]) is None
+    assert module._get_component_required_transition_types(["comp-a"]) == set()
+    module._get_components_lifecycle(["comp-a"])
+    module._get_component_transition_type("comp-a")
+    assert len(asked) == 4 and set(asked) == {"component-registry"}
+
+
+def test_gamma_without_the_setting_logs_unreadable_and_asks_nobody(monkeypatch, caplog):
+    """The real client: it refuses an empty table name before anything is sent."""
+    deps = service_with(monkeypatch, AWS_LAMBDA_FUNCTION_NAME=GAMMA)._scope_deps()
+    sent = []
+    deps.ddb.meta.events.register("before-send.dynamodb.*", lambda **kw: sent.append(kw))
+    caplog.set_level(logging.INFO)
+    mode = scope_store.load_mode(deps.ddb, deps.components_table, "example-org/example-repo")
+    assert (mode["mode"], mode["stage"]) == ("observe", "A")
+    assert [r.getMessage() for r in caplog.records if "[SCOPE]" in r.getMessage()] == [
+        "[SCOPE] error=mode_unreadable repo=example-org/example-repo type=ParamValidationError"]
+    with pytest.raises(scope_store.ScopeUnavailable, match="manifest_unreadable:ParamValidationError"):
+        scope_store.load_manifest(deps.ddb, deps.components_table, "example-org/example-repo")
+    assert sent == []
 
 
 # ---------------------------------------------------------------------------
