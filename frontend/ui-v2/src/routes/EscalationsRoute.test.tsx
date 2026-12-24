@@ -132,6 +132,9 @@ describe('restored cockpit layout on the hub data', () => {
     expect(container.textContent).toContain('DVP-ESC-100')
     expect(container.textContent).toContain('TC-200')
     expect(container.querySelector('button.ev2-esc__idlink')).toBeTruthy()
+    // the copy button must not make an id break at its hyphens: each id cell stays on one line
+    expect(container.querySelector<HTMLElement>('button.ev2-esc__idlink')!.parentElement!.style.whiteSpace).toBe('nowrap')
+    for (const id of ['DVP-ESC-100', 'TC-200']) expect(container.querySelector(`td [data-copy-id="${id}"]`)?.closest('[style*="nowrap"]')).toBeTruthy()
     expect(container.querySelector('[data-testid="gate-inbox-panel"]')).toBeNull()
     // no pre-kit per-project fan-out or ESC-only reader: only the two all-projects hub list calls
     expect(authFetch.mock.calls.length).toBe(2)
@@ -153,6 +156,8 @@ describe('decide through the kit path', () => {
   it('approve sends If-Match, Idempotency-Key and shows the receipt inline', async () => {
     await mount(<EscalationsRoute />)
     await openRow('DVP-ESC-100')
+    // the evidence list names records too: each has its copy button
+    expect(document.body.querySelector('li code [data-copy-id="DVP-TSK-1"]')).toBeTruthy()
     await click(byText('button', 'Approve & apply'))
     const p = posts()
     expect(p.length).toBe(1)

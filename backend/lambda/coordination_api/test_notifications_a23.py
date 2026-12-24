@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: E402
 
 import webpush as wp  # noqa: E402
 from test_escalation_decision_j70 import coordination_lambda as lf  # noqa: E402
+import pytest
 
 APPROVER = "io@example.com"
 OTHER = "other@example.com"
@@ -106,6 +107,7 @@ def _claims(email=APPROVER):
     return {"email": email, "token_use": "id", "sub": "s"}
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class SenderTests(unittest.TestCase):
     def setUp(self):
         self.table = _FakeTable()

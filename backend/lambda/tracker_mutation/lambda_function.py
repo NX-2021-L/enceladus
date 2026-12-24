@@ -118,6 +118,8 @@ except ImportError:  # repo checkout: the one source lives beside coordination_a
     sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
     import cookie_write_guard
 
+import component_scope  # ENC-TSK-U27-0B: components, the scope fields and the latch
+
 from transition_type_matrix import (
     MATRIX_VERSION,
     CLOSED_EVIDENCE,
@@ -179,6 +181,8 @@ def _first_nonempty_env(*names: str) -> str:
 DYNAMODB_TABLE = os.environ.get("DYNAMODB_TABLE", "devops-project-tracker")
 DYNAMODB_REGION = os.environ.get("DYNAMODB_REGION", "us-west-2")
 PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE", "projects")
+# ENC-TSK-U27-0B: read-only here (component ids at create and set, the ownership-mode rows).
+COMPONENTS_TABLE = os.environ.get("COMPONENTS_TABLE", "component-registry")
 COGNITO_USER_POOL_ID = os.environ.get("COGNITO_USER_POOL_ID", "")
 COGNITO_CLIENT_ID = os.environ.get("COGNITO_CLIENT_ID", "")
 COORDINATION_INTERNAL_API_KEY = _first_nonempty_env(
@@ -815,6 +819,8 @@ _RESERVED_OVERRIDE_PATHS = {
     # UpdateItem; a field_values entry naming one of these would collide with that
     # fragment and DynamoDB would reject the write.
     "version_seq", "feed_scope", "t_ack", "projection_status",
+    # ENC-TSK-U27-0B: the checkout service's alone (component_scope.SCOPE_FIELDS).
+    "checkout_components", "scope_evidence", "scope_latch", "scope_corrections",
 }
 
 
@@ -904,6 +910,12 @@ def _apply_direct_state_override(project_id: str, escalation: Dict, target: Dict
         and not target.get(field)
     ]
     is_closure = target_status == _CLOSED_STATUS.get(record_type, "closed")
+    # ENC-TSK-U27-0B: io approved this card, so a components value is logged and never refused.
+    if record_type == "task" and "components" in clean_field_values:
+        component_scope.check_components(
+            _get_ddb(), COMPONENTS_TABLE, clean_field_values["components"],
+            project_id=project_id, point="escalation.apply", task_id=str(target.get("item_id") or ""),
+        )
     after = {"status": target_status, "field_values": sorted(clean_field_values.keys()),
              "escalated_closure": is_closure}
     if dropped_field_values:
@@ -2627,6 +2639,33 @@ def _is_checkout_service_request(event: Optional[Dict]) -> bool:
         or ""
     )
     return bool(presented and presented == CHECKOUT_SERVICE_KEY)
+
+
+def _is_checkout_service_writer(event: Optional[Dict]) -> bool:
+    """ENC-TSK-U27-0B: who may write the scope fields and pass a scope latch.
+
+    The checkout service's direct invoke, marked by a top-level key of the event, or,
+    while CHECKOUT_SERVICE_KEY is configured, a request that presents it. The shared
+    internal key alone is neither. The older gate above is unchanged and does not decide
+    this while the key is unset.
+    """
+    if (event or {}).get(component_scope.INTERNAL_CALLER_KEY) == component_scope.CHECKOUT_SERVICE_CALLER:
+        return True
+    return bool(CHECKOUT_SERVICE_KEY) and _is_checkout_service_request(event)
+
+
+def _scope_field_refusal(field: str) -> Dict:
+    return _error(
+        400,
+        (
+            f"Field '{field}' is written by the checkout service only. It records the component "
+            f"scope of a task and is not writable via tracker.set / tracker.create."
+        ),
+        code="RESERVED_FIELD",
+        field=field,
+        reason="checkout_service_only",
+        rule_citation="ENC-TSK-U27-0B / DOC-BAB9E188BDBD section 7",
+    )
 
 
 def _extract_token(event: Dict) -> Optional[str]:
@@ -5009,6 +5048,23 @@ def _handle_create_record(
                 rule_citation="ENC-TSK-F41 / DOC-546B896390EA §5",
             )
 
+    for _scope_field in component_scope.SCOPE_FIELDS:
+        if _scope_field in body:
+            return _scope_field_refusal(_scope_field)
+
+    # ENC-TSK-U27-0B (R4.3, I7): a task names live components, and only its own project's
+    # documentation component. Refuses only when ownership-mode#* says enforce.
+    if record_type == "task" and body.get("components") is not None:
+        _, _components_refused = component_scope.check_components(
+            _get_ddb(), COMPONENTS_TABLE, body.get("components"),
+            project_id=project_id, point="tracker.create",
+        )
+        if _components_refused:
+            return _error(
+                400, _components_refused["message"], code=_components_refused["code"],
+                **_components_refused["details"],
+            )
+
     priority = body.get("priority")
     description = str(body.get("description") or "")
     assigned_to = str(body.get("assigned_to") or "")
@@ -6742,6 +6798,9 @@ def _handle_update_field(
             rule_citation="ENC-TSK-F41 / DOC-546B896390EA §5",
         )
 
+    if field in component_scope.SCOPE_FIELDS and not _is_checkout_service_writer(event):
+        return _scope_field_refusal(field)
+
     # ENC-FTR-052: Lesson append-only mutation enforcement
     if record_type == "lesson":
         if not ENABLE_LESSON_PRIMITIVE:
@@ -6961,6 +7020,17 @@ def _handle_update_field(
         if te_pre.get("user_initiated"):
             return _apply_user_initiated_advance(
                 project_id, record_type, record_id, body, item_data, claims
+            )
+
+    # --- ENC-TSK-U27-0G (R4.5): while a scope latch is set, only the checkout service writes
+    # fields. Checkout and release stay open, and so does io's signed-in advance above (R4.8).
+    if (record_type == "task" and field != "active_agent_session" and item_data.get("scope_latch")
+            and not _is_checkout_service_writer(event)):
+        _latched = component_scope.latch_refusal(_get_ddb(), COMPONENTS_TABLE, item_data, task_id=record_id)
+        if _latched:
+            return _error(
+                409, _latched["message"], code=_latched["code"],
+                field=field, record_id=record_id, **_latched["details"],
             )
 
     # --- Session ownership enforcement ---
@@ -7490,6 +7560,19 @@ def _handle_update_field(
                 record_type=record_type,
                 expected_type="string",
                 expected_format=f"string of at most {_WAVE_MAX_LENGTH} characters, no control characters; empty clears",
+            )
+
+    # ENC-TSK-U27-0B (R4.3, I7): the same check as at create. The stored value is the list
+    # (a JSON string is converted, as create does).
+    if field == "components" and record_type == "task":
+        value, _components_refused = component_scope.check_components(
+            _get_ddb(), COMPONENTS_TABLE, value,
+            project_id=project_id, point="tracker.set", task_id=record_id,
+        )
+        if _components_refused:
+            return _error(
+                400, _components_refused["message"], code=_components_refused["code"],
+                record_id=record_id, **_components_refused["details"],
             )
 
     now = _now_z()

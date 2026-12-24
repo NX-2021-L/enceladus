@@ -20,6 +20,7 @@ if _HERE not in sys.path:
 import baseline  # noqa: E402
 import config  # noqa: E402
 import lambda_function  # noqa: E402
+import pytest
 
 
 class PercolationExportTests(unittest.TestCase):
@@ -230,6 +231,7 @@ class LambdaRoutingTests(unittest.TestCase):
         # Not part of the scheduled harmonic chain -- no predecessor artifact read.
         self.assertNotIn("baseline_capture", config.TIER_PREDECESSOR)
 
+    @pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
     def test_handler_routes_baseline_capture_tier(self):
         fake_handler = mock.Mock(return_value={"artifact_classes_ok": 3})
         with mock.patch.dict(lambda_function.TIER_HANDLERS, {"baseline_capture": fake_handler}):

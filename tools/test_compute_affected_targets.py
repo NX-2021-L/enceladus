@@ -252,5 +252,65 @@ class TestExtraSourceMapMcpCode(unittest.TestCase):
         self.assertTrue(result["full_scope"], result["reason"])
 
 
+class TestFollowsWhatFunctionsPackage(unittest.TestCase):
+    """ENC-ISS-973 / ENC-TSK-T85-0C: a changed file selects every function that packages it."""
+
+    def _tree(self, tmp):
+        root = Path(tmp)
+        for fn, extras in (("a", ["backend/lambda/lib/shared_one.py"]), ("b", ["backend/lambda/lib/shared_one.py",
+                                                                             "backend/lambda/lib/shared_two.py"]),
+                           ("c", ["# a comment", "", "backend/lambda/lib/shared_two.py"]), ("lib", [])):
+            d = root / "backend" / "lambda" / fn
+            d.mkdir(parents=True)
+            (d / ".build_extras").write_text("\n".join(extras) + "\n")
+        (root / "tools").mkdir()
+        (root / "tools" / "mcp_runtime_functions.txt").write_text("# list\nmcp_code\nm1\nm2\n")
+        return root
+
+    def test_a_vendored_file_selects_its_owner_and_every_packager(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            r = cat.compute_from_changed_files(["backend/lambda/lib/shared_one.py"], root)
+            self.assertEqual(r["affected_functions"], ["a", "b", "lib"])
+            r = cat.compute_from_changed_files(["backend/lambda/lib/shared_two.py"], root)
+            self.assertEqual(r["affected_functions"], ["b", "c", "lib"])
+
+    def test_a_file_nobody_vendors_selects_only_its_own_directory(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            r = cat.compute_from_changed_files(["backend/lambda/lib/private.py"], root)
+            self.assertEqual(r["affected_functions"], ["lib"])
+            r = cat.compute_from_changed_files(["docs/readme.md"], root)
+            self.assertEqual(r["affected_functions"], [])
+
+    def test_mcp_server_source_selects_every_runtime_function(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            r = cat.compute_from_changed_files(["tools/enceladus-mcp-server/server.py"], root)
+            self.assertEqual(r["affected_functions"], ["m1", "m2", "mcp_code"])
+            # a test file under the server folder keeps the old mapping (mcp_code only), not the runtime list
+            r = cat.compute_from_changed_files(["tools/enceladus-mcp-server/test_server_x.py"], root)
+            self.assertEqual(r["affected_functions"], ["mcp_code"])
+
+    def test_real_repo_graph_repo_selects_graph_sync_and_the_five_packagers(self):
+        r = cat.compute_from_changed_files(["backend/lambda/graph_sync/graph_repo.py"])
+        for fn in ("graph_sync", "graph_query_api", "graph_health_metrics", "neo4j_backup",
+                   "prod_health_monitor", "titan_embedding_backfill"):
+            self.assertIn(fn, r["affected_functions"])
+
+    def test_real_repo_cookie_write_guard_selects_its_packagers(self):
+        r = cat.compute_from_changed_files(["backend/lambda/coordination_api/cookie_write_guard.py"])
+        for fn in ("coordination_api", "auth_refresh", "deploy_decide", "deploy_intake", "tracker_mutation"):
+            self.assertIn(fn, r["affected_functions"])
+
+    def test_real_repo_server_py_selects_the_mcp_runtime_functions(self):
+        r = cat.compute_from_changed_files(["tools/enceladus-mcp-server/server.py"])
+        for fn in ("mcp_code", "coordination_api", "mcp_streamable", "mcp_streaming_gateway"):
+            self.assertIn(fn, r["affected_functions"])
+
+
 if __name__ == "__main__":
     unittest.main()
