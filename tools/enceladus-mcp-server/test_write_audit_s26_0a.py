@@ -108,14 +108,9 @@ def test_direct_write_tool_emits_audit_line_and_emf():
     assert line["client_session_init_ms"] == "12" and line["client_tls_new"] == "0"
     assert line["client_serialize_ms"] == "3" and line["surface"] == "claude-code"
 
-    emf = _emf_lines(out)
-    assert len(emf) == 1
-    directive = emf[0]["_aws"]["CloudWatchMetrics"][0]
-    assert directive["Namespace"] == "Enceladus/WritePath"
-    assert directive["Dimensions"] == [["tool"]]
-    assert {m["Name"]: m["Unit"] for m in directive["Metrics"]} == {"server_total_ms": "Milliseconds", "cold_start": "Count"}
-    assert emf[0]["tool"] == "tracker_set" and emf[0]["cold_start"] == 1
-    assert isinstance(emf[0]["server_total_ms"], int) and isinstance(emf[0]["_aws"]["Timestamp"], int)
+    # ENC-TSK-T75-0C: no EMF envelope; server_total_ms and cold_start live on the line itself.
+    assert _emf_lines(out) == []
+    assert isinstance(line["server_total_ms"], int) and line["cold_start"] is True
 
 
 def test_every_execute_step_is_audited_with_step_index():
