@@ -616,8 +616,15 @@ class SecondaryOutcome:
         self.ms = ms
 
 
-def dual_write_enabled() -> bool:
-    return (os.environ.get("GRAPH_DUAL_WRITE") or "off").strip().lower() in ("on", "true", "1")
+# The compute template's GraphEngineStage (neo4j, dual-write, falkordb) is written into GRAPH_ENGINE as is. At
+# "dual-write" Neo4j is still the primary engine for every read and write; the secondary replay is what changes.
+NEO4J_FAMILY = ("neo4j", "dual-write")
+
+
+def dual_write_enabled(stage: Optional[str] = None) -> bool:
+    """On when the stage is dual-write (GRAPH_ENGINE written by the template) or GRAPH_DUAL_WRITE says on."""
+    st = (stage or os.environ.get("GRAPH_ENGINE") or "").strip().lower()
+    return st == "dual-write" or (os.environ.get("GRAPH_DUAL_WRITE") or "off").strip().lower() in ("on", "true", "1")
 
 
 _EMBEDDING_SET_RE = re.compile(r"(\.embedding\s*=\s*)\$(\w+)")
@@ -658,7 +665,7 @@ def lambda_invoke_sink(function_name: str, graph: str, *, client: Any = None) ->
 
 
 def sink_from_env() -> Optional[Callable[[Statements], None]]:
-    fn = os.environ.get("GRAPH_DUAL_WRITE_FUNCTION", "").strip()
+    fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
     graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
     if not fn or not graph:
         return None
@@ -786,11 +793,11 @@ class DualWriteNeo4jRepository(Neo4jRepository):
             logger.exception("[ERROR] dual-write secondary replay failed unexpectedly")
 
 
-def _neo4j_repo(handle: Any, repo_options: Dict[str, Any]) -> Neo4jRepository:
-    """Neo4j repository, dual-writing when GRAPH_DUAL_WRITE=on and a sink is configured."""
+def _neo4j_repo(handle: Any, repo_options: Dict[str, Any], stage: Optional[str] = None) -> Neo4jRepository:
+    """Neo4j repository, dual-writing when the stage is dual-write or GRAPH_DUAL_WRITE=on and a sink is configured."""
     on_secondary = repo_options.pop("on_secondary", None)
     sink = repo_options.pop("secondary_sink", None)
-    if dual_write_enabled():
+    if dual_write_enabled(stage):
         sink = sink or sink_from_env()
         if sink is not None:
             extra: Dict[str, Any] = {}
@@ -799,7 +806,8 @@ def _neo4j_repo(handle: Any, repo_options: Dict[str, Any]) -> Neo4jRepository:
             return DualWriteNeo4jRepository(handle, secondary_sink=sink,
                                             wait_s=float(os.environ.get("GRAPH_DUAL_WRITE_WAIT_S", "2.0")),
                                             **extra, **repo_options)
-        logger.warning("[WARNING] GRAPH_DUAL_WRITE is on but no secondary function is configured; off")
+        logger.warning("[WARNING] dual-write is on but no secondary function and graph are configured "
+                       "(FALKORDB_FUNCTION_NAME or GRAPH_DUAL_WRITE_FUNCTION, and GRAPH_DUAL_WRITE_GRAPH); it is off")
     return Neo4jRepository(handle, **repo_options)
 
 
@@ -844,8 +852,8 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
     import os
 
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
-    if which == "neo4j":
-        return _neo4j_repo(handle, repo_options)
+    if which in NEO4J_FAMILY:
+        return _neo4j_repo(handle, repo_options, which)
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
         return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
@@ -857,7 +865,7 @@ def require_driver(engine: Optional[str] = None) -> None:
     "driver not installed" log line and fallback)."""
     import os
 
-    if (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower() == "neo4j":
+    if (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower() in NEO4J_FAMILY:
         import neo4j  # noqa: F401
 
 
@@ -873,7 +881,7 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
     import os
 
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
-    if which == "neo4j":
+    if which in NEO4J_FAMILY:
         from neo4j import GraphDatabase  # lazy: tests and non-graph paths need no driver package
 
         driver = GraphDatabase.driver(
@@ -881,7 +889,7 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
             auth=(creds.get("NEO4J_USERNAME", "neo4j"), creds["NEO4J_PASSWORD"]),
             **(driver_options or {}),
         )
-        return _neo4j_repo(driver, repo_options)
+        return _neo4j_repo(driver, repo_options, which)
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
         return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,

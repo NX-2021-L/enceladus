@@ -3,6 +3,7 @@
 Run: python3 -m pytest test_dual_write_t85_0c.py -q
 """
 import contextlib
+import os
 import io
 import json
 import time
@@ -54,6 +55,31 @@ class DualWriteTests(unittest.TestCase):
         smark.assert_not_called()
         repo = graph_repo.bind_repository(_Store())
         self.assertIs(type(repo), graph_repo.Neo4jRepository)
+
+    def test_the_template_stage_dual_write_means_neo4j_primary_with_the_replay_on(self):
+        env = {"GRAPH_ENGINE": "dual-write", "FALKORDB_FUNCTION_NAME": "enceladus-graph-gamma-fn",
+               "GRAPH_DUAL_WRITE_GRAPH": "g"}
+        with patch.dict("os.environ", env):
+            os.environ.pop("GRAPH_DUAL_WRITE", None)
+            self.assertTrue(graph_repo.dual_write_enabled())
+            graph_repo.require_driver()  # the stage must not be refused as an unknown engine
+            repo = graph_repo.bind_repository(_Store())
+            self.assertIs(type(repo), graph_repo.DualWriteNeo4jRepository)
+            self.assertEqual(repo.engine_name, "neo4j")
+            self.assertIsNotNone(graph_repo.sink_from_env())  # the function name comes from FALKORDB_FUNCTION_NAME
+
+    def test_stage_dual_write_without_a_graph_name_is_off_not_an_error(self):
+        env = {"GRAPH_ENGINE": "dual-write", "FALKORDB_FUNCTION_NAME": "fn"}
+        with patch.dict("os.environ", env):
+            os.environ.pop("GRAPH_DUAL_WRITE_GRAPH", None)
+            self.assertIs(type(graph_repo.bind_repository(_Store())), graph_repo.Neo4jRepository)
+
+    def test_stage_neo4j_and_unset_stay_plain(self):
+        for v in ("neo4j", ""):
+            with patch.dict("os.environ", {"GRAPH_ENGINE": v}):
+                os.environ.pop("GRAPH_DUAL_WRITE", None)
+                self.assertFalse(graph_repo.dual_write_enabled())
+                self.assertIs(type(graph_repo.bind_repository(_Store())), graph_repo.Neo4jRepository)
 
     def test_explicit_off_values(self):
         for v in ("off", "", "no", "0"):
