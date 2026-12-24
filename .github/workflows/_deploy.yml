@@ -197,7 +197,13 @@ jobs:
   # build rather than running anyway (a plain `if:` replaces the implicit
   # success() gate GitHub Actions would otherwise apply from `needs:`).
   # ---------------------------------------------------------------------------
-  build:
+  # ---------------------------------------------------------------------------
+  # SCOPE (ENC-ISS-973) — which functions this run builds and deploys. Computed
+  # once, so the build and the resolve probe can never disagree. Only a push to
+  # gamma is narrowed; production and every manual dispatch deploy all.
+  # ---------------------------------------------------------------------------
+  scope:
+    name: Scope (${{ inputs.target_environment || 'gamma' }})
     needs: [promote_preflight]
     if: |
       needs.promote_preflight.result == 'success' &&
@@ -206,9 +212,79 @@ jobs:
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'workflow_call'
       )
+    runs-on: ubuntu-latest
+    outputs:
+      full_scope:              ${{ steps.affected.outputs.full_scope }}
+      affected_functions_json: ${{ steps.affected.outputs.affected_functions_json }}
+      lambdas_to_build:        ${{ steps.build_list.outputs.lambdas_to_build }}
+    steps:
+      # Full history: the diff against the last deployed commit fails on a one-commit
+      # checkout, and a failed diff deploys everything.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Compute affected-set (ENC-TSK-J40)
+        id: affected
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
+          TARGET: ${{ inputs.target_environment || 'gamma' }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ inputs.commit_sha || github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" != "gamma" || "$EVENT_NAME" != "push" ]]; then
+            echo "full_scope=true" >> "$GITHUB_OUTPUT"
+            echo "affected_functions_json=[]" >> "$GITHUB_OUTPUT"
+            echo "Full-scope deploy: only a push to gamma is narrowed (target=$TARGET, event=$EVENT_NAME)."
+            exit 0
+          fi
+          MANIFEST="envs/${TARGET}.yaml"
+          ENV=$(grep -E "^environment:" "$MANIFEST" | head -1 | sed 's/^[^:]*: *//' | tr -d "\"'")
+          python3 tools/compute_affected_targets.py \
+            --environment "$ENV" \
+            --head-sha "$HEAD_SHA" \
+            --repo "$REPO"
+
+      - name: List the functions to build
+        id: build_list
+        shell: bash
+        env:
+          FULL_SCOPE: ${{ steps.affected.outputs.full_scope }}
+          AFFECTED_JSON: ${{ steps.affected.outputs.affected_functions_json }}
+        run: |
+          set -euo pipefail
+          # _build.yml reads an empty list as "all", so "none" needs a name no directory has.
+          LIST=$(python3 - <<'PY'
+          import json, os
+          full = os.environ["FULL_SCOPE"]
+          if full == "true":
+              print("")
+          elif full == "false":
+              print(",".join(json.loads(os.environ["AFFECTED_JSON"])) or "__none__")
+          else:
+              raise SystemExit(f"unexpected full_scope={full!r}")
+          PY
+          )
+          echo "lambdas_to_build=$LIST" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [promote_preflight, scope]
+    if: |
+      needs.promote_preflight.result == 'success' &&
+      needs.scope.result == 'success' &&
+      (
+        (github.event_name == 'push' && github.ref_name == 'v4/main') ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'workflow_call'
+      )
     uses: ./.github/workflows/_build.yml
     with:
       commit_sha: ${{ inputs.commit_sha || github.sha }}
+      lambdas_to_build: ${{ needs.scope.outputs.lambdas_to_build }}
 
   # ---------------------------------------------------------------------------
   # RESOLVE — parse env manifest, probe S3 for artifacts, emit deploy inputs.
@@ -216,7 +292,7 @@ jobs:
   # ---------------------------------------------------------------------------
   resolve:
     name: Resolve artifacts (${{ inputs.target_environment || 'gamma' }})
-    needs: [build, promote_preflight]
+    needs: [build, promote_preflight, scope]
     # ENC-TSK-I60: build now runs on every deploy path (push-to-v4/main,
     # workflow_dispatch, workflow_call), so resolve simply requires it to have
     # succeeded. push-to-main is preserved as a no-op: build is skipped there, so
@@ -242,8 +318,8 @@ jobs:
       environment_suffix:    ${{ steps.manifest.outputs.environment_suffix }}
       codedeploy_app_name:   ${{ steps.manifest.outputs.codedeploy_app_name }}
       enable_snapstart:      ${{ steps.manifest.outputs.enable_snapstart }}
-      full_scope:            ${{ steps.affected.outputs.full_scope }}
-      affected_functions_json: ${{ steps.affected.outputs.affected_functions_json }}
+      full_scope:            ${{ needs.scope.outputs.full_scope }}
+      affected_functions_json: ${{ needs.scope.outputs.affected_functions_json }}
 
     steps:
       # ENC-TSK-I60: pin to the target SHA so the `find backend/lambda` probe
@@ -340,27 +416,15 @@ jobs:
           echo "Target=$TARGET  Arch=$ARCH  Runtime=$RUNTIME  Role=$ROLE"
           echo "function_name_map: $(echo "$FNMAP_JSON" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(f"{len(m)} entries")')"
 
-      - name: Compute affected-set (ENC-TSK-J40)
-        id: affected
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
-        run: |
-          set -euo pipefail
-          python3 tools/compute_affected_targets.py \
-            --environment "${{ steps.manifest.outputs.environment }}" \
-            --head-sha "${{ steps.sha.outputs.commit_sha }}" \
-            --repo "${{ github.repository }}"
-
       - name: Assert component deploy_targets coverage (ENC-TSK-J40 AC-2)
-        if: steps.affected.outputs.full_scope == 'false'
+        if: needs.scope.outputs.full_scope == 'false'
         shell: bash
         env:
           COORDINATION_INTERNAL_API_KEY: ${{ secrets.COORDINATION_INTERNAL_API_KEY }}
         run: |
           set -euo pipefail
           python3 tools/assert_deploy_target_coverage.py \
-            --affected-functions-json '${{ steps.affected.outputs.affected_functions_json }}'
+            --affected-functions-json '${{ needs.scope.outputs.affected_functions_json }}'
 
       - name: Configure AWS credentials (build role — S3 artifact probe)
         uses: aws-actions/configure-aws-credentials@v4
@@ -379,8 +443,8 @@ jobs:
           PY="${{ steps.manifest.outputs.py_version }}"
           KEY_PREFIX="${{ env.ARTIFACT_KEY_PREFIX }}/${ARCH}-py${PY}"
           BUCKET="${{ env.ARTIFACT_BUCKET }}"
-          FULL_SCOPE="${{ steps.affected.outputs.full_scope }}"
-          AFFECTED_JSON='${{ steps.affected.outputs.affected_functions_json }}'
+          FULL_SCOPE="${{ needs.scope.outputs.full_scope }}"
+          AFFECTED_JSON='${{ needs.scope.outputs.affected_functions_json }}'
 
           mapfile -t ALL_FNS < <(find backend/lambda -maxdepth 2 -name lambda_function.py \
             | sed -E 's|backend/lambda/([^/]+)/lambda_function.py|\1|' | sort -u)
