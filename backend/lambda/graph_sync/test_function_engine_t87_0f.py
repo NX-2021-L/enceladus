@@ -32,27 +32,29 @@ def engine(handler, **kw):
     return graph_repo.FunctionEngine("fn-gamma", "enceladus", client=cl, **kw), cl
 
 
-NODE = {"$graph": "node", "id": 7, "labels": ["Task"], "properties": {"record_id": "ENC-TSK-1", "title": "t"}}
-NODE2 = {"$graph": "node", "id": 9, "labels": ["Issue"], "properties": {"record_id": "ENC-ISS-1"}}
-REL = {"$graph": "relationship", "id": 3, "type": "RELATED_TO", "properties": {"weight": 0.5}, "start": 7, "end": 9}
+NODE = {"__t": "node", "id": 7, "labels": ["Task"], "props": {"record_id": "ENC-TSK-1", "title": "t"}}
+NODE2 = {"__t": "node", "id": 9, "labels": ["Issue"], "props": {"record_id": "ENC-ISS-1"}}
+REL = {"__t": "rel", "id": 3, "type": "RELATED_TO", "props": {"weight": 0.5}, "src": 7, "dst": 9}
 
 
 def test_plain_rows_and_counters_and_read_only_flag():
     def h(op, p):
+        if op == "health":
+            return {"ok": True}
         assert op == "query" and p["graph"] == "enceladus" and p["read_only"] is True
         return {"header": [[1, "rid"], [1, "n"]], "rows": [["A", 1], ["B", 2]],
-                "counters": {"nodes_created": 2, "properties_set": 5}}
+                "stats": {"nodes_created": 2, "properties_set": 5}}
     e, cl = engine(h)
     assert e.query("MATCH (n) RETURN n", {"x": 1}, read_only=True) == [{"rid": "A", "n": 1}, {"rid": "B", "n": 2}]
     res = e.execute("MATCH (n) RETURN n", None, read_only=True)
     assert (res.counters.nodes_created, res.counters.properties_set, res.nodes_deleted) == (2, 5, 0)
-    assert cl.calls[0][1]["params"] == {"x": 1}
+    assert [c[1]["params"] for c in cl.calls if c[1]["op"] == "query"][0] == {"x": 1}
 
 
 def test_graph_values_are_rebuilt_with_ids_and_a_path_is_joined_by_id():
     def h(op, p):
         return {"header": ["n", "r", "p", "v", "m"], "rows": [[
-            NODE, REL, {"$graph": "path", "nodes": [NODE, NODE2], "relationships": [REL]}, [0.5, 0.25],
+            NODE, REL, {"__t": "path", "nodes": [NODE, NODE2], "rels": [REL]}, [0.5, 0.25],
             {"kind": "node", "labels": ["not", "a", "node"]}]]}
     row = engine(h)[0].query("RETURN 1")[0]
     assert row["n"].labels == ["Task"] and row["n"].id == 7 and row["n"]["title"] == "t"
@@ -73,7 +75,7 @@ def test_transaction_returns_one_row_list_per_statement_and_an_error_keeps_the_i
         return {"results": [{"header": ["a"], "rows": [[1]]}, {"header": ["b"], "rows": []}]}
     e, _ = engine(h)
     assert e.transaction([("RETURN 1 AS a", {}), ("RETURN 2 AS b", {"x": 2})]) == [[{"a": 1}], []]
-    assert seen["statements"][1] == {"query": "RETURN 2 AS b", "params": {"x": 2}}
+    assert seen["statements"][1] == {"cypher": "RETURN 2 AS b", "params": {"x": 2}}
     assert e.transaction([]) == []
     bad, _ = engine(lambda op, p: {"error": "boom", "failed_index": 1})
     with pytest.raises(graph_repo.GraphFunctionError) as exc:
@@ -90,14 +92,14 @@ def test_module_version_config_and_ping_come_from_health():
     def h(op, p):
         assert op == "health"
         n["calls"] += 1
-        return {"healthy": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT": 1000}}
+        return {"ok": True, "module_version": 60003, "result_cap": 10000}
     e, _ = engine(h)
-    assert e.module_version() == 60003 and e.graph_config("RESULTSET_SIZE") == 10000 and e.graph_config("NOPE") is None
+    assert e.module_version() == 60003 and e.graph_config("RESULTSET_SIZE") == 10000 and e.result_cap() == 10000 and e.graph_config("NOPE") is None
     assert n["calls"] == 1                                             # read once
     e.ping()
     assert n["calls"] == 2
-    unknown, _ = engine(lambda op, p: {"healthy": True})
-    assert unknown.module_version() is None
+    unknown, _ = engine(lambda op, p: {"ok": True})
+    assert unknown.module_version() is None and unknown.result_cap() is None
 
 
 def test_a_too_large_reply_raises_and_is_never_cut():
@@ -107,6 +109,9 @@ def test_a_too_large_reply_raises_and_is_never_cut():
     e2, _ = engine(lambda op, p: ("function_error", "Response payload size exceeded maximum allowed payload size (6291556 bytes)"))
     with pytest.raises(graph_repo.GraphReplyTooLarge):
         e2.query("MATCH (n) RETURN n")
+    e2b, _ = engine(lambda op, p: ("function_error", '{"errorType": "ValueError", "errorMessage": "reply_too_large: 7000000"}'))
+    with pytest.raises(graph_repo.GraphReplyTooLarge):
+        e2b.query("MATCH (n) RETURN n")
     e3, _ = engine(lambda op, p: ("function_error", '{"errorMessage": "Task timed out after 30.00 seconds"}'))
     with pytest.raises(graph_repo.GraphFunctionError):
         e3.query("MATCH (n) RETURN n")
@@ -191,7 +196,7 @@ def _neighbors_handler(pages, health=None, rows_by_after=None):
 
     def h(op, p):
         if op == "health":
-            return {"module_version": 60003, "config": {"RESULTSET_SIZE": 10000}} if health is None else health
+            return {"ok": True, "module_version": 60003, "result_cap": 10000} if health is None else health
         q = p["cypher"]
         params = p["params"]
         log.append((q, params))
@@ -221,17 +226,17 @@ def test_vector_neighbors_runs_one_statement_per_page_and_no_embedding_leaves_th
     q, p = page_calls[0]
     assert "db.idx.vector.queryNodes('Task', 'embedding', $fetch, n.embedding)" in q
     assert "RETURN n.embedding" not in q and "AS embedding" not in q
-    assert (p["k"], p["fetch"], p["thr"], p["page"]) == (25, 145, 0.8, 200)
+    assert (p["k"], p["fetch"], p["thr"], p["page"]) == (25, 145, 0.8, 200)   # cap 10000: 200 x 25 stays below it
     assert [p["after"] for _, p in page_calls] == ["", "T199", "T399"]   # the cursor is the last id of the page
     assert repo.flushed == 1
 
 
 def test_a_page_is_kept_under_the_engines_result_cap():
-    h, log = _neighbors_handler(["T%03d" % i for i in range(30)], health={"module_version": 60003, "config": {"RESULTSET_SIZE": 100}})
+    h, log = _neighbors_handler(["T%03d" % i for i in range(30)], health={"ok": True, "module_version": 60003, "result_cap": 100})
     repo, _ = _repo(h)
     repo.__class__ = type("R", (graph_repo._FunctionRepositoryMixin, FakeRepo), {})
     repo.vector_neighbors("Task", "embedding", 25, 0.8, project_id="p")
-    assert {p["page"] for q, p in log if "queryNodes" in q} == {4}      # 100 rows // k 25
+    assert {p["page"] for q, p in log if "queryNodes" in q} == {3}      # (100 - 1) // k 25: a page stays below the cap
 
 
 def test_a_page_without_pairs_still_advances_the_cursor():
@@ -274,7 +279,7 @@ def test_health_and_verify_connectivity_go_to_op_health():
         calls.append(op)
         if len(calls) == 3:
             return ("function_error", "down")
-        return {"healthy": True}
+        return {"ok": True}
     repo, _ = _repo(h)
     repo.__class__ = type("R", (graph_repo._FunctionRepositoryMixin, FakeRepo), {})
     repo.verify_connectivity()
@@ -287,12 +292,47 @@ def test_paged_rows_walks_pages_by_cursor_and_stops_on_a_short_page():
     data = ["E%03d" % i for i in range(7)]
 
     def h(op, p):
+        if op == "health":
+            return {"ok": True}
         ids = [i for i in data if p["params"]["after"] is None or i > p["params"]["after"]][:3]
         return {"header": ["eid"], "rows": [[i] for i in ids]}
     e, cl = engine(h)
     pages = list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3))
-    assert [len(x) for x in pages] == [3, 3, 1] and len(cl.calls) == 3
+    assert [len(x) for x in pages] == [3, 3, 1] and len([c for c in cl.calls if c[1]["op"] == "query"]) == 3
     import time
     with pytest.raises(graph_repo.GraphPageBudgetExceeded):
         list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3,
                                    deadline=time.perf_counter() - 1))
+
+
+def test_a_read_that_reaches_the_result_cap_raises_instead_of_returning_a_cut_list():
+    def h(op, p):
+        if op == "health":
+            return {"ok": True, "module_version": 60003, "result_cap": 3}
+        return {"header": ["a"], "rows": [[1], [2], [3]]}
+    e, _ = engine(h)
+    with pytest.raises(graph_repo.GraphResultCapReached):
+        e.query("MATCH (n) RETURN n.a AS a")
+    ok, _ = engine(lambda op, p: {"header": ["a"], "rows": [[1], [2]]} if op == "query" else {"ok": True, "result_cap": 3})
+    assert len(ok.query("RETURN 1")) == 2
+    unlimited, _ = engine(lambda op, p: {"header": ["a"], "rows": [[i] for i in range(50)]} if op == "query" else {"ok": True, "result_cap": -1})
+    assert len(unlimited.query("RETURN 1")) == 50 and unlimited.result_cap() is None
+
+
+def test_the_result_cap_and_page_size_settings(monkeypatch):
+    e, _ = engine(lambda op, p: {"ok": True})
+    monkeypatch.setenv("GRAPH_FUNCTION_RESULT_CAP", "10000")
+    assert e.result_cap() == 10000
+    h, log = _neighbors_handler(["T%03d" % i for i in range(30)], health={"ok": True, "module_version": 60003})
+    repo, _ = _repo(h)
+    repo.__class__ = type("R", (graph_repo._FunctionRepositoryMixin, FakeRepo), {})
+    monkeypatch.setenv("GRAPH_FUNCTION_PAGE_SIZE", "7")
+    repo.vector_neighbors("Task", "embedding", 5, 0.5, project_id="p")
+    assert {p["page"] for q, p in log if "queryNodes" in q} == {7}
+
+
+def test_a_failed_transaction_statement_raises_with_its_index():
+    e, _ = engine(lambda op, p: {"results": [{"header": [], "rows": []}, {"error": "bad statement"}]})
+    with pytest.raises(graph_repo.GraphFunctionError) as exc:
+        e.transaction([("A", {}), ("B", {})])
+    assert "statement 1" in str(exc.value)

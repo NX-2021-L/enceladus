@@ -800,10 +800,10 @@ def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
 # header + rows, graph values as {"$graph": "node" | "relationship" | "path", ...} with ids, counters on every reply,
 # {"error": "reply_too_large"} instead of a cut list.
 # ----------------------------------------------------------------------------------------------------------------
-GRAPH_MARKER = "$graph"
+GRAPH_MARKER = "__t"   # reserved key of a graph value in a function reply (DOC-8522F1D7D3E8, agreed with ENC-TSK-T87-0E)
 MIN_VECTOR_MODULE = 60000
 FUNCTION_CALL_TIMEOUT_S = 25.0   # under the function's 30 s: a call over it raises, it is never cut
-FUNCTION_PAGE_SIZE = 200
+FUNCTION_PAGE_SIZE = 200         # nodes per vector_neighbors page; setting GRAPH_FUNCTION_PAGE_SIZE (measure on the host)
 _COUNTER_KEYS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -814,6 +814,10 @@ class GraphReplyTooLarge(RuntimeError):
 
 class GraphFunctionError(RuntimeError):
     """The graph function (or the engine behind it) answered with an error."""
+
+
+class GraphResultCapReached(RuntimeError):
+    """A read returned as many rows as the engine's RESULTSET_SIZE: the engine may have cut it, so it is an error, not a result."""
 
 
 class GraphPageBudgetExceeded(RuntimeError):
@@ -855,8 +859,9 @@ def _value_classes() -> Tuple[Any, Any, Any]:
 
 
 def decode_graph_value(v: Any) -> Any:
-    """A function-reply value to a contract value. Only a map that carries the marker key "$graph" is a graph value; any
-    other map (even one with a key "kind" equal to "node") stays a plain map."""
+    """A function-reply value to a contract value. Only a map that carries the marker key "__t" is a graph value (node:
+    id, labels, props; rel: id, type, src, dst, props; path: nodes, rels in order); any other map, even one with a key
+    "kind" equal to "node", stays a plain map. A plain map that itself has a "__t" key is not supported."""
     if isinstance(v, list):
         return [decode_graph_value(x) for x in v]
     if not isinstance(v, dict):
@@ -865,16 +870,16 @@ def decode_graph_value(v: Any) -> Any:
     if kind is None:
         return {k: decode_graph_value(x) for k, x in v.items()}
     node_cls, rel_cls, path_cls = _value_classes()
-    props = {k: decode_graph_value(x) for k, x in (v.get("properties") or {}).items()}
+    props = {k: decode_graph_value(x) for k, x in (v.get("props") or {}).items()}
     if kind == "node":
         return node_cls(props, list(v.get("labels") or []), v.get("id"))
-    if kind == "relationship":
-        return rel_cls(props, v.get("type"), v.get("start"), v.get("end"), v.get("id"))
+    if kind == "rel":
+        return rel_cls(props, v.get("type"), v.get("src"), v.get("dst"), v.get("id"))
     if kind == "path":
         nodes = [decode_graph_value(n) for n in v.get("nodes") or []]
         by_id = {n.id: n for n in nodes}
         rels = []
-        for r in v.get("relationships") or []:
+        for r in v.get("rels") or []:
             rel = decode_graph_value(r)
             rel.start_node = by_id.get(rel.start_node, rel.start_node)
             rel.end_node = by_id.get(rel.end_node, rel.end_node)
@@ -954,7 +959,7 @@ class FunctionEngine:
         self.last_response_bytes = len(raw)
         if resp.get("FunctionError"):
             text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
-            if "payload size exceeded" in text.lower() or "response size" in text.lower():
+            if "reply_too_large" in text or "payload size exceeded" in text.lower() or "response size" in text.lower():
                 raise GraphReplyTooLarge(f"graph function reply passed the invoke limit: {text[:200]}")
             raise GraphFunctionError(f"graph function error: {text[:300]}")
         body = json.loads(raw)
@@ -969,21 +974,41 @@ class FunctionEngine:
     # -- the five engine methods --
     def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> _ExecuteResult:
         body = self._invoke("query", graph=self.graph, cypher=q, params=params or {}, read_only=bool(read_only))
-        return _ExecuteResult(_decode_rows(body), body.get("counters"))
+        return _ExecuteResult(_decode_rows(body), body.get("stats"))
 
     def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
-        return self.execute(q, params, read_only=read_only).rows
+        rows = self.execute(q, params, read_only=read_only).rows
+        cap = self.result_cap()
+        if cap and len(rows) >= cap:
+            raise GraphResultCapReached(f"a read returned {len(rows)} rows, the engine's RESULTSET_SIZE ({cap}): it may be cut")
+        return rows
+
+    def result_cap(self) -> Optional[int]:
+        """RESULTSET_SIZE as the function reports it (health "result_cap"; -1 or 0 = unlimited), else the optional setting
+        GRAPH_FUNCTION_RESULT_CAP, else None (unknown: no check, and page sizes use their defaults)."""
+        try:
+            v = self.graph_config("RESULTSET_SIZE")
+            if v is None:
+                v = os.environ.get("GRAPH_FUNCTION_RESULT_CAP")
+            v = int(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+        return v if v and v > 0 else None
 
     def transaction(self, statements: Iterable[Tuple[str, Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
-        stmts = [{"query": q, "params": p or {}} for q, p in statements]
+        stmts = [{"cypher": q, "params": p or {}} for q, p in statements]
         if not stmts:
             return []
         body = self._invoke("transaction", graph=self.graph, statements=stmts)
         results = body.get("results")
         if not isinstance(results, list) or len(results) != len(stmts):
             raise GraphFunctionError("graph function transaction reply does not hold one result per statement")
-        return [_decode_rows(r) if isinstance(r, dict) else [{k: decode_graph_value(v) for k, v in row.items()} for row in r]
-                for r in results]
+        out: List[List[Dict[str, Any]]] = []
+        for i, r in enumerate(results):
+            if isinstance(r, dict) and r.get("error"):  # the function reports the first failure and does not raise; so do we
+                raise GraphFunctionError(f"graph function error in transaction statement {i}: {str(r['error'])[:300]}")
+            out.append(_decode_rows(r) if isinstance(r, dict) else [{k: decode_graph_value(v) for k, v in row.items()} for row in r])
+        return out
 
     def _health_body(self) -> Dict[str, Any]:
         if self._health is None:
@@ -999,9 +1024,10 @@ class FunctionEngine:
             return None
 
     def graph_config(self, name: str) -> Any:
-        """A server setting (RESULTSET_SIZE, TIMEOUT) from the function's health reply ("config"); None when it does not report it."""
-        cfg = self._health_body().get("config") or {}
-        return cfg.get(name)
+        """A server setting from the function's health reply: RESULTSET_SIZE as "result_cap"; None when it does not report it."""
+        body = self._health_body()
+        key = {"RESULTSET_SIZE": "result_cap"}.get(name, name)
+        return body.get(key)
 
     def ping(self) -> None:
         self._health = None
@@ -1017,12 +1043,9 @@ def _ident(name: str) -> str:
     return str(name)
 
 
-def _result_cap_of(engine: Any) -> int:
-    try:
-        cap = int(engine.graph_config("RESULTSET_SIZE"))
-        return cap if cap > 0 else 10000
-    except Exception:  # noqa: BLE001 - unknown cap: the engine default seen on 6.0.3
-        return 10000
+def _result_cap_of(engine: Any) -> Optional[int]:
+    cap = engine.result_cap() if hasattr(engine, "result_cap") else None
+    return cap if cap and cap > 0 else None
 
 
 def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param: str, cursor_column: str, page_size: int,
@@ -1095,8 +1118,12 @@ class _FunctionRepositoryMixin:
         if hasattr(self, "flush"):
             self.flush()
         cap = _result_cap_of(self.engine)
-        page = int(page_size or FUNCTION_PAGE_SIZE)
-        page = max(1, min(page, cap // k)) if cap else max(1, page)
+        try:
+            default_page = int(os.environ.get("GRAPH_FUNCTION_PAGE_SIZE", FUNCTION_PAGE_SIZE))
+        except ValueError:
+            default_page = FUNCTION_PAGE_SIZE
+        page = int(page_size or default_page)
+        page = max(1, min(page, (cap - 1) // k)) if cap else max(1, page)  # a page of rows below the cap: a full cap is an error
         statement = NEIGHBORS_PAGE_QUERY.format(label=label_i, prop=prop_i)
         out: List[Dict[str, Any]] = []
         after = ""
