@@ -42,6 +42,18 @@ def test_non_loopback_connect_is_refused_with_the_address():
         assert len(GUARD.ATTEMPTS) == 3
 
 
+def test_udp_sendto_a_non_loopback_address_is_refused():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        with GUARD.expect_refusals():
+            with pytest.raises(GUARD.LiveRequestBlocked) as err:
+                sock.sendto(b"x", ("203.0.113.7", 9))
+            assert "203.0.113.7" in str(err.value)
+        sock.sendto(b"x", ("127.0.0.1", 9))  # loopback datagram is fine
+    finally:
+        sock.close()
+
+
 def test_name_lookup_of_a_live_host_is_refused_before_dns():
     with GUARD.expect_refusals():
         with pytest.raises(GUARD.LiveRequestBlocked) as err:

@@ -141,6 +141,7 @@ def install() -> None:
     _ORIGINALS.update(
         connect=socket.socket.connect,
         connect_ex=socket.socket.connect_ex,
+        sendto=socket.socket.sendto,
         getaddrinfo=socket.getaddrinfo,
         gethostbyname=socket.gethostbyname,
         gethostbyname_ex=socket.gethostbyname_ex,
@@ -160,6 +161,13 @@ def install() -> None:
     def connect_ex(self, address):
         _sock_check(self, address)
         return _ORIGINALS["connect_ex"](self, address)
+
+    def sendto(self, data, *args):
+        # UDP: the destination is the last argument (sendto(data, addr) or sendto(data, flags, addr))
+        if args and not (getattr(self, "family", None) == getattr(socket, "AF_UNIX", object())):
+            if not _is_local_host(_address_host(args[-1])):
+                _refuse("send", args[-1])
+        return _ORIGINALS["sendto"](self, data, *args)
 
     def getaddrinfo(host, *a, **k):
         if not _is_local_host(host):
@@ -183,6 +191,7 @@ def install() -> None:
 
     socket.socket.connect = connect
     socket.socket.connect_ex = connect_ex
+    socket.socket.sendto = sendto
     socket.getaddrinfo = getaddrinfo
     socket.gethostbyname = gethostbyname
     socket.gethostbyname_ex = gethostbyname_ex
