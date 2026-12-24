@@ -6,7 +6,7 @@
  * State ownership: records live in TanStack Query; useState holds only view state (the open
  * row key, bucket, draft note, chosen candidate).
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, Copy } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -18,7 +18,6 @@ import { Table } from '../components/StackedTable'
 import { Tabs } from '../components/StripTabs'
 import { Tag, UrgencyBadge } from '../components/Pill'
 import { StatusPill } from '../components/StatusPill'
-import { RecordLink } from '../components/RecordLink'
 import { useCanExecute } from '../auth/useCan'
 import { useEscalationRealtimeNonce } from './GateInboxPanel'
 import {
@@ -26,17 +25,26 @@ import {
   ESCALATION_FEED_KEY, fetchCockpitFeed, hubVerdict, normalizeCard, replaceCard, reviewOrder,
   type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
+import { EscalationTarget } from './EscalationTarget'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
-import { DeliveryLeasePanel } from './DeliveryLeasePanel'
+import type { DeliveryLeasePanel as LeasePanelType } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
 import { notifyApi } from '../notifications/notifyApi'
-import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { loadOrFallback, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import { PhoneSheet } from '../shell/PhoneSheet'
 import { copyText } from '../utils/copyText'
 import './escalations.css'
 import { CopyIdButton } from '../components/CopyIdButton'
 import { RecordId } from '../components/RecordId'
 import { TextWithIds } from '../components/TextWithIds'
+
+// Only a delivery_lease card needs it, so the first load does not carry it (ENC-TSK-U79).
+const DeliveryLeasePanel = lazy(() =>
+  loadOrFallback<typeof LeasePanelType>(() => import('./DeliveryLeasePanel').then((m) => m.DeliveryLeasePanel), LeasePanelMissing))
+
+function LeasePanelMissing() {
+  return <p className="ev2-esc__prose">The delivery permission did not load. Reload the page to see it.</p>
+}
 
 const POLL_INTERVAL_MS = 30_000
 /** An id in a table cell never breaks at its hyphens; the table scrolls sideways instead. */
@@ -191,7 +199,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       id: 'target', header: 'Target record',
       cell: (row: EscalationRow) => (
         <span className="ev2-esc__mono">
-          <span style={ONE_LINE}><RecordLink id={row.targetRecordId} /></span>
+          <span style={ONE_LINE}><EscalationTarget row={row} /></span>
           {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
         </span>
       ),
@@ -310,7 +318,9 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
             <div className="ev2-esc__actions ev2-esc__actions--closed">This escalation is {focusRow.status}: decisions are only available while it is pending. <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button></div>
           )}
           {/* ENC-TSK-T66-0G: an approved delivery_lease card shows its lease and io's one way to end it. */}
-          <DeliveryLeasePanel card={focusRow.card} />
+          {focusRow.card.mutation_type === 'delivery_lease' && (
+            <Suspense fallback={null}><DeliveryLeasePanel card={focusRow.card} /></Suspense>
+          )}
         </div>
       )}
       {phoneSlots && focusRow && (
@@ -558,7 +568,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
       <div className="ev2-esc__mono">
-        <RecordLink id={row.targetRecordId} /> {row.title}
+        <EscalationTarget row={row} /> {row.title}
         {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
       </div>
       <button type="button" className="ev2-esc__idlink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -604,7 +614,7 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
           { label: 'Kind', value: row.kind, mono: true },
           { label: 'Risk', value: <UrgencyBadge value={row.risk} title="Gate risk" /> },
           { label: 'Project', value: row.projectId, mono: true },
-          { label: 'Target record', value: <RecordLink id={row.targetRecordId} />, mono: true },
+          { label: 'Target record', value: <EscalationTarget row={row} />, mono: true },
           { label: 'Requested by', value: <TextWithIds text={row.requestedBy} />, mono: true },
           { label: 'Expires', value: card.expiresAt ? `${card.expiresAt} (${card.onExpire})` : '—', mono: true },
           { label: 'Created', value: row.createdAt ?? '—', mono: true },
