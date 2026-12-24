@@ -20,19 +20,19 @@ class GetEnvironmentProfileTests(unittest.TestCase):
         self.assertEqual(profile.mcp_base_url, "https://mcp.jreese.net")
         self.assertEqual(profile.coordination_base_url, "https://enceladus.jreese.net/api/v1/coordination")
 
-    def test_explicit_name_selects_v4_gamma(self):
-        profile = elr_profiles.get_environment_profile("v4-gamma")
-        self.assertEqual(profile.name, "v4-gamma")
+    def test_explicit_name_selects_gamma(self):
+        profile = elr_profiles.get_environment_profile("gamma")
+        self.assertEqual(profile.name, "gamma")
         self.assertEqual(profile.mcp_base_url, "https://mcp-gamma.jreese.net")
         self.assertEqual(profile.coordination_base_url, "https://enceladus-gamma.jreese.net/api/v1/coordination")
 
     def test_env_var_selects_when_no_explicit_name(self):
-        with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "v4-gamma"}):
+        with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "gamma"}):
             profile = elr_profiles.get_environment_profile(None)
-        self.assertEqual(profile.name, "v4-gamma")
+        self.assertEqual(profile.name, "gamma")
 
     def test_explicit_name_wins_over_env_var(self):
-        with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "v4-gamma"}):
+        with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "gamma"}):
             profile = elr_profiles.get_environment_profile("prod")
         self.assertEqual(profile.name, "prod")
 
@@ -42,7 +42,7 @@ class GetEnvironmentProfileTests(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("staging", message)
         self.assertIn("prod", message)
-        self.assertIn("v4-gamma", message)
+        self.assertIn("gamma", message)
 
     def test_unknown_env_var_value_fails_fast(self):
         with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "not-real"}):
@@ -50,7 +50,7 @@ class GetEnvironmentProfileTests(unittest.TestCase):
                 elr_profiles.get_environment_profile(None)
 
     def test_api_base_overrides_mirror_prod_table_on_gamma_host(self):
-        gamma = elr_profiles.get_environment_profile("v4-gamma")
+        gamma = elr_profiles.get_environment_profile("gamma")
         prod = elr_profiles.get_environment_profile("prod")
         for api in ("coordination", "document", "deploy", "changelog", "tracker", "checkout", "governance", "health", "github"):
             self.assertTrue(prod.api_base_overrides[api].startswith("https://enceladus.jreese.net/"))
@@ -64,7 +64,7 @@ class GetEnvironmentProfileTests(unittest.TestCase):
         # ENC-TSK-Q51 (BRD NFR-3): prod stays on the direct API Gateway host
         # (Cloudflare returned intermittent 403s); gamma uses its own host.
         prod = elr_profiles.get_environment_profile("prod")
-        gamma = elr_profiles.get_environment_profile("v4-gamma")
+        gamma = elr_profiles.get_environment_profile("gamma")
         apigw = "https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com"
         self.assertEqual(prod.api_base_overrides["graph_query"], f"{apigw}/api/v1/tracker/graphsearch")
         self.assertEqual(prod.api_base_overrides["document_direct"], f"{apigw}/api/v1/documents")
@@ -98,8 +98,8 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
             "https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com/api/v1/tracker/graphsearch",
         )
 
-    def test_v4_gamma_environment_profile_overrides_bases(self):
-        gamma = elr_profiles.get_environment_profile("v4-gamma")
+    def test_gamma_environment_profile_overrides_bases(self):
+        gamma = elr_profiles.get_environment_profile("gamma")
         with patch.dict(os.environ, {}, clear=False):
             for key in list(os.environ):
                 if key.startswith("ENCELADUS_") or key == "CHECKOUT_SERVICE_API_BASE":
@@ -107,13 +107,13 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
             cfg = elr_config.InternalProfileConfig(environment_profile=gamma)
         self.assertEqual(cfg.base_url("tracker"), "https://enceladus-gamma.jreese.net/api/v1/tracker")
         self.assertEqual(cfg.base_url("document"), "https://enceladus-gamma.jreese.net/api/v1/documents")
-        self.assertEqual(cfg.environment_profile.name, "v4-gamma")
+        self.assertEqual(cfg.environment_profile.name, "gamma")
         # ENC-TSK-Q51: graph_query and document_direct are mirrored to gamma too.
         self.assertEqual(cfg.base_url("graph_query"), "https://enceladus-gamma.jreese.net/api/v1/tracker/graphsearch")
         self.assertEqual(cfg.base_url("document_direct"), "https://enceladus-gamma.jreese.net/api/v1/documents")
 
     def test_explicit_graph_query_env_var_still_wins_on_every_profile(self):
-        for name in ("prod", "v4-gamma"):
+        for name in ("prod", "gamma"):
             with self.subTest(profile=name):
                 with patch.dict(os.environ, {"ENCELADUS_GRAPH_QUERY_API_BASE": "https://override.invalid/gq"}):
                     cfg = elr_config.InternalProfileConfig(environment_profile=elr_profiles.get_environment_profile(name))
@@ -138,7 +138,7 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
             self.assertEqual(elr_config.InternalProfileConfig(environment_profile=prod).base_url("document_direct"), "https://direct.invalid/d")
 
     def test_explicit_env_var_wins_over_environment_profile(self):
-        gamma = elr_profiles.get_environment_profile("v4-gamma")
+        gamma = elr_profiles.get_environment_profile("gamma")
         with patch.dict(os.environ, {"ENCELADUS_TRACKER_API_BASE": "https://override.invalid/tracker"}):
             cfg = elr_config.InternalProfileConfig(environment_profile=gamma)
         self.assertEqual(cfg.base_url("tracker"), "https://override.invalid/tracker")
@@ -148,7 +148,7 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
             for key in list(os.environ):
                 if key.startswith("ENCELADUS_") or key == "CHECKOUT_SERVICE_API_BASE":
                     os.environ.pop(key, None)
-            cfg = elr_config.get_profile("internal", environment_profile_name="v4-gamma")
+            cfg = elr_config.get_profile("internal", environment_profile_name="gamma")
         self.assertEqual(cfg.base_url("tracker"), "https://enceladus-gamma.jreese.net/api/v1/tracker")
 
     def test_get_profile_rejects_unknown_environment_profile(self):
@@ -156,7 +156,7 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
             elr_config.get_profile("internal", environment_profile_name="staging")
 
     def test_mcp_http_gateway_url_derives_from_environment_profile(self):
-        gamma = elr_profiles.get_environment_profile("v4-gamma")
+        gamma = elr_profiles.get_environment_profile("gamma")
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ENCELADUS_MCP_GATEWAY_URL", None)
             cfg = elr_config.McpHttpProfileConfig(environment_profile=gamma)
@@ -165,3 +165,22 @@ class InternalProfileConfigEnvironmentThreadingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeprecatedAliasTests(unittest.TestCase):
+    """ENC-TSK-T84: the gamma profile's old name stays accepted for one release."""
+
+    def test_old_gamma_name_resolves_to_gamma(self):
+        self.assertEqual(elr_profiles.get_environment_profile("v4-gamma").name, "gamma")
+
+    def test_old_name_from_the_environment_variable(self):
+        with patch.dict(os.environ, {elr_profiles.ENV_PROFILE_ENV_VAR: "v4-gamma"}):
+            self.assertEqual(elr_profiles.get_environment_profile().name, "gamma")
+
+    def test_cli_choices_accept_the_old_name_but_validity_lists_only_the_new(self):
+        self.assertIn("v4-gamma", elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES)
+        self.assertNotIn("v4-gamma", elr_profiles.VALID_ENVIRONMENT_PROFILES)
+
+    def test_unknown_name_still_fails(self):
+        with self.assertRaises(ValueError):
+            elr_profiles.get_environment_profile("v9-nonsense")

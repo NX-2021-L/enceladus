@@ -24,7 +24,7 @@ permissions:
 jobs:
   patch-role:
     name: Patch CFN deploy role with scheduler:* for rhythm groups
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

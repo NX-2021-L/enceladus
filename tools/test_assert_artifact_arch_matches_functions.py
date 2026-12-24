@@ -180,7 +180,7 @@ class TestResolveDeployTargets(unittest.TestCase):
 
 class TestRunRetry(unittest.TestCase):
     """ENC-TSK-Q05 review finding (major): a single un-retried
-    get-function-configuration call must not fail an entire v3-prod promote
+    get-function-configuration call must not fail an entire prod promote
     on a transient AWS blip. _run() retries on _TRANSIENT_MARKERS with
     backoff; anything else (including "not provisioned") returns
     immediately."""

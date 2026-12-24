@@ -4,8 +4,8 @@ name: CloudFormation Compute Stack Deploy
 # The plan job runs every read-only guard (orphan-Lambda guard, pre-deploy
 # health gate, NoEcho strip-class guards) and creates — but does not execute —
 # the 01-data and 02-compute change-sets, writing their resource summaries to
-# the job summary. The apply job runs inside a GitHub Environment: v3-prod
-# (required reviewer: io) for main, v4-gamma (no reviewer) for v4/**. A merge
+# the job summary. The apply job runs inside a GitHub Environment: prod
+# (required reviewer: io) for main, gamma (no reviewer) for v4/**. A merge
 # to main therefore PAUSES as a reviewable, rejectable request instead of
 # deploying prod directly (the 1292/J08 class).
 #
@@ -69,7 +69,7 @@ on:
       # github.ref. Under PLN-006 fork mode (main -> v4/main auto-sync DISABLED)
       # those two facts combined into a dead end: from any v4/** ref
       # target_environment=production is ALWAYS plan-only and an empty value
-      # resolves to -gamma, so the ONLY ref that could reach the v3-prod
+      # resolves to -gamma, so the ONLY ref that could reach the prod
       # required-reviewer gate was main -- 796 commits behind v4/main, whose
       # 02-compute.yaml declares 27 Lambda functions to v4/main's 47. There was
       # no path from the code to its own approval gate.
@@ -82,17 +82,17 @@ on:
       # mandatory guard that is red for reasons unrelated to the change teaches
       # operators to wave it through.
       #
-      # So the control is REPAIRED, not weakened. The v3-prod Environment binding
+      # So the control is REPAIRED, not weakened. The prod Environment binding
       # and its required reviewer are unchanged; only the SELECTOR moves, from
       # github.ref (a plane proxy that broke) to the resolved suffix (the real
       # variable). That is the same correction ENC-TSK-P40 makes inside the
       # template, where IsGamma was standing in for architecture.
       #
       # Defaults FALSE. A prod apply therefore requires an explicit, deliberate,
-      # logged affirmative act AND io's approval on the v3-prod Environment --
+      # logged affirmative act AND io's approval on the prod Environment --
       # strictly more visible than the input this replaces, not less.
       allow_apply:
-        description: "Execute the rendered change-sets on the PROD plane. Requires io approval on the v3-prod Environment. Gamma applies do not need this."
+        description: "Execute the rendered change-sets on the PROD plane. Requires io approval on the prod Environment. Gamma applies do not need this."
         type: boolean
         required: false
         default: false
@@ -263,6 +263,8 @@ jobs:
         # No `continue-on-error`: a non-zero exit is fail-closed and blocks the deploy.
         run: |
           set -euo pipefail
+          # ENC-PLN-110 E-B1: only a workflow_dispatch can set this input; a push leaves it empty (fail-closed).
+          export ACKNOWLEDGE_DESTRUCTIVE="${{ github.event.inputs.acknowledge_replacements == 'true' && 'true' || 'false' }}"
           bash tools/pre-deploy-health-gate.sh \
             --stack "${{ steps.params.outputs.stack_name }}" \
             --template "${TEMPLATE_FILE}" \
@@ -518,7 +520,7 @@ jobs:
               AppConfigApplicationId="${APPCFG_APP}" \
               AppConfigEnvironmentId="${APPCFG_ENV}" \
               EnceladusCognitoClientSecret="${{ secrets.ENCELADUS_COGNITO_CLIENT_SECRET }}" \
-              SharedLayerArn="arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:15" \
+              SharedLayerArn="arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16" \
               HubExchangeIssuers='[{"name":"vagamod-keycloak","iss":"https://auth.vagamod.io/realms/mod-one-line-library","jwks_uri":"https://auth.vagamod.io/realms/mod-one-line-library/protocol/openid-connect/certs","audiences":["mod-web-app"]},{"name":"think-iograph","iss":"https://cognito-idp.us-west-2.amazonaws.com/us-west-2_y6bHKpNZN","jwks_uri":"https://cognito-idp.us-west-2.amazonaws.com/us-west-2_y6bHKpNZN/.well-known/jwks.json","audiences":["6eh4u69l1mqk1m4hfjspeibla8","2mvnpft2mhqa2rjer8179bca8c"]}]' \
               HubShellOrigins='https://think.thepup.io,https://vagamod.com,https://io.vagamod.com' \
               HubExchangeProducers='{"vagamod-keycloak":"vagamod","think-iograph":"think"}' \
@@ -585,7 +587,7 @@ jobs:
     #   plan_only            -- create the change-sets and stop.
     #   target_environment   -- an explicit 'production' target is ALWAYS plan-only.
     # The second is the load-bearing one. Without it this input would become a way to
-    # apply to PROD from a v4 ref, bypassing the v3-prod Environment pause that gates
+    # apply to PROD from a v4 ref, bypassing the prod Environment pause that gates
     # every production deploy. The input exists to make the prod apply VISIBLE before
     # it happens, never to make it easier to perform.
     if: >-
@@ -596,7 +598,7 @@ jobs:
           || github.event.inputs.allow_apply == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # ENC-FTR-120: v3-prod carries a required-reviewer rule (io); v4-gamma has
+    # ENC-FTR-120: prod carries a required-reviewer rule (io); gamma has
     # none. A main-branch run therefore pauses here as a rejectable request.
     #
     # ENC-TSK-P40: the `github.event_name == 'push'` arm of the guard above is a
@@ -605,9 +607,9 @@ jobs:
     # would have silently disabled the existing prod deploy path. What changed is
     # narrower and strictly tightening: a workflow_dispatch that resolves to the
     # PROD plane now needs an explicit allow_apply=true instead of merely omitting
-    # target_environment. Both paths still land on the v3-prod Environment and
+    # target_environment. Both paths still land on the prod Environment and
     # still wait for io.
-    environment: ${{ needs.plan.outputs.environment_suffix == '-gamma' && 'v4-gamma' || 'v3-prod' }}
+    environment: ${{ needs.plan.outputs.environment_suffix == '-gamma' && 'gamma' || 'prod' }}
 
     steps:
       - name: Checkout

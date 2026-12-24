@@ -1,12 +1,12 @@
 name: Deploy Lambda Artifacts (Gen2)
 
 # ENC-FTR-090 / ENC-PLN-041 Phase 2 / ENC-TSK-F60
-# ENC-TSK-G70: branch-based env routing. push to main → no-op (v3-prod is
-# workflow_dispatch-only). push to v4/main → build + deploy v4-gamma.
+# ENC-TSK-G70: branch-based env routing. push to main → no-op (prod is
+# workflow_dispatch-only). push to v4/main → build + deploy gamma.
 #
 # AC-1: Sole prod-IAM-assumer. GitHubActions-V*-DeployRole is assumed ONLY here.
-#       push to v4/main → build (via _build.yml) then deploy to v4-gamma.
-#       push to main → skipped (deploy chain rebuilt in ENC-TSK-G71 fires v3-prod via
+#       push to v4/main → build (via _build.yml) then deploy to gamma.
+#       push to main → skipped (deploy chain rebuilt in ENC-TSK-G71 fires prod via
 #         post-gamma promotion + required-reviewer gate).
 #       workflow_dispatch → deploy a pre-built SHA to the specified target_environment.
 #       workflow_call → reusable entry point for programmatic callers.
@@ -55,7 +55,7 @@ on:
       target_environment:
         description: "Target environment"
         type: choice
-        options: [v3-prod, v4-gamma, v4-prod]
+        options: [prod, gamma, prod]
         required: true
       commit_sha:
         description: "40-char hex SHA to deploy (must be pre-built by _build.yml)"
@@ -64,12 +64,12 @@ on:
       gamma_sha:
         # ENC-TSK-Q21 FR-8 (DOC-5368FE6515ED): the v4/main head_sha the promote
         # PR was cut from (github.event.pull_request.head.sha in
-        # promote-merged-dispatch.yml). Optional: only carried on a v3-prod
+        # promote-merged-dispatch.yml). Optional: only carried on a prod
         # promote dispatch. When present, promote_preflight asserts it is an
         # ancestor of commit_sha and that the delta between them touches no
         # deployable path (a promote is code gamma already validated, not a
         # vehicle for new runtime changes) — see tools/promote_preflight.py.
-        description: "v4/main head_sha the promote PR was cut from (v3-prod promote only)"
+        description: "v4/main head_sha the promote PR was cut from (prod promote only)"
         type: string
         required: false
       merged_at:
@@ -77,8 +77,8 @@ on:
         # PR's actual github.event.pull_request.merged_at here, since this
         # path has no head_commit (workflow_dispatch, not push) for
         # record_deploy to read a timestamp from. Optional: only carried on
-        # a v3-prod promote dispatch.
-        description: "PR merged_at timestamp (ISO 8601) for the promote PR being deployed (v3-prod promote only)"
+        # a prod promote dispatch.
+        description: "PR merged_at timestamp (ISO 8601) for the promote PR being deployed (prod promote only)"
         type: string
         required: false
   workflow_call:
@@ -102,10 +102,10 @@ permissions:
   id-token: write
 
 concurrency:
-  group: deploy-${{ inputs.target_environment || 'v4-gamma' }}
+  group: deploy-${{ inputs.target_environment || 'gamma' }}
   # ENC-TSK-R25: gamma (v4/main push) runs are superseded by the newest merge;
-  # prod (main / v3-prod dispatches) stay queued and never cancel in flight.
-  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'v4-gamma') == 'v4-gamma' }}
+  # prod (main / prod dispatches) stay queued and never cancel in flight.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'gamma') == 'gamma' }}
 
 env:
   AWS_REGION: us-west-2
@@ -117,10 +117,10 @@ jobs:
   # ---------------------------------------------------------------------------
   # PROMOTE PREFLIGHT — ENC-TSK-Q21 FR-8 (DOC-5368FE6515ED): "promote is a
   # merge". Every run passes through this job (build needs it). For any run
-  # that is neither a v3-prod dispatch nor a push to v4/main it is a trivial
+  # that is neither a prod dispatch nor a push to v4/main it is a trivial
   # no-op success. A push to v4/main fails here if main has deployable changes
   # v4/main lacks (ENC-ISS-927, see tools/v4main_drift.py). For a
-  # v3-prod workflow_dispatch/workflow_call it fails closed unless commit_sha
+  # prod workflow_dispatch/workflow_call it fails closed unless commit_sha
   # is a commit that has actually landed on origin/main (the promote PR
   # merged for real, not a hand-crafted dispatch), and — when gamma_sha is
   # carried — that gamma_sha is an ancestor of commit_sha with no deployable-
@@ -129,13 +129,13 @@ jobs:
   # blocks build (and therefore resolve/deploy) for that dispatch.
   # ---------------------------------------------------------------------------
   promote_preflight:
-    name: Promote preflight (${{ inputs.target_environment || 'v4-gamma' }})
+    name: Promote preflight (${{ inputs.target_environment || 'gamma' }})
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Skip (not a v3-prod promote)
-        if: inputs.target_environment != 'v3-prod'
-        run: echo "not a v3-prod promote -- skipped"
+      - name: Skip (not a prod promote)
+        if: inputs.target_environment != 'prod'
+        run: echo "not a prod promote -- skipped"
 
       # ENC-ISS-927 / ENC-TSK-T41: a push to v4/main while it lacks deployable
       # changes from main would roll gamma back to older code. Push only: a
@@ -154,13 +154,13 @@ jobs:
           python3 tools/v4main_drift.py guard --main-ref origin/main --v4-ref HEAD
 
       - name: Checkout (full history for ancestry check)
-        if: inputs.target_environment == 'v3-prod'
+        if: inputs.target_environment == 'prod'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: v3-prod ancestry + deployable-delta preflight (ENC-TSK-Q21 FR-8)
-        if: inputs.target_environment == 'v3-prod'
+      - name: prod ancestry + deployable-delta preflight (ENC-TSK-Q21 FR-8)
+        if: inputs.target_environment == 'prod'
         env:
           COMMIT_SHA: ${{ inputs.commit_sha }}
           GAMMA_SHA: ${{ inputs.gamma_sha }}
@@ -186,14 +186,14 @@ jobs:
   # Runs on: push-to-v4/main (gamma path, builds github.sha), AND
   #          workflow_dispatch / workflow_call (builds the caller-supplied SHA).
   # ENC-TSK-I60: dispatch/call previously skipped build and required artifacts to
-  # have been pre-built by a v4/main push. v3-prod is workflow_dispatch-only and
+  # have been pre-built by a v4/main push. prod is workflow_dispatch-only and
   # in post-fork mode a main SHA never reaches v4/main, so its Gen2 artifacts
-  # were never built — every dispatched v3-prod deploy failed at Resolve. Building
+  # were never built — every dispatched prod deploy failed at Resolve. Building
   # the target SHA here makes a dispatched deploy self-contained (build -> resolve
   # -> deploy) with zero out-of-band S3 artifact population.
   # push-to-main stays a no-op (build skipped -> resolve/deploy skipped).
   # ENC-TSK-Q21: build now additionally needs promote_preflight, and its `if:`
-  # explicitly checks that job's result so a failed v3-prod preflight blocks
+  # explicitly checks that job's result so a failed prod preflight blocks
   # build rather than running anyway (a plain `if:` replaces the implicit
   # success() gate GitHub Actions would otherwise apply from `needs:`).
   # ---------------------------------------------------------------------------
@@ -215,7 +215,7 @@ jobs:
   # Runs after build (push path) or immediately (dispatch/call path).
   # ---------------------------------------------------------------------------
   resolve:
-    name: Resolve artifacts (${{ inputs.target_environment || 'v4-gamma' }})
+    name: Resolve artifacts (${{ inputs.target_environment || 'gamma' }})
     needs: [build, promote_preflight]
     # ENC-TSK-I60: build now runs on every deploy path (push-to-v4/main,
     # workflow_dispatch, workflow_call), so resolve simply requires it to have
@@ -266,7 +266,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TARGET="${{ inputs.target_environment || 'v4-gamma' }}"
+          TARGET="${{ inputs.target_environment || 'gamma' }}"
           MANIFEST="envs/${TARGET}.yaml"
           [[ -f "$MANIFEST" ]] || { echo "::error::Manifest not found: $MANIFEST"; exit 1; }
 
@@ -373,7 +373,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TARGET="${{ inputs.target_environment || 'v4-gamma' }}"
+          TARGET="${{ inputs.target_environment || 'gamma' }}"
           SHA="${{ steps.sha.outputs.commit_sha }}"
           ARCH="${{ steps.manifest.outputs.arch }}"
           PY="${{ steps.manifest.outputs.py_version }}"
@@ -598,7 +598,7 @@ jobs:
 
       # ENC-TSK-Q05 (ENC-ISS-778 P0): the primary checkout above is the
       # PROMOTED tree -- needs.resolve.outputs.commit_sha is whatever
-      # v4/main SHA a v3-prod promote points at, and that tree does not
+      # v4/main SHA a prod promote points at, and that tree does not
       # carry tools/ scripts that live only on main (this workflow's own
       # branch). Same shape as _build.yml's build-mcp-code "Checkout guard
       # tooling" step: fetch both AC-2/AC-3 guard scripts from the
@@ -695,7 +695,7 @@ jobs:
           py     = os.environ['PY_VERSION']
           sha    = os.environ['SHA']
           prefix = f"lambda-artifacts/{arch}-py{py}"
-          # ENC-ISS-494: mcp_code's live v3-prod runtime (arm64/python3.12) genuinely
+          # ENC-ISS-494: mcp_code's live prod runtime (arm64/python3.12) genuinely
           # diverges from this target's environment-wide arch/py above -- ENC-ISS-778
           # retired the BAD hardcoded pre-cutover value here (the P0 502 cause) but
           # kept the per-function override, now pointed at the correct prefix.
@@ -1378,12 +1378,12 @@ jobs:
         if: success()
         env:
           COORDINATION_INTERNAL_API_KEY: ${{ secrets.COORDINATION_INTERNAL_API_KEY }}
-          TARGET_ENV: ${{ inputs.target_environment || 'v4-gamma' }}
+          TARGET_ENV: ${{ inputs.target_environment || 'gamma' }}
         run: |
           set -euo pipefail
           case "${TARGET_ENV}" in
-            v4-gamma) BASE="https://hi0dzmvqrc.execute-api.us-west-2.amazonaws.com" ;;
-            v3-prod)  BASE="https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com" ;;
+            gamma) BASE="https://hi0dzmvqrc.execute-api.us-west-2.amazonaws.com" ;;
+            prod)  BASE="https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com" ;;
             *) echo "[INFO] no gateway probe base URL for ${TARGET_ENV}; skipping"; exit 0 ;;
           esac
           python3 tools/gateway_mcp_probe.py --base-url "${BASE}"
@@ -1423,14 +1423,14 @@ jobs:
   record_deploy:
     name: Record deploy → DPL (ENC-ISS-451)
     needs: [resolve, deploy]
-    # ENC-TSK-Q21 FR-10: also record a v3-prod promote deploy (dispatched by
+    # ENC-TSK-Q21 FR-10: also record a prod promote deploy (dispatched by
     # promote-merged-dispatch.yml after the promote PR merges to main), not
     # only the gamma push path. The gamma DPL behaviour below is unchanged.
     if: >-
       always() && needs.deploy.result == 'success' &&
       (
         (github.event_name == 'push' && github.ref_name == 'v4/main') ||
-        (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'v3-prod')
+        (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'prod')
       )
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -1495,7 +1495,7 @@ jobs:
           COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
           ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
           # ENC-TSK-Q21 FR-10: github.event.head_commit only exists on the
-          # push-to-v4/main (gamma) path. On the v3-prod workflow_dispatch
+          # push-to-v4/main (gamma) path. On the prod workflow_dispatch
           # promote path it is undefined, so prefer the caller-supplied
           # inputs.merged_at (the promote PR's real merge time, passed by
           # promote-merged-dispatch.yml) over head_commit.timestamp.
@@ -1505,7 +1505,7 @@ jobs:
           # that gap and is ordered third, so neither existing path changes:
           # inputs.merged_at still wins where it is supplied.
           MERGED_AT: ${{ inputs.merged_at || steps.pr_info.outputs.merged_at || github.event.head_commit.timestamp }}
-          # ENC-TSK-Q21 FR-10: only set on the v3-prod promote-dispatch path
+          # ENC-TSK-Q21 FR-10: only set on the prod promote-dispatch path
           # (empty on the gamma push path -- the python below treats "" as
           # "not carried").
           GAMMA_SHA: ${{ inputs.gamma_sha }}
@@ -1533,7 +1533,7 @@ jobs:
           env = os.environ['ENVIRONMENT']
           gamma_sha = os.environ.get('GAMMA_SHA', '') or ''
           # ENC-TSK-Q21 FR-8/FR-10: the gamma push path deploys github.sha
-          # straight off v4/main; the v3-prod promote path deploys a main
+          # straight off v4/main; the prod promote path deploys a main
           # merge commit that was dispatched (never pushed) -- record which
           # lane this DPL record came from.
           branch = 'main' if os.environ.get('TRIGGER_EVENT') == 'workflow_dispatch' else 'v4/main'

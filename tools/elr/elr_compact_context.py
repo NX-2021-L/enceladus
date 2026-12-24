@@ -1073,7 +1073,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help="ELR ENVIRONMENT profile (default prod).",
     )
     parser.add_argument("--out-dir", default=None, help="Context root (default ~/.enceladus/context; env ELR_CONTEXT_DIR).")

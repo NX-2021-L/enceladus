@@ -39,6 +39,38 @@ _RETURN_RE = re.compile(r"(?<![A-Za-z_])RETURN\s+(.*)$", re.S)
 _ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
+# (label, property) -> Neo4j vector index name. The ONE mapping in Enceladus; the migration
+# tools/neo4j-migrations/001-hnsw-vector-indexes-governed-records.cypher creates these indexes and a
+# unit test fails when the two differ. The Neo4j adapter maps back to the index name; other
+# adapters use label and property directly (contract amendment A3).
+VECTOR_INDEXES = {
+    ("Task", "embedding"): "governed_task_embedding",
+    ("Issue", "embedding"): "governed_issue_embedding",
+    ("Feature", "embedding"): "governed_feature_embedding",
+    ("Plan", "embedding"): "governed_plan_embedding",
+    ("Lesson", "embedding"): "governed_lesson_embedding",
+    ("Document", "embedding"): "governed_document_embedding",
+}
+
+
+def vector_index_name(label: str, prop: str) -> str:
+    try:
+        return VECTOR_INDEXES[(label, prop)]
+    except KeyError:
+        raise ValueError(f"no vector index for label {label!r} property {prop!r}") from None
+
+
+# Relationship types the projection writes with a :Project node at one end (graph_sync: BELONGS_TO
+# -> Project, and the recipe-to-project pair). Path search on engines without an in-search path
+# predicate excludes them so no path can cross a Project hub. A test scans graph_sync for new ones
+# and graph_query_api checks the live graph once per container (amendment A2).
+PROJECT_EDGE_TYPES = ("BELONGS_TO", "RECIPE_SERVES_PROJECT", "PROJECT_SERVED_BY_RECIPE")
+
+
+class UnsupportedOnEngine(RuntimeError):
+    """The engine refuses this operation (graph data science, fulltext index procedures)."""
+
+
 class UnbatchableStatement(ValueError):
     """A captured statement the UNWIND rewrite cannot express safely."""
 
@@ -251,6 +283,42 @@ class GraphRepository:
         """Liveness probe: ``{"engine", "healthy", "latency_ms", ["error"]}``; never raises."""
         raise NotImplementedError
 
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        """Auto-commit read returning every record (Record-like: ``rec["x"]`` / ``rec.get``).
+        Same access mode as the pre-seam ``session.run`` call sites, so Aura behaviour is
+        unchanged. Score columns come back on Neo4j's scale (``scores_on_neo4j_scale``): an
+        engine whose native scale differs converts inside its adapter, never at call sites."""
+        raise NotImplementedError
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        """Like ``query`` but returns the single record (``None`` when there is none)."""
+        raise NotImplementedError
+
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        """Nearest nodes of ``label`` by ``prop`` embedding. Rows: rid, score (Neo4j scale), labels."""
+        raise NotImplementedError
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        """Near-duplicate pairs inside one project: for every node of ``label`` with an embedding,
+        its k nearest other nodes with score >= threshold. Rows: a, b, score, a_ts, b_ts."""
+        raise NotImplementedError
+
+    scores_on_neo4j_scale = True
+    engine_name = "unknown"
+    supports_gds = False
+
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        """Auto-commit write. Returns counters: nodes_created, nodes_deleted, relationships_created,
+        relationships_deleted, properties_set (an absent key means 0)."""
+        raise NotImplementedError
+
+    def require_gds(self) -> None:
+        """Raise UnsupportedOnEngine unless this engine runs graph data science procedures."""
+        if not self.supports_gds:
+            raise UnsupportedOnEngine(f"graph data science is not available on engine {self.engine_name!r}")
+
     def verify_connectivity(self) -> None:
         raise NotImplementedError
 
@@ -282,7 +350,9 @@ class Neo4jRepository(GraphRepository):
         self._state: Dict[NodeKey, Dict[str, Any]] = {}
         self._carry_ms = 0.0  # node-state reads, folded into the next batch's per-record share
 
-    engine = "neo4j"
+    engine = "neo4j"  # legacy string; seam code reads engine_name (contract DOC-6D90798EF35E)
+    engine_name = "neo4j"
+    supports_gds = True
 
     @property
     def driver(self) -> Any:
@@ -299,6 +369,64 @@ class Neo4jRepository(GraphRepository):
         with self._driver.session() as s:
             return s.execute_read(_work)
 
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return list(s.run(query, **params))
+
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *,
+                      project_id: Optional[str] = None, exclude_superseded: bool = True) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        where = []
+        if project_id is not None:
+            where.append("node.project_id = $project_id")
+        if exclude_superseded:
+            where.append("node.superseded_by IS NULL")
+        cypher = (
+            "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
+            "YIELD node, score "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "RETURN node.record_id AS rid, score, labels(node) AS labels"
+        )
+        return self.query(cypher, index_name=index_name, k=k, query_embedding=embedding,
+                          project_id=project_id)
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *,
+                         project_id: str) -> List[Any]:
+        index_name = vector_index_name(label, prop)
+        cypher = (
+            f"MATCH (n:`{label}`) "
+            "WHERE n.project_id = $project_id "
+            "AND n.superseded_by IS NULL "
+            f"AND n.{prop} IS NOT NULL "
+            f"CALL db.index.vector.queryNodes($index_name, $k, n.{prop}) "
+            "YIELD node AS m, score "
+            "WHERE m.record_id <> n.record_id "
+            "AND m.project_id = $project_id "
+            "AND m.superseded_by IS NULL "
+            "AND score >= $threshold "
+            "RETURN n.record_id AS a, m.record_id AS b, score AS score, "
+            "n.created_at AS a_ts, m.created_at AS b_ts"
+        )
+        return self.query(cypher, project_id=project_id, index_name=index_name, k=int(k),
+                          threshold=float(threshold))
+
+    def write(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Dict[str, int]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            counters = s.run(query, **params).consume().counters
+        keys = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted",
+                "properties_set")
+        return {k: int(getattr(counters, k, 0) or 0) for k in keys}
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        with self._driver.session() as s:
+            return s.run(query, **params).single()
+
     def verify_connectivity(self) -> None:
         self._driver.verify_connectivity()
 
@@ -306,10 +434,10 @@ class Neo4jRepository(GraphRepository):
         t0 = time.perf_counter()
         try:
             self._driver.verify_connectivity()
-            return {"engine": self.engine, "healthy": True,
+            return {"engine": self.engine_name, "healthy": True,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
         except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
-            return {"engine": self.engine, "healthy": False,
+            return {"engine": self.engine_name, "healthy": False,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(exc)}
 
     def close(self) -> None:
@@ -470,6 +598,14 @@ class GraphEngineUnavailable(RuntimeError):
     """The requested engine has no adapter in this package."""
 
 
+def _falkordb_layer() -> Any:
+    try:
+        import falkordb_graph_adapter as _layer  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise GraphEngineUnavailable("falkordb adapter layer (DVP-TSK-M98) is not attached") from exc
+    return _layer
+
+
 def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
     """Slot for the FalkorDB adapter. It arrives as a shared Lambda layer built by io-kit's CI
     (DVP-TSK-M98); until that layer is attached the import fails and the engine is refused."""
@@ -480,6 +616,14 @@ def _falkordb_adapter_factory() -> Callable[..., GraphRepository]:
     return _open
 
 
+def as_repository(handle: Any) -> GraphRepository:
+    """``handle`` itself when it already is a repository, else a repository bound to it."""
+    if isinstance(handle, GraphRepository):
+        return handle
+    import os
+
+    return bind_repository(handle)
+
 def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options: Any) -> GraphRepository:
     """Wrap an engine handle (the per-container object ``open_repository(...).driver`` returned)
     in a per-invocation repository carrying that invocation's session wrapper, commit hook and
@@ -489,6 +633,8 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
     which = (engine or os.environ.get("GRAPH_ENGINE") or "neo4j").strip().lower()
     if which == "neo4j":
         return Neo4jRepository(handle, **repo_options)
+    if which == "falkordb":
+        return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
 
@@ -523,5 +669,6 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
         )
         return Neo4jRepository(driver, **repo_options)
     if which == "falkordb":
-        return _falkordb_adapter_factory()(creds, driver_options=driver_options, **repo_options)
+        return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
+                                                 **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

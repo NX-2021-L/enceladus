@@ -27,7 +27,7 @@ CloudFormation resources live in `infrastructure/cloudformation/02-compute.yaml`
 `MemoryConsolidationFunction`, `MemoryConsolidationRole`,
 `MemoryConsolidationSchedule`, `MemoryConsolidationPermission`. The build/deploy
 matrix entry is registered in `infrastructure/lambda_workflow_manifest.json` and
-`envs/v4-gamma.yaml`.
+`envs/gamma.yaml`.
 
 ## Pattern extraction (co-citation clustering)
 

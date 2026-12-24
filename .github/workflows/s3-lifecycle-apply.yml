@@ -9,7 +9,7 @@ name: S3 Lifecycle Apply
 #
 #   push to main / v4/main on infrastructure/s3-lifecycle/**  -> validate + tests + plan (read-only)
 #   workflow_dispatch mode=plan   (default)                   -> same, optionally for one bucket
-#   workflow_dispatch mode=apply  (main / v4/main only)        -> pauses on the v3-prod Environment
+#   workflow_dispatch mode=apply  (main / v4/main only)        -> pauses on the prod Environment
 #                                                                 (io approval), then apply + verify
 #
 # Prerequisite: the CFN deploy role needs s3:Get/PutLifecycleConfiguration on the target buckets
@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "plan = read-only diff; apply = merge + put + verify (requires v3-prod approval)"
+        description: "plan = read-only diff; apply = merge + put + verify (requires prod approval)"
         type: choice
         options:
           - plan
@@ -82,13 +82,13 @@ jobs:
         run: python3 tools/apply_s3_lifecycle.py --plan --bucket "${TARGET_BUCKET}"
 
   apply:
-    name: Apply and verify (v3-prod approval)
+    name: Apply and verify (prod approval)
     needs: plan
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.mode == 'apply' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/v4/main')
-    # Live mutation of bucket lifecycle configuration: pauses on the v3-prod required-reviewer rule.
-    environment: v3-prod
+    # Live mutation of bucket lifecycle configuration: pauses on the prod required-reviewer rule.
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

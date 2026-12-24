@@ -779,7 +779,7 @@ KNOWN_COMPONENTS = [
         # comp-cloudformation-app below, where 5 of ~35 Functions already have
         # their own dedicated components). Deploy path: cloudformation-compute-
         # stack-deploy.yml (data-stack change-set step; job-level
-        # AWS_CLOUDFORMATION_ROLE_TO_ASSUME secret, environment v3-prod/v4-gamma).
+        # AWS_CLOUDFORMATION_ROLE_TO_ASSUME secret, environment prod/gamma).
         # required_iam_actions left empty: AWS_CLOUDFORMATION_ROLE_TO_ASSUME
         # resolves to an externally-managed IAM role (GitHub secret, not a
         # repo-declared CFN role) -- this agent's IAM identity is denied

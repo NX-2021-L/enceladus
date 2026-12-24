@@ -236,6 +236,64 @@ class ValidateSciGateRejectionTests(TrackerSciGateBase):
             tm._validate_sci_gate("ENC-SES-ZZZ", VALID_SCI), "unknown_session")
 
 
+class SciNeverEchoedTests(TrackerSciGateBase):
+    """ENC-ISS-953: a presented SCI is a live credential. No refusal text and no log line repeats it."""
+
+    def _run(self, **put):
+        import logging
+        self.put_session()
+        if put:
+            self.put_sci(**put)
+        records = []
+
+        class _H(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = _H(logging.INFO)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        old = root.level
+        root.setLevel(logging.INFO)
+        try:
+            resp = tm._validate_sci_gate(SESSION, VALID_SCI)
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old)
+        return resp, records
+
+    def test_no_refusal_or_log_line_carries_the_presented_sci(self):
+        for put in ({"revoked": True}, {"ttl": int(time.time()) - 10}, {"session_id": OTHER_SESSION},
+                    {"token_type": "CCI"}, {}):
+            resp, records = self._run(**put) if put else self._run()
+            self.assertEqual(resp["statusCode"], 403)
+            self.assertNotIn(VALID_SCI, resp["body"])
+            self.assertNotIn("a" * 32, resp["body"])
+            for line in records:
+                self.assertNotIn("a" * 32, line)
+            self.ddb.delete_item(TableName=tm.CHECKOUT_TOKENS_TABLE, Key={"pk": {"S": VALID_SCI}})
+            self.ddb.delete_item(TableName=tm.AGENT_SESSIONS_TABLE, Key={"session_id": {"S": SESSION}})
+
+    def test_lookup_failure_log_does_not_carry_the_sci(self):
+        import logging
+        records = []
+
+        class _H(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = _H(logging.INFO)
+        logging.getLogger().addHandler(handler)
+        try:
+            with mock.patch.object(tm, "_get_ddb", side_effect=RuntimeError("boom " + VALID_SCI)):
+                self.assertIsNone(tm._lookup_sci(VALID_SCI))
+        finally:
+            logging.getLogger().removeHandler(handler)
+        self.assertTrue(records)
+        for line in records:
+            self.assertNotIn("a" * 32, line)
+
+
 class GateScopeTests(TrackerSciGateBase):
     """_sci_gate_for_request scoping: identity match + checkout-service exemption."""
 

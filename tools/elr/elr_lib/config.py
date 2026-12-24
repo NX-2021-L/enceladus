@@ -201,7 +201,7 @@ class InternalProfileConfig:
 
     def __init__(self, environment_profile: Optional["elr_profiles.EnvironmentProfile"] = None) -> None:
         self.profile = PROFILE_INTERNAL
-        # ENC-TSK-P77: WHICH deployed environment (prod/v4-gamma), a
+        # ENC-TSK-P77: WHICH deployed environment (prod/gamma), a
         # separate axis from `self.profile` above (the transport shape).
         # Resolution order per-api below: explicit ENCELADUS_<API>_API_BASE
         # env var (unchanged, always wins) -> this environment profile's
@@ -304,7 +304,7 @@ def get_profile(name: str = PROFILE_INTERNAL, environment_profile_name: Optional
 
     `environment_profile_name` (ENC-TSK-P77) is the SEPARATE, ENVIRONMENT
     axis (e.g. a script's --profile / ENCELADUS_PROFILE value: "prod" /
-    "v4-gamma"). It resolves via elr_lib.profiles.get_environment_profile
+    "gamma"). It resolves via elr_lib.profiles.get_environment_profile
     (which itself fails fast, listing valid names, for an unknown value)
     and is threaded into whichever transport config is built so its
     per-API base-URL defaults (and, for mcp-http, its gateway URL) point

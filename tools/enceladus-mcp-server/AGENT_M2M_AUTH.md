@@ -4,7 +4,7 @@ This directory ships the **gamma** headless-agent authentication path for the En
 gateway: a Cognito **client_credentials** (M2M) token flow plus a REQUEST-type API Gateway
 Lambda authorizer that tier-gates governed routes.
 
-> **Deploy target: gamma only.** v3-prod is FROZEN (DOC-499FA089EC30). The authorizer, the
+> **Deploy target: gamma only.** prod is FROZEN (DOC-499FA089EC30). The authorizer, the
 > agent-auth Cognito pool, and these profiles target the gamma stack. Nothing here touches
 > `main` / the production API.
 

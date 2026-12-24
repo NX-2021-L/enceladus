@@ -95,7 +95,7 @@ EXTRA_SOURCE_MAP = {
 # from THIS workflow's own Lambda code-deploy (see the "Create GitHub
 # Deployment" step in _deploy.yml). The CFN stack-deploy workflows
 # (cloudformation-api-stack-deploy.yml, cloudformation-compute-stack-deploy.yml)
-# declare `environment: v4-gamma` on their `apply` job, which makes GitHub
+# declare `environment: gamma` on their `apply` job, which makes GitHub
 # Actions itself auto-create a Deployment + success status for that same
 # environment/sha -- racing ahead of _deploy.yml's own deployment record for
 # the identical commit. Those GitHub-managed deployments default `task` to
@@ -118,7 +118,21 @@ def _run(cmd: List[str]) -> Optional[str]:
     return result.stdout
 
 
+# ENC-TSK-T84 (environment rename to prod / gamma): GitHub Deployment records written before the rename carry the old
+# environment names. The first deploy after the rename finds no record under the new name; without this fallback it
+# would answer "can't diff" and deploy everything. Deprecated: remove once every plane has a deployment under the new name.
+LEGACY_ENVIRONMENT_NAMES = {"prod": "v3-prod", "gamma": "v4-gamma"}
+
+
 def resolve_last_deployed_sha(environment: str, repo: str) -> Optional[str]:
+    """Last successful deployment SHA for `environment`; falls back to the pre-rename environment name."""
+    sha = _resolve_last_deployed_sha_in(environment, repo)
+    if sha is None and environment in LEGACY_ENVIRONMENT_NAMES:
+        sha = _resolve_last_deployed_sha_in(LEGACY_ENVIRONMENT_NAMES[environment], repo)
+    return sha
+
+
+def _resolve_last_deployed_sha_in(environment: str, repo: str) -> Optional[str]:
     """Last successful GitHub Deployment SHA for `environment`, via `gh api`.
     Returns None on any failure -- caller must treat that as "can't diff,
     go full_scope", never as "nothing changed"."""
@@ -245,7 +259,7 @@ def compute(environment: str, repo: str, head_sha: str, base_sha_override: Optio
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--environment", required=True, help="GitHub Deployments environment name, e.g. v4-gamma, v3-prod")
+    parser.add_argument("--environment", required=True, help="GitHub Deployments environment name, e.g. gamma, prod")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "NX-2021-L/enceladus"))
     parser.add_argument("--head-sha", default=os.environ.get("GITHUB_SHA", ""))
     parser.add_argument("--base-sha", default="", help="Override auto-resolved base SHA (mainly for testing)")
