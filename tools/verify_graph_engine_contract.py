@@ -231,7 +231,7 @@ def check_stage_declaration(env_file: Path, expected: Dict[str, str]) -> List[st
         return [f"{env_file.name} declares no graph_engine_stage"]
     if m.group(1) != expected["gamma"]:
         return [f"{env_file.name} graph_engine_stage={m.group(1)!r} but expected_graph_engine.gamma={expected['gamma']!r}"]
-    k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z0-9._-]*)[\"']?\s*(?:#.*)?$", env_file.read_text(), re.M)
+    k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z][A-Za-z0-9_-]{0,63}|)[\"']?\s*(?:#.*)?$", env_file.read_text(), re.M)
     if not k:
         return [f"{env_file.name} declares no graph_dual_write_graph"]
     if m.group(1) != "neo4j" and not k.group(1):

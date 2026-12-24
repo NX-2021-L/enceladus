@@ -443,7 +443,7 @@ Parameters:
   GraphDualWriteGraph:
     Type: String
     Default: ""
-    AllowedPattern: '^[A-Za-z0-9._-]{0,64}$'
+    AllowedPattern: '^([A-Za-z][A-Za-z0-9_-]{0,63})?$'
     Description: >-
       FalkorDB graph key for the dual-write replay (GraphSyncFunction, GraphHealthMetricsFunction). Empty is valid only at stage neo4j.
   OpenSearchNatGatewaySubnetId:

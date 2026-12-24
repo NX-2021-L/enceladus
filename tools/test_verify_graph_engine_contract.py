@@ -196,6 +196,11 @@ class StageDeclarationTests(unittest.TestCase):
     def test_missing_key_fails(self):
         self.assertEqual(len(self.check("env_name: x\n")), 1)
 
+    def test_the_dual_write_key_must_match_the_script_pattern(self):
+        for bad in ("1graph", "has.dot", "x" * 65):
+            self.assertEqual(len(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "%s"\n' % bad, gamma="dual-write")), 1, bad)
+        self.assertEqual(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "enceladus"\n', gamma="dual-write"), [])
+
     def test_the_dual_write_key_is_required_and_non_empty_off_neo4j(self):
         self.assertEqual(self.check('graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'), [])
         self.assertEqual(len(self.check('graph_engine_stage: "neo4j"\n')), 1)  # the key line is missing
