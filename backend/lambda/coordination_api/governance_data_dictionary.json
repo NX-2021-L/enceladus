@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.40",
-  "updated_at": "2026-12-24T22:16:00Z",
-  "last_change_summary": "ENC-TSK-U27-0P (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 1 of 3: the scope mode row of a repository, its route, which only io's sign-in can use, and scope_mode in the ownership read.",
+  "version": "2026-12-24.41",
+  "updated_at": "2026-12-24T22:16:30Z",
+  "last_change_summary": "ENC-TSK-U27-0O (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 2 of 3: the tracker side of the component scope check. New: four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no scope mode row nothing is refused except a write of the four new fields.",
   "owners": [
     "enceladus-platform"
   ],
@@ -592,6 +592,25 @@
           "max_length": 64,
           "definition": "ENC-PLN-108 W1.6 (ENC-TSK-S96-0F) / DOC-5E1E205FA664 ruling D-20 and sections 5.3 and 5.4: the optional short label naming the plan wave a task belongs to (for example W1.6). It is AUTHORED, set by whoever writes the plan with tracker.create or tracker.set; it is NOT server-stamped and is the opposite of first_checked_out_at and closed_at. It is the highest-precedence input to the Plans wave resolver under ruling D-20: when present it wins over the parent-pointer derivation and over any W-number in a title, which the resolver never parses. Task records only. It reaches the client as the corpus and delta row attribute wave (feed_query lens_attrs, ENC-TSK-S97-0A) and as the optional live-event field recordWave (appsync_feed_publisher, ENC-TSK-S97-0B); both are omitted when the task carries no wave. It is a plain string carried through without interpretation, so it must never become a number, enum or map.",
           "usage_guidance": "Set it at create (tracker.create ... wave) or later (tracker.set field=wave). The value is trimmed; it must be a string of at most 64 characters after trimming with no control characters or line breaks; anything else is HTTP 400. On any record type other than task, both create and set reject it with HTTP 400. An empty or whitespace-only value means no wave: tracker.create omits the attribute and tracker.set stores an empty string, which every consumer treats as absent. tracker.create returns the stored label in its receipt when one was set. It is writable by ordinary callers and is not in _W11_SERVER_STAMPED_TIMESTAMPS, _F41_RESERVED_COUNTER_FIELDS or _RESERVED_OVERRIDE_PATHS."
+        },
+        "checkout_components": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "definition": "The component ids pinned at checkout.task. The scope check judges a change against this list, not against components, which the holder can still edit (ENC-TSK-U27-0C). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_evidence": {
+          "type": "object",
+          "definition": "The last scope verdict per repository and point, keyed {owner/repo in lower case}|{committed or merged-main} (ENC-TSK-U27-0E). Holds ids, counts, codes and hashes, never a file name. Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_latch": {
+          "type": "object",
+          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service; checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+        },
+        "scope_corrections": {
+          "type": "integer",
+          "definition": "How often a later checkout pinned another component list than the one before (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
         }
       }
     },
@@ -11612,6 +11631,37 @@
           "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
         }
       }
+    },
+    "tracker_mutation.component_scope": {
+      "description": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD sections 6, 7, 8, 10): the tracker's side of the component scope check, in tracker_mutation/component_scope.py. It reads component rows and scope mode rows of the component registry table and writes neither. In observe and off nothing that depends on the mode refuses, and a failed read never refuses.",
+      "fields": {
+        "components_check": {
+          "type": "rule",
+          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "COMPONENT_NOT_REGISTERED",
+            "DOCUMENTATION_COMPONENT_FOREIGN",
+            "INVALID_INPUT",
+            "RESERVED_FIELD",
+            "SCOPE_LATCHED"
+          ],
+          "definition": "400 COMPONENT_NOT_REGISTERED (an id is not a live component), 400 DOCUMENTATION_COMPONENT_FOREIGN (a documentation component of another project), 400 INVALID_INPUT (components is not a list of ids): these three only in enforce. 400 RESERVED_FIELD (one of the four scope fields, in every mode). 409 SCOPE_LATCHED (see tracker.task scope_latch)."
+        },
+        "internal_caller": {
+          "type": "string",
+          "enum": [
+            "checkout_service"
+          ],
+          "definition": "Top-level key enceladus_internal_caller of the event of a direct Lambda invoke. It names the checkout service as the caller for the four scope fields and for a latched task. API Gateway builds the event of an HTTP request, so its caller can never set a top-level key; the same name in a header, body or query counts for nothing, and so does the shared internal key."
+        },
+        "COMPONENTS_TABLE": {
+          "type": "string",
+          "definition": "Environment variable of the tracker function: the component registry table. Its role may GetItem and BatchGetItem there, nothing else."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
@@ -13123,6 +13173,11 @@
       "version": "2026-12-24.40",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0P (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 1 of 3: the scope mode row of a repository, its route, which only io's sign-in can use, and scope_mode in the ownership read."
+    },
+    {
+      "version": "2026-12-24.41",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0O (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 2 of 3: the tracker side of the component scope check. New: four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no scope mode row nothing is refused except a write of the four new fields."
     }
   ]
 }
