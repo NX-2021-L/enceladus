@@ -1114,6 +1114,14 @@ def sweep_idle_sessions(
                 # Concurrently retired/transitioned between scan and update — idempotent skip.
                 skipped.append({"session_id": sid, "reason": str(exc)})
                 continue
+            except Exception as exc:  # noqa: BLE001
+                # ENC-TSK-T76: the checkout lookup reads the projects table and the tracker by key.
+                # A read failure (throttle, permission, missing table) must not abort the sweep or
+                # retire a session whose checkouts could not be found: the session stays live, is
+                # reported as skipped, and the next sweep retries it.
+                logger.error("[ERROR] idle sweep: retirement of one session failed: %s", type(exc).__name__)
+                skipped.append({"session_id": sid, "reason": f"retire_failed:{type(exc).__name__}"})
+                continue
             if result.get("sci_revoked"):
                 revoked_sci_count += 1
             task_ids = [str(t) for t in result.get("released_tasks", [])]

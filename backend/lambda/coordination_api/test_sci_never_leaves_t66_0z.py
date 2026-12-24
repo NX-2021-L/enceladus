@@ -77,6 +77,10 @@ class SciNeverLeavesTest(unittest.TestCase):
         _create_table(self.ddb, config.AGENT_TYPES_TABLE, "agent_type_id")
         _create_table(self.ddb, config.CHECKOUT_TOKENS_TABLE, "pk")
         _create_table(self.ddb, config.TRACKER_TABLE, "project_id", "record_id")
+        # ENC-TSK-T76: retirement reads the projects table to find each project's checkouts by key.
+        _create_table(self.ddb, config.PROJECTS_TABLE, "project_id")
+        for pid in ("enceladus", "other-project"):
+            self.ddb.put_item(TableName=config.PROJECTS_TABLE, Item={"project_id": {"S": pid}})
         for p in (
             mock.patch.object(alloc, "_get_ddb", return_value=self.ddb),
             mock.patch.object(coord, "AGENT_SESSIONS_IDLE_SWEEP_ENABLED", True),
@@ -209,6 +213,29 @@ class SciNeverLeavesTest(unittest.TestCase):
             summary = coord._handle_agent_session_idle_sweep({"idle_threshold_seconds": 3600})
         self.assertEqual(summary["revoked_sci_count"], 1)
         self.assertNotIn("revoked_scis", summary)
+        self._assert_clean(summary)
+
+    def test_retire_finds_checkout_in_a_second_project_by_key(self):
+        sid = self._session()
+        self.ddb.put_item(TableName=config.TRACKER_TABLE, Item={
+            "project_id": {"S": "other-project"}, "record_id": {"S": "task#OTH-TSK-001"},
+            "item_id": {"S": "OTH-TSK-001"}, "record_type": {"S": "task"},
+            "active_agent_session": {"BOOL": True}, "active_agent_session_id": {"S": sid},
+            "checkout_state": {"S": "checked_out"}, "status": {"S": "in-progress"},
+        })
+        result = alloc.retire_session_with_checkout_release(sid, reason="test")
+        self.assertEqual(result.get("released_tasks"), ["OTH-TSK-001"])
+
+    def test_idle_sweep_survives_a_failed_projects_read_and_keeps_session_live(self):
+        sid = self._session()
+        real = alloc.sweep_idle_sessions
+        with mock.patch.object(alloc, "_tracker_project_ids", side_effect=RuntimeError("throttled")), \
+                mock.patch.object(alloc, "sweep_idle_sessions", side_effect=lambda **kw: real(now=FUTURE, **kw)):
+            summary = coord._handle_agent_session_idle_sweep({"idle_threshold_seconds": 3600})
+        self.assertEqual(summary["retired_count"], 0)
+        self.assertEqual(summary["skipped_count"], 1)
+        self.assertEqual(summary["skipped"][0]["reason"], "retire_failed:RuntimeError")
+        self.assertEqual(alloc.get_session(sid)["status"], "claimed")
         self._assert_clean(summary)
 
     def test_unclaim_sweep_answer_and_log_have_counts_only(self):
