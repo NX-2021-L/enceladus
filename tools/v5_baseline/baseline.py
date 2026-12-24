@@ -140,28 +140,64 @@ def compute(records, start, end):
     }
 
 
-def fetch(projects, types):
-    """GET every record of each type through the in-repo ELR transport."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "elr"))
-    from elr_lib.config import get_profile
-    from elr_lib.transport import InternalClient
+def reduce_record(record):
+    """Keep only what the metrics read; full records (history, worklogs) are dropped page by page."""
+    out = {k: record[k] for k in ("record_type", "status", "created_at", "updated_at", "applied_at", "closed_at") if record.get(k)}
+    out.update({k: True for k in ("approved_by", *LINK_FIELDS) if record.get(k)})
+    criteria = record.get("acceptance_criteria")
+    if criteria:
+        out["acceptance_criteria"] = [{"evidence_acceptance": bool(isinstance(c, dict) and c.get("evidence_acceptance"))} for c in criteria]
+    return out
 
-    client = InternalClient(get_profile("internal", environment_profile_name="prod"), timeout=30)
+
+def read_pages(client, project, record_type):
+    """All pages of one project and type, reduced. Stops on a cursor or a page that does not move forward."""
+    rows, cursors, seen, cursor = [], set(), set(), None
+    while True:
+        query = {"type": record_type, "page_size": 200}
+        if cursor:
+            query["cursor"] = cursor
+        status, body = client.request("GET", "tracker", f"/{project}", query=query)
+        if status != 200:
+            raise SystemExit(f"GET {project}/{record_type} returned {status}; no partial result")
+        page = [r for r in body.get("records", []) if r.get("record_type") == record_type]
+        ids = {r.get("record_id") or r.get("item_id") for r in page} - {None}
+        rows += [reduce_record(r) for r in page]
+        cursor = body.get("next_cursor")
+        if not cursor:
+            return rows
+        if cursor in cursors or (ids and ids <= seen):
+            raise SystemExit(f"GET {project}/{record_type}: the cursor does not move forward after {len(rows)} records; no partial result")
+        cursors.add(cursor)
+        seen |= ids
+
+
+def fetch(projects, types, cache, client=None):
+    """GET every record of each type through the in-repo ELR transport.
+
+    Each finished project and type is saved in `cache`, so a stopped run goes on
+    where it was. Delete the directory to read afresh.
+    """
+    if client is None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "elr"))
+        from elr_lib.config import get_profile
+        from elr_lib.transport import InternalClient
+
+        client = InternalClient(get_profile("internal", environment_profile_name="prod"), timeout=30)
+    cache.mkdir(parents=True, exist_ok=True)
     records = {t: [] for t in types}
     for project in projects:
         for record_type in types:
-            cursor = None
-            while True:
-                query = {"type": record_type, "page_size": 200}
-                if cursor:
-                    query["cursor"] = cursor
-                status, body = client.request("GET", "tracker", f"/{project}", query=query)
-                if status != 200:
-                    raise SystemExit(f"GET {project}/{record_type} returned {status}; no partial result")
-                records[record_type] += [r for r in body.get("records", []) if r.get("record_type") == record_type]
-                cursor = body.get("next_cursor")
-                if not cursor:
-                    break
+            saved = cache / f"{project}__{record_type}.json"
+            if saved.exists():
+                rows = json.loads(saved.read_text())
+            else:
+                rows = read_pages(client, project, record_type)
+                part = saved.with_suffix(".part")
+                part.write_text(json.dumps(rows))
+                part.replace(saved)
+            print(f"{project} {record_type}: {len(rows)}", file=sys.stderr, flush=True)
+            records[record_type] += rows
     return records
 
 
@@ -195,7 +231,7 @@ def main(argv=None):
     if end <= start:
         ap.error("--end must be after --start")
     projects = [p for p in args.projects.split(",") if p]
-    result = compute(fetch(projects, ("task", "issue", "feature", "plan", "escalation")), start, end)
+    result = compute(fetch(projects, ("task", "issue", "feature", "plan", "escalation"), args.out / "cache"), start, end)
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "baseline.json").write_text(json.dumps(result, indent=1) + "\n")
     (args.out / "baseline.md").write_text(markdown(result, projects))

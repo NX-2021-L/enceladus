@@ -1,5 +1,7 @@
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 
 import baseline as b
 
@@ -51,6 +53,36 @@ class BaselineTest(unittest.TestCase):
             {"record_type": "task", "created_at": iso(19)},  # younger than 7 days
         ]
         self.assertEqual(b.orphan_share(records, day(1), day(20)), {"eligible": 2, "orphans": 1, "share": 0.5})
+
+    def test_reduced_record_gives_the_same_answers_and_drops_the_rest(self):
+        task = {"record_type": "task", "status": "closed", "closed_at": iso(2), "created_at": iso(1), "parent": "ENC-TSK-1",
+                "history": ["x" * 1000], "acceptance_criteria": [{"evidence_acceptance": True, "evidence": "long"}]}
+        small = b.reduce_record(task)
+        self.assertNotIn("history", small)
+        self.assertTrue(b.is_work_unit(small))
+        self.assertEqual(b.orphan_share([small], day(1), day(20))["orphans"], 0)
+
+    def test_fetch_saves_each_part_and_resumes(self):
+        client = Pages([{"records": [{"record_type": "task", "record_id": "a"}]}])
+        with tempfile.TemporaryDirectory() as d:
+            first = b.fetch(["p"], ("task",), Path(d), client)
+            again = b.fetch(["p"], ("task",), Path(d), client)
+        self.assertEqual((first, again, client.calls), ({"task": [{"record_type": "task"}]},) * 2 + (1,))
+
+    def test_fetch_stops_when_the_cursor_does_not_move(self):
+        for pages in ([{"records": [], "next_cursor": "c"}] * 3,
+                      [{"records": [{"record_type": "task", "record_id": "a"}], "next_cursor": str(i)} for i in range(3)]):
+            with tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
+                b.fetch(["p"], ("task",), Path(d), Pages(pages))
+
+
+class Pages:
+    def __init__(self, bodies):
+        self.bodies, self.calls = list(bodies), 0
+
+    def request(self, *args, **kwargs):
+        self.calls += 1
+        return 200, self.bodies[self.calls - 1]
 
 
 if __name__ == "__main__":
