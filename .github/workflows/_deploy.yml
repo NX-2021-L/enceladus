@@ -55,8 +55,14 @@ on:
       target_environment:
         description: "Target environment"
         type: choice
-        options: [prod, gamma, prod]
+        options: [prod, gamma]
         required: true
+      function:
+        # ENC-TSK-U03-0E: the rule. Empty = every function (as before). A name = that one function only; a name that is not a
+        # directory of backend/lambda with a lambda_function.py at commit_sha is refused and nothing deploys.
+        description: "One function to deploy (backend/lambda directory name). Empty = all functions"
+        type: string
+        required: false
       commit_sha:
         description: "40-char hex SHA to deploy (must be pre-built by _build.yml)"
         type: string
@@ -105,7 +111,8 @@ concurrency:
   group: deploy-${{ inputs.target_environment || 'gamma' }}
   # ENC-TSK-R25: gamma (v4/main push) runs are superseded by the newest merge;
   # prod (main / prod dispatches) stay queued and never cancel in flight.
-  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'gamma') == 'gamma' }}
+  # ENC-TSK-U03-0E: a one-function run never cancels a running deploy, which may be carrying other functions.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'gamma') == 'gamma' && !inputs.function }}
 
 env:
   AWS_REGION: us-west-2
@@ -234,8 +241,19 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ inputs.commit_sha || github.sha }}
           REPO: ${{ github.repository }}
+          FUNCTION: ${{ inputs.function }}
         run: |
           set -euo pipefail
+          if [[ -n "${FUNCTION:-}" ]]; then
+            if [[ ! "$FUNCTION" =~ ^[A-Za-z0-9_]+$ || ! -f "backend/lambda/$FUNCTION/lambda_function.py" ]]; then
+              echo "::error::'$FUNCTION' is not a function directory of backend/lambda at $HEAD_SHA; nothing is deployed."
+              exit 1
+            fi
+            echo "full_scope=false" >> "$GITHUB_OUTPUT"
+            echo "affected_functions_json=[\"$FUNCTION\"]" >> "$GITHUB_OUTPUT"
+            echo "One-function deploy: $FUNCTION (target=$TARGET)."
+            exit 0
+          fi
           if [[ "$TARGET" != "gamma" || "$EVENT_NAME" != "push" ]]; then
             echo "full_scope=true" >> "$GITHUB_OUTPUT"
             echo "affected_functions_json=[]" >> "$GITHUB_OUTPUT"
@@ -610,6 +628,7 @@ jobs:
           GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
           SHA: ${{ needs.resolve.outputs.commit_sha }}
           ENV: ${{ needs.resolve.outputs.environment }}
+          FUNCTION: ${{ inputs.function }}
         run: |
           set -euo pipefail
 
@@ -628,7 +647,9 @@ jobs:
               # environment/sha via their `apply` job's `environment:` attribute. Keep this
               # string in sync with LAMBDA_CODE_DEPLOY_TASK in
               # tools/compute_affected_targets.py.
-              'task': 'lambda-artifacts',
+              # ENC-TSK-U03-0E: a one-function run says nothing about the other functions, so it is recorded under its own
+              # task and never becomes the commit the next narrowed push diffs from.
+              'task': 'lambda-artifacts-named' if os.environ.get('FUNCTION') else 'lambda-artifacts',
           }))
           PY
           )
