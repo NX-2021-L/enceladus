@@ -79,6 +79,8 @@ def args_for(action, **over):
         base.update(branch="agent/enc-tsk-x", base_sha="a" * 40, message="m", files=[{"path": "a.txt", "content": "x"}])
     else:
         base["pr_number"] = 12
+        if action == "github.pr.label":  # ENC-TSK-U07
+            base["label"] = "cost-approved"
     base.update(over)
     return base
 

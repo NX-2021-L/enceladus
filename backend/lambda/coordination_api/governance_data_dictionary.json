@@ -1,12 +1,29 @@
 {
-  "version": "2026-12-24.06",
-  "updated_at": "2026-12-24T04:10:00Z",
-  "last_change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
+  "version": "2026-12-24.07",
+  "updated_at": "2026-12-24T03:22:16Z",
+  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
   "backward_compatibility_policy": "Additive changes are preferred. Removing enum values or required fields requires explicit migration notes and coordinated rollout.",
   "entities": {
+    "auth.cookie_write_guard": {
+      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake and auth_refresh by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
+      "fields": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration only (no address is written in code); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
+        }
+      }
+    },
     "notifications.v2": {
       "description": "ENC-TSK-Q83 (contracts/notify/v2/notify.schema.json): per-device escalation web push. Approver-only routes under /api/v1/coordination/notifications: GET vapid-public-key; POST subscribe {device_id,label,platform,subscription}; GET devices; GET|PUT devices/{device_id}/preferences; PATCH devices/{device_id} {label}; DELETE devices/{device_id} (204); POST devices/{device_id}/test (one generic push to that device only -> {sent,status_code}). Removed (410 Gone): GET|PUT preferences and DELETE subscribe. Storage in enceladus-push-subscriptions: pk PUSHDEV#<principal>, sk <device_id>, attributes device_id,label,platform,endpoint,keys{p256dh,auth},endpoint_hash,created_at,last_sent_at,prefs (JSON {types:{<kind>:{enabled,min_risk,detail?}},detail}; v2.1 ES-R6: types.<kind>.detail (detailed|generic) overrides the device detail for that type). New devices have no enabled type (ES-R1: all off); re-subscribe of the same device_id replaces endpoint/keys and keeps prefs/label; subscribe keeps the principal's existing same-endpoint_hash row as canonical (its device_id is returned, which may differ from the requested one), refreshes its endpoint/keys, and deletes other same-endpoint rows (ENC-TSK-Q94). Sender: for each approver, each PUSHDEV device is pushed once (and at most once per endpoint_hash) iff prefs.types[escalation.kind].enabled and escalation.risk >= min_risk; detail=detailed sends title+summary, generic sends 'New escalation awaiting your decision'; 404/410 prunes the device row; success updates last_sent_at; failures log a device-id hash only. Legacy PUSHSUB#/PUSHPREF# rows are ignored and purged lazily (_purge_legacy_push_rows) on the principal's first v2 subscribe.",
       "fields": {
@@ -2310,16 +2327,16 @@
           ],
           "usage_guidance": "Advertised in /.well-known/oauth-authorization-server metadata. authorization_code (with PKCE/S256) is the primary flow for Claude.ai connectors. refresh_token enables silent renewal without user interaction. client_credentials is available for programmatic access."
         },
+        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
+          "type": "boolean",
+          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
+        },
         "ENCELADUS_MCP_TOKEN_TTL": {
           "type": "number",
           "constraints": {
             "min": 300
           },
           "usage_guidance": "Lambda env var controlling access token lifetime in seconds. Default 28800 (8h). Set to shorter values for higher-security environments. Do not set below 300s -- shorter values increase re-auth noise without meaningful security benefit."
-        },
-        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
-          "type": "boolean",
-          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
         }
       }
     },
@@ -11054,7 +11071,7 @@
       "fields": {
         "route": {
           "type": "string",
-          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (merge only, sent together; see merge_on_io_word)."
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen | pr_ready | pr_label. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (merge only, sent together; see merge_on_io_word)."
         },
         "caller_checks": {
           "type": "array",
@@ -11095,11 +11112,19 @@
         "pr_reopen": {
           "type": "object",
           "definition": "ENC-TSK-T66-0Q. Reopens the task's own closed pull request (PATCH state open). Refused 409 NOT_REOPENABLE for a merged pull request, or when GitHub will not reopen it (the head branch is gone, 422); an open one is 409 NOT_CLOSED. Same caller checks and CCI match as pr_update. If the head branch tip is no longer the task's validated commit the pull request is reopened anyway and the answer carries head_moved_since_validation true with head_sha and validated_commit (the merge gates read the live head). An older CCI matches only when the checkout service's token record says it was issued to this project and task (a history line, even one copying the service's sentence, never counts)."
+        },
+        "pr_ready": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G1). Takes a draft pull request out of draft with the GraphQL mutation markPullRequestReadyForReview (GitHub has no REST call for it), through a token with pull_requests write and nothing else (READY_PERMISSIONS). On the task's own pull request (matched by the task's CCI) into the working branch it needs no word from io; on any other pull request, or one whose base is the production branch, it needs io_word true with a 40-hex head_sha that equals the live head (HEAD_MOVED otherwise), and then writes the audit line '[IO-WORD-READY] ...' on the caller's task BEFORE the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Without the word the refusals are PR_NOT_THIS_TASKS or PRODUCTION_IS_IOS with the hint to send io_word. Not open is 409 NOT_OPEN; a pull request that is not a draft is a quiet 200 with already_ready true and no write. Answers carry numbers, state and head sha only; no title or body."
+        },
+        "pr_label": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G2). Adds (default) or removes (remove true) exactly one of the labels in ALLOWED_LABELS, cost-approved and cost-approved-prod, on an open pull request of the caller's repo, through a token with pull_requests write and nothing else (LABEL_PERMISSIONS). Any other label name is refused 403 LABEL_NOT_ALLOWED before any call; the call is refused 403 LABEL_NEEDS_IO_WORD unless io_word true with a head_sha equal to the live head is sent (always, also on the task's own pull request); the audit line '[IO-WORD-LABEL] ...' is written on the caller's task before the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Removing a label that is not there is a quiet success (already_absent true). The answer names only allow-listed labels."
         }
       }
     },
     "mcp_server.desk_write_actions": {
-      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind.",
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind. ENC-TSK-U07 added github.pr.ready (out of draft) and github.pr.label (cost-approved, cost-approved-prod; io's word always); both route to checkout_service /pr_ready and /pr_label.",
       "fields": {
         "github.pr.open": {
           "type": "execute_action",
@@ -11140,6 +11165,14 @@
         "github.commit.create": {
           "type": "execute_action",
           "definition": "execute(github.commit.create, {record_id, provider, sci, governance_hash, branch, base_sha, message, files | revert_of}) -> commit_sha and the fields of checkout_service.desk_commit.result. One POST on /commit_create (27 s timeout), never retried: no answer is WRITE_OUTCOME_UNKNOWN. Needs the task at coding-complete or later. Unknown arguments are refused with a hint (sha, base, parent -> base_sha; ref -> branch; msg -> message; content, changes -> files; revert -> revert_of). The limits (50 files, 512 KiB a file, 2 MiB in all, 200 revert paths) are in the action's schema description and in every size refusal; the client refuses a request over 5 MiB before sending it."
+        },
+        "github.pr.ready": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.ready, {record_id, pr_number, provider, sci, governance_hash, io_word?, head_sha?}) -> repo, pr_number, ready, already_ready, head_sha. Takes a draft pull request out of draft. The task's own pull request into the working branch needs no word; any other pull request, or one into main, needs io_word true with the head_sha you read (the desk cannot verify io's word, it records that you stated it)."
+        },
+        "github.pr.label": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.label, {record_id, pr_number, label, provider, sci, governance_hash, io_word, head_sha, remove?}) -> repo, pr_number, label, added|removed, head_sha. label is exactly cost-approved or cost-approved-prod; nothing else can be labelled or unlabelled (LABEL_NOT_ALLOWED). io_word true with head_sha is required every time (LABEL_NEEDS_IO_WORD); the desk writes an audit line first."
         }
       }
     },
@@ -11457,23 +11490,6 @@
         "proof": {
           "type": "constraint",
           "definition": "tools/enceladus-mcp-server/test_no_argument_echo_t66_0y.py walks every execute action with an sci, every coordination write action and github.commit.create with wrong-shaped calls carrying markers (not SCI-shaped) as sci, file content and message, and asserts the markers appear nowhere in the answer or in captured log lines."
-        }
-      }
-    },
-    "auth.cookie_write_guard": {
-      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake and auth_refresh by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
-      "fields": {
-        "reason": {
-          "type": "string",
-          "enum": [
-            "content_type_required",
-            "origin_not_allowed"
-          ],
-          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
-        },
-        "allowed_origins": {
-          "type": "array",
-          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration only (no address is written in code); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
         }
       }
     }
@@ -12929,9 +12945,54 @@
       "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
     },
     {
+      "version": "2026-12-23.47",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.48",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(). With the engine at neo4j every statement is byte-identical to the pre-seam text (proof: test_neo4j_noop_snapshot_t83, golden from v4/main 8b76abc4); the pathway-edge walk and _query_path keep their pre-seam Neo4j statements and elementId edge ids. Only other engines get the WITH-bound shortestPath pathway walk with stable triple ids and the Project-free relationship allowlist path search. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.49",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.50",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendments A3 and A4 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded), vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); statements are textually unchanged on Neo4j. _query_adjacency, _query_sheaf_cohomology, the laplacian reads, dedup_convergence, inproc_ppr and the flow_weight_refresh watermark read through repo.session(). flow_weight_refresh keeps its pre-seam reinforcement and decay statements byte for byte on Neo4j (elementId edge ids); only other engines match the stable triple source|TYPE|target. _query_path reads the relationship type as r.type (same value as the class name). Behaviour on Aura unchanged (test_neo4j_noop_snapshot_t83)."
+    },
+    {
+      "version": "2026-12-23.51",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.52",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens; query pieces are OR-ed terms, no phrase path, as in the reference bm25f_ref.py; one row per record id, the node with the newer updated_at wins) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged."
+    },
+    {
       "version": "2026-12-24.01",
       "date": "2026-12-24",
-      "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
+      "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.02",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.03",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.04",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed."
     },
     {
       "version": "2026-12-24.05",
@@ -12942,6 +13003,11 @@
       "version": "2026-12-24.06",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server."
+    },
+    {
+      "version": "2026-12-24.07",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed."
     }
   ]
 }
