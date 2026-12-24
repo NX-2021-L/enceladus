@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -617,6 +618,33 @@ def _dry_run(driver, database, stage):
     }
 
 
+def _resources(duration_s, time_limit_s, spool_bytes_max, attempts):
+    """What the export used against the function's limits (FalkorDB exports only): time, peak memory, /tmp spool. Headroom = the share of
+    the limit still free; the lead is told before dual-write when any is under 30 percent."""
+    import resource
+    import shutil
+
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_mb = rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0  # Linux reports kilobytes, macOS bytes
+    try:
+        mem_limit = float(os.environ.get("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "0")) or None
+    except ValueError:
+        mem_limit = None
+    try:
+        tmp_total = shutil.disk_usage(tempfile.gettempdir()).total / (1024.0 * 1024.0)
+    except OSError:
+        tmp_total = None
+    spool_mb = spool_bytes_max / (1024.0 * 1024.0)
+
+    def head(used, limit):
+        return None if not limit else round(100.0 * (1.0 - used / limit), 1)
+
+    return {"duration_s": round(duration_s, 1), "time_limit_s": time_limit_s, "time_headroom_pct": head(duration_s, time_limit_s),
+            "max_rss_mb": round(rss_mb, 1), "memory_limit_mb": mem_limit, "memory_headroom_pct": head(rss_mb, mem_limit),
+            "spool_mb_max_attempt": round(spool_mb, 1), "tmp_total_mb": None if tmp_total is None else round(tmp_total, 1),
+            "tmp_headroom_pct": head(spool_mb, tmp_total), "attempts": attempts}
+
+
 def _graph_counts(reader):
     n = reader.read("MATCH (n) RETURN count(n) AS c")
     r = reader.read("MATCH ()-[r]->() RETURN count(r) AS c")
@@ -700,6 +728,7 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
     run_prefix = "%s%s/%s%s/%s/" % (cfg["prefix"], cfg["env"], sub, started.strftime("%Y/%m/%d"), run_ts)
     bucket = cfg["bucket"]
     attempts = []
+    time_limit_s = time_left_s() if (fk and time_left_s) else None  # what the invocation had when the export began
     while True:
         t_attempt = time.monotonic()
         data = _export_data(driver, s3, bucket, run_prefix, database, stage, fk)
@@ -708,7 +737,8 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
         c = data["consistency"]
         attempts.append({"attempt": len(attempts) + 1, "ok": c["ok"], "seconds": round(time.monotonic() - t_attempt, 1),
                          "nodes_gap": c["nodes"]["gap_outside_range"], "relationships_gap": c["relationships"]["gap_outside_range"],
-                         "key_mismatch": c["relationships"]["key_mismatch"], "dangling": c["relationships"]["dangling"]})
+                         "key_mismatch": c["relationships"]["key_mismatch"], "dangling": c["relationships"]["dangling"],
+                         "spool_bytes": sum(f["bytes"] for f in data["files"].values())})
         if c["ok"]:
             break
         # one relationship deleted and recreated during the export is normal traffic: read everything once more, if the time allows
@@ -762,6 +792,8 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
     }
     if fk:
         manifest["consistency"] = consistency
+        manifest["resources"] = _resources(duration_s, time_limit_s, max([a["spool_bytes"] for a in attempts] or [0]), len(attempts))
+        logger.info("[INFO] resources: %s", json.dumps(manifest["resources"]))
     manifest_key = run_prefix + "manifest.json"
     # The manifest is the commit marker: nothing else may be written after it
     # except the latest.json pointer.
@@ -805,6 +837,7 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None):
         "rel_count": rel_count,
         "bytes": total_bytes,
         "duration_s": duration_s,
+        **({"engine": "falkordb", "consistency": consistency, "resources": manifest["resources"]} if fk else {}),
     }
 
 
