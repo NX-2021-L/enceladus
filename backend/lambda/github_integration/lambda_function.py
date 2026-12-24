@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import urllib.request
 import urllib.error
@@ -46,6 +47,12 @@ from urllib.parse import unquote
 
 import boto3
 from botocore.config import Config
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 try:
     import jwt
@@ -2079,6 +2086,24 @@ def _handle_desk_read(route: str, event: Dict, claims: Dict, context: Any) -> Di
     return _response(status, payload)
 
 
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: Dict) -> Optional[Dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None."""
+    method = _path_method(event)[0]
+    refused = cookie_write_guard.check(method, event.get("headers"), _write_origins(), True)
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, reason=reason, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED")
+
+
 def lambda_handler(event: Dict, context: Any) -> Dict:
     method, path = _path_method(event)
 
@@ -2094,6 +2119,12 @@ def lambda_handler(event: Dict, context: Any) -> Dict:
     claims, auth_err = _authenticate(event)
     if auth_err:
         return auth_err
+
+    # ENC-TSK-U19: anything that is not the internal key was authenticated from the cookie.
+    if (claims or {}).get("auth_mode") != "internal-key":
+        refused = _cookie_write_refusal(event)
+        if refused:
+            return refused
 
     # Route
     if method == "POST" and "/github/projects/sync" in path:
