@@ -14,9 +14,9 @@ from test_escalation_gate_e4 import COGNITO_CLAIMS, INTERNAL_CLAIMS, coord
 NOW = dt.datetime(2026, 10, 11, 12, 0, 0, tzinfo=dt.timezone.utc)
 RUNS = [
     {"id": 7001, "run_url": "https://example.test/runs/7001", "requesting_workflow": "promote-gamma-to-prod",
-     "environments": ["v3-prod"], "head_sha": "abc123", "created_at": "2026-10-10T12:00:00Z"},
+     "environments": ["prod"], "head_sha": "abc123", "created_at": "2026-10-10T12:00:00Z"},
     {"id": 7002, "run_url": "https://example.test/runs/7002", "requesting_workflow": "promote-gamma-to-prod",
-     "environments": ["v3-prod"], "head_sha": "def456", "created_at": "2026-10-01T00:00:00Z"},  # >72h old
+     "environments": ["prod"], "head_sha": "def456", "created_at": "2026-10-01T00:00:00Z"},  # >72h old
 ]
 LOCKS = [{"record_id": "DVP-TSK-900", "holder_session": "ENC-SES-0AA",
           "held_since": "2026-09-01T00:00:00Z", "age_minutes": 60000}]

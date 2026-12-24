@@ -24,7 +24,7 @@
  *    `count_truncated` on the response surfaces a real undercount instead of
  *    the old silent one-page cap.
  *
- * Paused v3-prod GitHub Environment approvals and stale-lock/backfill flags
+ * Paused prod GitHub Environment approvals and stale-lock/backfill flags
  * (ENC-TSK-M27 / ENC-FTR-130): now live, via the two read-only routes added
  * to coordination_api --
  *   GET /api/v1/coordination/queue/paused-approvals

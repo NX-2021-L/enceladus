@@ -12,13 +12,13 @@
     },
     {
       "path": "tools/elr/elr_batch_get.py",
-      "sha256": "3528499aabc7001eb3948087256c783f3d34faaa27c3b429774b6b37057a8b4a",
+      "sha256": "3b4c78ddc1606b621ca45f6d7419c10935a5bcda6d3d2ea191d6c334b385d125",
       "size_bytes": 26685
     },
     {
       "path": "tools/elr/elr_compact_context.py",
-      "sha256": "61e31fb959808079e7b4774299f78f520c8a373e8b4d80dbde3231d1c4a34705",
-      "size_bytes": 50828
+      "sha256": "2c43100b7ce465fcfe12878538d7fa7e71231fac387b7962bd14774963d4f874",
+      "size_bytes": 50831
     },
     {
       "path": "tools/elr/elr_contracts.json",
@@ -27,18 +27,18 @@
     },
     {
       "path": "tools/elr/elr_doc_digest.py",
-      "sha256": "fafc513c02100b5c6de37737601418b0fd75602e95cedd64778ec9e324242f63",
+      "sha256": "2f7dd35bd53de695dd6106ef96078f48ef4654d519cb1ce0a1fc2f70f065578d",
       "size_bytes": 5881
     },
     {
       "path": "tools/elr/elr_doc_get.py",
-      "sha256": "1d4617cdc0ca0e549455322576d0268119566a2a28c15eb9bf5e403e8e9bcd57",
+      "sha256": "efb9c003ff9164d0e62a5497cd729b54e0e41122ef2cb19da6fd71a3922d64b6",
       "size_bytes": 11098
     },
     {
       "path": "tools/elr/elr_doc_patch.py",
-      "sha256": "3314fe60bd61d113934fb346ecc417a4aa9588fe0492faba0958e854f52e473c",
-      "size_bytes": 25514
+      "sha256": "d1b3a7b8bfe9ea5950b5c348e98cb98da797b94a9c744165629103650b935045",
+      "size_bytes": 25517
     },
     {
       "path": "tools/elr/elr_lib/__init__.py",
@@ -52,8 +52,8 @@
     },
     {
       "path": "tools/elr/elr_lib/config.py",
-      "sha256": "5270b5607b2890e21df1ede447845e192bf2ea03a9e7e7dc14738ad7eedaaff3",
-      "size_bytes": 14764
+      "sha256": "26aa37bf7a5c28927b1475193f406cd0660335b6592c6b398ecd51b8f6b08097",
+      "size_bytes": 14758
     },
     {
       "path": "tools/elr/elr_lib/context_store.py",
@@ -62,8 +62,8 @@
     },
     {
       "path": "tools/elr/elr_lib/digest.py",
-      "sha256": "ea274dc97a29e8ab08689d44657159e6b6f23b8f517a5022680bd956b44983ac",
-      "size_bytes": 11255
+      "sha256": "dc7c5dda5ceb6c9d68285320f3576b1005be46d6d116ea3526fbca8b2e44f072",
+      "size_bytes": 11252
     },
     {
       "path": "tools/elr/elr_lib/identity.py",
@@ -82,13 +82,13 @@
     },
     {
       "path": "tools/elr/elr_lib/plane_safety.py",
-      "sha256": "eb595a25e4181deed6770e0687690df7254948a6b6c977c82dcc0b896f3c8f75",
-      "size_bytes": 15585
+      "sha256": "5c85aeb3d99424e138076337af33c09e052897977bad8346ee9a414e2e99725e",
+      "size_bytes": 15582
     },
     {
       "path": "tools/elr/elr_lib/profiles.py",
-      "sha256": "f3d47870233d31e42bdab1a0ae8f18a5d9dc71c513a6042b7640d04136dd7fc2",
-      "size_bytes": 6518
+      "sha256": "cbed28ede110b20ffe1dfaef03622034603d8a2f40bfb925eb563146992f3a53",
+      "size_bytes": 7186
     },
     {
       "path": "tools/elr/elr_lib/sections.py",
@@ -122,8 +122,8 @@
     },
     {
       "path": "tools/elr/elr_list.py",
-      "sha256": "51801cf9431de471a15b8ecf62aaec334714fa76daeeb0b2d79d212adedcb3c9",
-      "size_bytes": 20999
+      "sha256": "1e8e15105ca63cbd78465cd8e88f613ac5b19144268433dfa0f819eee6720f46",
+      "size_bytes": 21002
     },
     {
       "path": "tools/elr/elr_provision_key.py",
@@ -132,13 +132,13 @@
     },
     {
       "path": "tools/elr/elr_publish.py",
-      "sha256": "812df2d0eba83964515410dcf48e0491df63b5c75cd0d0f68d1cbf268185a92a",
+      "sha256": "821ac5dc71520a231446d068f151896ca603bcc249e92b2f43258ce381ed35aa",
       "size_bytes": 30624
     },
     {
       "path": "tools/elr/elr_smoke.py",
-      "sha256": "13ad99d643842d4bd953b5a8f4772e7ab51bf4ee53d8b0a3b174273e4ac6426e",
-      "size_bytes": 12746
+      "sha256": "30e90ed9fc770ed19ae39965a4b99856f9f1bbf4c84418f161aa074dce72bd59",
+      "size_bytes": 12743
     },
     {
       "path": "tools/elr/elr_sync.py",
@@ -147,11 +147,11 @@
     },
     {
       "path": "tools/elr/elr_validate.py",
-      "sha256": "25e047a66e4d2ee60c7a1d01226d6fcb258a895cabeb98676efea529a96a39e5",
-      "size_bytes": 38573
+      "sha256": "47ffe18cb4eaac95bec6f01a9346e5471e888800bb962e170b0c76f372dcc446",
+      "size_bytes": 38576
     }
   ],
-  "generated_at": "2026-11-04T17:39:09-08:00",
+  "generated_at": "2026-12-23T13:08:35-08:00",
   "manifest_version": 1,
-  "source_ref": "ae9bbb8fcea2c681e4bd042dffae9357797f2261"
+  "source_ref": "f252ec4b025fa131dd8fbc2b7b26b6226560fc5b"
 }

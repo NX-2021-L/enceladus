@@ -745,6 +745,7 @@ def _handle_create(body: Dict, claims: Dict) -> Dict:
     # Step 7: PutItem reference metadata row to tracker table
     ref_sk = f"reference#{name}"
     s3_key = f"{S3_REFERENCE_PREFIX}/{name}.md"
+    adopted_reference = False  # ENC-TSK-T64-0I: a same-name reference row left by an earlier copy is adopted
     try:
         ddb.put_item(
             TableName=TRACKER_TABLE,
@@ -766,10 +767,15 @@ def _handle_create(body: Dict, claims: Dict) -> Dict:
         )
         init_status["tracker_reference_row"] = "created"
     except (BotoCoreError, ClientError) as exc:
-        logger.error("tracker reference row failed: %s — rolling back projects entry", exc)
-        _rollback_projects_entry(name)
-        return _error(500, "Initialization failed at step 'tracker_reference_row'. Rolled back projects_table entry.",
-                       failed_step="tracker_reference_row")
+        if _is_conditional_check_failure(exc) and _is_existing_reference_row(ddb, name, ref_sk):
+            adopted_reference = True
+            init_status["tracker_reference_row"] = "adopted"
+            logger.info("adopted existing reference row for %s (not overwritten)", name)
+        else:
+            logger.error("tracker reference row failed: %s — rolling back projects entry", exc)
+            _rollback_projects_entry(name)
+            return _error(500, "Initialization failed at step 'tracker_reference_row'. Rolled back projects_table entry.",
+                           failed_step="tracker_reference_row")
 
     # Step 8: Upload reference doc template to S3
     try:
@@ -782,6 +788,12 @@ def _handle_create(body: Dict, claims: Dict) -> Dict:
         )
         init_status["s3_reference_doc"] = "created"
     except Exception as exc:
+        if adopted_reference:
+            # The row was not ours to create, so it is not ours to delete.
+            logger.error("S3 reference doc failed: %s — rolling back projects entry, adopted row kept", exc)
+            _rollback_projects_entry(name)
+            return _error(500, "Initialization failed at step 's3_reference_doc'. Rolled back projects_table entry; the adopted tracker reference row was left in place.",
+                           failed_step="s3_reference_doc")
         logger.error("S3 reference doc failed: %s — rolling back both entries", exc)
         _rollback_tracker_reference(name, ref_sk)
         _rollback_projects_entry(name)
@@ -809,6 +821,31 @@ def _handle_create(body: Dict, claims: Dict) -> Dict:
         "project": project_data,
         "initialization": init_status,
     })
+
+
+def _is_conditional_check_failure(exc: Exception) -> bool:
+    return (
+        isinstance(exc, ClientError)
+        and exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+    )
+
+
+def _is_existing_reference_row(ddb, name: str, ref_sk: str) -> bool:
+    """ENC-TSK-T64-0I: True only for a record_type=reference row of this same project (item_id == name or unset)."""
+    try:
+        resp = ddb.get_item(
+            TableName=TRACKER_TABLE,
+            Key={"project_id": {"S": name}, "record_id": {"S": ref_sk}},
+            ConsistentRead=True,
+            ProjectionExpression="record_type, item_id",
+        )
+    except (BotoCoreError, ClientError) as exc:
+        logger.error("existing reference row read failed: %s", exc)
+        return False
+    item = resp.get("Item") or {}
+    if item.get("record_type", {}).get("S") != "reference":
+        return False
+    return item.get("item_id", {}).get("S", name) == name
 
 
 def _rollback_projects_entry(name: str) -> None:

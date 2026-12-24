@@ -8,7 +8,7 @@ Description: >
   session_id custom claims onto client_credentials access tokens, and the M2M client secret in
   Secrets Manager with a 90-day rotation schedule.
 
-  IMPORTANT — DEPLOY TARGET: gamma (v4) ONLY. v3-prod is FROZEN (DOC-499FA089EC30). This stack
+  IMPORTANT — DEPLOY TARGET: gamma (v4) ONLY. prod is FROZEN (DOC-499FA089EC30). This stack
   defines its OWN User Pool rather than mutating the shared human-auth pool (us-east-1_b2D0V3E1k),
   so wiring the pre-token trigger cannot affect production. Deploy via the
   cloudformation-agent-auth-stack-deploy workflow (gamma branches only).
@@ -42,7 +42,7 @@ Parameters:
     Description: >
       Name of the deployed API stack (03-api.yaml) whose HTTP API the REQUEST authorizer and the
       Tier 0 / Tier 1 self-test routes attach to. The ApiId is consumed via the cross-stack export
-      named "<ApiStackName>-ApiId". Defaults to the gamma API stack; v3-prod is FROZEN, never targeted.
+      named "<ApiStackName>-ApiId". Defaults to the gamma API stack; prod is FROZEN, never targeted.
 
   HumanUserPoolId:
     Type: String
@@ -510,7 +510,7 @@ Resources:
   # The authorizer attaches to the HTTP API provisioned by 03-api.yaml (ApiId
   # imported from "${ApiStackName}-ApiId"). All Phase-2 resources live in this
   # gamma-only stack and add NEW, namespaced routes (/api/v1/agent/selftest/*),
-  # so existing 03-api routes and v3-prod are untouched.
+  # so existing 03-api routes and prod are untouched.
   # ===========================================================================
 
   # --- REQUEST authorizer Lambda -------------------------------------------------

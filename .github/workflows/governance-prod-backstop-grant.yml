@@ -2,7 +2,7 @@ name: Governance Prod Backstop — io-exception (DOC-BF41B5E0108C)
 
 # ENC-TSK-I59 / ENC-ISS-421 durable fix #2 (prod), under io prod-exception DOC-BF41B5E0108C.
 #
-# v3-prod is frozen (DOC-499FA089EC30). io granted a NARROW, self-relocking exception to make
+# prod is frozen (DOC-499FA089EC30). io granted a NARROW, self-relocking exception to make
 # durable the two governance-hash-path hot-fixes applied during the ENC-ISS-421 P0:
 #   1. governance-version READ grant for the prod coordination_api role, and
 #   2. an hourly EventBridge BACKSTOP that refreshes the prod canonical governance-version record
@@ -44,9 +44,9 @@ env:
 jobs:
   apply:
     name: Apply prod governance-hash backstop (io-exception)
-    # ENC-TSK-J64 / ENC-FTR-120: prod IAM grant -- pauses on the v3-prod
+    # ENC-TSK-J64 / ENC-FTR-120: prod IAM grant -- pauses on the prod
     # required-reviewer rule (layered under the doc-id consent input).
-    environment: v3-prod
+    environment: prod
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ inputs.confirm }}" != "DOC-BF41B5E0108C" ]; then
-            echo "::error::Refusing to run: confirm input must equal the exception doc id DOC-BF41B5E0108C (v3-prod is frozen; DOC-499FA089EC30)."
+            echo "::error::Refusing to run: confirm input must equal the exception doc id DOC-BF41B5E0108C (prod is frozen; DOC-499FA089EC30)."
             exit 1
           fi
           echo "Confirmed prod-exception DOC-BF41B5E0108C."

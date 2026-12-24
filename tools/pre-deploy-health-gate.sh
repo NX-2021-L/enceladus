@@ -308,6 +308,13 @@ case "${STACK_NAME}" in
     *gamma*) DELTA_SUFFIX="-gamma"; DELTA_ENVIRONMENT="gamma" ;;
 esac
 DELTA_REPORT="/tmp/pre-deploy-apply-delta-${TIMESTAMP}.json"
+# ENC-PLN-110 E-B1: ACKNOWLEDGE_DESTRUCTIVE=true is set by the compute deploy workflow only from the
+# workflow_dispatch input acknowledge_replacements (io-only). Anything else stays fail-closed.
+ACKNOWLEDGE_DESTRUCTIVE_FLAG=""
+if [[ "${ACKNOWLEDGE_DESTRUCTIVE:-}" == "true" ]]; then
+    ACKNOWLEDGE_DESTRUCTIVE_FLAG="--acknowledge-destructive"
+    echo "[NOTE] ACKNOWLEDGE_DESTRUCTIVE=true: destructive removals are listed and allowed; collisions and every other check still fail."
+fi
 
 echo "[CHECK 8/9] Asserting apply delta vs stack ${STACK_NAME} (suffix='${DELTA_SUFFIX}')..."
 if python3 "${REPO_ROOT}/tools/assert_apply_delta.py" \
@@ -317,7 +324,8 @@ if python3 "${REPO_ROOT}/tools/assert_apply_delta.py" \
         --parameter "EnvironmentSuffix=${DELTA_SUFFIX}" \
         --parameter "Environment=${DELTA_ENVIRONMENT}" \
         --output-json "${DELTA_REPORT}" \
-        --fail-on-delta; then
+        --fail-on-delta \
+        ${ACKNOWLEDGE_DESTRUCTIVE_FLAG}; then
     echo "[PASS] Apply delta is safe: nothing destroyed, no CREATE collisions"
     DELTA_RC=0
 else
@@ -361,6 +369,25 @@ else
     echo "[FAIL] Layer/function architecture incoherence on plane '${COHERENCE_PLANE}' — an incompatible"
     echo "       layer attach would either fail the apply partway (declared mismatch) or produce a"
     echo "       green UPDATE_COMPLETE on a fleet that cannot import (null declaration). ENC-ISS-696."
+    ERRORS=$((ERRORS + 1))
+fi
+
+# --- Check 10: graph engine contract (ENC-TSK-T84-0T / DOC-3E8A49AA7305 section 3) ---
+# Production stays on Neo4j until FalkorDB is proven on gamma. expected_graph_engine in lambda_workflow_manifest.json is the
+# arbiter: the rendered templates for both planes, and (when credentials work) the live functions, must carry exactly the
+# engine signals it names. A plane that disagrees fails the gate; the negative control proves the gate still bites.
+echo ""
+echo "[CHECK 10/10] Validating the graph engine contract (expected_graph_engine)..."
+GRAPH_ENGINE_ARGS=(--negative-control)
+if aws sts get-caller-identity > /dev/null 2>&1; then
+    GRAPH_ENGINE_ARGS+=(--live)
+else
+    echo "[INFO] no AWS credentials: checking the rendered templates only"
+fi
+if python3 "${REPO_ROOT}/tools/verify_graph_engine_contract.py" "${GRAPH_ENGINE_ARGS[@]}"; then
+    echo "[PASS] Both planes agree with expected_graph_engine"
+else
+    echo "[FAIL] A plane does not carry the graph engine the manifest names -- production must stay on neo4j until the cutover commit"
     ERRORS=$((ERRORS + 1))
 fi
 

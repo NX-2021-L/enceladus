@@ -82,6 +82,10 @@ except ImportError:  # pragma: no cover
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CFN_DIR = REPO_ROOT / "infrastructure" / "cloudformation"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+# ENC-TSK-T99: managed policies applied to the deploy role live, recorded as plain IAM documents.
+# Only "*.live.policy.json" counts as a grant; a "*.held-for-io.*.policy.json" is a proposal, not reach.
+RECORDED_POLICY_DIR = REPO_ROOT / "infrastructure" / "iam"
+RECORDED_POLICY_GLOB = "enceladus-cfn-deploy-*.live.policy.json"
 MAP_PATH = REPO_ROOT / "tools" / "cfn_deploy_role_reach_map.json"
 
 ACCOUNT_ID = "356364570033"
@@ -192,10 +196,12 @@ def _flatten_resource(value) -> list[str]:
 def collect_granted_statements() -> tuple[list[dict], list[str]]:
     """Every Allow statement attached to the CFN deploy role, from committed sources.
 
-    Sources, both required: 04-github-roles.yaml (the role's inline policies
-    plus any ManagedPolicy naming it in Roles) and the iam-*patch*.yml dispatch
-    workflows, which apply grants live ahead of a github-roles stack deploy and
-    are therefore part of the role's real reach.
+    Sources: 04-github-roles.yaml (the role's inline policies plus any
+    ManagedPolicy naming it in Roles), the iam-*patch*.yml dispatch workflows,
+    which apply grants live ahead of a github-roles stack deploy and are
+    therefore part of the role's real reach, and (ENC-TSK-T99) the managed
+    policies recorded under infrastructure/iam as *.live.policy.json, which are
+    applied by hand and appear nowhere else in the repo.
     """
     statements: list[dict] = []
     sources: list[str] = []
@@ -239,6 +245,11 @@ def collect_granted_statements() -> tuple[list[dict], list[str]]:
             found = True
         if found:
             sources.append(workflow.name)
+
+    for recorded in sorted(RECORDED_POLICY_DIR.glob(RECORDED_POLICY_GLOB)):
+        doc = json.loads(recorded.read_text())
+        statements.extend(_normalise(doc.get("Statement")))
+        sources.append(f"infrastructure/iam/{recorded.name} (recorded managed policy)")
 
     allows = [
         s for s in statements

@@ -18,12 +18,12 @@ session's fate on exit.
 
 Usage:
     python3 tools/elr/elr_smoke.py
-    python3 tools/elr/elr_smoke.py --profile v4-gamma --timeout 10
+    python3 tools/elr/elr_smoke.py --profile gamma --timeout 10
     python3 tools/elr/elr_smoke.py --keep-session
     python3 tools/elr/elr_smoke.py --all-profiles
 
 `--profile` (ENC-TSK-P77, default "prod", or ENCELADUS_PROFILE) selects
-the ELR ENVIRONMENT profile (elr_lib.profiles: "prod" / "v4-gamma") --
+the ELR ENVIRONMENT profile (elr_lib.profiles: "prod" / "gamma") --
 NOT elr_lib.config's separate TRANSPORT profile concept ("internal" /
 "mcp-http"), which this script still always uses "internal" for (the
 only transport that supports the health smoke read; see elr_lib/config.py
@@ -78,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile",
         default=elr_profiles.PROFILE_PROD,
-        choices=list(elr_profiles.VALID_ENVIRONMENT_PROFILES),
+        choices=list(elr_profiles.ACCEPTED_ENVIRONMENT_PROFILES),
         help=(
             "ELR ENVIRONMENT profile to use -- which deployed Enceladus "
             "environment to smoke-test (default: prod; ENCELADUS_PROFILE "
