@@ -184,7 +184,39 @@ def diff_changed_files(base_sha: str, head_sha: str) -> Optional[List[str]]:
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def compute_from_changed_files(changed: List[str]) -> dict:
+# ENC-ISS-973 and the ENC-TSK-T85-0C finding: a function may PACKAGE a file that lives in another function's
+# directory (a line in backend/lambda/<fn>/.build_extras) or the MCP server source (every function listed in
+# tools/mcp_runtime_functions.txt). A change to such a file must select every function that packages it, or the
+# function keeps an old copy until its next unrelated deploy.
+MCP_SERVER_SOURCE_RE = re.compile(r"^tools/enceladus-mcp-server/(mcp_server/.+\.py|(?!test_)[^/]+\.py)$")
+
+
+def _read_list_file(path: Path) -> List[str]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+def packaged_by(root: Path = REPO_ROOT) -> dict:
+    """{repo-relative file path: sorted functions that package it through their .build_extras}."""
+    index: dict = {}
+    lambda_root = root / "backend" / "lambda"
+    if not lambda_root.is_dir():
+        return {}
+    for extras in sorted(lambda_root.glob("*/.build_extras")):
+        fn = extras.parent.name
+        for rel in _read_list_file(extras):
+            index.setdefault(rel, set()).add(fn)
+    return {k: sorted(v) for k, v in index.items()}
+
+
+def mcp_runtime_functions(root: Path = REPO_ROOT) -> List[str]:
+    return _read_list_file(root / "tools" / "mcp_runtime_functions.txt")
+
+
+def compute_from_changed_files(changed: List[str], root: Path = REPO_ROOT) -> dict:
     """Pure function (no git/gh/subprocess seam): given a list of changed
     file paths, determine full_scope and affected_functions. Used both by
     `compute()` (after it resolves `changed` via git diff) and directly by
@@ -205,14 +237,19 @@ def compute_from_changed_files(changed: List[str]) -> dict:
                 }
 
     affected = set()
+    vendored = packaged_by(root)
     for path in changed:
         m = LAMBDA_DIR_RE.match(path)
         if m:
             affected.add(m.group(1))
-            continue
-        for pattern, function_name in EXTRA_SOURCE_MAP.items():
-            if pattern.match(path):
-                affected.add(function_name)
+        else:
+            for pattern, function_name in EXTRA_SOURCE_MAP.items():
+                if pattern.match(path):
+                    affected.add(function_name)
+        # a changed file also selects every function that packages it (.build_extras)
+        affected.update(vendored.get(path, []))
+        if MCP_SERVER_SOURCE_RE.match(path):
+            affected.update(mcp_runtime_functions(root))
 
     return {
         "full_scope": False,
