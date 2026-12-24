@@ -74,8 +74,9 @@ def test_cross_site_loads_cannot_make_a_browser_wipe_its_storage(site, caplog):
 
 
 def test_only_get_is_served():
-    assert lf.lambda_handler(_event(method="POST"), None)["statusCode"] in (401, 405)
-    assert lf.lambda_handler(_event(method="POST"), None)["headers"].get("Clear-Site-Data") is None
+    post = _event(headers={"content-type": "application/json"}, method="POST")
+    assert lf.lambda_handler(post, None)["statusCode"] in (401, 405)
+    assert lf.lambda_handler(post, None)["headers"].get("Clear-Site-Data") is None
 
 
 def test_route_is_declared_on_the_http_api_and_wired_to_auth_refresh():
