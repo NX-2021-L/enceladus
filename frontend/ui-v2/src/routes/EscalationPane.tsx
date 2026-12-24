@@ -20,6 +20,7 @@ import { ESCALATION_FEED_KEY, fetchCockpitFeed } from './escalationCockpit'
 import { toEscalationRows } from './escalationRows'
 import { ESCALATION_ROUTE_PATH } from './recordLink'
 import './escalations.css'
+import { RecordId } from '../components/RecordId'
 
 const noCandidate = () => {}
 
@@ -43,7 +44,7 @@ export function EscalationPane({ projectId, escalationId }: { projectId: string;
   const row = card ? toEscalationRows([card])[0] : undefined
   if (!row) {
     return (
-      <Container header={<Header variant="h3">{escalationId}</Header>}>
+      <Container header={<Header variant="h3"><RecordId id={escalationId} /></Header>}>
         <Box variant="p">This escalation could not be loaded here.</Box>
         <PageLink id={escalationId} label="Open its page" />
       </Container>
@@ -53,7 +54,7 @@ export function EscalationPane({ projectId, escalationId }: { projectId: string;
     <div data-testid="escalation-pane">
       <div className="ev2-esc__focus">
         <div className="ev2-esc__focus-head">
-          <span className="ev2-esc__mono">{row.id}</span> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag>{' '}
+          <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag>{' '}
           <UrgencyBadge value={row.risk} title="Gate risk" /> <StatusPill status={row.status} kind="escalation" />
         </div>
         <div className="ev2-esc__prose">{row.title}</div>

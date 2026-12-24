@@ -10,6 +10,7 @@ import { getPrimitive } from '../primitives/registry'
 import { useRecordRealtimeSync } from '../realtime/useRecordRealtimeSync'
 import type { RecordShapeMap, RecordType } from '../types/records'
 import './recordNotFound.css'
+import { RecordId } from '../components/RecordId'
 
 type TrackerRecordType = Exclude<RecordType, 'document'>
 
@@ -27,7 +28,7 @@ export function RecordNotFoundPanel({ recordId }: { recordId: string }) {
     <div className="ev2-record-notfound" role="alert">
       <p className="ev2-record-notfound__eyebrow">RECORD NOT FOUND</p>
       <h1 className="ev2-record-notfound__title">
-        <span className="ev2-record-notfound__id">{recordId || 'This record'}</span> isn&apos;t here
+        {recordId ? <RecordId id={recordId} className="ev2-record-notfound__id" /> : 'This record'} isn&apos;t here
       </h1>
       <p className="ev2-record-notfound__body">
         The id doesn&apos;t match a record of this type — it may use a different type segment, live
