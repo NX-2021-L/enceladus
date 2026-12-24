@@ -559,6 +559,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        checks.extend(repair_shape_checks(fn))  # ENC-TSK-T85-0R: the repair's write shapes, proven on the engine before any apply
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
@@ -1388,6 +1389,113 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
 REPAIR_BATCH = 200
 
 
+def repair_node_cypher(label_expr: str, kp: str, vec_keys: Iterable[str] = ()) -> str:
+    """The node write: MERGE by key, then only where the node is new to the graph or older than $start (the time condition is IN the write)."""
+    vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
+    return (f"UNWIND $rows AS r MERGE (n:{label_expr} {{{_ident(kp)}: r.k}}) "
+            f"WITH n, r WHERE n.updated_at IS NULL OR substring(n.updated_at, 0, 19) < $start "
+            f"SET n = r.props{vec_sets} RETURN count(n) AS w")
+
+
+def repair_rel_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, how: str) -> str:
+    """The relationship write: both ends older than $start (or without updated_at); 'merge' (a single missing edge: only if there is still
+    none of the type between the ends) or 'create' (pairs with several edges of the type)."""
+    head = (f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
+            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+            f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
+            f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) ")
+    if how == "merge":
+        return head + f"MERGE (a)-[x:{_ident(rtype)}]->(b) ON CREATE SET x = r.props RETURN count(x) AS w"
+    return head + f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"
+
+
+REPAIR_PROPERTIES_READ = "MATCH (n:`RepairA` {record_id: $rid}) RETURN properties(n) AS pr"
+REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`]->(:`RepairA` {record_id: $b}) RETURN properties(r) AS pr"
+
+
+def repair_shape_checks(fn: "GraphFunction") -> List[Dict[str, Any]]:
+    """The repair's write shapes, each run on the scratch graph with a read-back (ENC-TSK-T85-0R): the node MERGE with the time condition,
+    the vector set, the single-edge MERGE ... ON CREATE SET with the condition on both ends, several edges with CREATE, and the
+    properties(n) / properties(r) reads that compare-graphs and the repair depend on. The first statement run proves them on the engine
+    BEFORE any apply."""
+    start = "2026-06-01T00:00:00"
+    old, new = "2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z"
+    checks: List[Dict[str, Any]] = []
+    node_q = repair_node_cypher("`RepairA`", "record_id")
+    vec_q = repair_node_cypher("`RepairA`", "record_id", ["embedding"])
+    one_q = repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge")
+    many_q = repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")
+
+    def seed() -> List[Dict[str, Any]]:
+        fn.query("MATCH (n:`RepairA`) DETACH DELETE n")
+        fn.query("CREATE (:`RepairA` {record_id: 'R1', title: 'old', updated_at: $o}), (:`RepairA` {record_id: 'R2', title: 'newer', updated_at: $n}), "
+                 "(:`RepairA` {record_id: 'R4', title: 'end', updated_at: $o})", {"o": old, "n": new})
+        return []
+
+    def counts() -> Tuple[int, int]:
+        return (int(fn.query("MATCH (n:`RepairA`) RETURN count(n) AS c")[0]["c"]),
+                int(fn.query("MATCH (:`RepairA`)-[r]->(:`RepairA`) RETURN count(r) AS c")[0]["c"]))
+
+    def node_check() -> List[Dict[str, Any]]:
+        seed()
+        rows = [{"k": "R1", "props": {"record_id": "R1", "title": "from export", "updated_at": old}},
+                {"k": "R2", "props": {"record_id": "R2", "title": "OLD OVER NEWER", "updated_at": old}},
+                {"k": "R3", "props": {"record_id": "R3", "title": "created", "updated_at": old}}]
+        w = fn.query(node_q, {"rows": rows, "start": start})
+        got = {r["k"]: r["t"] for r in fn.query("MATCH (n:`RepairA`) RETURN n.record_id AS k, n.title AS t")}
+        return [{"w": w[0]["w"] if w else None, "got": got}]
+
+    checks.append(_check("repair_node_merge_with_time_condition", node_q, node_check,
+                         lambda r: r[0]["w"] == 2 and r[0]["got"] == {"R1": "from export", "R2": "newer", "R3": "created", "R4": "end"}))
+
+    def vec_check() -> List[Dict[str, Any]]:
+        seed()
+        w = fn.query(vec_q, {"rows": [{"k": "R1", "props": {"record_id": "R1", "updated_at": old}, "vecs": {"embedding": [0.5] * 8}}],
+                             "start": start})
+        got = fn.query("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.embedding IS NOT NULL AS has")
+        return [{"w": w[0]["w"] if w else None, "has": got[0]["has"] if got else None}]
+
+    checks.append(_check("repair_node_vector_set", vec_q, vec_check, lambda r: r[0]["w"] == 1 and r[0]["has"] is True))
+
+    def single_check() -> List[Dict[str, Any]]:
+        seed()
+        rows = [{"s": "R1", "e": "R4", "props": {"weight": 1}}]
+        first = fn.query(one_q, {"rows": rows, "start": start})
+        second = fn.query(one_q, {"rows": rows, "start": start})  # still one edge afterwards
+        held = fn.query(one_q, {"rows": [{"s": "R1", "e": "R2", "props": {"weight": 1}}], "start": start})  # R2 is newer than start
+        c = counts()
+        w = fn.query("MATCH (:`RepairA` {record_id: 'R1'})-[r:`RELATED_TO`]->(:`RepairA` {record_id: 'R4'}) RETURN r.weight AS w")
+        return [{"first": first[0]["w"], "second": second[0]["w"], "held": held[0]["w"] if held else 0, "edges": c[1], "weight": w[0]["w"] if w else None}]
+
+    checks.append(_check("repair_single_edge_merge_on_create_with_both_end_conditions", one_q, single_check,
+                         lambda r: r[0]["first"] == 1 and r[0]["held"] == 0 and r[0]["edges"] == 1 and r[0]["weight"] == 1))
+
+    def many_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(many_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 1}}, {"s": "R1", "e": "R4", "props": {"weight": 2}}], "start": start})
+        return [{"edges": counts()[1]}]
+
+    checks.append(_check("repair_several_edges_create", many_q, many_check, lambda r: r[0]["edges"] == 2))
+
+    def props_check() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(one_q, {"rows": [{"s": "R1", "e": "R4", "props": {"weight": 7}}], "start": start})
+        n = fn.query(REPAIR_PROPERTIES_READ, {"rid": "R1"})
+        r = fn.query(REPAIR_REL_PROPERTIES_READ, {"a": "R1", "b": "R4"})
+        return [{"node": n[0]["pr"] if n else None, "rel": r[0]["pr"] if r else None}]
+
+    checks.append(_check("properties_function_on_a_node_and_a_relationship", REPAIR_PROPERTIES_READ, props_check,
+                         lambda r: isinstance(r[0]["node"], dict) and r[0]["node"].get("title") == "old" and isinstance(r[0]["rel"], dict)
+                         and r[0]["rel"].get("weight") == 7))
+    try:
+        fn.query("MATCH (n:`RepairA`) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return checks
+
+
+
+
 def _parse_ts(value: Any) -> Optional[Any]:
     import datetime as _dt
 
@@ -1546,16 +1654,13 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
         ex = item["ex"]
         plain, vecs = _split_vectors(ex["props"])
         groups[(tuple(ex["labels"]), ex["kp"], tuple(sorted(vecs)))].append({"k": ex["props"].get(ex["kp"]), "props": plain, "vecs": vecs})
-    written_nodes = held_nodes = held_rels = 0
+    written_nodes = held_nodes = held_rels = written_rels = merged_rels = 0
     start19 = plan["start"].strftime("%Y-%m-%dT%H:%M:%S")  # seconds, UTC: graph_sync stamps updated_at in UTC
     for (labels, kp, vec_keys), rows in groups.items():
         label_expr = ":".join(_ident(x) for x in labels)
-        vec_sets = "".join(f", n.{_ident(k)} = vecf32(r.vecs.{_ident(k)})" for k in vec_keys)
         for chunk in _batches(rows, REPAIR_BATCH):
             # the time condition is IN the write: a node that dual-write made newer between the read and now keeps its values
-            res = fn.query(f"UNWIND $rows AS r MERGE (n:{label_expr} {{{_ident(kp)}: r.k}}) "
-                           f"WITH n, r WHERE n.updated_at IS NULL OR substring(n.updated_at, 0, 19) < $start "
-                           f"SET n = r.props{vec_sets} RETURN count(n) AS w", {"rows": chunk, "start": start19})
+            res = fn.query(repair_node_cypher(label_expr, kp, vec_keys), {"rows": chunk, "start": start19})
             w = int(res[0]["w"]) if res else 0
             written_nodes += w
             held_nodes += len(chunk) - w
@@ -1564,19 +1669,16 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
         rtype, sl, sk, el, ek = item["rk"]
         rgroups[(rtype, sl, item["skp"], el, item["ekp"], "merge" if item["single"] else "create")].append(
             {"s": sk, "e": ek, "props": item["props"]})
-    written_rels = 0
     for (rtype, sl, skp, el, ekp, how), rows in rgroups.items():
         for chunk in _batches(rows, REPAIR_BATCH):
-            res = fn.query(f"UNWIND $rows AS r MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}}), "
-                           f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
-                           f"WHERE (a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start) "
-                           f"AND (b.updated_at IS NULL OR substring(b.updated_at, 0, 19) < $start) "
-                           + (f"MERGE (a)-[x:{_ident(rtype)}]->(b) ON CREATE SET x = r.props RETURN count(x) AS w" if how == "merge" else
-                              f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props RETURN count(x) AS w"), {"rows": chunk, "start": start19})
+            res = fn.query(repair_rel_cypher(sl, skp, el, ekp, rtype, how), {"rows": chunk, "start": start19})
             w = int(res[0]["w"]) if res else 0
-            written_rels += w
+            if how == "merge":
+                merged_rels += w  # the statement cannot tell a matched edge from a created one
+            else:
+                written_rels += w
             held_rels += len(chunk) - w
-    ev["written"] = {"nodes": written_nodes, "relationships": written_rels}
+    ev["written"] = {"nodes": written_nodes, "relationships": written_rels, "single_edges_matched_or_created": merged_rels}
     ev["changed_while_repairing"] = {"nodes": held_nodes, "relationships": held_rels}  # held back by the time condition in the write itself
     after = _plan_repair(fn, s3, bucket, prefix, node_page, page)
     ev["after"] = {"totals": _repair_totals(after["cls"]), "would_write": {"nodes": len(after["node_repairs"]),

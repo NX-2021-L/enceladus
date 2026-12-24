@@ -381,6 +381,12 @@ class ExportLoadTests(unittest.TestCase):
 
 
 class StatementRunTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.object(ops, "repair_shape_checks", lambda fn: [])  # their own class below runs them against an emulated engine
+        p.start()
+        self.addCleanup(p.stop)
+
     GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
                  {"etype": "RELATES_TO", "s": "A", "e": "D"}]
     left = 0
@@ -733,6 +739,8 @@ class DualWriteFormTests(unittest.TestCase):
             pass
 
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
         self.assertTrue(ops.statement_run(fn, "abcdef123456")["passed"])
         base = fn.query
@@ -1599,11 +1607,11 @@ class RepairFromExportTests(unittest.TestCase):
             eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3, apply=True)
-        self.assertEqual(ev["written"], {"nodes": 2, "relationships": 1})
+        self.assertEqual(ev["written"], {"nodes": 2, "relationships": 0, "single_edges_matched_or_created": 1})
         self.assertTrue(ev["passed"])
         self.assertEqual(ev["after"]["would_write"], {"nodes": 0, "relationships": 0})
         again = self._run(eng, s3, apply=True)
-        self.assertEqual(again["written"], {"nodes": 0, "relationships": 0})
+        self.assertEqual(again["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
         self.assertTrue(all("DELETE" not in w.upper() for w in eng.writes))
 
     def test_a_node_changed_after_the_export_start_is_reported_and_not_repaired(self):
@@ -1612,7 +1620,7 @@ class RepairFromExportTests(unittest.TestCase):
         eng, s3 = self._build(drift)
         ev = self._run(eng, s3, apply=True)
         self.assertEqual(ev["totals"]["nodes"].get("changed_since_export"), 1)
-        self.assertEqual(ev["written"], {"nodes": 0, "relationships": 0})
+        self.assertEqual(ev["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
         self.assertEqual(eng.nodes[0][1]["title"], "NEWER FROM DUAL WRITE")  # never overwritten with the older export
 
     def test_a_relationship_next_to_a_changed_node_is_changed_since_export_not_missing(self):
@@ -1738,6 +1746,95 @@ class RepairFromExportTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             ops.main(["repair-from-export", "--plane", "prod", "--graph", "g"])
         self.assertEqual(ops.main(["repair-from-export", "--plane", "gamma", "--graph", "g", "--apply"]), 2)
+
+
+class RepairShapeChecksTests(unittest.TestCase):
+    """ENC-TSK-T85-0R: the repair's write shapes are statement-run cases with a read-back. Here they run against a small emulation of the
+    statements; the first real statement run proves them on FalkorDB before any apply."""
+
+    class _E:
+        def __init__(self, reject=None):
+            self.nodes, self.rels, self.reject, self.log = {}, [], reject, []
+            self.graph = "scratch"
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if self.reject and self.reject in cypher:
+                raise RuntimeError("engine refused: " + self.reject)
+            params = params or {}
+            if cypher.startswith("MATCH (n:`RepairA`) DETACH DELETE n"):
+                self.nodes, self.rels = {}, []
+                return []
+            if cypher.startswith("CREATE (:`RepairA`"):
+                for rid, title, ts in (("R1", "old", params["o"]), ("R2", "newer", params["n"]), ("R4", "end", params["o"])):
+                    self.nodes[rid] = {"record_id": rid, "title": title, "updated_at": ts}
+                return []
+            if cypher.startswith("MATCH (n:`RepairA`) RETURN count(n)"):
+                return [{"c": len(self.nodes)}]
+            if cypher.startswith("MATCH (:`RepairA`)-[r]->(:`RepairA`) RETURN count(r)"):
+                return [{"c": len(self.rels)}]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
+                done = 0
+                for r in params["rows"]:
+                    cur = self.nodes.get(r["k"])
+                    if cur is not None and cur.get("updated_at") is not None and cur["updated_at"][:19] >= params["start"]:
+                        continue
+                    self.nodes[r["k"]] = dict(r["props"], **({"embedding": r["vecs"]["embedding"]} if r.get("vecs") else {}))
+                    done += 1
+                return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                done = 0
+                for r in params["rows"]:
+                    ends = (self.nodes[r["s"]], self.nodes[r["e"]])
+                    if any(e.get("updated_at") is not None and e["updated_at"][:19] >= params["start"] for e in ends):
+                        continue
+                    if "MERGE (a)-[x:" in cypher:
+                        if not any(x[0] == r["s"] and x[1] == r["e"] for x in self.rels):
+                            self.rels.append((r["s"], r["e"], dict(r["props"])))
+                    else:
+                        self.rels.append((r["s"], r["e"], dict(r["props"])))
+                    done += 1
+                return [{"w": done}]
+            if cypher.startswith("MATCH (n:`RepairA`) RETURN n.record_id AS k"):
+                return [{"k": k, "t": v.get("title")} for k, v in self.nodes.items()]
+            if cypher.startswith("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.embedding IS NOT NULL"):
+                return [{"has": "embedding" in self.nodes["R1"]}]
+            if cypher.startswith("MATCH (:`RepairA` {record_id: 'R1'})-[r:`RELATED_TO`]->(:`RepairA` {record_id: 'R4'}) RETURN r.weight"):
+                return [{"w": x[2].get("weight")} for x in self.rels if x[0] == "R1" and x[1] == "R4"][:1]
+            if cypher == ops.REPAIR_PROPERTIES_READ:
+                return [{"pr": dict(self.nodes[params["rid"]])}]
+            if cypher == ops.REPAIR_REL_PROPERTIES_READ:
+                return [{"pr": dict(x[2])} for x in self.rels if x[0] == params["a"] and x[1] == params["b"]]
+            raise AssertionError(cypher)
+
+    def test_all_cases_pass_against_the_emulation_and_run_the_builders_texts(self):
+        e = self._E()
+        checks = ops.repair_shape_checks(e)
+        self.assertEqual([c["name"] for c in checks], ["repair_node_merge_with_time_condition", "repair_node_vector_set",
+                                                       "repair_single_edge_merge_on_create_with_both_end_conditions",
+                                                       "repair_several_edges_create", "properties_function_on_a_node_and_a_relationship"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in checks), [c for c in checks if not c["ok"]])
+        for text in (ops.repair_node_cypher("`RepairA`", "record_id"), ops.repair_node_cypher("`RepairA`", "record_id", ["embedding"]),
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge"),
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")):
+            self.assertIn(text, e.log)  # the statements the repair sends are the ones proven
+
+    def test_an_engine_that_refuses_a_shape_makes_that_case_red_with_the_reason(self):
+        for needle, name in (("ON CREATE SET", "repair_single_edge_merge_on_create_with_both_end_conditions"),
+                             ("vecf32", "repair_node_vector_set"), ("properties(n)", "properties_function_on_a_node_and_a_relationship")):
+            checks = ops.repair_shape_checks(self._E(reject=needle))
+            bad = [c for c in checks if not c["ok"]]
+            self.assertIn(name, [c["name"] for c in bad], needle)
+            self.assertIn("engine refused", [c for c in bad if c["name"] == name][0]["error"])
+
+    def test_the_cases_are_part_of_the_statement_run_and_gate_it(self):
+        from unittest import mock
+        fn = StatementRunTests()._fn([{"hops": 2, "ids": ["A", "B", "C"]}], StatementRunTests.GOOD_WALK)
+        red = [{"name": "repair_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "repair_shape_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
 
 
 class CouldNotRunTests(unittest.TestCase):
