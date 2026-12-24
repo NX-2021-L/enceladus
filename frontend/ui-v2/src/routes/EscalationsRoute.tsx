@@ -28,7 +28,8 @@ export function EscalationsRoute({ escalationId }: { escalationId?: string } = {
         count={pending === null ? undefined : `${pending} pending`}
         description="Every gate from every project that needs a human verdict. Approve or deny with the exact call shown; each verdict is bound to the card's version and recorded as a receipt."
       />}
-      <EscalationsCockpit focusId={escalationId} phonePage={phonePage} onPendingCount={setPending} />
+      {/* A choice or a note never carries over from one escalation's page to the next. */}
+      <EscalationsCockpit key={phonePage ? escalationId : 'list'} focusId={escalationId} phonePage={phonePage} onPendingCount={setPending} />
     </div>
   )
 }

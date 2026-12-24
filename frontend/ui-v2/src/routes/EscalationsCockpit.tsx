@@ -297,7 +297,8 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
   )
 
   // The decision in the page itself, while the bubble does not hold it.
-  const mustChoose = Boolean(focusRow?.card.candidates) && candidateId === undefined
+  // Only the phone page shows the choices beside its decision; elsewhere they are in the Details window.
+  const mustChoose = Boolean(focusRow?.card.candidates) && (!phonePage || candidateId === undefined)
   const pageNote = !inBubble && focusRow?.card.family === 'decision' && (
     <textarea
       className="ev2-esc__textarea" rows={1} value={note} disabled={deciding}
