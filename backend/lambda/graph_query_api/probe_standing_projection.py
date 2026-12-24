@@ -70,7 +70,7 @@ def _driver(creds: dict):
         keep_alive=True,
         connection_acquisition_timeout=120,
         max_connection_pool_size=20,
-    )).driver
+    ))
 
 
 def _drop(session, name: str) -> None:
@@ -106,6 +106,7 @@ def main() -> int:
     drv_a = drv_b = None
     try:
         drv_a = _driver(creds)
+        drv_a.require_gds()  # ENC-TSK-T83-0E: the probe is GDS-only
         drv_a.verify_connectivity()
     except Exception as e:
         print(json.dumps({"ok": False, "stage": "connect_a", "error": str(e)}, indent=2))
