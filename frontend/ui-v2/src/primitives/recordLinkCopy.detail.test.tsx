@@ -35,6 +35,7 @@ import { FeaturePrimitive } from './FeaturePrimitive'
 import { PlanPrimitive } from './PlanPrimitive'
 import { LessonPrimitive } from './LessonPrimitive'
 import { DocumentPrimitive } from './DocumentPrimitive'
+import { CopyIdButton } from '../components/CopyIdButton'
 import KitMarkdownContent from '../components/KitMarkdownContent'
 import { TypedRelationshipSection } from '../components/TypedRelationshipSection'
 
@@ -261,7 +262,20 @@ describe('markdown bodies on detail pages (description, worklog, evidence, docum
     expect(html.match(/enc-record-link-copyable/g)).toHaveLength(3)
     for (const id of ['ENC-TSK-9', 'DOC-488491DADD6C', 'ENC-SES-0JB']) expect(html).toContain(`aria-label="Copy ${id}"`)
   })
+  it('copies a sub-id whole, and ids of other projects', () => {
+    const html = renderToStaticMarkup(<KitMarkdownContent text="After ENC-TSK-U05-0I and DVP-ISS-103." projectId="enceladus" copyIds />)
+    expect([...html.matchAll(/data-copy-id="([^"]+)"/g)].map((m) => m[1])).toEqual(['ENC-TSK-U05-0I', 'DVP-ISS-103'])
+  })
   it('stays off by default so the legacy parity oracle sees identical DOM', () => {
     expect(renderToStaticMarkup(<KitMarkdownContent text={md} projectId="enceladus" />)).not.toContain('enc-record-link-copyable')
+  })
+})
+
+describe('a missing id', () => {
+  it('has no copy button, nested or not', () => {
+    for (const id of ['', undefined]) {
+      expect(renderToStaticMarkup(<CopyIdButton id={id} />)).toBe('')
+      expect(renderToStaticMarkup(<CopyIdButton id={id} nested />)).toBe('')
+    }
   })
 })

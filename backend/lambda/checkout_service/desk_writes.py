@@ -170,6 +170,11 @@ class Deps:
     # project_id -> the ``repo`` field of that one project record, as stored ("" when it has none). Read only when the project
     # lists several writable repos and the task names none (ENC-TSK-U43). None means the desk never picks one of several.
     main_repo: Optional[Callable[[str], str]] = None
+    # ENC-TSK-U27, the component scope verdict (scope_gate.py). Each gives None or a refusal {status, code, message, details}
+    # and never raises. scope_latch(project_id, task_id, task, point): the task is scope latched.
+    # scope_commit(project_id, task_id, task, registry entry, base_sha, () -> {path: None | (mode, blob sha)}): desk_commit's check.
+    scope_latch: Optional[Callable[..., Optional[Dict[str, Any]]]] = None
+    scope_commit: Optional[Callable[..., Optional[Dict[str, Any]]]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -337,6 +342,16 @@ def check_caller(
         provider=provider, task=task, repo=repo, owner=owner, name=name, entry=entry, lease_body=lease_body,
         task_project_id=project_id, repo_project_id=str(found.get("project_id") or ""),
     )
+
+
+def _pr_caller(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any], **kwargs: Any) -> Caller:
+    """``check_caller`` for the verbs of this module, which write on a pull request: closed while the task is scope
+    latched (ENC-TSK-U27-0G). github.commit.create stays open, because it is how the branch is repaired."""
+    caller = check_caller(deps, project_id, task_id, body, **kwargs)
+    refused = deps.scope_latch(project_id, task_id, caller.task, "github.pr") if deps.scope_latch else None
+    if refused:
+        raise _fail(refused["status"], refused["code"], refused["message"], **refused["details"])
+    return caller
 
 
 # ---------------------------------------------------------------------------- GitHub helpers
@@ -634,7 +649,7 @@ def _text_args(body: Mapping[str, Any], current_cci: str) -> Tuple[Optional[str]
 def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     # G7 (ENC-TSK-U07): opening the task's own pull request needs no delivery lease. Everything else still holds: the session claim, the
     # task's checkout, the registry write flag, the validated commit and CCI, and the refusal of a production base (below).
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
+    caller = _pr_caller(deps, project_id, task_id, body, skip_lease=True)
     task = caller.task
     status_now = str(task.get("status") or "").lower()
     sha = str(task.get("commit_sha") or "").lower()
@@ -948,7 +963,7 @@ def _no_runs_accepted(pr: Mapping[str, Any]) -> Tuple[bool, str]:
 
 def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     on_io_word, asked_head = _io_word_args(body)
-    caller = check_caller(deps, project_id, task_id, body, need_lease_body=not on_io_word, skip_lease=on_io_word)
+    caller = _pr_caller(deps, project_id, task_id, body, need_lease_body=not on_io_word, skip_lease=on_io_word)
     number = _pr_number(body)
     cci = "" if on_io_word else _task_cci(caller)
     pr = _load_pr(deps, caller, number, cci, merging=True, on_io_word=on_io_word)
@@ -1045,7 +1060,7 @@ def merge_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
 
 
 def update_branch(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    caller = check_caller(deps, project_id, task_id, body)
+    caller = _pr_caller(deps, project_id, task_id, body)
     number = _pr_number(body)
     cci = _task_cci(caller)
     pr = _load_pr(deps, caller, number, cci)
@@ -1110,7 +1125,7 @@ def update_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]
 
     G7 (ENC-TSK-U07): no delivery lease. The pull request must carry a CCI this task held (_load_pr), be in this repo, and not
     have the repo's production branch as its base (_load_pr refuses PRODUCTION_IS_IOS); the checkout, session claim and write flag still hold."""
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
+    caller = _pr_caller(deps, project_id, task_id, body, skip_lease=True)
     number = _pr_number(body)
     cci = _task_cci(caller)
     title, description = _text_args(body, cci)
@@ -1134,7 +1149,7 @@ def _own_pr(deps: Deps, caller: Caller, number: int, project_id: str, task_id: s
 
 def close_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """github.pr.close: close the task's own open pull request. The branch is kept."""
-    caller = check_caller(deps, project_id, task_id, body)
+    caller = _pr_caller(deps, project_id, task_id, body)
     number = _pr_number(body)
     pr = _own_pr(deps, caller, number, project_id, task_id)
     if str(pr.get("state")) != "open":
@@ -1146,7 +1161,7 @@ def close_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
 
 def reopen_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """github.pr.reopen: reopen the task's own closed pull request. Refused when it was merged or its head branch is gone."""
-    caller = check_caller(deps, project_id, task_id, body)
+    caller = _pr_caller(deps, project_id, task_id, body)
     number = _pr_number(body)
     pr = _own_pr(deps, caller, number, project_id, task_id)
     if pr.get("merged") or (str(pr.get("state")) != "open" and pr.get("merged_at")):
@@ -1200,7 +1215,7 @@ def ready_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
     """github.pr.ready: take a draft pull request out of draft (ENC-TSK-U07, DOC-0084FDA399CA G1)."""
     on_io_word, asked_head = _io_word_args(body)
     # G7: the task's own pull request (checked below by _own_pr: its CCI, this repo, not a production base) needs no lease either.
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
+    caller = _pr_caller(deps, project_id, task_id, body, skip_lease=True)
     number = _pr_number(body)
     if on_io_word:
         pr = _load_pr(deps, caller, number, "", on_io_word=True)
@@ -1244,7 +1259,7 @@ def ready_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any])
 def label_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """github.pr.label: add or remove one of ALLOWED_LABELS on a pull request, always on io's word (ENC-TSK-U07, G2)."""
     on_io_word, asked_head = _io_word_args(body)
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_io_word)
+    caller = _pr_caller(deps, project_id, task_id, body, skip_lease=on_io_word)
     number = _pr_number(body)
     label = body.get("label")
     if not isinstance(label, str) or label not in ALLOWED_LABELS:

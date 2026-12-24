@@ -8,7 +8,7 @@
  * plan-waves artifact, drawn with Enceladus roles. An instrument
  * panel: one grid per plan under a sticky axis (P-1), 30 px wave
  * bands (P-2) and 26 px task rows (P-3) with no borders, and rows
- * that never stack (P-4): a 124 px ID label below 560 px of card
+ * that never stack (P-4): a 134 px ID label below 560 px of card
  * width, ID and title from 560 px, the duration columns from 880 px.
  * Colour (P-5): bars are the data; only the done role and the muted
  * foreground appear on rows.
@@ -55,6 +55,11 @@
 .pl-card__top time { margin-left: auto; }
 .pl-proj { padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-xs); font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-dim); }
 .pl a.enc-id { position: relative; z-index: 2; flex: none; text-decoration: none; }
+/* ENC-TSK-U54: the copy button sits above a wave row's stretched toggle, like the link it follows. */
+.pl .ev2-copy { z-index: 2; }
+/* A longer ID (ENC-TSK-T85-0K-0J) gives way in the narrow label, never its button. */
+.pl-lab .enc-record-link-copyable { flex: none; }
+.pl-lab .enc-record-link-copyable .enc-id { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pl a.enc-id:hover { color: var(--link-hover); opacity: 1; }
 .pl .pl-card__title { font-family: var(--font-heading); font-size: var(--text-lg); font-weight: var(--fw-bold); line-height: var(--lh-snug); color: var(--text); }
 .pl-card__chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -63,7 +68,7 @@
 .pl .pl-empty { padding: var(--space-4) 0; color: var(--text-dim); }
 
 /* ── Lanes: every row shares one left edge for the track ────── */
-.pl-lanes { position: relative; display: flex; flex-direction: column; --pl-label: 124px; --pl-dur: 0px; --pl-gut: 10px; --pl-dur-gut: 0px; }
+.pl-lanes { position: relative; display: flex; flex-direction: column; --pl-label: 134px; --pl-dur: 0px; --pl-gut: 10px; --pl-dur-gut: 0px; }
 .pl-row { position: relative; z-index: 1; display: grid; grid-template-columns: var(--pl-label) minmax(0, 1fr); column-gap: var(--pl-gut); align-items: center; height: 26px; }
 .pl-lab { display: flex; align-items: center; gap: 7px; min-width: 0; height: 100%; padding-left: var(--space-2); overflow: hidden; white-space: nowrap; }
 .pl-ttl { display: none; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-xs); color: var(--text-dim); }
@@ -73,7 +78,7 @@
 @container (min-width: 560px) {
   .pl-lanes { --pl-label: 250px; }
   .pl-ttl { display: block; }
-  .pl-wave .pl-lab .enc-id { display: inline-flex; }
+  .pl-wave .pl-lab .enc-record-link-copyable { display: inline-flex; }
 }
 @container (min-width: 880px) {
   .pl-lanes { --pl-label: 360px; --pl-dur: 128px; --pl-dur-gut: 10px; }
@@ -100,8 +105,8 @@
       over the row; the record link sits above it ─────────────── */
 .pl-wave { height: 30px; margin-top: var(--space-2); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--text-dim) 7%, transparent); box-shadow: inset 3px 0 0 var(--text-dim); }
 .pl-wave .pl-ttl { color: var(--text); }
-/* below 560 px the 124 px label holds the toggle and the tally; the parent ID would only be clipped, so it waits for 560 */
-.pl-wave .pl-lab .enc-id { display: none; }
+/* below 560 px the 134 px label holds the toggle and the tally; the parent ID would only be clipped, so it waits for 560 */
+.pl-wave .pl-lab .enc-record-link-copyable { display: none; }
 .pl-toggle { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .pl-toggle::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
 .pl-chev { flex: none; width: 12px; height: 12px; color: var(--text-dim); opacity: .7; transition: transform var(--dur-base) var(--ease-orbit); }

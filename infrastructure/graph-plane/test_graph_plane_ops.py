@@ -1824,6 +1824,21 @@ class RepairFromExportTests(unittest.TestCase):
                         self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
                         done += 1
                 return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:") and "SET x += r.props" in cypher:
+                self.writes.append(cypher)
+                t = cypher.split("-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                done = 0
+                for r in params["rows"]:
+                    ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
+                    ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
+                           for i in (ia, ib)):
+                        continue
+                    for q in self.rels:
+                        if q[0] == t and q[1] == ia and q[2] == ib:
+                            q[3].update(r["props"])
+                            done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
                 self.writes.append(cypher)
                 done = 0
@@ -1877,11 +1892,12 @@ class RepairFromExportTests(unittest.TestCase):
             mutate_engine(eng, old, new)
         return eng, self._export_with(ex_nodes, ex_rels)
 
-    def _run(self, eng, s3, apply=False, switch_time=None):
+    def _run(self, eng, s3, apply=False, switch_time=None, updates_digest=None):
         if apply and switch_time is None:  # a writing run needs the switch time; by default one hour before the export started
             import datetime as dt
             switch_time = (self._start(s3) - dt.timedelta(hours=1)).strftime("%Y%m%dT%H%M%SZ")
-        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time)
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply, switch_time=switch_time,
+                                      updates_digest=updates_digest)
 
     def test_a_writing_run_needs_the_switch_time_and_refuses_an_export_that_started_before_it(self):
         import datetime as dt
@@ -1949,6 +1965,132 @@ class RepairFromExportTests(unittest.TestCase):
         ev = self._run(eng, s3)
         self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
         self.assertNotIn("placeholder_completed", ev["totals"]["nodes"])
+
+    def test_a_changed_property_of_a_single_existing_edge_is_set_from_the_export_but_flow_weight_is_not_touched(self):
+        def drift(eng, old, new):
+            eng.rels = [(t, a, b, dict(p)) for t, a, b, p in eng.rels]
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, flow_weight=0.9))   # stale weight in the engine, a different flow_weight too
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8, flow_weight=0.2))
+        eng, s3 = self._build(drift, export)
+        dry = self._run(eng, s3)
+        self.assertEqual(dry["relationship_property_updates"]["would_write"], 1)
+        self.assertEqual(dry["relationship_property_updates"]["planned_total"], 1)
+        item = dry["relationship_property_updates"]["planned"][0]
+        self.assertEqual(item["differing_properties"], ["weight"])                  # flow_weight is not among them
+        self.assertEqual((item["type"], len(item["start"]), len(item["end"])), ("RELATED_TO", 2, 2))
+        self.assertEqual(dry["would_write"]["relationships"], 0)             # nothing is created
+        self.assertEqual(len(dry["relationship_property_updates"]["digest"]), 64)
+        self.assertTrue(dry["relationship_property_updates"]["digest_usable"])
+        done = self._run(eng, s3, apply=True, updates_digest=dry["relationship_property_updates"]["digest"])
+        self.assertEqual(done["relationship_property_updates"]["written"], 1)
+        self.assertTrue(done["relationship_property_updates"]["confirmed"])
+        self.assertTrue(done["passed"])
+        self.assertEqual(eng.rels[0][3]["weight"], 0.8)                      # the export's value is set
+        self.assertEqual(eng.rels[0][3]["flow_weight"], 0.9)                 # the left-out property is not sent
+        self.assertEqual(done["after"]["relationship_property_updates"], 0)
+
+    def _drifted_single_edge(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        return self._build(drift, export)
+
+    def test_without_a_digest_a_writing_run_writes_no_property_update_and_is_not_green(self):
+        eng, s3 = self._drifted_single_edge()
+        done = self._run(eng, s3, apply=True)
+        up = done["relationship_property_updates"]
+        self.assertEqual((up["written"], up["not_confirmed"], up["confirmed"]), (0, 1, False))
+        self.assertEqual(eng.rels[0][3]["weight"], 0.1)                 # untouched
+        self.assertFalse(done["passed"])                                 # planned updates are left
+
+    def test_a_wrong_digest_refuses_before_any_write_of_any_kind(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"                      # a node repair is also planned
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        before_nodes, before_rels = repr(eng.nodes), repr(eng.rels)
+        with self.assertRaises(ops.EmptyRefused) as e:
+            self._run(eng, s3, apply=True, updates_digest="0" * 64)
+        self.assertIn("not the ones the dry run's digest stands for", str(e.exception))
+        self.assertEqual((repr(eng.nodes), repr(eng.rels)), (before_nodes, before_rels))   # nothing at all was written
+
+    def test_a_changed_engine_value_gives_a_new_digest_and_the_old_digest_refuses_with_nothing_written(self):
+        eng, s3 = self._drifted_single_edge()
+        dry = self._run(eng, s3)["relationship_property_updates"]
+        self.assertEqual(dry["planned"][0]["values"], {"weight": {"export": 0.8, "falkordb": 0.1}})   # numbers: both sides shown
+        t, a, b, p = eng.rels[0]
+        eng.rels[0] = (t, a, b, dict(p, weight=0.2))                    # dual-write changed the edge AFTER the dry run
+        again = self._run(eng, s3)["relationship_property_updates"]
+        self.assertNotEqual(again["digest"], dry["digest"])
+        before = repr(eng.rels)
+        with self.assertRaises(ops.EmptyRefused):
+            self._run(eng, s3, apply=True, updates_digest=dry["digest"])
+        self.assertEqual(repr(eng.rels), before)
+        self.assertNotEqual(ops.rel_updates_digest([{"rk": ("T", "A", "1", "B", "2"), "props": {"weight": 1.0}}]), ops.rel_updates_digest([]))
+
+    def test_text_values_are_listed_by_name_only(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, reason="old"))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, reason="new"))
+        eng, s3 = self._build(drift, export)
+        item = self._run(eng, s3)["relationship_property_updates"]["planned"][0]
+        self.assertEqual(item["differing_properties"], ["reason"])
+        self.assertEqual(item["values"], {})
+
+    def test_above_the_listed_maximum_a_digest_is_refused_and_writes_nothing(self):
+        eng, s3 = self._drifted_single_edge()
+        dry = self._run(eng, s3)
+        digest = dry["relationship_property_updates"]["digest"]
+        old = ops.REL_UPDATE_LIST_MAX
+        ops.REL_UPDATE_LIST_MAX = 0
+        try:
+            self.assertFalse(self._run(eng, s3)["relationship_property_updates"]["digest_usable"])
+            with self.assertRaises(ops.EmptyRefused) as e:
+                self._run(eng, s3, apply=True, updates_digest=digest)
+        finally:
+            ops.REL_UPDATE_LIST_MAX = old
+        self.assertIn("nobody can have checked the whole list", str(e.exception))
+        self.assertEqual(eng.rels[0][3]["weight"], 0.1)
+
+    def test_known_open_differences_are_named_beside_the_result(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x"))
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        self.assertEqual(self._run(eng, s3)["known_open_differences"], {"edges_with_a_property_only_in_falkordb": 1})
+        self.assertEqual(self._run(eng, s3, apply=True)["known_open_differences"], {"edges_with_a_property_only_in_falkordb": 1})
+
+    def test_a_property_only_on_the_engine_is_counted_apart_with_its_name_and_no_write_is_planned(self):
+        def drift(eng, old, new):
+            t, a, b, p = eng.rels[0]
+            eng.rels[0] = (t, a, b, dict(p, weight=0.1, stray="x"))                 # the engine holds a property the export does not have
+        def export(ex_nodes, ex_rels, old, new):
+            t, a, b, p = ex_rels[0]
+            ex_rels[0] = (t, a, b, dict(p, weight=0.8))
+        eng, s3 = self._build(drift, export)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["relationship_property_updates"]["would_write"], 0)
+        only = ev["relationship_property_updates"]["property_only_in_falkordb_not_planned"]
+        self.assertEqual(only["total"], 1)
+        self.assertEqual(only["listed"][0]["properties"], ["stray"])
+        self.assertEqual(ev["totals"]["relationships"].get("property_only_in_falkordb_not_planned"), 1)
+        self.assertEqual(self._run(eng, s3, apply=True)["relationship_property_updates"]["written"], 0)
 
     def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
         def drift(eng, old, new):
@@ -2132,6 +2274,17 @@ class RepairShapeChecksTests(unittest.TestCase):
                     self.nodes[r["k"]] = dict(r["props"], **({"embedding": r["vecs"]["embedding"]} if r.get("vecs") else {}))
                     done += 1
                 return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:") and "SET x += r.props" in cypher:
+                done = 0
+                for r in params["rows"]:
+                    ends = (self.nodes[r["s"]], self.nodes[r["e"]])
+                    if any(e.get("updated_at") is not None and e["updated_at"][:19] >= params["start"] for e in ends):
+                        continue
+                    for x in self.rels:
+                        if x[0] == r["s"] and x[1] == r["e"]:
+                            x[2].update(r["props"])
+                            done += 1
+                return [{"w": done}]
             if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
                 done = 0
                 for r in params["rows"]:
@@ -2162,11 +2315,13 @@ class RepairShapeChecksTests(unittest.TestCase):
         checks = ops.repair_shape_checks(e)
         self.assertEqual([c["name"] for c in checks], ["repair_node_merge_with_time_condition", "repair_node_vector_set",
                                                        "repair_single_edge_merge_on_create_with_both_end_conditions",
-                                                       "repair_several_edges_create", "properties_function_on_a_node_and_a_relationship"])
+                                                       "repair_several_edges_create", "repair_relationship_property_update_keeps_other_properties",
+                                                       "properties_function_on_a_node_and_a_relationship"])
         self.assertTrue(all(c["ok"] and c["required"] for c in checks), [c for c in checks if not c["ok"]])
         for text in (ops.repair_node_cypher("`RepairA`", "record_id"), ops.repair_node_cypher("`RepairA`", "record_id", ["embedding"]),
                      ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge"),
-                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")):
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create"),
+                     ops.repair_rel_update_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO")):
             self.assertIn(text, e.log)  # the statements the repair sends are the ones proven
 
     def test_an_engine_that_refuses_a_shape_makes_that_case_red_with_the_reason(self):
@@ -2350,8 +2505,26 @@ class EmptyGraphTests(unittest.TestCase):
         self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})  # the positive case, so a refusal means something
         self.assertEqual(self._guard("enceladus-trial", "enceladus-trial")["env_stage"], "neo4j")
 
-    def test_the_real_repo_files_pass_while_gamma_is_at_neo4j(self):
-        self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+    def test_the_real_repo_files_follow_the_stage_they_state(self):
+        # ENC-TSK-U60: reads the repo's REAL stage, so the test is true at every stage: at neo4j (in both files) the guard passes,
+        # at anything else it refuses. The two cases are also pinned on copied files below, so both are tested whatever the repo says.
+        with open(ops._repo_file("infrastructure", "lambda_workflow_manifest.json"), encoding="utf-8") as fh:
+            manifest_stage = (json.load(fh).get("expected_graph_engine") or {}).get("gamma")
+        with open(ops._repo_file("envs", "gamma.yaml"), encoding="utf-8") as fh:
+            m = re.search(r"^graph_engine_stage:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", fh.read(), re.M)
+        env_stage = m.group(1) if m else None
+        if manifest_stage == "neo4j" and env_stage == "neo4j":
+            self.assertEqual(ops.empty_graph_guards("g", "g"), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        else:
+            with self.assertRaises(ops.EmptyRefused):
+                ops.empty_graph_guards("g", "g")
+
+    def test_both_stage_cases_on_copied_files(self):
+        self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
+        for kw in ({"manifest_stage": "dual-write", "env_stage": "dual-write"}, {"manifest_stage": "dual-write"}, {"env_stage": "dual-write"},
+                   {"manifest_stage": "falkordb", "env_stage": "falkordb"}):
+            with self.assertRaises(ops.EmptyRefused, msg=kw):
+                self._guard(**kw)
 
     def test_the_cli_refuses_prod_and_a_missing_confirmation_and_sends_nothing(self):
         with self.assertRaises(SystemExit):

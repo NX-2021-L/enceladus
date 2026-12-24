@@ -119,8 +119,8 @@ describe('plans.css container query boundaries (card width, not viewport)', () =
   // ENC-TSK-T53 (DOC-EF1B4457188F P-4): rows never stack. 342: a 390 phone with 24 gutters on each side. 1072: the 1360
   // desktop main column. The label is ID only below 560, ID and title from 560, and the durations join at 880.
   it.each([
-    [342, 'two', '124px', 'none', 'none'],
-    [559, 'two', '124px', 'none', 'none'],
+    [342, 'two', '134px', 'none', 'none'],
+    [559, 'two', '134px', 'none', 'none'],
     [560, 'two', '250px', 'block', 'none'],
     [879, 'two', '250px', 'block', 'none'],
     [880, 'three', '360px', 'block', 'grid'],
