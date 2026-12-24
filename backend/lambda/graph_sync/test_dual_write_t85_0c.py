@@ -21,7 +21,7 @@ class _Sink:
         self.fail = fail
         self.delay = delay
 
-    def __call__(self, statements):
+    def __call__(self, statements, deadline=None):
         self.calls.append(list(statements))
         if self.delay:
             time.sleep(self.delay)
@@ -182,6 +182,83 @@ class DualWriteTests(unittest.TestCase):
         graph_repo.lambda_invoke_sink("fn", "g", client=client)([(q, {"rid": "X", "embedding": [0.1], "hash": "h"})])
         sent = json.loads(client.invoke.call_args.kwargs["Payload"])
         self.assertIn("vecf32($embedding)", sent["cypher"])
+
+    def test_a_slow_sink_with_three_statements_stops_at_the_budget(self):
+        class _SlowClient:
+            def __init__(self):
+                self.n = 0
+
+            def invoke(self, **kw):
+                self.n += 1
+                time.sleep(0.06)
+                return {"StatusCode": 200}
+
+        c = _SlowClient()
+        sink = graph_repo.lambda_invoke_sink("fn", "g", client=c)
+        stmts = [("MERGE (a)", {}), ("MERGE (b)", {}), ("MERGE (c)", {})]
+        with self.assertRaises(graph_repo.SecondaryBudgetExceeded):
+            sink(stmts, time.perf_counter() + 0.08)
+        self.assertEqual(c.n, 2)  # the third statement was never sent: budget plus one call, not three calls
+
+    def test_a_record_cut_off_midway_is_marked_failed_and_later_records_are_not_sent(self):
+        class _Client:
+            n = 0
+
+            def invoke(self, **kw):
+                _Client.n += 1
+                time.sleep(0.05)
+                return {"StatusCode": 200}
+
+        outs = []
+        repo = graph_repo.DualWriteNeo4jRepository(_Store(), secondary_sink=graph_repo.lambda_invoke_sink(
+            "fn", "g", client=_Client()), wait_s=0.07, on_secondary=outs.extend)
+        for i in range(3):
+            r = repo.begin_record(("Task", f"ENC-TSK-{i}"))
+            for q in ("RETURN 1", "RETURN 2", "RETURN 3"):
+                r.capture().run(q)
+            repo.stage(r)
+        repo.flush()
+        self.assertEqual([o.ok for o in outs], [False, False, False])
+        self.assertIn("inside a record", outs[0].error)
+        self.assertEqual(outs[1].error, "secondary wait exceeded")
+        self.assertLessEqual(_Client.n, 3)
+
+    def test_the_sink_never_retries_and_its_read_timeout_is_the_wait(self):
+        seen = {}
+
+        class _Cfg:
+            pass
+
+        def fake_client(service, config=None, **kw):
+            seen["config"] = config
+            return MagicMock(invoke=MagicMock(return_value={"StatusCode": 200}))
+
+        with patch("boto3.client", fake_client):
+            graph_repo.lambda_invoke_sink("fn", "g", call_timeout_s=1.5)([("RETURN 1", {})])
+        cfg = seen["config"]
+        self.assertEqual(cfg.retries, {"total_max_attempts": 1})
+        self.assertEqual(cfg.read_timeout, 1.5)
+        self.assertLessEqual(cfg.connect_timeout, 2.0)
+
+    def test_the_env_sink_takes_its_read_timeout_from_the_wait_setting(self):
+        env = {"GRAPH_DUAL_WRITE_FUNCTION": "fn", "GRAPH_DUAL_WRITE_GRAPH": "g", "GRAPH_DUAL_WRITE_WAIT_S": "1.0"}
+        with patch.dict("os.environ", env), patch.object(graph_repo, "lambda_invoke_sink") as mk:
+            graph_repo.sink_from_env()
+        self.assertEqual(mk.call_args.kwargs["call_timeout_s"], 1.0)
+
+    def test_the_deadline_handed_to_the_sink_is_the_remaining_budget(self):
+        got = {}
+
+        def sink(statements, deadline=None):
+            got["d"] = deadline
+
+        repo = graph_repo.DualWriteNeo4jRepository(_Store(), secondary_sink=sink, wait_s=2.0)
+        t0 = time.perf_counter()
+        r = repo.begin_record(("Task", "ENC-TSK-1"))
+        r.capture().run("RETURN 1")
+        repo.stage(r)
+        repo.flush()
+        self.assertTrue(t0 < got["d"] <= time.perf_counter() + 2.0)
 
     def test_lambda_invoke_sink_payload_and_function_error(self):
         client = MagicMock()
