@@ -6,6 +6,8 @@ name: Graph Plane Deploy
 #   image    -> copies the pinned engine image (an asset of the io-kit release) into the plane bucket, sha256 checked
 #   host     -> enceladus-graph-host-<plane>      (needs the image object; refused without io's cost-approved label)
 #   function -> enceladus-graph-function-<plane>  (needs the host stack and the io-kit layer version)
+#   ops      -> runs the graph plane ops script (probe, statement run, export load) under the deploy role; GAMMA ONLY, v4/main only,
+#               no stack, no change set (ENC-TSK-U35: graph-plane-ops.yml itself cannot be dispatched while it is not on the default branch)
 # Plan and apply are split. Apply runs inside the GitHub Environment of the plane: gamma for gamma, prod for
 # production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
 #
@@ -24,10 +26,10 @@ on:
         required: true
         options: [gamma, prod]
       part:
-        description: "Which part: network, image, host or function. One per run, in that order."
+        description: "Which part: network, image, host or function (one per run, in that order), or ops (gamma only: the ops script, with command, graph, dry_run and vectors)"
         type: choice
         required: true
-        options: [network, image, host, function]
+        options: [network, image, host, function, ops]
       plan_only:
         description: "Run prepare and plan only: print the change set summary, then discard the change set (and a stack left in REVIEW_IN_PROGRESS); apply is skipped"
         type: boolean
@@ -94,6 +96,28 @@ on:
         type: string
         required: false
         default: ""
+      command:
+        description: "ops only: which script command, probe, statement-run or export-load (other parts ignore it)"
+        type: choice
+        required: false
+        default: "probe"
+        options: [probe, statement-run, export-load]
+      graph:
+        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load writes exactly this key (use a fresh scratch key)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "ops, export-load only: report what would load, load nothing"
+        type: boolean
+        required: false
+        default: true
+      vectors:
+        description: "ops, export-load with embeddings: vecf32, plain or skip (none for the dry run and for every other command)"
+        type: choice
+        required: false
+        default: "none"
+        options: [none, vecf32, plain, skip]
 
 permissions:
   contents: read
@@ -135,6 +159,13 @@ jobs:
       LAYER_ARN: ${{ github.event.inputs.layer_arn }}
       CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
     steps:
+      - name: Refuse part ops on production and on any ref but v4/main (ENC-TSK-U35)
+        if: inputs.part == 'ops'
+        run: |
+          set -euo pipefail
+          [ "${PLANE}" = "gamma" ] || { echo "::error::part ops runs on the gamma plane only (got plane ${PLANE})"; exit 1; }
+          [ "${GITHUB_REF}" = "refs/heads/v4/main" ] || { echo "::error::part ops runs on v4/main only (got ${GITHUB_REF})"; exit 1; }
+
       - name: Refuse refs other than v4/main and main
         run: |
           set -euo pipefail
@@ -147,6 +178,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Resolve the engine image pin (inputs override infrastructure/graph-plane/engine-image-pin.json)
+        if: inputs.part != 'ops'
         id: pin
         run: |
           set -euo pipefail
@@ -158,6 +190,7 @@ jobs:
           echo "engine image pin: tag ${tag}, arm64 digest ${digest}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Validate every input
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 "${HELPER}" validate --part "${PART}" --plane "${PLANE}" --cost-pr "${COST_PR}" \
@@ -166,6 +199,7 @@ jobs:
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
       - name: Refuse production while the manifest says it runs Neo4j (ENC-TSK-T84-0T)
+        if: inputs.part != 'ops'
         run: python3 "${HELPER}" engine-gate --plane "${PLANE}"
 
       - name: Require io's cost label for the plane (cost-approved for gamma, cost-approved-prod for production; network and host)
@@ -175,18 +209,21 @@ jobs:
         run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}" --plane "${PLANE}"
 
       - name: Persistent-cost scan of the templates
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pyyaml
           python3 tools/cost_resource_guard.py --scan-nonprod
 
       - name: Lint the graph plane templates
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet cfn-lint
           cfn-lint infrastructure/graph-plane/graph-network.yaml infrastructure/graph-plane/graph-host.yaml infrastructure/graph-plane/graph-function.yaml
 
       - name: Resolve stack, template and environment
+        if: inputs.part != 'ops'
         id: names
         run: |
           set -euo pipefail
@@ -204,7 +241,7 @@ jobs:
   health_gate:
     name: Pre-deploy health gate (production only)
     needs: prepare
-    if: inputs.plane == 'prod'
+    if: inputs.plane == 'prod' && inputs.part != 'ops'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -237,7 +274,7 @@ jobs:
     name: Plan (change set, no execute)
     needs: [prepare, health_gate]
     # health_gate is skipped on gamma by design; on production it must have succeeded (a skipped, failed or cancelled gate blocks the plan).
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.part != 'ops' && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -395,7 +432,7 @@ jobs:
     # An explicit status function is required: without one GitHub applies success(), which is false when ANY job in the needs
     # chain was skipped, and health_gate is skipped on every gamma run (ENC-TSK-T84-0S).
     # Every result is named: nothing is left to the implicit success(). On production a skipped, failed or cancelled health_gate blocks apply.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.part != 'ops' && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ inputs.plane == 'gamma' && 'gamma' || 'prod' }}
@@ -526,3 +563,54 @@ jobs:
             echo "- image_sha256 (give this to the host dispatch): ${sha}"
             echo "- expected_image_id (give this to the host dispatch): ${image_id}"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+  ops:
+    name: Run the graph plane ops script (gamma only)
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.part == 'ops' && inputs.plane == 'gamma' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: gamma
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMMAND: ${{ github.event.inputs.command }}
+      GRAPH: ${{ github.event.inputs.graph }}
+      DRY_RUN: ${{ github.event.inputs.dry_run }}
+      VECTORS: ${{ github.event.inputs.vectors }}
+    steps:
+      - name: Refuse refs other than v4/main
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_REF}" = "refs/heads/v4/main" ] || { echo "::error::the graph plane ops part runs on v4/main only (got ${GITHUB_REF})"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [ "${VECTORS}" != "none" ] || VECTORS=""
+          case "${COMMAND}" in probe|statement-run|export-load) ;; *) echo "::error::command must be probe, statement-run or export-load (got '${COMMAND}')"; exit 1 ;; esac
+          printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
+          if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
+            echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
+          fi
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the script
+        run: |
+          set -euo pipefail
+          [ "${VECTORS}" != "none" ] || VECTORS=""
+          args=("${COMMAND}" --plane gamma --graph "${GRAPH}" --evidence-sink function --evidence-stream "${COMMAND}/${GITHUB_RUN_ID}")
+          if [ "${COMMAND}" = "export-load" ]; then
+            [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
+            [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          python3 infrastructure/graph-plane/graph_plane_ops.py "${args[@]}"
