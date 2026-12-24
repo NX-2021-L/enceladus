@@ -5,12 +5,11 @@ Cypher migration files for the Enceladus governed graph on Neo4j AuraDB.
 Migrations are numbered sequentially (`NNN-description.cypher`). Each file is
 idempotent (`IF NOT EXISTS` / `MERGE`) so re-running is safe.
 
-The shared AuraDB instance backs both the prod `devops-graph-sync` Lambda and
-the gamma `devops-graph-sync-gamma` Lambda (both Lambdas resolve
-`NEO4J_SECRET_NAME=enceladus/neo4j/auradb-credentials`; the parallel
-`enceladus/neo4j/auradb-credentials-gamma` secret is not referenced by any
-deployed Lambda). Apply migrations with care and confirm a recent
-`enceladus-neo4j-backup-gamma` S3 snapshot exists before running.
+There are two AuraDB instances, not one: `enceladus-prod` (2447873d, us-east-1) behind the prod Lambdas, which resolve
+`NEO4J_SECRET_NAME=enceladus/neo4j/auradb-credentials`, and `enceladus-gamma` (47125c8e) behind the gamma Lambdas, which resolve
+`enceladus/neo4j/auradb-credentials-gamma`. (An earlier version of this file said one shared instance backed both; that was true
+once and is not any more.) Check which secret a migration run uses before you run it: the secret decides which instance changes.
+Apply migrations with care and confirm a recent `enceladus-neo4j-backup` S3 snapshot of that instance's plane exists before running.
 
 ## Running a migration
 

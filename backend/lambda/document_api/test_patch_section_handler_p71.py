@@ -26,6 +26,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -135,6 +136,7 @@ class TestRequestShapeValidation(unittest.TestCase):
         self.assertEqual(json.loads(resp["body"])["error_envelope"]["code"], "PRECONDITION_MALFORMED")
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestDocumentAndAnchorLookup(unittest.TestCase):
     @patch.object(document_api, "_get_ddb")
     def test_document_not_found_404(self, mock_ddb):
@@ -174,6 +176,7 @@ class TestDocumentAndAnchorLookup(unittest.TestCase):
             self.assertNotIn("header_end_ln", entry)
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestSuccessfulWrite(unittest.TestCase):
     @patch.object(document_api, "_get_content")
     @patch.object(document_api, "_get_s3")
@@ -298,6 +301,7 @@ class TestSuccessfulWrite(unittest.TestCase):
         fake_ddb.update_item.assert_not_called()
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestIdempotency(unittest.TestCase):
     @patch.object(document_api, "_get_content")
     @patch.object(document_api, "_get_ddb")

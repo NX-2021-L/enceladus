@@ -17,6 +17,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -55,6 +56,7 @@ class OptionsTests(unittest.TestCase):
         self.assertIn("Access-Control-Allow-Origin", resp["headers"])
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class AuthTests(unittest.TestCase):
     def test_missing_cookie_returns_401(self):
         event = _make_event(cookie="")
@@ -197,6 +199,7 @@ class UploadValidationTests(unittest.TestCase):
         self.assertEqual(resp["statusCode"], 400)
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class IdBoundaryTests(unittest.TestCase):
     """ENC-TSK-D36 / ENC-FTR-069: Reject client-supplied document identifiers.
 

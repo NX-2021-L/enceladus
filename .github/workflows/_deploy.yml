@@ -1450,6 +1450,17 @@ jobs:
           echo "governance_hash=${HASH}" >> "$GITHUB_OUTPUT"
           echo "Governance hash: ${HASH:-(fetch failed)}"
 
+      # ENC-ISS-964: the pull-request pick is one tested script (tools/pick_merged_pr.py), shared with
+      # _ui_deploy.yml. This job had no checkout, so fetch just that file at the ref the workflow runs on
+      # (the deployed commit on the gamma push; main on the prod promote dispatch, where the file arrives
+      # with this workflow on the same promote).
+      - name: Checkout the pull-request picker
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/pick_merged_pr.py
+          sparse-checkout-cone-mode: false
+
       - name: Extract PR number and merge time for the deployed commit
         id: pr_info
         env:
@@ -1457,28 +1468,23 @@ jobs:
           COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          # Primary: GitHub API — the PR(s) associated with this merge commit.
-          # ENC-ISS-914: ONE call answers both questions, because .number and
-          # .merged_at sit on the same element. merged_at is resolved here so a
-          # DIRECT workflow_dispatch can still submit a DPL record: that path
-          # carries neither inputs.merged_at (only promote-merged-dispatch.yml
-          # passes it) nor github.event.head_commit (push events only), so
-          # before this both fallbacks were empty and the submit failed 400.
-          # Parsed with gh's own --jq rather than python json: a PR body can
-          # contain raw control characters, which python's strict json.loads
-          # rejects outright. That was verified against PR #1881, whose body
-          # breaks json.loads at char 1764 while --jq reads it cleanly.
-          PR_INFO=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls" \
-            --jq 'if length > 0 then "\(.[0].number)\t\(.[0].merged_at // "")" else "\t" end' \
-            2>/dev/null || printf '\t')
+          # ENC-ISS-964: GitHub's list of pull requests that contain the commit also holds every open
+          # pull request of another lane that merely contains it, so .[0] named the wrong one (or none).
+          # tools/pick_merged_pr.py takes only a pull request that is merged AND whose merge_commit_sha is
+          # this commit; else the number in the commit message's "Merge pull request #N" line; never an
+          # open one. ENC-ISS-914: the same answer carries merged_at, so a direct workflow_dispatch (no
+          # inputs.merged_at, no head_commit) can still submit a DPL record. The list is read with a
+          # --jq projection (never the PR body: raw control characters in a body break python json) and
+          # --paginate (a commit can be contained by more than 30 pull requests).
+          gh api --paginate "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls?per_page=100" \
+            --jq '.[] | {number, merged_at, merge_commit_sha, state}' > pulls.jsonl 2>/dev/null || : > pulls.jsonl
+          MSG="$HEAD_COMMIT_MESSAGE"
+          if [ -z "$MSG" ]; then
+            MSG=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}" --jq '.commit.message' 2>/dev/null || true)
+          fi
+          PR_INFO=$(python3 tools/pick_merged_pr.py --commit "$COMMIT_SHA" --pulls pulls.jsonl --message "$MSG" || printf '\t')
           PR_NUMBER=$(printf '%s' "$PR_INFO" | cut -f1)
           PR_MERGED_AT=$(printf '%s' "$PR_INFO" | cut -f2)
-
-          # Fallback: parse "(#NNN)" or "Merge pull request #NNN" from commit message
-          if [ -z "$PR_NUMBER" ]; then
-            MSG="$HEAD_COMMIT_MESSAGE"
-            PR_NUMBER=$(echo "$MSG" | grep -oE '(^Merge pull request #|#)[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
-          fi
 
           echo "pr_number=${PR_NUMBER:-0}" >> "$GITHUB_OUTPUT"
           echo "merged_at=${PR_MERGED_AT}" >> "$GITHUB_OUTPUT"

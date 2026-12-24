@@ -627,6 +627,15 @@ jobs:
           echo "governance_hash=${HASH}" >> "$GITHUB_OUTPUT"
           echo "Governance hash: ${HASH:-(fetch failed)}"
 
+      # ENC-ISS-964: the pull-request pick is one tested script (tools/pick_merged_pr.py), shared with
+      # _deploy.yml; this job had no checkout, so fetch just that file at the deployed commit.
+      - name: Checkout the pull-request picker
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/pick_merged_pr.py
+          sparse-checkout-cone-mode: false
+
       - name: Extract PR number for merge commit
         id: pr_info
         env:
@@ -634,12 +643,17 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          PR_NUMBER=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls" \
-            --jq '.[0].number // empty' 2>/dev/null || true)
-          if [ -z "$PR_NUMBER" ]; then
-            MSG="$HEAD_COMMIT_MESSAGE"
-            PR_NUMBER=$(echo "$MSG" | grep -oE '(^Merge pull request #|#)[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
+          # ENC-ISS-964: not .[0] of every pull request that contains the commit (often an open one
+          # from another lane): only a pull request that is merged AND whose merge_commit_sha is this
+          # commit, else the number in the commit message's "Merge pull request #N" line, never an open one.
+          gh api --paginate "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls?per_page=100" \
+            --jq '.[] | {number, merged_at, merge_commit_sha, state}' > pulls.jsonl 2>/dev/null || : > pulls.jsonl
+          MSG="$HEAD_COMMIT_MESSAGE"
+          if [ -z "$MSG" ]; then
+            MSG=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}" --jq '.commit.message' 2>/dev/null || true)
           fi
+          PR_INFO=$(python3 tools/pick_merged_pr.py --commit "$COMMIT_SHA" --pulls pulls.jsonl --message "$MSG" || printf '\t')
+          PR_NUMBER=$(printf '%s' "$PR_INFO" | cut -f1)
           echo "pr_number=${PR_NUMBER:-0}" >> "$GITHUB_OUTPUT"
           echo "PR number: ${PR_NUMBER:-(not found, using 0)}"
 

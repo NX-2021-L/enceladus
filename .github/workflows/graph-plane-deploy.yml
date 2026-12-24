@@ -6,6 +6,8 @@ name: Graph Plane Deploy
 #   image    -> copies the pinned engine image (an asset of the io-kit release) into the plane bucket, sha256 checked
 #   host     -> enceladus-graph-host-<plane>      (needs the image object; refused without io's cost-approved label)
 #   function -> enceladus-graph-function-<plane>  (needs the host stack and the io-kit layer version)
+#   ops      -> runs the graph plane ops script (probe, statement run, export load) under the deploy role; GAMMA ONLY, v4/main only,
+#               no stack, no change set (ENC-TSK-U35: it replaced graph-plane-ops.yml, which cannot be dispatched while it is not on the default branch)
 # Plan and apply are split. Apply runs inside the GitHub Environment of the plane: gamma for gamma, prod for
 # production (the production gate holds a reviewer). Merging a pull request never starts this workflow.
 #
@@ -24,10 +26,10 @@ on:
         required: true
         options: [gamma, prod]
       part:
-        description: "Which part: network, image, host or function. One per run, in that order."
+        description: "Which part: network, image, host or function (one per run, in that order), or ops (gamma only: the ops script, with command, graph, dry_run and vectors)"
         type: choice
         required: true
-        options: [network, image, host, function]
+        options: [network, image, host, function, ops]
       plan_only:
         description: "Run prepare and plan only: print the change set summary, then discard the change set (and a stack left in REVIEW_IN_PROGRESS); apply is skipped"
         type: boolean
@@ -94,6 +96,54 @@ on:
         type: string
         required: false
         default: ""
+      command:
+        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (other parts ignore it)"
+        type: choice
+        required: false
+        default: "probe"
+        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export]
+      graph:
+        description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key); empty-graph counts or empties exactly this key (give it again as confirm_graph)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. repair-from-export with this true only reports; with false it WRITES what is missing or different from the last verified export (confirm_graph must repeat the graph key); it never deletes. RULE: a write needs a dry run directly before it and the lead's word on its numbers. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
+        type: boolean
+        required: false
+        default: true
+      vectors:
+        description: "ops, export-load with embeddings: vecf32, plain or skip (none for the dry run; any other command refuses a value other than none)"
+        type: choice
+        required: false
+        default: "none"
+        options: [none, vecf32, plain, skip]
+      flow_weight_mode:
+        description: "ops, compare-graphs only: strict (default) = the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences (a load against the export it was loaded from); info = the count is printed and does not decide (the nightly comparison during dual-write). Any other command refuses a value other than strict"
+        type: choice
+        required: false
+        default: "strict"
+        options: [strict, info]
+      switch_time:
+        description: "ops, repair-from-export only: when dual-write was switched on, UTC, YYYYMMDDTHHMMSSZ (the form of an export's run_ts). A repair that WRITES needs it and is refused when the export started earlier; a dry run with it prints whether the export starts after the switch. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
+      updates_digest:
+        description: "ops, repair-from-export only: the digest of the relationship property updates a dry run printed (relationship_property_updates.digest, 64 hex). Empty (default): a writing run writes NO property update and reports them as not_confirmed. Given: a writing run compares it with its own new plan before the first write of any kind and refuses if they differ, or if the plan holds more updates than the evidence lists. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
+      confirm_graph:
+        description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
+      trial:
+        description: "ops, empty-graph only: prove the delete path on an EMPTY scratch key left by statement-run or probe (seeds 250 nodes, empties them in 3 batches, must read 0 and 0). Needs dry_run false; refused with dry_run true. Any other command refuses true"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -135,6 +185,13 @@ jobs:
       LAYER_ARN: ${{ github.event.inputs.layer_arn }}
       CALLER_ROLES: ${{ github.event.inputs.caller_roles }}
     steps:
+      - name: Refuse part ops on production and on any ref but v4/main (ENC-TSK-U35)
+        if: inputs.part == 'ops'
+        run: |
+          set -euo pipefail
+          [ "${PLANE}" = "gamma" ] || { echo "::error::part ops runs on the gamma plane only (got plane ${PLANE})"; exit 1; }
+          [ "${GITHUB_REF}" = "refs/heads/v4/main" ] || { echo "::error::part ops runs on v4/main only (got ${GITHUB_REF})"; exit 1; }
+
       - name: Refuse refs other than v4/main and main
         run: |
           set -euo pipefail
@@ -147,6 +204,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Resolve the engine image pin (inputs override infrastructure/graph-plane/engine-image-pin.json)
+        if: inputs.part != 'ops'
         id: pin
         run: |
           set -euo pipefail
@@ -158,6 +216,7 @@ jobs:
           echo "engine image pin: tag ${tag}, arm64 digest ${digest}" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Validate every input
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 "${HELPER}" validate --part "${PART}" --plane "${PLANE}" --cost-pr "${COST_PR}" \
@@ -166,6 +225,7 @@ jobs:
             --layer-arn "${LAYER_ARN}" --caller-roles "${CALLER_ROLES}"
 
       - name: Refuse production while the manifest says it runs Neo4j (ENC-TSK-T84-0T)
+        if: inputs.part != 'ops'
         run: python3 "${HELPER}" engine-gate --plane "${PLANE}"
 
       - name: Require io's cost label for the plane (cost-approved for gamma, cost-approved-prod for production; network and host)
@@ -175,18 +235,21 @@ jobs:
         run: python3 "${HELPER}" label --repo "${GITHUB_REPOSITORY}" --pr "${COST_PR}" --plane "${PLANE}"
 
       - name: Persistent-cost scan of the templates
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pyyaml
           python3 tools/cost_resource_guard.py --scan-nonprod
 
       - name: Lint the graph plane templates
+        if: inputs.part != 'ops'
         run: |
           set -euo pipefail
           python3 -m pip install --quiet cfn-lint
           cfn-lint infrastructure/graph-plane/graph-network.yaml infrastructure/graph-plane/graph-host.yaml infrastructure/graph-plane/graph-function.yaml
 
       - name: Resolve stack, template and environment
+        if: inputs.part != 'ops'
         id: names
         run: |
           set -euo pipefail
@@ -204,7 +267,7 @@ jobs:
   health_gate:
     name: Pre-deploy health gate (production only)
     needs: prepare
-    if: inputs.plane == 'prod'
+    if: inputs.plane == 'prod' && inputs.part != 'ops'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -237,7 +300,7 @@ jobs:
     name: Plan (change set, no execute)
     needs: [prepare, health_gate]
     # health_gate is skipped on gamma by design; on production it must have succeeded (a skipped, failed or cancelled gate blocks the plan).
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.part != 'ops' && needs.prepare.result == 'success' && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -269,6 +332,29 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Read the image values from the pointer object (part host with both inputs empty)
+        if: ${{ inputs.part == 'host' && inputs.image_sha256 == '' && inputs.expected_image_id == '' }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          bucket="enceladus-graph-${PLANE}-backup-${account}"
+          aws s3 cp "s3://${bucket}/image/latest.json" /tmp/latest.json --only-show-errors \
+            || { echo "::error::s3://${bucket}/image/latest.json is not there; run part image first, or give image_sha256 and expected_image_id"; exit 1; }
+          python3 - "${ENGINE_IMAGE_TAG}" "${{ needs.prepare.outputs.image_digest }}" <<'PY' >> "${GITHUB_ENV}"
+          import json, re, sys
+          tag, digest = sys.argv[1], sys.argv[2]
+          d = json.load(open("/tmp/latest.json"))
+          if d.get("engine_image_tag") != tag:
+              sys.exit(f"::error::pointer is for engine tag {d.get('engine_image_tag')}, this run asks for {tag}")
+          if digest and d.get("source_digest") != digest:
+              sys.exit(f"::error::pointer was built from {d.get('source_digest')}, the pin is {digest}")
+          if not re.fullmatch(r"[0-9a-f]{64}", d.get("image_sha256", "")) or not re.fullmatch(r"sha256:[0-9a-f]{64}", d.get("expected_image_id", "")):
+              sys.exit("::error::pointer values are malformed")
+          print(f"IMAGE_SHA256={d['image_sha256']}")
+          print(f"EXPECTED_IMAGE_ID={d['expected_image_id']}")
+          PY
+          echo "::notice::image values from the pointer (run $(python3 -c 'import json;print(json.load(open("/tmp/latest.json"))["run_id"])')): $(cat /tmp/latest.json)"
 
       - name: Check the order of parts
         run: |
@@ -372,7 +458,7 @@ jobs:
     # An explicit status function is required: without one GitHub applies success(), which is false when ANY job in the needs
     # chain was skipped, and health_gate is skipped on every gamma run (ENC-TSK-T84-0S).
     # Every result is named: nothing is left to the implicit success(). On production a skipped, failed or cancelled health_gate blocks apply.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.part != 'ops' && needs.prepare.result == 'success' && needs.plan.result == 'success' && !inputs.plan_only && (needs.health_gate.result == 'success' || (inputs.plane == 'gamma' && needs.health_gate.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: ${{ inputs.plane == 'gamma' && 'gamma' || 'prod' }}
@@ -469,10 +555,18 @@ jobs:
           PY
           )
           grep -Eq '^sha256:[0-9a-f]{64}$' <<< "${image_id}" || { echo "::error::could not read the image id from the archive"; exit 1; }
-          # The runner's daemon must accept the archive and report the same id, the way the host's `docker load` will.
+          # The id proof does not depend on the runner's image store (ENC-TSK-T84-1D). The config digest named by the pinned manifest, read
+          # from the registry by the pinned manifest digest, must equal the config id computed from the archive just written, and the
+          # image must be arm64; either difference fails. (The pinned digest is a single-platform manifest: an index would have no config.)
+          pinned_cfg=$(skopeo inspect --raw "${src}" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["config"]["digest"] if "config" in m else "")')
+          [ -n "${pinned_cfg}" ] || { echo "::error::the pinned digest ${IMAGE_DIGEST} is not a single-platform manifest (no config); pin the arm64 manifest"; exit 1; }
+          [ "${pinned_cfg}" = "${image_id}" ] || { echo "::error::archive config id ${image_id} differs from the pinned manifest's config ${pinned_cfg}"; exit 1; }
+          # Smoke only: the runner's daemon must accept the archive. Its own id differs under the containerd image store for a
+          # foreign-architecture image (first gamma image run 51491654740), so a mismatch is reported, not failed. The host compares the
+          # config id itself at first boot (graph-host.yaml).
           docker load -i "${tarfile}" > /dev/null
           loaded=$(docker image inspect --format '{{.Id}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
-          [ "${loaded}" = "${image_id}" ] || { echo "::error::docker load reports ${loaded}, the archive says ${image_id}"; exit 1; }
+          [ "${loaded}" = "${image_id}" ] || echo "::notice::runner docker store reports ${loaded}; the archive config id ${image_id} is what the arm64 host will see"
           gzip -n "${tarfile}"
           sha=$(python3 "${HELPER}" sha256 "${tarfile}.gz")
           account="$(aws sts get-caller-identity --query Account --output text)"
@@ -481,9 +575,136 @@ jobs:
           aws s3 cp "${tarfile}.gz" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
           back=$(aws s3 cp "s3://${bucket}/${key}" - --only-show-errors | sha256sum | cut -d' ' -f1)
           [ "${back}" = "${sha}" ] || { echo "::error::object in the bucket does not match the sha256 after upload"; exit 1; }
+          # ENC-TSK-T84-1E: a pointer object next to the archive, so part host reads the three values itself and no person or session
+          # copies them between parts. Written after the archive was uploaded and re-read; host re-checks the object against it.
+          python3 - "${key}" "${sha}" "${image_id}" "${IMAGE_DIGEST}" "${ENGINE_IMAGE_TAG}" "${GITHUB_RUN_ID}" > "${work}/latest.json" <<'PY'
+          import json, sys
+          k, sha, iid, dig, tag, run = sys.argv[1:7]
+          print(json.dumps({"key": k, "image_sha256": sha, "expected_image_id": iid, "source_digest": dig, "engine_image_tag": tag, "run_id": run}, sort_keys=True))
+          PY
+          aws s3 cp "${work}/latest.json" "s3://${bucket}/image/latest.json" --sse AES256 --only-show-errors
           {
             echo "## engine image in the plane bucket"
             echo "- key: ${key}"
             echo "- image_sha256 (give this to the host dispatch): ${sha}"
             echo "- expected_image_id (give this to the host dispatch): ${image_id}"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+  ops:
+    name: Run the graph plane ops script (gamma only)
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && inputs.part == 'ops' && inputs.plane == 'gamma' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: gamma
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      COMMAND: ${{ github.event.inputs.command }}
+      GRAPH: ${{ github.event.inputs.graph }}
+      DRY_RUN: ${{ github.event.inputs.dry_run }}
+      VECTORS: ${{ github.event.inputs.vectors }}
+      CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
+      SWITCH_TIME: ${{ github.event.inputs.switch_time }}
+      UPDATES_DIGEST: ${{ github.event.inputs.updates_digest }}
+      FLOW_WEIGHT_MODE: ${{ github.event.inputs.flow_weight_mode }}
+      TRIAL: ${{ github.event.inputs.trial }}
+    steps:
+      - name: Refuse refs other than v4/main
+        run: |
+          set -euo pipefail
+          [ "${GITHUB_REF}" = "refs/heads/v4/main" ] || { echo "::error::the graph plane ops part runs on v4/main only (got ${GITHUB_REF})"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [ "${VECTORS}" != "none" ] || VECTORS=""
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs|repair-from-export) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (got '${COMMAND}')"; exit 1 ;; esac
+          printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
+          if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
+            echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
+          fi
+          if [ "${COMMAND}" != "export-load" ] && [ -n "${VECTORS}" ]; then
+            echo "::error::vectors applies to export-load only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
+            echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
+          fi
+          if [ "${COMMAND}" != "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ]; then
+            echo "::error::flow_weight_mode applies to compare-graphs only; it would be ignored for ${COMMAND}, so a value other than strict is refused"; exit 1
+          fi
+          if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
+            echo "::error::switch_time applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${UPDATES_DIGEST:-}" ]; then
+            echo "::error::updates_digest applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ -n "${UPDATES_DIGEST:-}" ]; then
+            printf '%s' "${UPDATES_DIGEST}" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::updates_digest must be the 64 hex characters of relationship_property_updates.digest"; exit 1; }
+            if [ "${DRY_RUN}" = "true" ]; then echo "::error::updates_digest is for a writing repair-from-export; a dry run prints the digest and takes none"; exit 1; fi
+          fi
+          if [ -n "${SWITCH_TIME:-}" ]; then
+            printf '%s' "${SWITCH_TIME}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "::error::switch_time must be UTC as YYYYMMDDTHHMMSSZ"; exit 1; }
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${SWITCH_TIME:-}" ]; then
+            echo "::error::a repair-from-export that writes needs switch_time (when dual-write was switched on)"; exit 1
+          fi
+          if [ "${COMMAND}" != "empty-graph" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${CONFIRM_GRAPH}" ]; then
+            echo "::error::confirm_graph applies to empty-graph and repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
+            [ "${CONFIRM_GRAPH}" = "${GRAPH}" ] || { echo "::error::a repair-from-export that writes needs confirm_graph equal to graph (the key typed twice)"; exit 1; }
+          fi
+          if [ "${COMMAND}" != "empty-graph" ] && [ "${TRIAL}" = "true" ]; then
+            echo "::error::trial applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "empty-graph" ]; then
+            [ "${CONFIRM_GRAPH}" = "${GRAPH}" ] || { echo "::error::empty-graph needs confirm_graph equal to graph (the key typed twice)"; exit 1; }
+            if [ "${TRIAL}" = "true" ] && [ "${DRY_RUN}" = "true" ]; then
+              echo "::error::trial deletes the scratch nodes it seeds; set dry_run to false for a trial, or leave trial off to only count"; exit 1
+            fi
+          fi
+
+      - name: Configure AWS credentials (CloudFormation deploy role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the script
+        run: |
+          set -euo pipefail
+          [ "${VECTORS}" != "none" ] || VECTORS=""
+          args=("${COMMAND}" --plane gamma --graph "${GRAPH}" --evidence-sink function --evidence-stream "${COMMAND}/${GITHUB_RUN_ID}")
+          if [ "${COMMAND}" = "export-load" ]; then
+            [ "${DRY_RUN}" = "true" ] && args+=(--dry-run)
+            [ -n "${VECTORS}" ] && args+=(--vectors "${VECTORS}")
+          fi
+          if [ "${COMMAND}" = "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ]; then
+            args+=(--flow-weight-mode "${FLOW_WEIGHT_MODE:-}")
+          fi
+          if [ "${COMMAND}" = "ensure-indexes" ] && [ "${DRY_RUN}" != "true" ]; then
+            args+=(--apply)
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
+            args+=(--switch-time "${SWITCH_TIME}")
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${UPDATES_DIGEST:-}" ]; then
+            args+=(--updates-digest "${UPDATES_DIGEST}")
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
+            args+=(--confirm-graph "${CONFIRM_GRAPH}" --apply)
+          fi
+          if [ "${COMMAND}" = "empty-graph" ]; then
+            args+=(--confirm-graph "${CONFIRM_GRAPH}")
+            if [ "${TRIAL}" = "true" ]; then
+              args+=(--trial)
+            elif [ "${DRY_RUN}" != "true" ]; then
+              args+=(--apply)
+            fi
+          fi
+          python3 infrastructure/graph-plane/graph_plane_ops.py "${args[@]}"

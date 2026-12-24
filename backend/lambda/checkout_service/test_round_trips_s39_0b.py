@@ -24,6 +24,9 @@ _SPEC = importlib.util.spec_from_file_location(
 co = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = co
 _SPEC.loader.exec_module(co)
+# ENC-TSK-U27: the scope check runs in these tests too. It reads an empty registry here, never AWS.
+co._scope_ddb = mock.Mock(**{"get_item.return_value": {}, "scan.return_value": {}})
+co._resolve_github_repo = lambda project_id: ("NX-2021-L", "enceladus")
 
 PROVIDER = "claude-code-s39-0b-test"
 SHA = "a" * 40

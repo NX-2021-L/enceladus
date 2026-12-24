@@ -208,8 +208,26 @@ echo "[CHECK 6/9] Validating env-var parity (no out-of-band vars the deploy woul
 
 # Infer EnvironmentSuffix from the stack name so gamma stacks resolve their -gamma env.
 PARITY_PARAMS=()
+# ENC-TSK-U60: a gamma stack is ALSO rendered with the graph stage and the dual-write key the compute workflow passes (envs/gamma.yaml). Without
+# them every render below is stage neo4j, so once the stack runs at dual-write check 8 would read the three stage resources (GraphCallersInvoke
+# GraphFunction, Neo4jBackupSecondSchedule, Neo4jBackupSecondPermission) as REMOVALS and fail every later compute plan. An unreadable value
+# fails the gate (never a default).
+GRAPH_STAGE_PARAMS=()
 case "${STACK_NAME}" in
-    *gamma*) PARITY_PARAMS+=(--parameter "EnvironmentSuffix=-gamma") ;;
+    *gamma*)
+        PARITY_PARAMS+=(--parameter "EnvironmentSuffix=-gamma")
+        if GRAPH_STAGE_DECL="$(cd "${REPO_ROOT}/tools" && python3 -c 'import verify_graph_engine_contract as G; s, k = G.read_gamma_declaration(G.GAMMA_ENV_FILE); print(s + " " + k)' 2>&1)"; then
+            GRAPH_STAGE="${GRAPH_STAGE_DECL%% *}"
+            GRAPH_STAGE_KEY="${GRAPH_STAGE_DECL#* }"
+            [[ "${GRAPH_STAGE_KEY}" == "${GRAPH_STAGE_DECL}" ]] && GRAPH_STAGE_KEY=""
+            GRAPH_STAGE_PARAMS=(--parameter "GraphEngineStage=${GRAPH_STAGE}" --parameter "GraphDualWriteGraph=${GRAPH_STAGE_KEY}")
+            PARITY_PARAMS+=("${GRAPH_STAGE_PARAMS[@]}")
+            echo "[INFO] gamma graph stage for the renders: ${GRAPH_STAGE} (key '${GRAPH_STAGE_KEY}') from envs/gamma.yaml"
+        else
+            echo "[FAIL] cannot read gamma's graph stage from envs/gamma.yaml: ${GRAPH_STAGE_DECL}"
+            ERRORS=$((ERRORS + 1))
+        fi
+        ;;
 esac
 
 # ENC-TSK-P40: the coherence gate renders per-plane, so it needs the same
@@ -323,6 +341,7 @@ if python3 "${REPO_ROOT}/tools/assert_apply_delta.py" \
         --region "${REGION}" \
         --parameter "EnvironmentSuffix=${DELTA_SUFFIX}" \
         --parameter "Environment=${DELTA_ENVIRONMENT}" \
+        ${GRAPH_STAGE_PARAMS[@]+"${GRAPH_STAGE_PARAMS[@]}"} \
         --output-json "${DELTA_REPORT}" \
         --fail-on-delta \
         ${ACKNOWLEDGE_DESTRUCTIVE_FLAG}; then
@@ -378,7 +397,11 @@ fi
 # engine signals it names. A plane that disagrees fails the gate; the negative control proves the gate still bites.
 echo ""
 echo "[CHECK 10/10] Validating the graph engine contract (expected_graph_engine)..."
-GRAPH_ENGINE_ARGS=(--negative-control)
+# ENC-TSK-U60: this gate runs in the compute PLAN job, BEFORE the change set that moves gamma's graph stage exists, so the live gamma plane
+# is allowed to be exactly one stage from the declared stage (--pre-deploy: all five callers at the declared stage, or all at the stage
+# directly before or after it; a mix, an unknown value, a jump or a signal on a sixth function fails). Production stays strict in every
+# mode. The proof AFTER the apply is the same tool WITHOUT the flag: verify_graph_engine_contract.py --live --plane gamma must be green.
+GRAPH_ENGINE_ARGS=(--negative-control --pre-deploy)
 if aws sts get-caller-identity > /dev/null 2>&1; then
     GRAPH_ENGINE_ARGS+=(--live)
 else

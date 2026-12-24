@@ -13,6 +13,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 # ENC-TSK-T63-0C: the function imports the shared mint; the build vendors it, the source tree reads it here.
@@ -84,6 +85,7 @@ class TestCommitValidationParams(unittest.TestCase):
         self.assertEqual(resp["statusCode"], 400)
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestCommitValidationRepoAllowlist(unittest.TestCase):
     """Disallowed repos return 403."""
 
