@@ -4279,13 +4279,9 @@ Resources:
         - Arn: !GetAtt ArcWalkMetricsFunction.Arn
           Id: arc-walk-metrics-hourly
 
-  # ENC-TSK-T76: an hourly telemetry run must never retry (a retry doubles the read cost).
-  ArcWalkMetricsEventInvokeConfig:
-    Type: AWS::Lambda::EventInvokeConfig
-    Properties:
-      FunctionName: !Ref ArcWalkMetricsFunction
-      Qualifier: "$LATEST"
-      MaximumRetryAttempts: 0
+  # ENC-TSK-T76-0B (retries zero) is NOT in this change: the CFN deploy role has no
+  # lambda:*FunctionEventInvokeConfig grant, so an AWS::Lambda::EventInvokeConfig here would fail the stack apply
+  # (and the deploy-role reach guard refuses an unclassified type). It follows once io grants it.
 
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
