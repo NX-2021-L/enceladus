@@ -42,6 +42,26 @@ class ValidateTests(unittest.TestCase):
             a = ns(part="image", engine_image_tag=tag, image_sha256=SHA, release_tag="r", asset_name="x.tar.gz")
             self.assertEqual(run(gpd.validate, a)[0], 0, tag)
 
+    def test_host_with_both_image_values_empty_reads_them_from_the_pointer(self):
+        a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz")
+        self.assertEqual(run(gpd.validate, a)[0], 0)
+
+    def test_host_with_only_one_image_value_is_refused(self):
+        for kw in (dict(image_sha256=SHA), dict(expected_image_id=IMG)):
+            a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz", **kw)
+            self.assertNotEqual(run(gpd.validate, a)[0], 0, kw)
+
+    def test_host_with_both_values_still_validates_them(self):
+        a = ns(part="host", cost_pr="1", engine_image_tag="6.0.3", asset_name="e.tar.gz", image_sha256="zz", expected_image_id=IMG)
+        self.assertNotEqual(run(gpd.validate, a)[0], 0)
+
+    def test_the_image_part_writes_the_pointer_and_the_plan_job_reads_it(self):
+        import pathlib
+        wf = (pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows" / "graph-plane-deploy.yml").read_text()
+        self.assertIn('"s3://${bucket}/image/latest.json"', wf)
+        self.assertIn("Read the image values from the pointer object", wf)
+        self.assertIn("inputs.image_sha256 == '' && inputs.expected_image_id == ''", wf)
+
     def test_function_wants_names_not_arns(self):
         ok = ns(part="function", layer_arn=LAYER, caller_roles="a-role,b-role")
         self.assertEqual(run(gpd.validate, ok)[0], 0)
