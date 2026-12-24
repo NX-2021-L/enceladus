@@ -112,3 +112,18 @@ def test_a_differing_label_goes_to_the_inferred_label_node_only():
     before = matches(None, "ENC-TSK-A01")
     assert before == [("Issue", "ENC-TSK-A01"), ("Task", "ENC-TSK-A01")]  # today: both nodes get the edge
     assert after == [("Task", "ENC-TSK-A01")]  # after: the inferred-label node only, and it exists
+
+
+def test_an_id_with_no_inferable_label_never_gets_a_guessed_one_and_the_write_still_happens():
+    """The census found ids no prefix explains. Whatever their shape, the edge is still written, label-less on that end, never Task."""
+    lf = _lf()
+    for odd in ("ENC-XYZ-A01", "NODASHES", "ENC--A01", "T85-0O"):
+        assert lf._infer_label_from_id(odd) == "", odd
+        tx = MagicMock()
+        lf._upsert_relationship_edge(tx, dict(REC, source_id=odd))
+        q = _edge_query(tx)  # the MERGE ran: the write was not skipped
+        assert "(s {record_id: $source_id})" in q and "s:Task" not in q, (odd, q)
+        tx2 = MagicMock()
+        lf._delete_relationship_edge(tx2, f"rel#{odd}#relates-to#ENC-ISS-B01")
+        (q2, _), = _queries(tx2)
+        assert q2.startswith("MATCH (s {record_id: $source_id})"), (odd, q2)
