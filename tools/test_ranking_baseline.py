@@ -9,7 +9,10 @@ import ranking_baseline as rb  # noqa: E402
 
 
 def _answer(ids, algo="cypher_fallback"):
-    return json.dumps({"result": {"nodes": [{"record_id": i} for i in ids], "graph_algorithm": algo}})
+    body = {"nodes": [{"record_id": i} for i in ids]}
+    if algo is not None:
+        body["graph_algorithm"] = algo
+    return json.dumps({"result": body})
 
 
 def _runner(table):
@@ -36,6 +39,18 @@ class Tests(unittest.TestCase):
         self.assertTrue(rows["y"]["mode_mismatch"])           # inproc_ppr must not run during the comparison
         self.assertFalse(rows["z"]["ok"])
         self.assertEqual((out["summary"]["ok"], out["summary"]["mode_mismatch"]), (2, 1))
+
+    def test_an_answer_that_names_no_algorithm_is_unknown_and_stays_out_of_the_numbers(self):
+        run = {"x": _answer(list("abc"), None), "y": _answer(list("abc"))}
+        base = rb.take("gamma", ["x", "y"], 3, "cypher_fallback", runner=_runner(run))
+        rows = {r["anchor"]: r for r in base["anchors"]}
+        self.assertTrue(rows["x"]["algorithm_unknown"] and rows["x"]["mode_mismatch"])
+        self.assertFalse(rows["y"]["algorithm_unknown"] or rows["y"]["mode_mismatch"])
+        self.assertEqual((base["summary"]["algorithm_unknown"], base["summary"]["mode_mismatch"]), (1, 1))
+        cand = rb.take("gamma", ["x", "y"], 3, "cypher_fallback", runner=_runner(run))
+        r = rb.compare(base, cand)
+        self.assertEqual(r["compared"], 1)
+        self.assertTrue(r["skipped"][0]["why"].startswith("algorithm unknown"))
 
     def test_identical_lists_are_perfect_and_a_mismatched_anchor_is_left_out(self):
         base = rb.take("gamma", ["x", "y"], 5, "cypher_fallback", runner=_runner({"x": _answer(list("abcde")), "y": _answer(["q"], "inproc_ppr")}))

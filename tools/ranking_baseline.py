@@ -8,7 +8,8 @@ agreement on the shared ids (Spearman), and the shares the BRD names.
 
 The comparison must run with the SAME graph signal on both engines: cypher_fallback (the signal production uses today). inproc_ppr is a
 gamma experiment (ENC-TSK-S55) and must not run during it: an anchor whose answer names another algorithm than --expect-mode is recorded
-as a mode mismatch and left out of the overlap numbers, so a baseline taken with the wrong signal cannot pass for one.
+as a mode mismatch, and one whose answer names NO algorithm as "algorithm unknown"; both are left out of the overlap numbers, so a
+baseline taken with the wrong signal, or read with a wrong guess of the ELR shape, cannot pass for a clean one.
 
 The shape of the ELR answer is read defensively (the first list of objects that carry record_id, the first graph_algorithm); the FIRST real
 run on one anchor (--sample 1 --show-shape) prints what was found so the reading can be confirmed before the full run.
@@ -89,13 +90,16 @@ def take(profile: str, anchors: List[str], top_n: int, expect_mode: str, runner=
             ok, parsed = False, {"ids": [], "algorithm": None, "parse_error": False}
         row = {"anchor": rid, "ok": ok, "ids": parsed["ids"][:top_n], "algorithm": parsed["algorithm"],
                "wall_ms": round((clock() - t0) * 1000.0, 1), "parse_error": parsed["parse_error"],
-               "mode_mismatch": bool(ok and parsed["algorithm"] not in (None, expect_mode))}
+               # an answer that names the WRONG algorithm, or NO algorithm (a wrong reading of the ELR shape would look the same), is out
+               "mode_mismatch": bool(ok and parsed["algorithm"] != expect_mode),
+               "algorithm_unknown": bool(ok and parsed["algorithm"] in (None, ""))}
         if show_shape and ok:
             row["shape"] = {"ids_found": len(parsed["ids"]), "algorithm_found": parsed["algorithm"]}
         rows.append(row)
     return {"profile": profile, "taken_at": int(time.time()), "top_n": top_n, "expect_mode": expect_mode, "anchors": rows,
             "summary": {"anchors": len(rows), "ok": sum(1 for r in rows if r["ok"]),
                         "mode_mismatch": sum(1 for r in rows if r["mode_mismatch"]),
+                        "algorithm_unknown": sum(1 for r in rows if r["algorithm_unknown"]),
                         "empty": sum(1 for r in rows if r["ok"] and not r["ids"]),
                         "wall_ms": percentiles([r["wall_ms"] for r in rows if r["ok"]])}}
 
@@ -137,6 +141,9 @@ def compare(base: Dict[str, Any], cand: Dict[str, Any], top_n: Optional[int] = N
             continue
         if not (b["ok"] and r["ok"]):
             per.append({"anchor": r["anchor"], "skipped": "a side failed"})
+            continue
+        if b.get("algorithm_unknown") or r.get("algorithm_unknown"):
+            per.append({"anchor": r["anchor"], "skipped": "algorithm unknown (the answer names none: the reading of the ELR shape is not proven)"})
             continue
         if b.get("mode_mismatch") or r.get("mode_mismatch"):
             per.append({"anchor": r["anchor"], "skipped": "mode mismatch (not the same graph signal)"})
