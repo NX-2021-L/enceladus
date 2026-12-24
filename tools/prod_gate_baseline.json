@@ -167,14 +167,7 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets."
-    },
-    "graph-plane-ops.yml": {
-      "class": "already-gated",
-      "gated_jobs": [
-        "ops"
-      ],
-      "notes": "ENC-TSK-T84-1F / ENC-PLN-111: dispatch-only graph plane ops (probe, statement run, export load). Environment gamma, ref v4/main only, the script refuses any plane but gamma; invokes the gamma graph function and reads the export under the deploy role; writes evidence to a log group; creates nothing billed."
+      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets. Part ops (ENC-TSK-U35, replaces the former graph-plane-ops.yml): job ops runs only for part ops on plane gamma from v4/main, Environment gamma, deploy role; it runs the graph plane ops script (probe, statement-run, export-load, ensure-vector-indexes), which invokes the gamma graph function and reads the export; refused on plane prod and on any other ref in the first step of prepare; plan, apply and health_gate skip ops; no stack, no change set, nothing billed is created."
     },
     "iam-agent-cli-s3-boundary-fix.yml": {
       "class": "prod-mutating",

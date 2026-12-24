@@ -146,15 +146,40 @@ class HandleAdvanceLifecycleGateTests(unittest.TestCase):
         self.assertNotIn("component_not_approved", body_str)
         self.assertNotIn("component_rejected", body_str)
 
-    def test_user_initiated_bypasses_proposed_block(self):
-        body = self._advance_body()
-        body["user_initiated"] = True
-        with self._patch_task(components=["comp-pending"]):
-            with mock.patch.object(checkout_lambda._ddb, "get_item",
-                                   side_effect=_ddb_resp({"comp-pending": {"lifecycle_status": "proposed"}})):
-                resp = checkout_lambda._handle_advance("enceladus", "ENC-TSK-FAKE", body)
-        body_str = json.dumps(json.loads(resp["body"]))
-        self.assertNotIn("component_not_approved", body_str)
+    def _refusals(self, components, registry):
+        """The answer without and with user_initiated in the body (ENC-ISS-977)."""
+        out = []
+        for extra in ({}, {"user_initiated": True}):
+            with self._patch_task(components=components):
+                with mock.patch.object(checkout_lambda._ddb, "get_item", side_effect=_ddb_resp(registry)):
+                    resp = checkout_lambda._handle_advance(
+                        "enceladus", "ENC-TSK-FAKE", {**self._advance_body(), **extra})
+            out.append((resp["statusCode"], json.loads(resp["body"])))
+        return out
+
+    def test_user_initiated_in_the_body_changes_nothing(self):
+        cases = {
+            "no components": ([], {}, "task.components is required"),
+            "proposed": (["comp-x"], {"comp-x": {"lifecycle_status": "proposed"}}, "component_not_approved"),
+            "rejected": (["comp-x"], {"comp-x": {"lifecycle_status": "rejected"}}, "component_rejected"),
+        }
+        for name, (components, registry, expected) in cases.items():
+            with self.subTest(name):
+                plain, flagged = self._refusals(components, registry)
+                self.assertEqual(plain[0], 400)
+                self.assertIn(expected, json.dumps(plain[1]))
+                self.assertEqual(flagged[0], 400)
+                self.assertIn(expected, json.dumps(flagged[1]))
+
+    def test_user_initiated_does_not_skip_the_unregistered_check(self):
+        refusal = {"statusCode": 400, "body": "{}"}
+        with self._patch_task(components=["comp-unknown"]), \
+                mock.patch.object(checkout_lambda._ddb, "get_item", side_effect=_ddb_resp({})), \
+                mock.patch.object(checkout_lambda, "_enforce_registered_components", return_value=refusal) as gate:
+            resp = checkout_lambda._handle_advance(
+                "enceladus", "ENC-TSK-FAKE", {**self._advance_body(), "user_initiated": True})
+        self.assertIs(resp, refusal)
+        self.assertEqual(gate.call_args.args[0], ["comp-unknown"])
 
 
 if __name__ == "__main__":
