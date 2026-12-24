@@ -3,6 +3,8 @@ import json
 import os
 import sys
 import unittest
+
+import pytest
 from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared_layer", "python"))
@@ -16,6 +18,7 @@ assert _SPEC and _SPEC.loader
 _SPEC.loader.exec_module(checkout_service)
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-ins, no live tracker or AWS
 class CheckoutServiceErrorContextTests(unittest.TestCase):
     def test_checkout_missing_session_id_includes_self_correcting_context(self):
         response = checkout_service._handle_checkout("enceladus", "ENC-TSK-840", {})

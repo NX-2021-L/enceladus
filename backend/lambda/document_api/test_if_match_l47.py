@@ -24,6 +24,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -55,6 +56,7 @@ def _event(body, if_match=None):
     return evt
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestNoIfMatchHeaderUnchanged(unittest.TestCase):
     @patch.object(document_api, "_get_ddb")
     def test_write_succeeds_without_condition_on_expected(self, mock_ddb):
