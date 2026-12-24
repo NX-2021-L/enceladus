@@ -33,6 +33,9 @@ checkout_lambda = importlib.util.module_from_spec(_SPEC)
 assert _SPEC and _SPEC.loader
 sys.modules[_SPEC.name] = checkout_lambda
 _SPEC.loader.exec_module(checkout_lambda)
+# ENC-TSK-U27: the scope check runs in these tests too. It reads an empty registry here, never AWS.
+checkout_lambda._scope_ddb = mock.Mock(**{"get_item.return_value": {}, "scan.return_value": {}})
+checkout_lambda._resolve_github_repo = lambda project_id: ("NX-2021-L", "enceladus")
 
 
 def _task_payload(checkout_count=1, **extras):
