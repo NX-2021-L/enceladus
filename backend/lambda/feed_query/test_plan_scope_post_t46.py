@@ -73,7 +73,7 @@ def _post(body, authed=True, raw=None, b64=False, path="/api/v1/feed/plan-scope"
     event = {
         "requestContext": {"http": {"method": "POST"}},
         "rawPath": path,
-        "headers": {"Cookie": "enceladus_id_token=test-token"} if authed else {},
+        "headers": {"Cookie": "enceladus_id_token=test-token", "Content-Type": "application/json"} if authed else {},
         "body": base64.b64encode(text.encode()).decode() if b64 else text,
         "isBase64Encoded": b64,
     }

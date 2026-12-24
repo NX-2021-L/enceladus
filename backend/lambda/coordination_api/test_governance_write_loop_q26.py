@@ -8,6 +8,7 @@ backstop), and the ENC-ISS-798 reclassification (the dictionary is deploy-couple
 the served source stays "bundled" by design).
 """
 
+import hashlib
 import importlib.util
 import json
 import pathlib
@@ -25,7 +26,7 @@ SPEC.loader.exec_module(coordination_lambda)
 PRECONDITION_HASH = "a" * 64
 
 
-def _event(change_summary: str = "plain ascii summary", content: str = "# agents\n") -> dict:
+def _event(change_summary: str = "plain ascii summary", content: str = "# agents\n", **extra) -> dict:
     return {
         "rawPath": "/api/v1/governance/agents.md",
         "body": json.dumps({
@@ -33,6 +34,7 @@ def _event(change_summary: str = "plain ascii summary", content: str = "# agents
             "content": content,
             "change_summary": change_summary,
             "governance_hash": PRECONDITION_HASH,
+            **extra,
         }),
     }
 
@@ -110,7 +112,7 @@ class GovernanceUpdateWritePathTests(unittest.TestCase):
         existing.__getitem__ = lambda _self, key: MagicMock(read=lambda: b"# previous\n")
         self.s3.get_object.side_effect = None
         self.s3.get_object.return_value = {"Body": MagicMock(read=lambda: b"# previous\n")}
-        resp = self._run(_event())
+        resp = self._run(_event(if_match=hashlib.sha256(b"# previous\n").hexdigest()))
         self.assertEqual(resp["statusCode"], 200)
         self.assertEqual(self.s3.put_object.call_count, 2)  # archive + live
         for call in self.s3.put_object.call_args_list:

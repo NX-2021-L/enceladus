@@ -17438,8 +17438,15 @@ def _handle_governance_get(event: Dict[str, Any]) -> Dict[str, Any]:
     s3 = _get_s3()  # raw: kept for the NoSuchKey exception class
     try:
         resp = _governance_store(s3).get_object(live_key)  # DVP-TSK-B40: the B22 store; reads stay legacy until the flip
-        content = resp["Body"].read().decode("utf-8")
-        return _response(200, {"success": True, "uri": uri, "file_name": file_name, "content": content})
+        raw = resp["Body"].read()
+        return _response(200, {
+            "success": True,
+            "uri": uri,
+            "file_name": file_name,
+            "content": raw.decode("utf-8"),
+            # ENC-ISS-976: the if_match value of a later update that starts from this content.
+            "content_hash": hashlib.sha256(raw).hexdigest(),
+        })
     except s3.exceptions.NoSuchKey:
         return _error(404, f"Governance file not found: {uri}")
     except ClientError as exc:
@@ -17454,7 +17461,12 @@ def _handle_governance_get(event: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _handle_governance_update(event: Dict[str, Any]) -> Dict[str, Any]:
-    """PUT /api/v1/governance/{file_name} — update governance file with archival."""
+    """PUT /api/v1/governance/{file_name} — update governance file with archival.
+
+    ENC-ISS-976: the body replaces the whole file, so an update of an existing file must carry
+    if_match, the SHA256 of the live content it was edited from (content_hash on the read route).
+    A missing one is refused 428 and a stale one 412, before anything is archived or written.
+    """
     try:
         body = json.loads(event.get("body") or "{}")
     except (json.JSONDecodeError, TypeError):
@@ -17470,6 +17482,7 @@ def _handle_governance_update(event: Dict[str, Any]) -> Dict[str, Any]:
     content = str(body.get("content") or "")
     change_summary = str(body.get("change_summary") or "").strip()
     governance_hash = str(body.get("governance_hash") or "").strip()
+    if_match = str(body.get("if_match") or "").strip().strip('"').lower()
 
     if not file_name:
         return _error(400, "file_name is required")
@@ -17506,6 +17519,26 @@ def _handle_governance_update(event: Dict[str, Any]) -> Dict[str, Any]:
         logger.exception("Failed to read existing governance file")
         return _error(500, f"Failed to read existing governance file for archival: {exc}")
 
+    # ENC-ISS-976: refuse a write that does not start from the live version.
+    live_hash = hashlib.sha256(existing_content).hexdigest() if existing_content is not None else ""
+    if live_hash and not if_match:
+        return _error(
+            428,
+            f"if_match is required to update {file_name}: send the content_hash of the live version you edited. "
+            "Nothing was written.",
+            file_name=file_name,
+            live_content_hash=live_hash,
+        )
+    if if_match and if_match != live_hash:
+        logger.warning("[GOVERNANCE] Refused stale update of %s: if_match=%s live=%s", uri, if_match[:64], live_hash)
+        return _error(
+            412,
+            f"{file_name} changed after the version you edited. Nothing was written. Read the live version, "
+            "apply your change to it, and send its content_hash as if_match.",
+            file_name=file_name,
+            live_content_hash=live_hash or None,
+        )
+
     if existing_content is not None:
         timestamp = _now_z().replace(":", "-")
         ext = pathlib.Path(file_name).suffix or ".md"
@@ -17522,7 +17555,7 @@ def _handle_governance_update(event: Dict[str, Any]) -> Dict[str, Any]:
                 Metadata={
                     "change_summary": _s3_metadata_safe(change_summary),
                     "archived_at": _now_z(),
-                    "previous_hash": hashlib.sha256(existing_content).hexdigest(),
+                    "previous_hash": live_hash,
                 },
             )
             logger.info("[GOVERNANCE] Archived %s -> s3://%s/%s", uri, S3_BUCKET, archive_key)
