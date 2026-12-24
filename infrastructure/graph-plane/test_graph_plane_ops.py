@@ -121,8 +121,13 @@ class ExportLoadTests(unittest.TestCase):
 
 
 class StatementRunTests(unittest.TestCase):
+    GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
+                 {"etype": "RELATES_TO", "s": "A", "e": "D"}]
+    left = 0
+
     def _fn(self, path_rows, walk_rows, probe=None, fail_probe=False):
         fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        outer = self
         seen = []
 
         def q(cypher, params=None, graph=None):
@@ -133,6 +138,8 @@ class StatementRunTests(unittest.TestCase):
                 return walk_rows
             if "queryNodes" in cypher:
                 return [{"vid": 1, "score": 1.0}, {"vid": 3, "score": 0.99}]
+            if cypher == "MATCH (n) RETURN count(n) AS c" or cypher == "MATCH ()-[r]->() RETURN count(r) AS c":
+                return [{"c": outer.left}]
             if cypher == ops.ID_PROBE:
                 if fail_probe:
                     raise RuntimeError("no id()")
@@ -144,21 +151,64 @@ class StatementRunTests(unittest.TestCase):
         return fn
 
     def test_passes_and_cleans_up(self):
-        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
-                      [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}])
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
         ev = ops.statement_run(fn, "abcdef123456")
         self.assertTrue(ev["passed"])
-        self.assertEqual(fn.seen[-1], "MATCH (n) DETACH DELETE n")
+        self.assertIn("MATCH (n) DETACH DELETE n", fn.seen)
+        self.assertEqual(ev["scratch_after_cleanup"], {"nodes": 0, "relationships": 0})
+        self.assertTrue(ev["scratch_empty"])
         self.assertIn("t83-0d", ev["graph"])
 
     def test_path_through_the_project_hub_fails(self):
         fn = self._fn([{"hops": 2, "ids": ["A", "P", "C"]}], [])
         self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"])
 
+    def test_the_walk_must_return_exactly_the_one_valid_answer(self):
+        # the old answer (the second of two tied paths) is now wrong, a missing edge is wrong, an extra edge is wrong
+        old = [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}]
+        for rows in (old, self.GOOD_WALK[:2], self.GOOD_WALK + [{"etype": "RELATES_TO", "s": "D", "e": "E"}], []):
+            fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], rows)
+            ev = ops.statement_run(fn, "abcdef123456")
+            self.assertFalse(ev["passed"], rows)
+            self.assertFalse([c for c in ev["checks"] if c["name"] == "pathway_walk_edge_triples"][0]["ok"])
+
+    def test_the_fixture_has_one_shortest_path_to_each_walk_target(self):
+        import re
+        edges = re.findall(r"\((\w)\)-\[:(RELATES_TO|PARENT_OF)\]->\((\w)\)", ops.FIXTURE)
+        adj = {}
+        for a, _t, b in edges:
+            a, b = a.upper(), b.upper()
+            adj.setdefault(a, set()).add(b)
+            adj.setdefault(b, set()).add(a)
+
+        def count(src, dst):
+            dist, ways, frontier = {src: 0}, {src: 1}, [src]
+            while frontier:
+                nxt = []
+                for u in frontier:
+                    for v in adj.get(u, ()):
+                        if v not in dist:
+                            dist[v] = dist[u] + 1
+                            ways[v] = 0
+                            nxt.append(v)
+                        if dist[v] == dist[u] + 1:
+                            ways[v] += ways[u]
+                frontier = nxt
+            return dist[dst], ways[dst]
+
+        self.assertEqual(count("A", "C"), (2, 1))
+        self.assertEqual(count("A", "D"), (1, 1))
+
+    def test_a_scratch_graph_left_non_empty_fails_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        self.left = 4
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertFalse(ev["scratch_empty"])
+
     def test_optional_probe_failure_does_not_fail_the_run(self):
         fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
-                      [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}],
-                      fail_probe=True)
+                      self.GOOD_WALK, fail_probe=True)
         ev = ops.statement_run(fn, "abcdef123456")
         self.assertTrue(ev["passed"])
         self.assertFalse([c for c in ev["checks"] if c["name"] == "id_of_relationship_probe"][0]["ok"])
@@ -313,6 +363,14 @@ class ShapesTests(unittest.TestCase):
         self.assertEqual(ops._fixture_value("rids"), [])
         self.assertEqual(ops._fixture_value("k"), 3)
         self.assertEqual(ops._fixture_value("project_id"), "x")
+        # typed, so the write statements are really tried (the first run sent the string "x" for every one of these)
+        self.assertIsInstance(ops._fixture_value("props"), dict)
+        for v in ops._fixture_value("props").values():
+            self.assertTrue(isinstance(v, (str, int, float, bool)) or (isinstance(v, list) and all(isinstance(i, str) for i in v)))
+        self.assertEqual(ops._fixture_value("tokens"), ["x"])
+        self.assertIsInstance(ops._fixture_value("offset"), int)
+        self.assertIsInstance(ops._fixture_value("page"), int)
+        self.assertIsInstance(ops._fixture_value("mu"), float)
         self.assertEqual(len(ops._fixture_value("embedding")), 8)
 
     def test_roundtrip_writes_with_the_replays_rewritten_statement(self):

@@ -135,10 +135,14 @@ FIXTURE = (
     "CREATE (p:Project {record_id: 'P', project_id: 'x'}), "
     "(a:Task {record_id: 'A', project_id: 'x'}), (b:Task {record_id: 'B', project_id: 'x'}), "
     "(c:Task {record_id: 'C', project_id: 'x'}), (d:Task {record_id: 'D', project_id: 'x'}), "
-    "(a)-[:RELATES_TO]->(b), (b)-[:RELATES_TO]->(c), (a)-[:RELATES_TO]->(d), (d)-[:PARENT_OF]->(c), "
-    "(a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
+    "(e:Task {record_id: 'E', project_id: 'x'}), "
+    "(a)-[:RELATES_TO]->(b), (b)-[:PARENT_OF]->(c), (a)-[:RELATES_TO]->(d), (d)-[:RELATES_TO]->(e), "
+    "(e)-[:PARENT_OF]->(c), (a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
 )
 ALLOWED = "RELATES_TO|PARENT_OF"
+# ENC-TSK-T85-0H. The fixture has ONE shortest path from A to C (A-B-C, 2 hops; A-D-E-C is 3 hops) and one to D (A-D), so
+# the engine has no tie to break and the walk's edge set is exactly this, in either engine.
+WALK_EXPECTED = {("RELATES_TO", "A", "B"), ("PARENT_OF", "B", "C"), ("RELATES_TO", "A", "D")}
 
 # graph_query_api/lambda_function.py, the non-Neo4j branch of the path search (about line 996)
 PATH_STATEMENT = (
@@ -186,15 +190,21 @@ GOLDEN_REL = "../../backend/lambda/graph_sync/golden_neo4j_statements_pre_seam_8
 NEO4J_ONLY = ("gds.", "db.index.fulltext", "SHOW ", "dbms.", "CREATE CONSTRAINT", "DROP CONSTRAINT", "CREATE INDEX",
               "CREATE VECTOR INDEX", "DROP INDEX", "db.labels", "db.relationshipTypes", "db.propertyKeys",
               "db.schema", "db.index.vector.queryNodes", "apoc.")
-LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch")
+LIST_NAMES = ("rows", "rids", "ids", "keys", "refs", "records", "targets", "labels", "types", "members", "batch",
+              "touched")
+MAP_NAMES = ("props", "properties")
 
 
 def _fixture_value(name: str) -> Any:
     n = name.lower().lstrip("_")
-    if n in ("k", "top_k", "limit", "max_depth", "depth", "n"):
+    if n in ("k", "top_k", "limit", "max_depth", "depth", "n", "offset", "page", "skip", "maxiter"):
         return 3
-    if n in ("threshold", "weight", "score", "alpha", "decay"):
+    if n in ("threshold", "weight", "score", "alpha", "decay", "default", "delta", "mu", "damping"):
         return 0.5
+    if n == "tokens":
+        return ["x"]
+    if n in MAP_NAMES:  # SET n += $props needs a map of primitives, not a string (ENC-TSK-T85-0H)
+        return {"title": "x", "status": "open", "priority": 1, "tags": ["a", "b"], "is_placeholder": False}
     if n in ("embedding", "query_embedding", "vec"):
         return [0.1] * 8
     if n.endswith("_ts") or n.startswith("t_") or n in ("now", "since", "cutoff", "ts"):
@@ -306,9 +316,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(_check(
             "pathway_walk_edge_triples", WALK_STATEMENT,
             lambda: fn.query(WALK_STATEMENT, {"rid": "A", "pid": "x", "rids": ["C", "D"]}),
-            lambda rows: {(r["etype"], r["s"], r["e"]) for r in rows} >= {
-                ("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C")}
-            and all(r["etype"] in ALLOWED.split("|") for r in rows)))
+            lambda rows: len(rows) == len(WALK_EXPECTED) and {(r["etype"], r["s"], r["e"]) for r in rows} == WALK_EXPECTED))
         checks.append(_check(
             "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
@@ -325,7 +333,18 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             fn.query("MATCH (n) DETACH DELETE n")
         except Exception as exc:  # noqa: BLE001
             evidence["cleanup_error"] = str(exc)[:200]
-    evidence["passed"] = all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+        # proof the scratch graph is empty (the key itself may remain: the function has no drop operation)
+        try:
+            n_nodes = fn.query("MATCH (n) RETURN count(n) AS c")
+            n_rels = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")
+            evidence["scratch_after_cleanup"] = {"nodes": n_nodes[0]["c"] if n_nodes else None,
+                                                 "relationships": n_rels[0]["c"] if n_rels else None}
+        except Exception as exc:  # noqa: BLE001
+            evidence["scratch_after_cleanup"] = {"error": str(exc)[:200]}
+    empty = evidence.get("scratch_after_cleanup", {})
+    evidence["scratch_empty"] = empty.get("nodes") == 0 and empty.get("relationships") == 0
+    evidence["passed"] = (all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+                          and evidence["scratch_empty"] and "cleanup_error" not in evidence)
     return evidence
 
 
