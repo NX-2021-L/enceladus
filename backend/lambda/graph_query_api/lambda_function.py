@@ -1473,6 +1473,13 @@ def _gds_repo(driver):
     return repo
 
 
+def _gds_skipped_on_engine(driver) -> Optional[str]:
+    """ENC-TSK-T85-0K: why the GDS arms of the graph signal are not tried, when the reason is the ENGINE: the GDS procedures do not exist
+    on FalkorDB, so nothing is sent (see _gds_repo) and the answer must SAY so rather than look like an empty or failed signal.
+    None for Neo4j, where the answer stays byte for byte what it was."""
+    return None if _gds_repo(driver) is not None else "skipped: gds_unsupported_on_engine"
+
+
 def _check_gds_available(driver) -> bool:
     """Probe gamma AuraDB for the GDS plugin. Cached for 5 minutes.
 
@@ -3515,6 +3522,9 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         f"(vector={len(vector_ranks)}, graph={len(graph_ranks)}, keyword={len(keyword_ranks)}; "
         f"graph_algo={graph_algorithm}; embedded={embedding_covered}/{len(top_fused)})"
     )
+    _gds_skip = _gds_skipped_on_engine(driver)
+    if _gds_skip:  # only on an engine without GDS; with Neo4j the summary is unchanged
+        summary = summary[:-1] + f"; gds={_gds_skip})"
 
     _sig_avail = {
         "vector": vector_available,
@@ -3605,6 +3615,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         "facets": facets,
         "facets_source": FACETS_SOURCE_FUSED,
         "keyword_source": keyword_source,
+        **({"graph_gds": _gds_skip} if _gds_skip else {}),  # ENC-TSK-T85-0K: said, never silent (absent with Neo4j)
     }
 # without forcing an import at module load time (deploy packages the helper at
 # the top level, so the import is deferred to _compute_query_embedding).
@@ -4454,6 +4465,14 @@ def _graph_operating_mode(gds_plugin_present: bool, projection: Dict[str, Any]) 
     return {"mode": "cypher_fallback", "reason": "gds_plugin_absent", "gds_plugin_present": False}
 
 
+def _graph_operating_mode_for_engine(driver, mode: Dict[str, Any]) -> Dict[str, Any]:
+    """ENC-TSK-T85-0K: on an engine without GDS the health says so (a reason of its own), not 'plugin absent'. Neo4j: unchanged."""
+    skip = _gds_skipped_on_engine(driver)
+    if skip and mode.get("mode") == "cypher_fallback":
+        return dict(mode, reason="gds_unsupported_on_engine")
+    return mode
+
+
 def _handle_health(event: Dict) -> Dict:
     """Handle GET /api/v1/tracker/graphsearch/health.
 
@@ -4501,7 +4520,7 @@ def _handle_health(event: Dict) -> Dict:
         except Exception:
             logger.warning("[WARNING] health standing-projection probe failed", exc_info=True)
 
-        graph_mode = _graph_operating_mode(gds_plugin_present, graph_projection)
+        graph_mode = _graph_operating_mode_for_engine(driver, _graph_operating_mode(gds_plugin_present, graph_projection))
         # ENC-TSK-S13 (N12): when inproc_ppr is the active mode the health ping also
         # warms the projection cache (N10 pings every 5 min, TTL is 10) and the
         # operating mode reports inproc_ppr; an unloadable cache keeps the old mode.

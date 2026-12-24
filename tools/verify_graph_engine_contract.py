@@ -51,8 +51,9 @@ PLANES = {
 }
 GRAPH_LAYER_MARKER = "io-kit-graph"
 ENGINE_VAR = "GRAPH_ENGINE"
-DUAL_WRITE_VAR = "GRAPH_DUAL_WRITE_GRAPH"  # ENC-TSK-T84-1G: guarded like the engine variable, on two callers only
-DUAL_WRITE_CALLERS = frozenset({"GraphSyncFunction", "GraphHealthMetricsFunction"})
+DUAL_WRITE_VAR = "GRAPH_DUAL_WRITE_GRAPH"  # ENC-TSK-T84-1G: guarded like the engine variable, on three callers only
+# ENC-TSK-T85-0J: the backup function reads the FalkorDB graph by the same key (the export), under the same stage condition.
+DUAL_WRITE_CALLERS = frozenset({"GraphSyncFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"})
 CONNECTION_PREFIX = "FALKORDB_"
 IMPLICIT_ENGINE = "neo4j"
 # Functions that open the graph through open_repository and read GRAPH_ENGINE (ENC-TSK-T84-0U): the engine sites exist on

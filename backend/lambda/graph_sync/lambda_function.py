@@ -2645,8 +2645,12 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             except Exception:  # noqa: BLE001
                 logger.exception("[ERROR] secondary marker for one record failed (primary unaffected)")
 
+    def _time_left_ms() -> float:
+        return float(context.get_remaining_time_in_millis())  # ENC-TSK-T85-0R: the second engine is skipped when too little is left
+
     repo = _graph_repo.bind_repository(driver, session_wrapper=_WaTimedSession, on_commit=_on_batch_commit,
                                        on_secondary=_on_secondary,
+                                       time_left_ms=_time_left_ms if hasattr(context, "get_remaining_time_in_millis") else None,
                                        batching=_GRAPH_BATCH_TX, state_property_hash=EMBEDDING_HASH_PROPERTY)
     if repo.batching:
         repo.prefetch_node_state(_wa_prefetch_keys(records))

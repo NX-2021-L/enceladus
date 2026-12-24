@@ -13089,6 +13089,11 @@
       "summary": "ENC-TSK-T75-0A (ENC-PLN-110 E-B4): feed_publisher no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line and the log-query pack still returns them; no alarm or dashboard read the series. No field added, renamed or removed."
     },
     {
+      "version": "2026-12-24.01",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
+    },
+    {
       "version": "2026-12-24.02",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed."
@@ -13134,6 +13139,11 @@
       "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     },
     {
+      "version": "2026-12-24.12",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U31 (production leg of ENC-TSK-U19, ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration and feed_query: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
       "version": "2026-12-24.13",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. The compute template's GraphEngineStage is written into GRAPH_ENGINE as is: at the stage dual-write Neo4j stays the primary engine (every read and write unchanged) and the replay turns on, with the function taken from FALKORDB_FUNCTION_NAME and the graph from GRAPH_DUAL_WRITE_GRAPH; GRAPH_DUAL_WRITE=on does the same by hand. The secondary wait is bounded: one budget (GRAPH_DUAL_WRITE_WAIT_S, default 2.0) per invocation, the sink never retries, stops before the next statement once the budget is used up, marks a record cut off midway failed, and its read timeout equals the wait, so the worst case added is the wait plus one statement call. The four secondary_* marker names are also listed as projection-only in governance_audit, convergence_telemetry and opensearch_indexer, which have no write_kind event-source filter (graph_sync, feed_publisher and appsync_feed_publisher are shielded by theirs). Off, nothing changes."
@@ -13172,6 +13182,26 @@
       "version": "2026-12-24.21",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0L and ENC-TSK-T85-0I (ENC-PLN-111 W2.3): two FalkorDB forms in graph_query_api, both behind the seam and only for an engine other than neo4j; with the engine at neo4j the statements are the pre-seam ones byte for byte. (1) The neighbours query (_query_neighbors) names its path (MATCH p = ..., relationships(p), min(length(p))) because FalkorDB rejected the pre-seam form (a path value inside collect); same rows, same nearest-first order, same cap of 8 path variants, same direction, type and weight filters. (2) The flow-weight watermark write (flow_weight_refresh._set_watermark) stores the epoch-ms it already holds instead of datetime(), which FalkorDB does not know. New stdlib module falkordb_forms.py holds both texts so the plane script runs the same text against gamma. No new action, no setting, no response field changes."
+    },
+    {
+      "version": "2026-12-24.22",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0J (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg of ENC-TSK-U25-0A to 0H, server half: registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule."
+    },
+    {
+      "version": "2026-12-24.23",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J."
+    },
+    {
+      "version": "2026-12-24.24",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0R (ENC-PLN-111 W2.3): graph_sync dual-write time guard: before each call to the second engine the repository compares the time the invocation has left (context.get_remaining_time_in_millis) with 2 x the wait + 2 s connect + 3 s margin (15 s at a wait of 5.0 s); with less left the second engine is skipped and the record carries the failed secondary marker with the reason 'skipped, no time left' (secondary_projection_error). The primary outcome and the Neo4j statements are unchanged; a context without a clock changes nothing. No new action, setting or field."
+    },
+    {
+      "version": "2026-12-24.25",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0K and ENC-TSK-T85-0J (ENC-PLN-111 W2.3): graph_query_api: on an engine without graph data science (FalkorDB) the hybrid answer says the GDS arms were skipped (summary suffix 'gds=skipped: gds_unsupported_on_engine', a graph_gds field, health graph_mode reason gds_unsupported_on_engine); with Neo4j, including dual-write, answers are unchanged. The FalkorDB flow-weight statements (reinforcement by triple, decay of untouched edges) now live in falkordb_forms.py. Environment: GRAPH_SIGNAL_MODE=cypher_fallback on the GAMMA query function only (production unset, its code default is already cypher_fallback). neo4j_backup: can export the FalkorDB graph: the engine comes from the invocation (event source_engine=falkordb, accepted only where FALKORDB_FUNCTION_NAME is set) or from the stage falkordb; pages by id(), sized by the answer size (halved near 6 MB, a refused page repeated with half the rows, a single row too large fails loudly); counts before and after, distinct ids, relationship end keys against the node file; a failed consistency check is repeated once; written under neo4j-backups/<env>/falkordb/ with its own latest.json; manifest gains source.engine, consistency and resources (FalkorDB exports only). The Neo4j export (keys, statements, manifest, metric) is unchanged. Environment: GRAPH_DUAL_WRITE_GRAPH on the backup function, only where the stage is not neo4j. The freshness metric (EnceladusBackup/Neo4jSnapshotSucceeded, dimension Env, the existing alarm) is now sent only by the nightly of the stage's own primary engine, for an event that does not name source_engine; an invocation that names source_engine never sends it, for either engine. Gamma, only while the graph stage is not neo4j: a second EventBridge rule (enceladus-neo4j-backup-second-gamma, 04:20 UTC, one hour after the primary's 03:20) invokes the backup function with a fixed input for the engine that is NOT the primary (falkordb at dual-write, neo4j at falkordb), and one Lambda permission for exactly that rule. Production and gamma at stage neo4j render no new resource."
     },
     {
       "version": "2026-12-24.26",

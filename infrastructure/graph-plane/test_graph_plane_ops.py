@@ -381,6 +381,15 @@ class ExportLoadTests(unittest.TestCase):
 
 
 class StatementRunTests(unittest.TestCase):
+    def setUp(self):
+        from unittest import mock
+        p = mock.patch.object(ops, "repair_shape_checks", lambda fn: [])  # their own class below runs them against an emulated engine
+        p.start()
+        self.addCleanup(p.stop)
+        p2 = mock.patch.object(ops, "export_page_checks", lambda fn: [])  # ENC-TSK-T85-0J: its own class runs them against an emulated engine
+        p2.start()
+        self.addCleanup(p2.stop)
+
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
 
@@ -394,6 +403,35 @@ class StatementRunTests(unittest.TestCase):
                                                       for p in sorted(v["paths"])]}
                 for k, v in sorted(want.items(), key=lambda kv: (kv[1]["dist"], kv[0]))]
         return self.neighbor_tamper(rows) if self.neighbor_tamper else rows
+    flow_state = None
+    flow_decays_touched = False  # a broken engine/statement for the negative test
+
+    def flow_engine(self, cypher, params):
+        """The flow-weight statements on a tiny model of the FlowT scratch edges; None for any other statement."""
+        if cypher == ops.FLOW_EDGES:
+            self.flow_state = {("FA", "RELATED_TO", "FB"): None, ("FC", "RELATED_TO", "FD"): None, ("FE", "OTHER_KIND", "FF"): None}
+            return []
+        if cypher in (ops.FLOW_SEED, "MATCH (n:FlowT) DETACH DELETE n"):
+            return []
+        forms = ops._falkordb_forms()
+        if cypher == forms.REINFORCEMENT_TRIPLES_CYPHER:
+            for r in params["rows"]:
+                k = (r["src"], r["rtype"], r["dst"])
+                if k in self.flow_state:
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w + params["delta"] * r["flow"] - params["mu"] * w
+            return []
+        if cypher == forms.decay_cypher("RELATED_TO"):
+            for k in self.flow_state:
+                triple = "|".join(k)
+                if k[1] == "RELATED_TO" and (self.flow_decays_touched or triple not in params["touched"]):
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w * (1 - params["mu"])
+            return []
+        if cypher == ops.FLOW_READ:
+            return [{"s": k[0], "t": k[1], "e": k[2], "w": v} for k, v in self.flow_state.items()]
+        return None
+
     GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
                  {"etype": "RELATES_TO", "s": "A", "e": "D"}]
     left = 0
@@ -406,8 +444,11 @@ class StatementRunTests(unittest.TestCase):
 
         def q(cypher, params=None, graph=None):
             seen.append(cypher)
-            if cypher == ops.PATH_STATEMENT:
+            if cypher in (ops.PATH_STATEMENT, ops.PATH_STATEMENT_DEPTH_9):
                 return path_rows
+            flow = outer.flow_engine(cypher, params)
+            if flow is not None:
+                return flow
             if cypher == ops.WALK_STATEMENT:
                 return walk_rows
             if cypher.startswith("MATCH p = (start)"):
@@ -447,6 +488,68 @@ class StatementRunTests(unittest.TestCase):
         names = {c["name"]: c["ok"] for c in ev["checks"]}
         for n in ("neighbors_falkordb_both", "neighbors_falkordb_outgoing_typed", "watermark_write_without_datetime"):
             self.assertTrue(names[n], n)
+
+    def test_flow_weight_and_depth_9_checks_pass_on_the_reference_model(self):
+        ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        names = {c["name"]: c for c in ev["checks"]}
+        for n in ("flow_weight_reinforcement_by_triple_readback", "flow_weight_decay_untouched_only_readback", "path_search_depth_9"):
+            self.assertTrue(names[n]["ok"] and names[n]["required"], n)
+        self.assertTrue(ev["passed"])
+
+    def test_the_lookup_cost_check_is_informative_and_reports_both_forms(self):
+        calls = []
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: calls.append(c) or []
+        ev = ops._falkordb_forms()
+        c = ops.lookup_cost_check(fn, ev)
+        self.assertFalse(c["required"])
+        self.assertTrue(c["ok"])
+        r = c["rows"][0]
+        for k in ("reinforcement_unlabelled_ms", "reinforcement_labelled_ms", "neighbours_ms", "index", "per_row_unlabelled_ms"):
+            self.assertIn(k, r)
+        self.assertTrue(any("(a:`LookupT`" in x or "(a:LookupT" in x for x in calls))      # the labelled form was run
+        self.assertTrue(any("(a {record_id: row.src})" in x for x in calls))              # and the one the function sends
+        self.assertTrue(any("CREATE INDEX FOR (n:LookupT)" in x for x in calls))
+        self.assertEqual(calls[-1], "MATCH (n:LookupT) DETACH DELETE n")
+
+    def test_a_lookup_cost_check_that_breaks_never_fails_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        orig = fn.query
+
+        def q(cypher, params=None, graph=None):
+            if "LookupT" in cypher:
+                raise RuntimeError("engine said no")
+            return orig(cypher, params, graph)
+
+        fn.query = q
+        ev = ops.statement_run(fn, "abcdef123456")
+        c = [x for x in ev["checks"] if x["name"] == "flow_weight_lookup_cost_informative"][0]
+        self.assertFalse(c["ok"])
+        self.assertFalse(c["required"])
+        self.assertTrue(ev["passed"])
+
+    def test_a_decay_that_hits_the_touched_edge_fails_the_run(self):
+        self.flow_decays_touched = True
+        try:
+            ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        finally:
+            self.flow_decays_touched = False
+        names = {c["name"]: c["ok"] for c in ev["checks"]}
+        self.assertFalse(names["flow_weight_decay_untouched_only_readback"])
+        self.assertTrue(names["flow_weight_reinforcement_by_triple_readback"])
+        self.assertFalse(ev["passed"])
+
+    def test_the_code_sends_the_texts_the_plane_proves(self):
+        import importlib.util
+        import os
+        here = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_query_api")
+        forms = ops._falkordb_forms()
+        src = open(os.path.join(here, "flow_weight_refresh.py")).read()
+        self.assertIn("_fforms.REINFORCEMENT_TRIPLES_CYPHER", src)
+        self.assertIn("_fforms.decay_cypher(edge_union)", src)
+        self.assertIn("decay(", "decay(")  # the texts themselves live in falkordb_forms only
+        self.assertNotIn("(s.record_id + '|' + type(r)", src)
+        self.assertIn("WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched", forms.decay_cypher("X"))
 
     def test_a_wrong_neighbours_answer_fails_the_run(self):
         def extra_path(rows):
@@ -787,6 +890,8 @@ class DualWriteFormTests(unittest.TestCase):
             pass
 
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
         self.assertTrue(ops.statement_run(fn, "abcdef123456")["passed"])
         base = fn.query
@@ -804,6 +909,8 @@ class DualWriteFormTests(unittest.TestCase):
 
     def test_accepted_without_a_matching_read_back_fails_the_run(self):
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
                           ("embedding_set", [{"has": False, "hash": None}]),
                           ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
@@ -990,6 +1097,26 @@ class FunctionSinkTests(unittest.TestCase):
             ops.emit("probe", "rid", {"a": 1}, None, out=io.StringIO(), sink="log-group")
 
 
+class _FakeTime:
+    """A clock that only moves when the code sleeps: the wait loops run in no real time."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def clock(self):
+        return self.now
+
+
+def _vec_rows(status_by_label):
+    return [{"label": l, "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": st}
+            for l, st in status_by_label.items()]
+
+
 class EnsureIndexesTests(unittest.TestCase):
     def test_spec_is_derived_from_the_code_that_writes_embeddings(self):
         spec = ops.derived_index_spec()
@@ -1011,7 +1138,8 @@ class EnsureIndexesTests(unittest.TestCase):
 
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
         fn.query = q
-        ev = ops.ensure_vector_indexes(fn)
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
         out = {r["label"]: r["outcome"] for r in ev["indexes"]}
         self.assertEqual(out["Task"], "created")
         self.assertEqual(out["Issue"], "already_existed")
@@ -1020,17 +1148,957 @@ class EnsureIndexesTests(unittest.TestCase):
         self.assertTrue(all("dimension: 256, similarityFunction: 'cosine'" in c
                             for c in calls if c.startswith("CREATE VECTOR INDEX")))
 
-    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+    LABELS = ("Task", "Issue", "Feature", "Plan", "Lesson", "Document")
+
+    def _fn(self, statuses_by_read):
+        """db.indexes() answers statuses_by_read[i] on its i-th read (the last one repeats); CREATE says the index already exists."""
+        reads = []
+
+        def q(c, p=None, graph=None):
+            if c.startswith("CREATE VECTOR"):
+                raise RuntimeError("Index already exists")
+            if c == "CALL db.indexes()":
+                reads.append(1)
+                return _vec_rows(statuses_by_read[min(len(reads), len(statuses_by_read)) - 1])
+            raise AssertionError(c)
+
         fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
-        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("Index already exists")) \
-            if c.startswith("CREATE VECTOR") else []
-        ev = ops.ensure_vector_indexes(fn)
+        fn.query = q
+        fn.reads = reads
+        return fn
+
+    def test_all_created_or_existing_passes_and_a_rerun_is_the_same(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        fn, ft = self._fn([ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
         self.assertTrue(ev["passed"])
         self.assertEqual({r["outcome"] for r in ev["indexes"]}, {"already_existed"})
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (1, 0.0))
+
+    def test_an_index_that_becomes_ready_on_the_third_read_passes_and_the_wait_is_in_the_evidence(self):
+        ready = {l: "OPERATIONAL" for l in self.LABELS}
+        building = dict(ready, Task="[Indexing] 0/5114: UNDER CONSTRUCTION")
+        fn, ft = self._fn([building, building, ready]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertTrue(ev["passed"])
+        self.assertEqual((ev["wait"]["reads"], ev["wait"]["waited_s"]), (3, 6.0))
+        self.assertEqual(ev["not_operational_after_wait"], [])
+
+    def test_an_index_that_never_becomes_ready_fails_and_is_named_with_its_status(self):
+        building = {l: "OPERATIONAL" for l in self.LABELS}
+        building["Task"] = "[Indexing] 0/5114: UNDER CONSTRUCTION"
+        fn, ft = self._fn([building]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=30.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])  # every create was fine; the index is not ready
+        self.assertEqual(ev["not_operational_after_wait"], [{"label": "Task", "property": "embedding",
+                                                             "status": "[Indexing] 0/5114: UNDER CONSTRUCTION"}])
+        self.assertEqual(ev["wait"]["limit_s"], 30.0)
+        self.assertGreaterEqual(ev["wait"]["waited_s"], 30.0)
+        self.assertLessEqual(max(ft.sleeps), ops.INDEX_WAIT_STEP_S)
+
+    def test_an_index_missing_from_the_engines_list_is_not_ready(self):
+        fn, ft = self._fn([{l: "OPERATIONAL" for l in self.LABELS if l != "Plan"}]), _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, wait_s=6.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["not_operational_after_wait"][0]["label"], "Plan")
+
+    def test_an_unreadable_list_fails(self):
+        fn = ops.GraphFunction("gamma", "g", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: (_ for _ in ()).throw(RuntimeError("down")) if c == "CALL db.indexes()" else []
+        ft = _FakeTime()
+        ev = ops.ensure_vector_indexes(fn, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(len(ev["not_operational_after_wait"]), 6)
 
     def test_cli_accepts_only_gamma(self):
         with self.assertRaises(SystemExit):
             ops.main(["ensure-vector-indexes", "--plane", "prod", "--graph", "g"])
+
+
+class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vector-index class above: a repeated class name hides the first
+    """ENC-TSK-T85-0O: ordinary indexes on FalkorDB, derived from the seam's own statements and the source schema."""
+
+    def _golden(self):
+        import os
+        return ops.load_shapes(os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), ops.GOLDEN_REL))
+
+    def test_lookup_keys_are_derived_from_node_patterns_and_where_equalities_only(self):
+        shapes = [
+            {"text": "MERGE (n:Task {record_id: $rid}) SET n.status = $s, n.embedding = $e ON CREATE SET n.placeholder_created_at = $now",
+             "params": [], "callers": ["a.one"]},
+            {"text": "MATCH (a:Task) WHERE a.record_id = $x AND a.is_placeholder = false MATCH (b:Issue) WHERE b.record_id = $y "
+                     "SET b.title = $t RETURN a", "params": [], "callers": ["a.two"]},
+            {"text": "MATCH (s {record_id: $a}), (t {record_id: $b}) MERGE (s)-[r:X]->(t)", "params": [], "callers": ["a.edge"]},
+            {"text": "MATCH (p:Project {project_id: $pid}) RETURN p", "params": [], "callers": ["a.three"]},
+            {"text": "CALL gds.graph.exists($name) YIELD exists", "params": [], "callers": ["a.gds"]},
+        ]
+        keys, unlabelled = ops.derived_lookup_keys(shapes)
+        self.assertEqual(sorted(keys), [("Issue", "record_id"), ("Project", "project_id"), ("Task", "record_id")])
+        self.assertEqual(keys[("Task", "record_id")], ["a.one", "a.two"])
+        # a SET target is not a lookup, and neither is an equality with a literal
+        for k in (("Task", "status"), ("Task", "embedding"), ("Task", "placeholder_created_at"), ("Issue", "title"),
+                  ("Task", "is_placeholder")):
+            self.assertNotIn(k, keys, k)
+        # a label-less lookup cannot be served by a label index: reported, never indexed
+        self.assertEqual([u["property"] for u in unlabelled], ["record_id", "record_id"])
+        self.assertEqual({u["caller"] for u in unlabelled}, {"a.edge"})
+
+    def test_the_real_golden_statements_give_the_keys_the_seam_looks_nodes_up_by(self):
+        keys, unlabelled = ops.derived_lookup_keys(self._golden())
+        for must in (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                     ("Lesson", "record_id"), ("Document", "record_id"), ("Recipe", "record_id"), ("RecipeRun", "record_id"),
+                     ("AgentSession", "record_id"), ("Project", "project_id")):
+            self.assertIn(must, keys, must)
+        for never in (("Task", "status"), ("Task", "embedding"), ("Task", "embedding_text_hash"), ("Task", "placeholder_created_at"),
+                      ("RecipeRun", "gate_step_id")):
+            self.assertNotIn(never, keys, never)
+        self.assertTrue(unlabelled)  # e.g. the relationship upsert's (s {record_id: $source_id}): scans every node
+
+    def test_the_source_schema_adds_its_keys(self):
+        summary = ops.summarize_schema(SOURCE_SCHEMA)
+        self.assertEqual(ops.source_lookup_keys(summary), {("Task", "record_id"): "export schema", ("Issue", "status"): "export schema"})
+
+    class _E(ops.GraphFunction):
+        """An engine with a label index list, `indexing` polls before an index turns operational."""
+
+        def __init__(self, nodes=5, existing=(), indexing_polls=0, fail=None):
+            super().__init__("gamma", "g", invoke=lambda p: {})
+            self.nodes, self.indexes, self.polls, self.fail, self.log = nodes, [dict(i) for i in existing], indexing_polls, fail, []
+            self._left = {}
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher == "MATCH (n) RETURN count(n) AS c":
+                return [{"c": self.nodes}]
+            if cypher == "CALL db.indexes()":
+                for i in self.indexes:
+                    key = (i["label"], tuple(i["properties"]))
+                    if i.get("status") == "UNDER CONSTRUCTION":
+                        self._left[key] = self._left.get(key, self.polls) - 1
+                        if self._left[key] < 0:
+                            i["status"] = "OPERATIONAL"
+                return [dict(i) for i in self.indexes]
+            if cypher.startswith("CREATE INDEX FOR"):
+                import re as _re
+                label, prop = _re.search(r"\(n:`(\w+)`\) ON \(n\.`(\w+)`\)", cypher).groups()
+                if self.fail and (label, prop) in self.fail:
+                    raise RuntimeError(self.fail[(label, prop)])
+                if any(i["label"] == label and prop in i["properties"] for i in self.indexes):
+                    raise RuntimeError("Attribute '" + prop + "' is already indexed")
+                # the engine returns ONE row per label: properties a list, types a map by property; a new index on the label sets the
+                # whole row back to under construction (the vector index on it included)
+                row = next((i for i in self.indexes if i["label"] == label), None)
+                if row is None:
+                    row = {"label": label, "properties": [], "types": {}, "status": "OPERATIONAL"}
+                    self.indexes.append(row)
+                row["properties"] = list(row["properties"]) + [prop]
+                row["types"] = {**row["types"], prop: ["RANGE"]}
+                if self.polls:
+                    row["status"] = "UNDER CONSTRUCTION"
+                    self._left.pop((row["label"], tuple(row["properties"][:-1])), None)
+                return []
+            if cypher.startswith("MATCH (n:") and "IS NOT NULL" in cypher:
+                return [{"v": "T1"}]
+            if cypher.startswith("MATCH (n:") and "RETURN count(n) AS c" in cypher:
+                return [{"c": 1}]
+            raise AssertionError(cypher)
+
+    def test_one_merged_row_per_label_each_function_judges_its_own_property(self):
+        row = {"label": "Task", "properties": ["embedding", "record_id"],
+               "types": {"embedding": ["VECTOR"], "record_id": ["RANGE"]}, "status": "OPERATIONAL"}
+        vec_only = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        both = {"label": "Task", "properties": ["x"], "types": {"x": ["RANGE", "VECTOR"]}, "status": "OPERATIONAL"}
+        self.assertIs(ops._covers([row], "Task", "record_id"), row)            # (a) both found on the same row
+        self.assertIs(ops._vector_row([row], "Task", "embedding"), row)
+        self.assertIsNone(ops._vector_row([row], "Task", "record_id"))
+        self.assertIsNone(ops._covers([row], "Task", "embedding"))
+        self.assertIsNone(ops._covers([vec_only], "Task", "record_id"))        # (b) a vector index alone does not cover a lookup
+        self.assertIs(ops._covers([both], "Task", "x"), both)                  # (d) one property with both types
+        self.assertIs(ops._vector_row([both], "Task", "x"), both)
+
+    def test_apply_on_a_graph_that_already_has_the_vector_index_ends_green_and_a_dry_run_sees_the_missing_one(self):
+        vec = {"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}, "status": "OPERATIONAL"}
+        e = self._E(existing=[vec], indexing_polls=1)
+        dry = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in dry["missing_before"]])      # the vector index is not mistaken for a record_id index
+        ft = _FakeTime()
+        e2 = self._E(existing=[vec], indexing_polls=1)
+        ev = ops.ensure_indexes(e2, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)   # (c)
+        self.assertTrue(ev["passed"], ev.get("not_operational_after_wait"))
+        task_rows = [r for r in ev["indexes_after"] if r["label"] == "Task"]
+        self.assertEqual(len(task_rows), 1)
+        self.assertEqual(task_rows[0]["properties"], ["embedding", "record_id"])
+        self.assertEqual(task_rows[0]["types"], {"embedding": ["VECTOR"], "record_id": ["RANGE"]})
+
+    SHAPES = [{"text": "MERGE (n:Task {record_id: $rid}) SET n.x = $x", "params": [], "callers": ["gs.a"]},
+              {"text": "MATCH (p:Project {project_id: $p}) RETURN p", "params": [], "callers": ["gs.b"]}]
+
+    def test_a_dry_run_reports_and_creates_nothing(self):
+        e = self._E()
+        ev = ops.ensure_indexes(e, self.SHAPES)
+        self.assertIsNone(ev["passed"])
+        self.assertEqual([m["label"] for m in ev["missing_before"]], ["Project", "Task"])
+        self.assertFalse([c for c in e.log if c.startswith("CREATE")])
+        self.assertIsNotNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_apply_creates_the_missing_ones_waits_until_operational_and_times_before_and_after(self):
+        e = self._E(indexing_polls=2)
+        ft = _FakeTime()
+        waits = ft.sleeps
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertTrue(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "created"])
+        self.assertTrue(waits)  # it polled db.indexes() until the indexes were operational
+        self.assertEqual(ev["not_operational_after_wait"], [])
+        self.assertIn("ms_min", ev["timing_before"])
+        self.assertIn("ms_min", ev["timing_after"])
+        self.assertEqual(ev["timing_before"]["key"], ev["timing_after"]["key"])
+
+    def test_apply_is_idempotent_and_finds_what_the_adapter_made(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["RANGE"]}, "status": "OPERATIONAL"}]
+        e = self._E(existing=existing)
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertEqual([c["label"] for c in ev["created"]], ["Project"])  # Task was present: not touched
+        self.assertTrue(ev["passed"])
+        again = ops.ensure_indexes(e, self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertEqual(again["created"], [])
+        self.assertTrue(again["passed"])
+
+    def test_an_error_or_an_index_that_never_turns_operational_is_red(self):
+        e = self._E(fail={("Task", "record_id"): "boom"})
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(e, self.SHAPES, apply=True, wait_s=2.0, sleep=ft.sleep, clock=ft.clock)
+        self.assertFalse(ev["passed"])
+        self.assertEqual([c["outcome"] for c in ev["created"]], ["created", "error"])
+        slow = self._E(indexing_polls=10 ** 6)
+        ft2 = _FakeTime()
+        ev2 = ops.ensure_indexes(slow, self.SHAPES, apply=True, wait_s=6.0, sleep=ft2.sleep, clock=ft2.clock)
+        self.assertFalse(ev2["passed"])
+        self.assertEqual(len(ev2["not_operational_after_wait"]), 2)
+
+    def test_a_vector_or_fulltext_index_does_not_count_as_a_lookup_index(self):
+        existing = [{"label": "Task", "properties": ["record_id"], "types": {"record_id": ["VECTOR"]}, "status": "OPERATIONAL"}]
+        ev = ops.ensure_indexes(self._E(existing=existing), self.SHAPES)
+        self.assertIn("Task", [m["label"] for m in ev["missing_before"]])
+
+    def test_an_empty_graph_has_no_timing(self):
+        ft = _FakeTime()
+        ev = ops.ensure_indexes(self._E(nodes=0), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock)
+        self.assertIsNone(ev["timing_before"])
+        self.assertNotIn("timing_after", ev)
+
+    def test_the_source_schema_is_read_with_the_same_integrity_checks(self):
+        s3 = _export()
+        summary = ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+        self.assertTrue(summary["available"])
+        key = _run_prefix(s3) + "schema.json"
+        s3.files[key] = s3.files[key] + b" "
+        with self.assertRaises(ops.ExportFormatError):
+            ops.read_source_schema(s3, "b", "neo4j-backups/gamma/")
+
+    def test_the_cli_is_gamma_only_and_ensure_indexes_is_an_evidence_command(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["ensure-indexes", "--plane", "prod", "--graph", "g"])
+        self.assertIn("ensure-indexes", ops.EVIDENCE_COMMANDS)
+
+    def test_the_cli_reads_the_export_unless_told_not_to(self):
+        sent = []
+        orig = ops.GraphFunction._boto_invoke
+
+        def invoke(self, payload):
+            sent.append(payload)
+            return {"header": [], "rows": []}
+
+        ops.GraphFunction._boto_invoke = invoke
+        try:
+            import types
+            reads = []
+
+            class _S3Gone:
+                def get_object(self, **kw):
+                    reads.append(kw["Key"])
+                    raise RuntimeError("AccessDenied")
+
+            sys.modules["boto3"] = types.SimpleNamespace(client=lambda n: _S3Gone())
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus"]), 2)  # reads latest.json: refused
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])
+            self.assertEqual(ops.main(["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--golden-only"]), 0)
+            self.assertEqual(reads, ["neo4j-backups/gamma/latest.json"])  # --golden-only reads nothing from S3
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+            sys.modules.pop("boto3", None)
+
+
+class EdgeLabelCensusTests(unittest.TestCase):
+    """ENC-TSK-T85-0P: before graph_sync names the inferred label on both ends of an edge, the dry run counts the nodes it would skip."""
+
+    def _ev(self, nodes):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        return ops.export_load(_Fn(GOOD), _export(node_rows=rows, rel_rows=[]), "b", "neo4j-backups/gamma/", "r", dry_run=True)["edge_label_census"]
+
+    def test_a_clean_graph_is_zero(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+                      (["Component"], {"record_id": "comp-x"}), (["Document"], {"record_id": "DOC-AB12"}),
+                      (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A02"})])
+        self.assertTrue(c["zero"])
+        self.assertEqual((c["nodes"], c["inferred_label_matches"], c["nodes_without_record_id"]), (6, 5, 1))
+        self.assertEqual(c["label_differs_total"], 0)
+
+    def test_a_differing_label_is_counted_per_pair_without_ids(self):
+        c = self._ev([(["Issue"], {"record_id": "ENC-TSK-A01"}), (["Issue"], {"record_id": "ENC-TSK-A02"}),
+                      (["Plan"], {"record_id": "ENC-TSK-A03"}), (["Task"], {"record_id": "ENC-TSK-A04"})])
+        self.assertEqual(c["label_differs_from_inferred"], {"Issue -> Task": 2, "Plan -> Task": 1})
+        self.assertEqual(c["label_differs_total"], 3)
+        self.assertFalse(c["zero"])
+        self.assertNotIn("ENC-TSK-A01", json.dumps(c))
+
+    def test_one_record_id_under_two_labels_is_counted_and_an_id_with_no_inference_is_listed_by_label(self):
+        c = self._ev([(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task", "Extra"], {"record_id": "ENC-TSK-A01"}),
+                      (["Widget"], {"record_id": "weird"})])
+        self.assertEqual(c["record_ids_under_more_than_one_label"], 1)
+        self.assertEqual(c["no_label_inferred_by_label"], {"Widget": 1})
+        self.assertFalse(c["zero"])
+
+    def test_the_copy_of_the_inference_equals_graph_syncs_function_on_every_id_shape(self):
+        import importlib.util
+        import os
+        import sys
+        gs_dir = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_sync")
+        spec = importlib.util.spec_from_file_location("graph_sync_for_census_parity", os.path.join(gs_dir, "lambda_function.py"))
+        gs = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, gs_dir)
+        try:
+            spec.loader.exec_module(gs)
+        finally:
+            sys.path.remove(gs_dir)
+        self.assertEqual(ops._ID_PREFIX_TO_LABEL, gs.ID_PREFIX_TO_LABEL)
+        ids = ["", "ENC-TSK-A01", "ENC-ISS-1", "ENC-FTR-9", "ENC-PLN-1", "ENC-LSN-1", "ENC-DOC-1", "DOC-ABC", "doc-abc", "comp-x",
+               "COMP-X", "CRED-0f", "ENC-SES-029", "ENC-AGT-1", "ENC-GEN-1", "DVP-REC-1", "DVP-RUN-1", "DVP-DPL-1", "ENC-xyz-1",
+               "LEGACYFLAT", "a-b", "-", "ENC-tsk-1", "x'; DROP"]
+        for rid in ids:
+            self.assertEqual(ops.infer_label_from_id(rid), gs._infer_label_from_id(rid), rid)
+
+
+class CompareGraphsTests(unittest.TestCase):
+    """ENC-TSK-T85-0Q: the loaded graph against a verified export, read only, counts and sha256 only, no ids in the output."""
+
+    NODES = [(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task"], {"record_id": "ENC-TSK-A02"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+             (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A03"})]
+    # (type, start node index, end node index) in NODES
+    RELS = [("RELATED_TO", 0, 1), ("BELONGS_TO", 0, 3), ("RELATED_TO", 1, 2)]
+
+    def _s3(self, rels=None):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", {}, self.NODES[a][0], self.NODES[b][0])
+                 for n, (t, a, b) in enumerate(rels if rels is not None else self.RELS)]
+        return _export(node_rows=rows, rel_rows=rrows)
+
+    class _Fake:
+        graph = "g"
+
+        def __init__(self, nodes, rels, nodelist=None, rel_props=None, no_properties=False):
+            self.nodes, self.rels, self.log = list(nodes), list(rels), []
+            self.nodelist = nodelist
+            self.rel_props = rel_props or {}
+            self.no_properties = no_properties
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher.startswith("MATCH (n) RETURN labels(n)"):
+                if "properties(n)" in cypher and self.no_properties:
+                    raise RuntimeError("Unknown function 'properties'")
+                return [{"l": l, "r": p.get("record_id"), "p": p.get("project_id"), "pr": dict(p)}
+                        for l, p in self.nodes[params["skip"]:params["skip"] + params["n"]]]
+            if cypher.startswith("MATCH (a)-[r]->(b)"):
+                nl = self.nodelist or self.nodes
+                rows = [{"t": t, "al": nl[a][0], "ar": nl[a][1].get("record_id"), "ap": nl[a][1].get("project_id"),
+                         "bl": nl[b][0], "br": nl[b][1].get("record_id"), "bp": nl[b][1].get("project_id"),
+                         "pr": dict(self.rel_props.get((t, a, b), {}))} for t, a, b in self.rels]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            raise AssertionError(cypher)
+
+    def _same(self):
+        return self._Fake(self.NODES, self.RELS)
+
+    def _run(self, fn, s3=None, page=2000):
+        return ops.compare_graphs(fn, s3 or self._s3(), "b", "neo4j-backups/gamma/", "r", page=page, node_page=page)
+
+    def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
+        fn = self._same()
+        ev = self._run(fn, page=2)  # 5 nodes and 3 relationships in pages of 2
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["totals"]["nodes"], {"export": 5, "falkordb": 5, "missing": 0, "extra": 0})
+        self.assertEqual(ev["totals"]["relationships"], {"export": 3, "falkordb": 3, "missing": 0, "extra": 0})
+        self.assertEqual(ev["per_label"]["Task"]["sha256_export"], ev["per_label"]["Task"]["sha256_falkordb"])
+        self.assertEqual(ev["per_type"]["RELATED_TO"]["sha256_export"], ev["per_type"]["RELATED_TO"]["sha256_falkordb"])
+        self.assertEqual((ev["timing"]["calls"], ev["timing"]["by"]), (5, {"nodes": 3, "relationships": 2}))
+
+        text = json.dumps(ev)
+        for ident in ("ENC-TSK-A01", "ENC-ISS-A01", "enceladus\""):
+            self.assertNotIn(ident, text)
+        self.assertTrue(all(not c.lstrip().upper().startswith(("CREATE", "MERGE", "DELETE", "SET", "DROP")) for c in fn.log))  # read only
+
+    def test_a_missing_and_an_extra_node_that_offset_are_still_caught(self):
+        nodes = [n for n in self.NODES if n[1].get("record_id") != "ENC-TSK-A02"] + [(["Task"], {"record_id": "ENC-TSK-ZZZ"})]
+        ev = self._run(self._Fake(nodes, [], nodelist=nodes))
+        t = ev["per_label"]["Task"]
+        self.assertEqual((t["export"], t["falkordb"], t["missing"], t["extra"]), (3, 3, 1, 1))  # the counts agree; the ids do not
+        self.assertNotEqual(t["sha256_export"], t["sha256_falkordb"])
+        self.assertFalse(ev["nodes_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_missing_and_an_extra_relationship_of_the_same_type_that_offset_are_still_caught(self):
+        # same type, same count; the falkordb RELATED_TO joins other nodes (0 -> 2 instead of 1 -> 2)
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 0, 1), ("BELONGS_TO", 0, 3), ("RELATED_TO", 0, 2)]))
+        r = ev["per_type"]["RELATED_TO"]
+        self.assertEqual((r["export"], r["falkordb"], r["missing"], r["extra"]), (2, 2, 1, 1))
+        self.assertNotEqual(r["sha256_export"], r["sha256_falkordb"])
+        self.assertTrue(ev["nodes_agree"])
+        self.assertFalse(ev["relationships_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_duplicate_relationship_on_one_side_shows(self):
+        ev = self._run(self._Fake(self.NODES, self.RELS + [("RELATED_TO", 0, 1)]))  # the same relationship twice in falkordb, once in the export
+        r = ev["per_type"]["RELATED_TO"]
+        self.assertEqual((r["export"], r["falkordb"], r["missing"], r["extra"]), (2, 3, 0, 1))
+        self.assertFalse(ev["passed"])
+        # and the reverse: twice in the export, once in falkordb
+        ev2 = self._run(self._Fake(self.NODES, self.RELS), self._s3(self.RELS + [("RELATED_TO", 0, 1)]))
+        r2 = ev2["per_type"]["RELATED_TO"]
+        self.assertEqual((r2["export"], r2["falkordb"], r2["missing"], r2["extra"]), (3, 2, 1, 0))
+        self.assertFalse(ev2["passed"])
+
+    def test_the_direction_of_a_relationship_counts(self):
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 1, 0), ("BELONGS_TO", 0, 3), ("RELATED_TO", 1, 2)]))
+        self.assertEqual((ev["per_type"]["RELATED_TO"]["missing"], ev["per_type"]["RELATED_TO"]["extra"]), (1, 1))
+
+    def test_a_relationship_type_count_difference_fails(self):
+        ev = self._run(self._Fake(self.NODES, [("RELATED_TO", 0, 1), ("RELATED_TO", 1, 2)]))
+        self.assertEqual((ev["per_type"]["BELONGS_TO"]["export"], ev["per_type"]["BELONGS_TO"]["falkordb"]), (1, 0))
+        self.assertEqual(ev["per_type"]["BELONGS_TO"]["missing"], 1)
+        self.assertFalse(ev["passed"])
+
+    def test_a_label_only_in_one_graph_is_listed(self):
+        nodes = self.NODES + [(["Widget"], {"record_id": "w1"})]
+        ev = self._run(self._Fake(nodes, self.RELS, nodelist=nodes))
+        self.assertEqual(ev["per_label"]["Widget"]["export"], 0)
+        self.assertEqual(ev["per_label"]["Widget"]["extra"], 1)
+        self.assertFalse(ev["passed"])
+
+    def test_the_composite_record_id_prefix_is_stripped_on_both_sides(self):
+        nodes = [(l, dict(p, record_id="task#ENC-TSK-A03") if p.get("record_id") == "ENC-TSK-A03" else p) for l, p in self.NODES]
+        self.assertTrue(self._run(self._Fake(nodes, self.RELS, nodelist=nodes))["passed"])
+
+    def test_a_changed_export_file_is_refused_before_any_comparison(self):
+        s3 = self._s3()
+        key = _run_prefix(s3) + "nodes.ndjson.gz"
+        s3.files[key] = s3.files[key][:-1] + bytes([s3.files[key][-1] ^ 1])  # one flipped bit, same size
+        with self.assertRaises(ops.ExportFormatError):
+            self._run(self._same(), s3)
+
+    # ---- values (ENC-TSK-T85-0R) ----
+    VNODES = [(["Task"], {"record_id": "ENC-TSK-A01", "title": "one", "n": 3, "w": 0.5, "tags": ["a", "b"], "gone": None,
+                          "embedding": [0.1] * 256}),
+              (["Task"], {"record_id": "ENC-TSK-A02", "title": "two"}), (["Project"], {"project_id": "enceladus", "name": "e"})]
+
+    def _vs3(self, nodes=None, rels=None, rel_props=None):
+        rows = [_nrow(f"4:abc:{i}", l, p) for i, (l, p) in enumerate(nodes or self.VNODES)]
+        rr = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", (rel_props or {}).get((t, a, b), {}), ["Task"], ["Task"])
+              for n, (t, a, b) in enumerate(rels or [("RELATED_TO", 0, 1)])]
+        return _export(node_rows=rows, rel_rows=rr)
+
+    def _vrun(self, nodes, rels=None, rel_props=None, export_nodes=None, export_rel_props=None, **kw):
+        fn = self._Fake(nodes, rels or [("RELATED_TO", 0, 1)], rel_props=rel_props, **kw)
+        return ops.compare_graphs(fn, self._vs3(export_nodes, rels, export_rel_props), "b", "neo4j-backups/gamma/", "r")
+
+    def test_the_same_values_pass_and_a_changed_value_is_one_missing_and_one_extra_without_changing_the_keys(self):
+        ok = self._vrun(self.VNODES)
+        self.assertTrue(ok["passed"])
+        self.assertTrue(ok["values_agree"])
+        late = [(l, dict(p, title="OLD LATE WRITE") if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in self.VNODES]
+        ev = self._vrun(late)
+        self.assertTrue(ev["nodes_agree"])  # the keys agree: the old comparison could not see it
+        self.assertFalse(ev["values_agree"])
+        self.assertFalse(ev["passed"])
+        self.assertEqual((ev["values"]["per_label"]["Task"]["missing"], ev["values"]["per_label"]["Task"]["extra"]), (1, 1))
+        self.assertNotIn("OLD LATE WRITE", json.dumps(ev))  # no property value in the output
+
+    def test_the_type_rule_one_equals_one_point_zero_null_equals_absent_and_vectors_count_by_presence(self):
+        engine = [(l, dict(p)) for l, p in self.VNODES]
+        engine[0][1].update({"n": 3.0, "w": 0.5000000000001, "title": "one"})  # 3 vs 3.0; 0.5 vs 0.5 at 13 digits
+        engine[0][1].pop("gone", None)                                        # null on one side, absent on the other
+        engine[0][1]["embedding"] = [0.2] * 256                               # other float values: now a DIFFERENT vector
+        self.assertFalse(self._vrun(engine)["values_agree"])
+        import struct
+        engine[0][1]["embedding"] = [struct.unpack("<f", struct.pack("<f", 0.1))[0]] * 256  # the float32 rounding of the same vector: equal
+        self.assertTrue(self._vrun(engine)["values_agree"])
+        no_vec = [(l, {k: v for k, v in p.items() if k != "embedding"}) for l, p in engine]
+        self.assertFalse(self._vrun(no_vec)["values_agree"])  # a missing vector is a difference
+        listdiff = [(l, dict(p, tags=["b", "a"]) if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in engine]
+        self.assertFalse(self._vrun(listdiff)["values_agree"])  # a list is compared in order
+        booldiff = [(l, dict(p, n=True) if p.get("record_id") == "ENC-TSK-A01" else p) for l, p in engine]
+        self.assertFalse(self._vrun(booldiff)["values_agree"])  # True is not 1
+
+    def test_vectors_compare_at_float32_exactly_between_float32_and_by_rounding_against_doubles(self):
+        import struct
+        f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+        d = [0.1 * i + 0.0000001234 for i in range(1, 300)]
+        a, b = ops.property_digest({"embedding": d}), ops.property_digest({"embedding": [f32(x) for x in d]})
+        self.assertEqual(a, b)                                    # double against its float32 rounding: equal at float32 precision
+        self.assertEqual(ops.property_digest({"embedding": [f32(x) for x in d]}), b)  # float32 against float32: exact
+        self.assertNotEqual(a, ops.property_digest({"embedding": d[:-1] + [d[-1] + 0.01]}))  # a real difference shows
+        self.assertNotEqual(a, ops.property_digest({"embedding": d[:-1]}))                    # and so does the dimension
+        ev = self._vrun(self.VNODES)
+        self.assertEqual(ev["values"]["vector_precision"], "float32")
+        self.assertIn("float32", ev["values"]["vectors"])
+
+    def test_a_relationship_property_difference_is_found_by_type(self):
+        rp = {("RELATED_TO", 0, 1): {"weight": 0.7, "source_id": "x"}}
+        self.assertTrue(self._vrun(self.VNODES, rel_props=rp, export_rel_props=rp)["values_agree"])
+        ev = self._vrun(self.VNODES, rel_props={("RELATED_TO", 0, 1): {"weight": 0.9, "source_id": "x"}}, export_rel_props=rp)
+        self.assertTrue(ev["relationships_agree"])
+        self.assertFalse(ev["values_agree"])
+        self.assertEqual((ev["values"]["per_type"]["RELATED_TO"]["missing"], ev["values"]["per_type"]["RELATED_TO"]["extra"]), (1, 1))
+
+    def test_an_engine_that_cannot_give_properties_is_red_and_says_so(self):
+        ev = self._vrun(self.VNODES, no_properties=True)
+        self.assertFalse(ev["passed"])
+        self.assertFalse(ev["values"]["compared"])
+        self.assertIn("properties", ev["values"]["could_not_compare_values"])
+        self.assertTrue(ev["nodes_agree"] and ev["relationships_agree"])  # keys still compared
+
+    def test_canonical_value_unit(self):
+        c = ops.canonical_value
+        self.assertEqual((c(1), c(1.0), c(True), c(0.1 + 0.2)), (1, 1, True, 0.3))
+        self.assertIsNot(c(True), c(1))
+        self.assertEqual(ops.property_digest({"a": None, "b": 1}), ops.property_digest({"b": 1.0}))
+        self.assertNotEqual(ops.property_digest({"b": "1"}), ops.property_digest({"b": 1}))
+
+    def test_the_cli_accepts_only_gamma(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["compare-graphs", "--plane", "prod", "--graph", "g"])
+
+
+class RepairFromExportTests(unittest.TestCase):
+    """ENC-TSK-T85-0R: the last verified export is the truth; only what is missing or different is written, never a delete; what changed
+    after the START of the export is reported, not repaired."""
+
+    START = "20261224T032049Z"  # the fixture export's run_ts is whatever the writer stamps; tests read it back below
+
+    def _export_with(self, nodes, rels):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        rr = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", p, nodes[a][0], nodes[b][0]) for n, (t, a, b, p) in enumerate(rels)]
+        return _export(node_rows=rows, rel_rows=rr)
+
+    class _Engine:
+        """FalkorDB stand-in: holds nodes and relationships, answers the paged reads and APPLIES the repair statements."""
+        graph = "g"
+
+        def __init__(self, nodes, rels):
+            self.nodes = [(list(l), dict(p)) for l, p in nodes]
+            self.rels = [(t, a, b, dict(p)) for t, a, b, p in rels]  # a, b: node index
+            self.writes = []
+            self.before_write = None
+
+        def query(self, cypher, params=None, graph=None):
+            if cypher.startswith("MATCH (n) RETURN labels(n)"):
+                rows = [{"l": l, "r": p.get("record_id"), "p": p.get("project_id"), "pr": dict(p)} for l, p in self.nodes]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            if cypher.startswith("MATCH (a)-[r]->(b)"):
+                rows = [{"t": t, "al": self.nodes[a][0], "ar": self.nodes[a][1].get("record_id"), "ap": self.nodes[a][1].get("project_id"),
+                         "bl": self.nodes[b][0], "br": self.nodes[b][1].get("record_id"), "bp": self.nodes[b][1].get("project_id"),
+                         "pr": dict(p)} for t, a, b, p in self.rels]
+                return rows[params["skip"]:params["skip"] + params["n"]]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
+                self.writes.append(cypher)
+                if self.before_write:
+                    self.before_write(self)
+                    self.before_write = None
+                done = 0
+                for r in params["rows"]:
+                    for l, p in self.nodes:
+                        if p.get("record_id") == r["k"] or p.get("project_id") == r["k"]:
+                            if p.get("updated_at") is not None and str(p["updated_at"])[:19] >= params["start"]:
+                                break  # the condition in the statement holds this row back
+                            p.clear(); p.update(r["props"]); done += 1
+                            break
+                    else:
+                        labels = cypher.split("MERGE (n:", 1)[1].split(" {", 1)[0].replace("`", "").split(":")
+                        self.nodes.append((labels, dict(r["props"], **({"record_id": r["k"]} if "record_id" in cypher else {}))))
+                        done += 1
+                return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                self.writes.append(cypher)
+                done = 0
+                for r in params["rows"]:
+                    ia = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["s"])
+                    ib = next(i for i, (l, p) in enumerate(self.nodes) if p.get("record_id") == r["e"])
+                    if any(self.nodes[i][1].get("updated_at") is not None and str(self.nodes[i][1]["updated_at"])[:19] >= params["start"]
+                           for i in (ia, ib)):
+                        continue
+                    if "MERGE (a)-[x:" in cypher:
+                        t = cypher.split("MERGE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                        if not any(q[0] == t and q[1] == ia and q[2] == ib for q in self.rels):
+                            self.rels.append((t, ia, ib, dict(r["props"])))
+                        done += 1
+                        continue
+                    t = cypher.split("CREATE (a)-[x:", 1)[1].split("]", 1)[0].replace("`", "")
+                    self.rels.append((t, ia, ib, dict(r["props"])))
+                    done += 1
+                return [{"w": done}]
+            raise AssertionError(cypher)
+
+    OLD, NEW = "2026-12-24T01:00:00Z", "2026-12-24T09:00:00Z"
+    NODES = [(["Task"], {"record_id": "ENC-TSK-A01", "title": "one", "updated_at": OLD}),
+             (["Task"], {"record_id": "ENC-TSK-A02", "title": "two", "updated_at": OLD}),
+             (["Issue"], {"record_id": "ENC-ISS-A01", "title": "iss", "updated_at": OLD})]
+    RELS = [("RELATED_TO", 0, 1, {"w": 1}), ("RELATED_TO", 1, 2, {"w": 2})]
+
+    def _s3(self, nodes=None, rels=None):
+        s3 = self._export_with(nodes or self.NODES, rels or self.RELS)
+        return s3
+
+    def _start(self, s3):
+        return ops._export_start(json.loads(s3.files["neo4j-backups/gamma/latest.json"]))
+
+    def _times(self, s3):
+        """An old and a new time relative to THIS export's start (the writer stamps it from the clock)."""
+        import datetime as dt
+        st = self._start(s3)
+        return (st - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"), (st + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _build(self, mutate_engine=None, mutate_export=None):
+        probe = self._s3()
+        old, new = self._times(probe)
+        nodes = [(l, dict(p, updated_at=old)) for l, p in self.NODES]
+        rels = [(t, a, b, dict(p)) for t, a, b, p in self.RELS]
+        ex_nodes, ex_rels = [(l, dict(p)) for l, p in nodes], list(rels)
+        if mutate_export:
+            mutate_export(ex_nodes, ex_rels, old, new)
+        eng = self._Engine(nodes, rels)
+        if mutate_engine:
+            mutate_engine(eng, old, new)
+        return eng, self._export_with(ex_nodes, ex_rels)
+
+    def _run(self, eng, s3, apply=False):
+        return ops.repair_from_export(eng, s3, "b", "neo4j-backups/gamma/", "r", apply=apply)
+
+    def test_an_identical_graph_has_nothing_to_write(self):
+        eng, s3 = self._build()
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["would_write"], {"nodes": 0, "relationships": 0})
+        self.assertEqual(ev["totals"]["nodes"], {"same": 3})
+        self.assertEqual(ev["deletes"], 0)
+
+    def test_a_missing_and_a_different_node_and_a_missing_relationship_are_found_and_a_dry_run_writes_nothing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"       # different, old
+            eng.nodes.pop(0)                                # missing node 0 ... shifts indices: rebuild rels below
+            eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]    # (node1 -> node2) after the pop; the (0 -> 1) edge is missing
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual((ev["totals"]["nodes"].get("missing"), ev["totals"]["nodes"].get("different")), (1, 1))
+        self.assertEqual(ev["would_write"]["nodes"], 2)
+        self.assertEqual(ev["would_write"]["relationships"], 1)
+        self.assertEqual(eng.writes, [])
+        self.assertIsNone(ev["passed"])
+
+    def test_apply_repairs_exactly_those_and_a_second_run_finds_nothing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"
+            eng.nodes.pop(0)
+            eng.rels = [("RELATED_TO", 0, 1, {"w": 2})]
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["written"], {"nodes": 2, "relationships": 0, "single_edges_matched_or_created": 1})
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["after"]["would_write"], {"nodes": 0, "relationships": 0})
+        again = self._run(eng, s3, apply=True)
+        self.assertEqual(again["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
+        self.assertTrue(all("DELETE" not in w.upper() for w in eng.writes))
+
+    def test_a_node_changed_after_the_export_start_is_reported_and_not_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes[0][1].update(title="NEWER FROM DUAL WRITE", updated_at=new)
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("changed_since_export"), 1)
+        self.assertEqual(ev["written"], {"nodes": 0, "relationships": 0, "single_edges_matched_or_created": 0})
+        self.assertEqual(eng.nodes[0][1]["title"], "NEWER FROM DUAL WRITE")  # never overwritten with the older export
+
+    def test_a_relationship_next_to_a_changed_node_is_changed_since_export_not_missing(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1].update(updated_at=new, title="newer")
+            eng.rels = [r for r in eng.rels if r[1] != 0]  # the (0 -> 1) edge is gone, and node 1 changed after the start
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3)
+        self.assertEqual(ev["would_write"]["relationships"], 0)
+        self.assertGreaterEqual(ev["totals"]["relationships"].get("changed_since_export", 0), 1)
+
+    def test_a_node_that_becomes_newer_between_the_read_and_the_write_keeps_its_new_values(self):
+        def drift(eng, old, new):
+            eng.nodes[1][1]["title"] = "LOST WRITE"  # different and old at read time
+            eng.new_time = new
+        eng, s3 = self._build(drift)
+        def dual_write_arrives(e):  # after the plan was read, before the write: dual-write brings a newer version
+            e.nodes[1][1].update(title="NEWER VERSION FROM DUAL WRITE", updated_at=e.new_time)
+        eng.before_write = dual_write_arrives
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(eng.nodes[1][1]["title"], "NEWER VERSION FROM DUAL WRITE")
+        self.assertEqual(ev["changed_while_repairing"]["nodes"], 1)
+        self.assertEqual(ev["written"]["nodes"], 0)
+        self.assertIn("substring(n.updated_at, 0, 19) < $start", eng.writes[0])  # the condition is in the statement
+
+    def test_a_relationship_whose_end_node_became_newer_before_the_write_is_held_back(self):
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]  # the (0 -> 1) edge is missing at read time
+            eng.new_time = new
+        eng, s3 = self._build(drift)
+        eng.before_write = lambda e: None  # no node write happens (nothing different); set the clock on the relationship statement:
+        orig = eng.query
+        def query(cypher, params=None, graph=None):
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                eng.nodes[1][1].update(updated_at=eng.new_time)  # an end node got a newer version after the read
+            return orig(cypher, params, graph)
+        eng.query = query
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["changed_while_repairing"]["relationships"], 1)
+        self.assertEqual(ev["written"]["relationships"], 0)
+        self.assertIn("a.updated_at IS NULL OR substring(a.updated_at, 0, 19) < $start", eng.writes[0])
+
+    def test_a_single_missing_edge_is_created_only_if_there_is_still_none_at_the_write(self):
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]  # no (0 -> 1) edge at the read
+        eng, s3 = self._build(drift)
+        orig = eng.query
+        def query(cypher, params=None, graph=None):
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                eng.rels.append(("RELATED_TO", 0, 1, {"w": 1}))  # dual-write created it between the read and the write
+            return orig(cypher, params, graph)
+        eng.query = query
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(len([r for r in eng.rels if r[0] == "RELATED_TO" and r[1] == 0 and r[2] == 1]), 1)  # not twice
+        self.assertIn("MERGE (a)-[x:`RELATED_TO`]->(b) ON CREATE SET x = r.props", eng.writes[0])
+
+    def test_pairs_with_several_edges_of_a_type_stay_on_create(self):
+        def exp(nodes, rels, old, new):
+            rels.append(("RELATED_TO", 0, 1, {"w": 5}))  # two RELATED_TO edges 0 -> 1 in the export
+        def drift(eng, old, new):
+            eng.rels = [r for r in eng.rels if not (r[1] == 0 and r[2] == 1)]
+        eng, s3 = self._build(drift, exp)
+        self._run(eng, s3, apply=True)
+        self.assertTrue(eng.writes and "CREATE (a)-[x:`RELATED_TO`]->(b) SET x = r.props" in eng.writes[0])
+        self.assertEqual(len([r for r in eng.rels if r[1] == 0 and r[2] == 1]), 2)
+
+    def test_the_help_text_carries_the_dry_run_rule(self):
+        import io as _io
+        import contextlib as _cl
+        buf = _io.StringIO()
+        with _cl.redirect_stdout(buf), self.assertRaises(SystemExit):
+            ops.main(["repair-from-export", "--help"])
+        self.assertIn("dry run directly before it", buf.getvalue().replace("\n", " ").replace("  ", " "))
+
+    def test_a_node_in_the_graph_but_not_in_the_export_is_counted_never_deleted(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Task"], {"record_id": "ENC-TSK-ZZZ", "updated_at": old}))
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("extra_counted_not_deleted"), 1)
+        self.assertTrue(any(p.get("record_id") == "ENC-TSK-ZZZ" for _l, p in eng.nodes))
+        self.assertEqual(ev["deletes"], 0)
+
+    def test_a_node_without_a_time_property_is_never_repaired(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Project"], {"project_id": "p1", "name": "wrong"}))
+        def exp(nodes, rels, old, new):
+            nodes.append((["Project"], {"project_id": "p1", "name": "right"}))
+        eng, s3 = self._build(drift, exp)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("no_time_property_not_repaired"), 1)
+        self.assertEqual(ev["written"]["nodes"], 0)
+
+    def test_a_duplicate_key_is_ambiguous_and_left_alone(self):
+        def drift(eng, old, new):
+            eng.nodes.append((["Task"], dict(eng.nodes[0][1])))
+        eng, s3 = self._build(drift)
+        ev = self._run(eng, s3, apply=True)
+        self.assertEqual(ev["totals"]["nodes"].get("ambiguous_duplicate_key"), 1)
+
+    def test_the_guards_for_a_writing_repair(self):
+        import os
+        root = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..")
+        import tempfile
+        d = tempfile.mkdtemp()
+        mf, ef = os.path.join(d, "m.json"), os.path.join(d, "e.yaml")
+        def put(stage_m, stage_e):
+            open(mf, "w").write(json.dumps({"expected_graph_engine": {"gamma": stage_m}}))
+            open(ef, "w").write(f"graph_engine_stage: {stage_e}\n")
+        put("neo4j", "neo4j"); self.assertEqual(ops.repair_guards("g", "g", mf, ef)["env_stage"], "neo4j")
+        put("dual-write", "dual-write"); self.assertEqual(ops.repair_guards("g", "g", mf, ef)["manifest_stage"], "dual-write")
+        put("falkordb", "falkordb")
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "g", mf, ef)
+        put("dual-write", "falkordb")  # the two places must both allow it
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "g", mf, ef)
+        put("neo4j", "neo4j")
+        with self.assertRaises(ops.EmptyRefused):
+            ops.repair_guards("g", "other", mf, ef)
+
+    def test_the_cli_accepts_only_gamma_and_a_write_needs_the_key_twice(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["repair-from-export", "--plane", "prod", "--graph", "g"])
+        self.assertEqual(ops.main(["repair-from-export", "--plane", "gamma", "--graph", "g", "--apply"]), 2)
+
+
+class RepairShapeChecksTests(unittest.TestCase):
+    """ENC-TSK-T85-0R: the repair's write shapes are statement-run cases with a read-back. Here they run against a small emulation of the
+    statements; the first real statement run proves them on FalkorDB before any apply."""
+
+    class _E:
+        def __init__(self, reject=None):
+            self.nodes, self.rels, self.reject, self.log = {}, [], reject, []
+            self.graph = "scratch"
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if self.reject and self.reject in cypher:
+                raise RuntimeError("engine refused: " + self.reject)
+            params = params or {}
+            if cypher.startswith("MATCH (n:`RepairA`) DETACH DELETE n"):
+                self.nodes, self.rels = {}, []
+                return []
+            if cypher.startswith("CREATE (:`RepairA`"):
+                for rid, title, ts in (("R1", "old", params["o"]), ("R2", "newer", params["n"]), ("R4", "end", params["o"])):
+                    self.nodes[rid] = {"record_id": rid, "title": title, "updated_at": ts}
+                return []
+            if cypher.startswith("MATCH (n:`RepairA`) RETURN count(n)"):
+                return [{"c": len(self.nodes)}]
+            if cypher.startswith("MATCH (:`RepairA`)-[r]->(:`RepairA`) RETURN count(r)"):
+                return [{"c": len(self.rels)}]
+            if cypher.startswith("UNWIND $rows AS r MERGE (n:"):
+                done = 0
+                for r in params["rows"]:
+                    cur = self.nodes.get(r["k"])
+                    if cur is not None and cur.get("updated_at") is not None and cur["updated_at"][:19] >= params["start"]:
+                        continue
+                    self.nodes[r["k"]] = dict(r["props"], **({"embedding": r["vecs"]["embedding"]} if r.get("vecs") else {}))
+                    done += 1
+                return [{"w": done}]
+            if cypher.startswith("UNWIND $rows AS r MATCH (a:"):
+                done = 0
+                for r in params["rows"]:
+                    ends = (self.nodes[r["s"]], self.nodes[r["e"]])
+                    if any(e.get("updated_at") is not None and e["updated_at"][:19] >= params["start"] for e in ends):
+                        continue
+                    if "MERGE (a)-[x:" in cypher:
+                        if not any(x[0] == r["s"] and x[1] == r["e"] for x in self.rels):
+                            self.rels.append((r["s"], r["e"], dict(r["props"])))
+                    else:
+                        self.rels.append((r["s"], r["e"], dict(r["props"])))
+                    done += 1
+                return [{"w": done}]
+            if cypher.startswith("MATCH (n:`RepairA`) RETURN n.record_id AS k"):
+                return [{"k": k, "t": v.get("title")} for k, v in self.nodes.items()]
+            if cypher.startswith("MATCH (n:`RepairA` {record_id: 'R1'}) RETURN n.embedding IS NOT NULL"):
+                return [{"has": "embedding" in self.nodes["R1"]}]
+            if cypher.startswith("MATCH (:`RepairA` {record_id: 'R1'})-[r:`RELATED_TO`]->(:`RepairA` {record_id: 'R4'}) RETURN r.weight"):
+                return [{"w": x[2].get("weight")} for x in self.rels if x[0] == "R1" and x[1] == "R4"][:1]
+            if cypher == ops.REPAIR_PROPERTIES_READ:
+                return [{"pr": dict(self.nodes[params["rid"]])}]
+            if cypher == ops.REPAIR_REL_PROPERTIES_READ:
+                return [{"pr": dict(x[2])} for x in self.rels if x[0] == params["a"] and x[1] == params["b"]]
+            raise AssertionError(cypher)
+
+    def test_all_cases_pass_against_the_emulation_and_run_the_builders_texts(self):
+        e = self._E()
+        checks = ops.repair_shape_checks(e)
+        self.assertEqual([c["name"] for c in checks], ["repair_node_merge_with_time_condition", "repair_node_vector_set",
+                                                       "repair_single_edge_merge_on_create_with_both_end_conditions",
+                                                       "repair_several_edges_create", "properties_function_on_a_node_and_a_relationship"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in checks), [c for c in checks if not c["ok"]])
+        for text in (ops.repair_node_cypher("`RepairA`", "record_id"), ops.repair_node_cypher("`RepairA`", "record_id", ["embedding"]),
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "merge"),
+                     ops.repair_rel_cypher("RepairA", "record_id", "RepairA", "record_id", "RELATED_TO", "create")):
+            self.assertIn(text, e.log)  # the statements the repair sends are the ones proven
+
+    def test_an_engine_that_refuses_a_shape_makes_that_case_red_with_the_reason(self):
+        for needle, name in (("ON CREATE SET", "repair_single_edge_merge_on_create_with_both_end_conditions"),
+                             ("vecf32", "repair_node_vector_set"), ("properties(n)", "properties_function_on_a_node_and_a_relationship")):
+            checks = ops.repair_shape_checks(self._E(reject=needle))
+            bad = [c for c in checks if not c["ok"]]
+            self.assertIn(name, [c["name"] for c in bad], needle)
+            self.assertIn("engine refused", [c for c in bad if c["name"] == name][0]["error"])
+
+    def test_the_cases_are_part_of_the_statement_run_and_gate_it(self):
+        from unittest import mock
+        fn = StatementRunTests()._fn([{"hops": 2, "ids": ["A", "B", "C"]}], StatementRunTests.GOOD_WALK)
+        red = [{"name": "repair_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "repair_shape_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
+
+
+class ExportPageChecksTests(unittest.TestCase):
+    """ENC-TSK-T85-0J: the exporter's page statements as statement-run cases, against a small emulation of the engine."""
+
+    class _E:
+        graph = "scratch"
+
+        _UNSET = object()
+
+        def __init__(self, vec_as=_UNSET, reject=None):
+            self.vec_as, self.reject, self.log = vec_as, reject, []
+            self.nodes = []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if self.reject and self.reject in cypher:
+                raise RuntimeError("engine refused")
+            params = params or {}
+            if cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
+                self.nodes = []
+                return []
+            if cypher.startswith("CREATE (a:ExpA"):
+                vec = [0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0]
+                self.nodes = [{"eid": 7, "labels": ["ExpA"], "props": {"record_id": "E1", "title": "t", "embedding": vec if self.vec_as is self._UNSET else self.vec_as}},
+                              {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
+                return []
+            if cypher.startswith("MATCH (n) WHERE id(n) >"):
+                return [dict(n) for n in self.nodes if n["eid"] > params["after"]][:params["page"]]
+            if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+                return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
+                         "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
+            raise AssertionError(cypher)
+
+    def test_both_pass_and_the_vector_is_a_list_of_numbers(self):
+        checks = ops.export_page_checks(self._E())
+        self.assertEqual([c["name"] for c in checks], ["exporter_node_page_by_id_with_vector_as_list", "exporter_relationship_page_by_id_with_end_keys"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in checks), checks)
+
+    def test_a_vector_that_is_not_a_list_of_numbers_fails_the_node_case(self):
+        for bad in ("<vecf32 object>", None, ["a", "b", "c", "d", "e", "f", "g", "h"], [0.5] * 3):
+            checks = ops.export_page_checks(self._E(vec_as=bad))
+            self.assertFalse(checks[0]["ok"], bad)
+
+    def test_an_engine_that_refuses_a_page_statement_makes_that_case_red(self):
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(r)"))[1]["ok"])
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(n)"))[0]["ok"])
+
+    def test_the_cases_are_part_of_the_statement_run_and_gate_it(self):
+        from unittest import mock
+        t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        red = [{"name": "exporter_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "export_page_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("exporter_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
 
 
 class CouldNotRunTests(unittest.TestCase):

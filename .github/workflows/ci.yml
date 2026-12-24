@@ -165,6 +165,10 @@ jobs:
 
       # ENC-TSK-M98 / ENC-ISS-538: gamma tracker mirror guardrails — diff
       # computation, direction-lock refusal, counter-reset step (stdlib-only).
+      # ENC-ISS-964: the Record-deploy pull-request pick (used by _deploy.yml and _ui_deploy.yml).
+      - name: Record-deploy pull-request picker tests (ENC-ISS-964)
+        run: python3 tools/test_pick_merged_pr.py
+
       - name: Gamma tracker mirror tests (ENC-TSK-M98)
         run: |
           set -euo pipefail
