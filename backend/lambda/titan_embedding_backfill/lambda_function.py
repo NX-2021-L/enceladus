@@ -196,7 +196,7 @@ def _get_neo4j_driver():
     if _neo4j_driver is None:
         import graph_repo
         creds = _get_neo4j_credentials()
-        _neo4j_driver = graph_repo.open_repository(creds).driver
+        _neo4j_driver = graph_repo.open_repository(creds)
     return _neo4j_driver
 
 

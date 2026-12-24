@@ -85,6 +85,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 
@@ -102,6 +103,12 @@ from urllib.parse import unquote
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
+
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
 
 from enceladus_shared.github_app_auth import (
     GitHubAppConfig,
@@ -634,15 +641,40 @@ def _extract_jwt_cookie(headers: dict) -> Optional[str]:
     return None
 
 
-def _is_authenticated(event: dict) -> bool:
-    """Return True if request carries valid JWT cookie or valid internal key."""
-    headers = event.get("headers") or {}
-
-    # Internal service key (multi-key)
+def _has_internal_key(headers: dict) -> bool:
+    """A valid internal service key (multi-key)."""
     for header_name in ("x-coordination-internal-key", "X-Coordination-Internal-Key"):
         presented = headers.get(header_name, "")
         if presented and _INTERNAL_API_KEYS and presented in _INTERNAL_API_KEYS:
             return True
+    return False
+
+
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: dict, method: str) -> Optional[dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None.
+    A request without a valid internal key got in on the cookie."""
+    refused = cookie_write_guard.check(
+        method, event.get("headers"), _write_origins(), not _has_internal_key(event.get("headers") or {}))
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED", details={"reason": reason})
+
+
+def _is_authenticated(event: dict) -> bool:
+    """Return True if request carries valid JWT cookie or valid internal key."""
+    headers = event.get("headers") or {}
+
+    if _has_internal_key(headers):
+        return True
 
     # JWT cookie
     token = _extract_jwt_cookie(headers)
@@ -5324,6 +5356,18 @@ def _desk_lease(repo: str, session_id: str) -> Dict[str, Any]:
 
 def _desk_gh(method: str, path: str, perms: Dict[str, str], body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
     """One GitHub call with a token minted for this one repo and exactly ``perms``."""
+    if path == _desk_writes.GRAPHQL_PATH and isinstance(body, dict):
+        # ENC-TSK-U07: the one GraphQL call (take a pull request out of draft). The repo travels in the body, is removed
+        # before the call, and scopes the token exactly like a REST path would.
+        body = dict(body)
+        repo_full = str(body.pop(_desk_writes.GRAPHQL_REPO_KEY, ""))
+        owner_name = repo_full.split("/", 1)
+        if len(owner_name) != 2 or not all(owner_name):
+            raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, method, path, body=body, timeout=10, extra_headers={"User-Agent": _DESK_UA},
+            repo=repo_full, scope={"repositories": [owner_name[1]], "permissions": dict(perms)},
+        )
     m = _DESK_REPO_PATH_RE.match(path)
     if not m:
         raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
@@ -5509,6 +5553,9 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
     # Auth check
     if not _is_authenticated(event):
         return _error(401, "Unauthorized: valid session or internal key required")
+    refused = _cookie_write_refusal(event, method)
+    if refused:
+        return refused
 
     # Parse body
     body: dict = {}
@@ -5614,6 +5661,16 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
 AUTO_CHECKOUT_WINDOW_MINUTES = 15
 AUTO_CHECKOUT_PROVIDER = "coordination_dispatch"
 
+
+def _auto_checkout_sweep_enabled() -> bool:
+    """ENC-TSK-T76 (ENC-PLN-110 E-B3): the sweep does nothing unless explicitly enabled.
+
+    The sweep cannot tell whether a task belongs to a plan that has not started,
+    so it must not check out such tasks; default is OFF (safe).
+    """
+    return os.environ.get("AUTO_CHECKOUT_SWEEP_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def handler_auto_checkout(event: dict, context: Any) -> dict:
     """EventBridge entry point: auto-checkout tasks that have been waiting > 15 minutes.
 
@@ -5625,6 +5682,9 @@ def handler_auto_checkout(event: dict, context: Any) -> dict:
     This handles coordination-dispatched tasks that weren't checked out by the
     dispatched agent within the window. ENC-FTR-037.
     """
+    if not _auto_checkout_sweep_enabled():
+        logger.info("[END] Auto-checkout sweep disabled (AUTO_CHECKOUT_SWEEP_ENABLED unset/false)")
+        return {"checked_out": [], "errors": [], "checked_out_count": 0, "error_count": 0, "disabled": True}
     logger.info("[START] Auto-checkout scan (window=%d min)", AUTO_CHECKOUT_WINDOW_MINUTES)
 
     # Query open tasks from each active project via tracker API
@@ -5638,7 +5698,7 @@ def handler_auto_checkout(event: dict, context: Any) -> dict:
     for project_id in ["enceladus", "devops", "harrisonfamily"]:
         if breaker_tripped:
             break
-        status, result = _tracker_request("GET", f"/{project_id}?record_type=task&status=open")
+        status, result = _tracker_request("GET", f"/{project_id}?type=task&status=open")
         if status != 200:
             continue
 

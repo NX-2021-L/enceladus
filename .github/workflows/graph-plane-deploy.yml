@@ -270,6 +270,29 @@ jobs:
           role-to-assume: ${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Read the image values from the pointer object (part host with both inputs empty)
+        if: ${{ inputs.part == 'host' && inputs.image_sha256 == '' && inputs.expected_image_id == '' }}
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          bucket="enceladus-graph-${PLANE}-backup-${account}"
+          aws s3 cp "s3://${bucket}/image/latest.json" /tmp/latest.json --only-show-errors \
+            || { echo "::error::s3://${bucket}/image/latest.json is not there; run part image first, or give image_sha256 and expected_image_id"; exit 1; }
+          python3 - "${ENGINE_IMAGE_TAG}" "${{ needs.prepare.outputs.image_digest }}" <<'PY' >> "${GITHUB_ENV}"
+          import json, re, sys
+          tag, digest = sys.argv[1], sys.argv[2]
+          d = json.load(open("/tmp/latest.json"))
+          if d.get("engine_image_tag") != tag:
+              sys.exit(f"::error::pointer is for engine tag {d.get('engine_image_tag')}, this run asks for {tag}")
+          if digest and d.get("source_digest") != digest:
+              sys.exit(f"::error::pointer was built from {d.get('source_digest')}, the pin is {digest}")
+          if not re.fullmatch(r"[0-9a-f]{64}", d.get("image_sha256", "")) or not re.fullmatch(r"sha256:[0-9a-f]{64}", d.get("expected_image_id", "")):
+              sys.exit("::error::pointer values are malformed")
+          print(f"IMAGE_SHA256={d['image_sha256']}")
+          print(f"EXPECTED_IMAGE_ID={d['expected_image_id']}")
+          PY
+          echo "::notice::image values from the pointer (run $(python3 -c 'import json;print(json.load(open("/tmp/latest.json"))["run_id"])')): $(cat /tmp/latest.json)"
+
       - name: Check the order of parts
         run: |
           set -euo pipefail
@@ -469,10 +492,18 @@ jobs:
           PY
           )
           grep -Eq '^sha256:[0-9a-f]{64}$' <<< "${image_id}" || { echo "::error::could not read the image id from the archive"; exit 1; }
-          # The runner's daemon must accept the archive and report the same id, the way the host's `docker load` will.
+          # The id proof does not depend on the runner's image store (ENC-TSK-T84-1D). The config digest named by the pinned manifest, read
+          # from the registry by the pinned manifest digest, must equal the config id computed from the archive just written, and the
+          # image must be arm64; either difference fails. (The pinned digest is a single-platform manifest: an index would have no config.)
+          pinned_cfg=$(skopeo inspect --raw "${src}" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["config"]["digest"] if "config" in m else "")')
+          [ -n "${pinned_cfg}" ] || { echo "::error::the pinned digest ${IMAGE_DIGEST} is not a single-platform manifest (no config); pin the arm64 manifest"; exit 1; }
+          [ "${pinned_cfg}" = "${image_id}" ] || { echo "::error::archive config id ${image_id} differs from the pinned manifest's config ${pinned_cfg}"; exit 1; }
+          # Smoke only: the runner's daemon must accept the archive. Its own id differs under the containerd image store for a
+          # foreign-architecture image (first gamma image run 51491654740), so a mismatch is reported, not failed. The host compares the
+          # config id itself at first boot (graph-host.yaml).
           docker load -i "${tarfile}" > /dev/null
           loaded=$(docker image inspect --format '{{.Id}}' "${ENGINE_IMAGE_REPO}:${ENGINE_IMAGE_TAG}")
-          [ "${loaded}" = "${image_id}" ] || { echo "::error::docker load reports ${loaded}, the archive says ${image_id}"; exit 1; }
+          [ "${loaded}" = "${image_id}" ] || echo "::notice::runner docker store reports ${loaded}; the archive config id ${image_id} is what the arm64 host will see"
           gzip -n "${tarfile}"
           sha=$(python3 "${HELPER}" sha256 "${tarfile}.gz")
           account="$(aws sts get-caller-identity --query Account --output text)"
@@ -481,6 +512,14 @@ jobs:
           aws s3 cp "${tarfile}.gz" "s3://${bucket}/${key}" --sse AES256 --only-show-errors
           back=$(aws s3 cp "s3://${bucket}/${key}" - --only-show-errors | sha256sum | cut -d' ' -f1)
           [ "${back}" = "${sha}" ] || { echo "::error::object in the bucket does not match the sha256 after upload"; exit 1; }
+          # ENC-TSK-T84-1E: a pointer object next to the archive, so part host reads the three values itself and no person or session
+          # copies them between parts. Written after the archive was uploaded and re-read; host re-checks the object against it.
+          python3 - "${key}" "${sha}" "${image_id}" "${IMAGE_DIGEST}" "${ENGINE_IMAGE_TAG}" "${GITHUB_RUN_ID}" > "${work}/latest.json" <<'PY'
+          import json, sys
+          k, sha, iid, dig, tag, run = sys.argv[1:7]
+          print(json.dumps({"key": k, "image_sha256": sha, "expected_image_id": iid, "source_digest": dig, "engine_image_tag": tag, "run_id": run}, sort_keys=True))
+          PY
+          aws s3 cp "${work}/latest.json" "s3://${bucket}/image/latest.json" --sse AES256 --only-show-errors
           {
             echo "## engine image in the plane bucket"
             echo "- key: ${key}"
