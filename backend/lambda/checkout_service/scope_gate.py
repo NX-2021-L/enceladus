@@ -13,7 +13,9 @@ today, whatever happens to a dependency. Three things hold that up:
    dependency that hangs costs a bounded time: 5 seconds for one verdict in observe.
 
 In ``enforce`` a change set that could not be judged is refused (R4.2): once the mode row was read as
-``enforce``, an unexpected error inside the gate is SCOPE_CHANGE_SET_UNAVAILABLE too.
+``enforce``, an unexpected error inside the gate is SCOPE_CHANGE_SET_UNAVAILABLE too. And nothing counts as
+stored that the tracker did not take: without its pin a checkout is not made, and an answer names every other
+field that was left out (``not_stored``).
 
 No log line holds a file name, a session claim id or the text of an exception.
 """
@@ -31,6 +33,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 import scope_store
 import scope_verdict as sv
+from component_ownership import ownership_class  # scope_store puts it on sys.path in the source tree
 from scope_store import ScopeUnavailable
 
 logger = logging.getLogger(__name__)
@@ -53,8 +56,12 @@ KEEP_SECONDS_DESK_COMMIT = 22.0  # desk_commit.DEADLINE_SECONDS plus its own las
 CHECKOUT = "checkout.task"
 COMMITTED = "committed"
 MERGED = "merged-main"
+CLOSED = "closed"
 DESK_COMMIT = "github.commit.create"
 PR_GATE = "pr-commit-gate"
+
+#: The tracker's code for the same rule at create and set (contract section 10, I7). At close it is a 409.
+DOCUMENTATION_FOREIGN = "DOCUMENTATION_COMPONENT_FOREIGN"
 
 #: Paths of each kind in the pull request gate's answer. The counts are always complete.
 MAX_DETAIL_PATHS = 500
@@ -157,7 +164,7 @@ def _int(value: Any) -> int:
 
 def _word(value: Any) -> str:
     """One word for a log line. A repository name can come from a request: it may not start a new line there."""
-    return re.sub(r"[^A-Za-z0-9_./-]", "?", str(value or ""))[:200] or "-"
+    return re.sub(r"[^A-Za-z0-9_./*-]", "?", str(value or ""))[:200] or "-"
 
 
 class _Run:
@@ -191,9 +198,9 @@ class _Run:
     def read(self, fn: Callable[..., Any], *args: Any) -> Any:
         return self.call(self._left(READ_SECONDS), fn, *args)
 
-    def write(self, steps: Sequence[Tuple[str, Callable[[], Tuple[int, Any]]]]) -> Dict[str, bool]:
-        """Run tracker writes in order, inside what is left of the budget. A write that fails is a log line
-        and nothing else (contract section 7), and it stops the ones after it, which build on it."""
+    def write(self, steps: Sequence[Tuple[str, Callable[[], Tuple[int, Any]]]]) -> List[str]:
+        """Run tracker writes in order, inside what is left of the budget. A write that fails is a log line,
+        and it stops the ones after it, which build on it. Returns the names of those that were not stored."""
         done: Dict[str, bool] = {}
         stopped = threading.Event()
 
@@ -212,7 +219,7 @@ class _Run:
             stopped.set()
             reason = exc.reason if isinstance(exc, ScopeUnavailable) else type(exc).__name__
             logger.warning("[SCOPE] error=write_failed point=%s task=%s reason=%s", self.point, self.task_id, reason)
-        return dict(done)
+        return [name for name, _ in steps if name not in done]
 
     # -- mode, repository, caller -------------------------------------------
 
@@ -308,7 +315,11 @@ class _Run:
         if self.mode != ENFORCE or not codes:
             return None
         refused = sv.refusal(result, task_id=self.task_id, point=self.point)
-        return _plain({"status": sv.HTTP_STATUS[refused["code"]], **refused})
+        if result.get("says"):  # words for a case that scope_verdict.py does not know
+            text, ways = result["says"]
+            refused["message"] = f"{self.task_id} at {self.point}: {text} To clear it: {' Or: '.join(ways)}"
+            refused["details"].update({"ways_to_clear": ways, **result.get("adds", {})})
+        return _plain({"status": sv.HTTP_STATUS.get(refused["code"], 409), **refused})
 
     def answer(self, result: Mapping[str, Any]) -> Dict[str, Any]:
         """The ``scope`` key of an advance answer."""
@@ -443,6 +454,7 @@ def _fail_closed(run: _Run, body: Callable[[], Optional[Dict[str, Any]]]) -> Opt
 class CheckoutState:
     run: _Run
     judged: bool  # the task's arc uses GitHub and the repository's mode is not off
+    pinned: bool = False  # the list is on the task already
     refusal: Optional[Dict[str, Any]] = None
     claims: Optional[List[Dict[str, Any]]] = None
 
@@ -460,7 +472,12 @@ def _component_claims(deps: Deps, component_ids: List[str]) -> List[Dict[str, An
 
 def checkout_before(deps: Deps, project_id: str, task_id: str, task: Mapping[str, Any], components: Any,
                     provider: str, sci: Any) -> CheckoutState:
-    """Before the checkout lock is written: may this list be pinned? Writes nothing."""
+    """Before the checkout lock is written: may this list be pinned?
+
+    In enforce the pin itself is written here too, and a checkout whose pin the tracker did not take is refused
+    while there is nothing to undo. Else a task would be held with the list of an earlier checkout, and be judged
+    against that. In observe nothing is written here.
+    """
     run = _Run(deps, CHECKOUT, project_id, task_id)
     pinned = _ids(components)
     state = CheckoutState(run, judged=False)
@@ -487,10 +504,19 @@ def checkout_before(deps: Deps, project_id: str, task_id: str, task: Mapping[str
             state.claims = run.read(_component_claims, deps, pinned)
         except Exception as exc:  # noqa: BLE001 -- the verdicts later on still hold; an unread claim refuses nothing
             logger.warning("[SCOPE] error=claims_unreadable point=%s task=%s type=%s", CHECKOUT, task_id, type(exc).__name__)
-            return None
-        if not any(c["claims"] for c in state.claims):
+        if state.claims is not None and not any(c["claims"] for c in state.claims):
             return run.decide(run.without_verdict(sv.SCOPE_NO_CLAIMS, pinned=pinned))
-        return run.decide({"result": "pass", "codes": []})
+        # a task that is held already: the tracker refuses this checkout, so its pin stays as it is
+        if run.mode == ENFORCE and pinned != _ids(task.get("checkout_components")) and not task.get("active_agent_session"):
+            step = ("checkout_components", lambda: deps.set_field(project_id, task_id, "checkout_components", pinned, provider))
+            if run.write([step]):
+                return run.decide(run.without_verdict(sv.SCOPE_NOT_PINNED, pinned=pinned, reason="pin_not_stored", says=(
+                    "The task's component list could not be stored, and without it a later step would be judged "
+                    "against an older list. The task was not checked out.",
+                    ["Check the task out again."],
+                )))
+            state.pinned = True
+        return run.decide({"result": "pass", "codes": []}) if state.claims is not None else None
 
     state.refusal = _fail_closed(run, check)
     return state
@@ -503,13 +529,14 @@ def checkout_after(deps: Deps, state: Optional[CheckoutState], project_id: str, 
         return None
     run = state.run
     pinned, before = _ids(components), _ids(task.get("checkout_components"))
+    missing: List[str] = []
     if run.claimed:
         steps: List[Tuple[str, Callable[[], Tuple[int, Any]]]] = []
 
         def put(name: str, value: Any) -> None:
             steps.append((name, lambda: deps.set_field(project_id, task_id, name, value, provider)))
 
-        if pinned != before:
+        if pinned != before and not state.pinned:
             put("checkout_components", pinned)
         if _held_latch(task):
             put("scope_latch", None)
@@ -522,10 +549,16 @@ def checkout_after(deps: Deps, state: Optional[CheckoutState], project_id: str, 
             )
             steps.append(("worklog", lambda: deps.log(project_id, task_id, text, provider)))
         if steps:
-            run.write(steps)
+            missing = run.write(steps)
     if not state.judged:
         return None
-    return _plain({"mode": run.mode, "stage": run.stage, "repo": run.repo, "components": state.claims})
+    return _plain({"mode": run.mode, "stage": run.stage, "repo": run.repo, "components": state.claims,
+                   **_not_stored(run, missing)})
+
+
+def _not_stored(run: _Run, missing: List[str]) -> Dict[str, Any]:
+    """What an answer says about writes the tracker did not take. In observe that is a log line only."""
+    return {"not_stored": missing} if missing and run.mode == ENFORCE else {}
 
 
 # ---------------------------------------------------------------------------
@@ -587,8 +620,10 @@ def judge_advance(deps: Deps, point: str, project_id: str, task_id: str, task: M
 
     state.refusal = _fail_closed(run, check)
     if state.refusal and state.result and state.result.get("result") == "fail":
+        # The refusal does not rest on the latch: without it the same change is judged, and refused, again.
         held = sv.latch(state.result, point=point, at=_stamp(deps))
-        run.write([("scope_latch", lambda: deps.set_field(project_id, task_id, "scope_latch", held, provider))])
+        missing = run.write([("scope_latch", lambda: deps.set_field(project_id, task_id, "scope_latch", held, provider))])
+        state.refusal["details"].update(_not_stored(run, missing))
     return state
 
 
@@ -614,6 +649,7 @@ def settle_advance(deps: Deps, state: Optional[AdvanceState], project_id: str, t
     if state is None or state.result is None:
         return None
     run, result = state.run, state.result
+    missing: List[str] = []
     if result.get("result") in ("pass", "fail"):
         stored = task.get("scope_evidence")
         evidence = dict(stored) if isinstance(stored, Mapping) else {}
@@ -625,8 +661,65 @@ def settle_advance(deps: Deps, state: Optional[AdvanceState], project_id: str, t
         if run.point == COMMITTED and result["result"] == "pass" and _held_latch(task):
             # first, because it stands in the way of the next advance
             steps.insert(0, ("scope_latch", lambda: deps.set_field(project_id, task_id, "scope_latch", None, provider)))
-        run.write(steps)
-    return run.answer(result)
+        missing = run.write(steps)
+    return {**run.answer(result), **_not_stored(run, missing)}
+
+
+# ---------------------------------------------------------------------------
+# checkout.advance to closed: documentation components of another project (I7, AT-10)
+# ---------------------------------------------------------------------------
+
+
+def _foreign_documentation(deps: Deps, component_ids: List[str], project_id: str) -> List[Dict[str, str]]:
+    """The documentation-class components among these that belong to another project. The tracker's rule: a row
+    that is missing or names no project is not foreign."""
+    out = []
+    for cid in component_ids:
+        resp = deps.ddb.get_item(
+            TableName=deps.components_table, Key={"component_id": {"S": cid}},
+            ProjectionExpression="project_id, component_class, required_transition_type, transition_type",
+        )
+        row = {name: value.get("S") for name, value in (resp.get("Item") or {}).items()}
+        owner = str(row.get("project_id") or "").strip().lower()
+        if owner and owner != project_id.strip().lower() and ownership_class(row) == "documentation":
+            out.append({"component_id": cid, "project_id": owner})
+    return out
+
+
+def close_refusal(deps: Deps, project_id: str, task_id: str, task: Mapping[str, Any],
+                  components: Any) -> Optional[Dict[str, Any]]:
+    """The DOCUMENTATION_COMPONENT_FOREIGN refusal of a close, or None. Every arc, ``no_code`` included.
+
+    There is no repository here, so the mode is that of the row ``ownership-mode#*``. A read that fails refuses
+    nothing, in enforce too.
+    """
+    run = _Run(deps, CLOSED, project_id, task_id)
+    run.repo = scope_store.NO_REPO
+    run._take_mode(run._mode_of(run.repo))
+    if run.mode == OFF:
+        return None
+    pinned = _ids(task.get("checkout_components"))
+    try:
+        foreign = run.read(_foreign_documentation, deps, sorted({*_ids(components), *pinned}), project_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[SCOPE] error=components_unreadable point=%s task=%s type=%s", CLOSED, task_id, type(exc).__name__)
+        return None
+    if not foreign:
+        return run.decide({"result": "pass", "codes": []})
+    named = ", ".join(f"{c['component_id']} (of project {c['project_id']})" for c in foreign)
+    return run.decide({
+        **run.without_verdict(DOCUMENTATION_FOREIGN, pinned=pinned), "result": "fail",
+        "reason": ",".join(_word(c["component_id"]) for c in foreign),
+        "says": (
+            f"A documentation component serves only the tasks of its own project, and this task of project "
+            f"{project_id} names {named}.",
+            ["While you hold the task, set its components (tracker.set, field components) to the ones that did the "
+             "work, for documentation this project's own documentation component. Then release the task and check it "
+             "out again, which pins the new list and leaves the status as it is, and close it. A project without a "
+             "documentation component needs one first: component.propose, which io approves."],
+        ),
+        "adds": {"components": foreign},
+    })
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 from urllib.parse import unquote
 
 import pytest
@@ -56,6 +58,8 @@ COMPONENTS = {
     "comp-docs": ("documentation", [f"{REPO}:docs/**"]),
     "comp-bare": ("code", []),
     "comp-far": ("code", [f"{OTHER}:far/**"]),
+    "comp-their-docs": ("documentation", [], {"project_id": "other"}),
+    "comp-their-meta": ("no_code", [], {"project_id": "other", "component_class": "meta"}),  # the class in its older form
 }
 COMPANIONS = ["shared/dictionary.json"]
 
@@ -194,7 +198,8 @@ class World:
 
     def registry(self, components, repo=REPO):
         rows = [{"component_id": cid, "lifecycle_status": "active", "category": "x", "required_transition_type": kind,
-                 "ownership_claims": claims} for cid, (kind, claims) in components.items()]
+                 "ownership_claims": claims, "project_id": PROJECT, **(more[0] if more else {})}
+                for cid, (kind, claims, *more) in components.items()]
         for row in rows:
             self.tables.put("component-registry", row["component_id"], row)
         for name in (REPO, OTHER):
@@ -223,6 +228,8 @@ class World:
         p.setattr(lf, "_tracker_request", self.tracker)
         p.setattr(lf, "_shared_github_request", self.github)
         p.setattr(lf, "_generate_token", self.token)
+        p.setattr(lf, "_closed_documentation_evidence_doc_ids", lambda *_a: set())
+        p.setattr(lf, "_get_document_metadata", lambda _doc: (200, {"updated_at": "2026-12-24T12:00:00Z"}))
         p.setattr(lf, "_desk_lease", lambda repo, session: {"allowed": True, "reason": "ok", "lease": {"repo": repo, "session_id": session}})
 
     # -- the fakes the service calls --------------------------------------------
@@ -313,6 +320,15 @@ class World:
         assert self.advance("coding-complete")[0] == 200
         return self
 
+    def release(self):
+        return self.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+
+    def close(self, **over):
+        """With the evidence that every arc and every component asks for."""
+        return self.advance("closed", transition_evidence={
+            "live_validation_evidence": "seen", "no_code_evidence": "written", "documentation_evidence": ["DOC-ABC123"],
+        }, **over)
+
     def merged_main(self, number, **over):
         return self.advance("merged-main", pr_id=number, merged_at=MERGED_AT, **over)
 
@@ -355,6 +371,10 @@ def journey(w, files, provider=SES, sci=SCI):
     w.merge(7)
     answers.append(w.merged_main(7, **who))
     answers.append(w.checkout("comp-a", "comp-b", provider=provider, sci=sci))
+    w.task["status"] = "deploy-success"
+    if files is STRAY:
+        w.task["components"].append("comp-their-docs")
+    answers.append(w.close(**who))
     return answers
 
 
@@ -397,7 +417,7 @@ def test_at12_every_answer_is_the_one_from_before(world, monkeypatch, files, who
     assert same_world(w) == task_before
     assert "scope_latch" not in w.task
     if not CALLERS[who]:
-        assert [status for status, _ in before] == [200] * 9  # the reference journey is a real one
+        assert [status for status, _ in before] == [200] * 10  # the reference journey is a real one
 
 
 FAULTY = [f.name for f in dataclasses.fields(sg.Deps)]
@@ -508,7 +528,8 @@ def test_a_slow_request_leaves_the_handler_its_time(world, monkeypatch):
             assert not [c for c in w.calls[calls:] if "/compare/" in c["path"]]
 
 
-HOOKS = ["checkout_before", "checkout_after", "latch_refusal", "judge_advance", "settle_advance", "validate_commit_complete", "commit_refusal"]
+HOOKS = ["checkout_before", "checkout_after", "latch_refusal", "judge_advance", "settle_advance", "close_refusal",
+         "validate_commit_complete", "commit_refusal"]
 
 
 @pytest.mark.parametrize("hook", HOOKS)
@@ -522,7 +543,7 @@ def test_a_crash_inside_any_hook_is_one_log_line(world, monkeypatch, caplog, hoo
 
     monkeypatch.setattr(sg, hook, crash)
     answers = journey(w, CLEAN)
-    if hook in ("checkout_before", "checkout_after") and mode == "enforce":
+    if hook == "checkout_before" and mode == "enforce":
         assert envelope(answers[2])[1] == "SCOPE_NOT_PINNED"  # nothing was pinned, and enforce says so
         return
     assert without_scope(answers) == before and same_world(w) == task_before
@@ -624,6 +645,36 @@ def test_an_answer_is_always_plain_json():
     from decimal import Decimal
 
     assert sg._plain({"a": Decimal("1.5"), "b": (1, 2), 3: {"c": object}})["b"] == [1, 2]
+
+
+@pytest.mark.parametrize("reached", [True, False], ids=["direct invoke", "HTTP fallback"])
+def test_the_tracker_can_tell_this_service_by_a_top_level_key_of_the_direct_event_only(monkeypatch, reached):
+    """Contract section 7. A caller that comes over HTTP cannot set such a key, so it is never a header or a body field."""
+    events, requests = [], []
+
+    class Invoke:
+        def invoke(self, **kwargs):
+            if not reached:
+                raise lf.ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "Invoke")
+            events.append(json.loads(kwargs["Payload"]))
+            return {"Payload": io.BytesIO(json.dumps({"statusCode": 200, "body": "{}"}).encode())}
+
+    def urlopen(request, **_):
+        requests.append(request)
+        raise urllib.error.HTTPError(request.full_url, 400, "x", {}, io.BytesIO(b'{"error": "RESERVED_FIELD"}'))
+
+    monkeypatch.setenv("CHECKOUT_TRACKER_INVOKE_MODE", "direct")
+    monkeypatch.setattr(lf, "_get_lambda_client", Invoke)
+    monkeypatch.setattr(lf.urllib.request, "urlopen", urlopen)
+    answer = lf._set_task_field(PROJECT, TASK, "checkout_components", ["comp-a"], provider=SES)
+    if reached:
+        event, = events
+        assert event.pop("enceladus_internal_caller") == "checkout_service" and not requests
+        assert "internal_caller" not in json.dumps(event).lower().replace("-", "_") and answer[0] == 200
+    else:
+        request, = requests
+        sent = f"{request.full_url} {request.header_items()} {request.data}".lower().replace("-", "_")
+        assert "checkout_components" in sent and "internal_caller" not in sent and answer[0] == 400
 
 
 def test_module_constants_agree_with_their_sources():

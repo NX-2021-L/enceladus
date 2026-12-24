@@ -1,7 +1,7 @@
 """ENC-TSK-U27-0C, 0D, 0E, 0F (server side), 0G, 0J and 0K: what the scope verdict does to one task.
 
 Acceptance tests of BRD DOC-1CF837073748 section 11.1 that are proved here: AT-4, AT-5 (the answer the pull request gate
-reads), AT-7, AT-8, AT-10 (at merged-main), AT-11 (evidence recomputed) and AT-12. AT-6 is in test_scope_desk_u27.py.
+reads), AT-7, AT-8, AT-10 (at merged-main and at the close), AT-11 (evidence recomputed) and AT-12. AT-6 is in test_scope_desk_u27.py.
 The world of fakes is in test_scope_gate_u27.py: the real ``lambda_handler``, a fake tracker, tables and git repository.
 
 Run: python3 -m pytest test_scope_checkout_u27.py -q
@@ -13,8 +13,12 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 
 import pytest
+
+import scope_gate as sg
 
 import scope_store
 import scope_verdict as sv
@@ -143,13 +147,55 @@ def test_a_task_whose_arc_makes_no_commit_is_never_refused(world):
     assert w.checkout()[0] == 200 and w.task["checkout_components"] == ["comp-docs"]  # the pin is kept even so
 
 
-@pytest.mark.parametrize("mode", ["observe", "enforce"])
-def test_a_pin_the_tracker_does_not_take_is_a_log_line_only(world, caplog, mode):
-    w = world(mode)
-    w.refuse_fields = {"checkout_components"}
+PIN_LOST = "[SCOPE] error=write_failed point=checkout.task task=PRJ-TSK-1 reason=checkout_components:400"
+
+
+def test_in_observe_a_pin_the_tracker_does_not_take_is_one_log_line_and_nothing_else(world, caplog):
+    w = world("observe")
+    _, expected = w.checkout()
+    w = world("observe")
+    w.refuse_fields = {"checkout_components"}  # what the tracker answers to a write that came over HTTP: RESERVED_FIELD
     status, body = w.checkout()
-    assert status == 200 and body["success"] and "checkout_components" not in w.task
-    assert "[SCOPE] error=write_failed point=checkout.task task=PRJ-TSK-1 reason=checkout_components:400" in caplog.text
+    assert status == 200 and body["scope"] == expected["scope"] and "checkout_components" not in w.task
+    assert [r.getMessage() for r in caplog.records if "write_failed" in r.getMessage()] == [PIN_LOST]
+
+
+def test_in_enforce_a_checkout_whose_pin_is_not_stored_is_not_made(world, caplog):
+    """Else the task would be held with the pin of an earlier checkout: here comp-b, whose files would then pass."""
+    w = world("enforce")
+    assert w.checkout("comp-a", "comp-b")[0] == 200 and w.release()[0] == 200
+    w.refuse_fields = {"checkout_components"}
+    patches = len(w.patches)
+    status, code, env = envelope(w.checkout("comp-a"))
+    assert (status, code) == (409, "SCOPE_NOT_PINNED") and PIN_LOST in caplog.text
+    assert env["details"]["reason"] == "pin_not_stored" and env["details"]["ways_to_clear"] == ["Check the task out again."]
+    assert "was not checked out" in env["message"]
+    assert w.task["active_agent_session"] is False and len(w.patches) == patches  # nothing to undo
+    w.refuse_fields = set()
+    assert w.checkout()[0] == 200 and w.task["checkout_components"] == ["comp-a"] and w.task["scope_corrections"] == 1
+
+
+def test_in_enforce_a_checkout_that_the_tracker_refuses_changes_no_pin(world):
+    w = world("enforce").ready("comp-a")
+    real = w.tracker
+    w.patch.setattr("checkout_service_u27._tracker_request", lambda method, path, payload=None: (
+        (409, {"error": "Task already checked out"}) if (method, path[-9:]) == ("POST", "/checkout") else real(method, path, payload)))
+    assert w.checkout("comp-a", "comp-b")[0] == 409  # by the session that holds it: a pin is changed by a release and a checkout
+    assert w.task["checkout_components"] == ["comp-a"] and "scope_corrections" not in w.task
+
+
+def test_in_enforce_an_answer_names_what_was_not_stored(world):
+    w = world("enforce")
+    assert w.checkout("comp-a")[0] == 200 and w.release()[0] == 200
+    w.refuse_fields = {"scope_corrections"}
+    assert w.checkout("comp-a", "comp-b")[1]["scope"]["not_stored"] == ["scope_corrections", "worklog"]
+    w.refuse_fields = {"scope_evidence"}
+    w.advance("coding-complete")
+    status, body = w.committed(w.push({"a/one.py": "a2"}))
+    assert status == 200 and body["scope"]["not_stored"] == ["scope_evidence"]
+    w = world("observe").ready()
+    w.refuse_fields = {"scope_evidence"}
+    assert "not_stored" not in w.committed(w.push({"a/one.py": "a2"}))[1]["scope"]
 
 
 # ---------------------------------------------------------------------------
@@ -359,11 +405,37 @@ def test_a_checkout_without_a_claim_does_not_clear_the_latch(world):
     assert w.task["scope_latch"]
 
 
-def test_a_latch_that_cannot_be_written_still_refuses(world, caplog):
+def test_a_latch_that_is_not_stored_opens_no_way(world, caplog):
     w = world("enforce").ready()
     w.refuse_fields = {"scope_latch"}
-    assert envelope(w.committed(w.push({"b/two.py": "stray"})))[1] == "SCOPE_OUTSIDE"
-    assert "reason=scope_latch:400" in caplog.text
+    head = w.push({"b/two.py": "stray"})
+    for _ in range(2):  # no latch holds the second try: the same change is judged again, and refused again
+        status, code, env = envelope(w.committed(head))
+        assert (status, code, env["details"]["not_stored"]) == (409, "SCOPE_OUTSIDE", ["scope_latch"])
+    assert "reason=scope_latch:400" in caplog.text and "scope_latch" not in w.task
+    assert w.advance("pr")[0] != 200 and statuses(w) == ["in-progress", "coding-complete"]
+    w.refuse_fields = set()
+    assert "not_stored" not in envelope(w.committed(head))[2]["details"] and w.task["scope_latch"]["head"] == head
+
+
+def test_at_merged_main_a_latch_that_is_not_stored_opens_no_way_either(world):
+    w = at_pr(world("enforce"), {"a/one.py": "a2"})
+    w.push({"b/two.py": "stray"})
+    w.merge(7)
+    w.refuse_fields = {"scope_latch"}
+    for _ in range(2):
+        assert envelope(w.merged_main(7))[:2] == (409, "SCOPE_OUTSIDE")
+    assert w.task["status"] == "pr"
+
+
+def test_a_latch_that_is_not_cleared_goes_on_holding_and_the_answer_says_so(world):
+    w, _ = latched(world)
+    w.refuse_fields = {"scope_latch"}
+    status, body = w.committed(w.push({"b/two.py": "b2"}))
+    assert status == 200 and body["scope"]["not_stored"] == ["scope_latch", "scope_evidence"]
+    assert envelope(w.advance("pr"))[1] == "SCOPE_LATCHED"
+    w.refuse_fields = set()
+    assert w.release()[0] == 200 and w.checkout()[0] == 200 and w.task["scope_latch"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +500,110 @@ def test_at10_a_documentation_component_of_another_project_is_idle(world):
     at_pr(w, {"a/one.py": "a2"}, "comp-a", "comp-their-docs")
     w.merge(7)
     assert envelope(w.merged_main(7))[1] == "SCOPE_COMPONENT_IDLE"
+
+
+# ---------------------------------------------------------------------------
+# closed: documentation components of another project (I7, AT-10)
+# ---------------------------------------------------------------------------
+
+FOREIGN = "DOCUMENTATION_COMPONENT_FOREIGN"
+
+
+def at_close(world, mode, *components, arc="no_code", repo_mode="enforce", **task):
+    """One step before the close, with the row for checks that have no repository in ``mode``."""
+    w = world(repo_mode, components=list(components), transition_type=arc, **task)
+    if mode:
+        w.mode(mode, repo=scope_store.NO_REPO)
+    w.task.update(status="coding-complete" if arc == "no_code" else "deploy-success", active_agent_session=True,
+                  active_agent_session_id=SES)
+    return w
+
+
+@pytest.mark.parametrize("arc", ["no_code", "github_pr_deploy"])
+@pytest.mark.parametrize("theirs", ["comp-their-docs", "comp-their-meta"])
+def test_at10_no_task_closes_under_another_projects_documentation_component(world, caplog, theirs, arc):
+    caplog.set_level(logging.INFO)
+    w = at_close(world, "enforce", "comp-docs", theirs, arc=arc)
+    status, code, env = envelope(w.close())
+    assert (status, code) == (409, FOREIGN) and w.patches == [] and w.task["active_agent_session"] is True
+    assert env["details"]["components"] == [{"component_id": theirs, "project_id": "other"}]
+    assert theirs in env["message"] and "comp-docs" not in env["message"]
+    assert scope_lines(caplog) == [
+        f"[SCOPE] point=closed mode=enforce stage=A repo=* task=PRJ-TSK-1 result=fail would_refuse=true codes={FOREIGN} "
+        f"files=- outside=- unowned=- reason={theirs}"
+    ]
+
+
+def test_at10_a_pinned_one_counts_too_after_the_list_was_changed(world):
+    w = at_close(world, "enforce", "comp-docs", checkout_components=["comp-their-docs"])
+    assert envelope(w.close())[1] == FOREIGN
+
+
+def test_at10_the_way_the_refusal_names_leads_to_the_close(world):
+    w = at_close(world, "enforce", "comp-their-docs", checkout_components=["comp-their-docs"])
+    _, _, env = envelope(w.close())
+    way, = env["details"]["ways_to_clear"]
+    assert [word in way for word in ("set its components", "release the task", "check it out again", "status as it is", "component.propose")] == [True] * 5
+    w.task["components"] = ["comp-docs"]  # tracker.set, by the session that holds the task
+    assert envelope(w.close())[1] == FOREIGN  # the pinned list still names the other one
+    w.release()
+    w.refuse_fields = {"status"}  # the real tracker: a checkout does not take coding-complete back to in-progress
+    assert w.checkout()[0] == 200 and w.task["status"] == "coding-complete"
+    w.refuse_fields = set()
+    assert w.close()[0] == 200 and w.task["status"] == "closed"
+
+
+@pytest.mark.parametrize("mode", [None, "observe", "off"])
+def test_at10_the_close_follows_the_row_without_a_repository_not_the_repositorys(world, caplog, mode):
+    caplog.set_level(logging.INFO)
+    w = at_close(world, mode, "comp-their-docs", repo_mode="enforce")
+    status, body = w.close()
+    assert status == 200 and w.task["status"] == "closed" and "scope" not in body
+    assert [line for line in scope_lines(caplog) if FOREIGN in line and "would_refuse=true" in line] == (
+        [] if mode == "off" else scope_lines(caplog))
+    assert len(scope_lines(caplog)) == (0 if mode == "off" else 1)
+
+
+def test_at10_the_projects_own_and_a_code_component_of_another_project_pass(world, caplog):
+    caplog.set_level(logging.INFO)
+    for more in ({"project_id": "other"}, {"project_id": ""}):
+        w = at_close(world, "enforce", "comp-docs", "comp-x", "comp-gone", arc="github_pr_deploy")
+        w.registry({"comp-docs": ("documentation", []), "comp-x": ("code" if more["project_id"] else "documentation", [], more)})
+        w.patch.setattr("checkout_service_u27._enforce_registered_components", lambda *_a, **_k: None)  # comp-gone has no row
+        assert w.close()[0] == 200
+        assert "point=closed" in scope_lines(caplog)[-1] and "result=pass would_refuse=false" in scope_lines(caplog)[-1]
+
+
+@pytest.mark.parametrize("bad", ["raises", "hangs"])
+def test_at10_a_read_that_fails_refuses_no_close(world, caplog, bad):
+    w = at_close(world, "enforce", "comp-their-docs")
+    never = threading.Event()
+    w.patch.setitem(sg.READ_SECONDS, "enforce", 0.2)
+    seen = []
+
+    class Reads:
+        """The gate's own client: the mode row is read, then the component's row is not."""
+
+        def get_item(self, **kwargs):
+            if "ownership-mode" in str(kwargs["Key"]):
+                return w.tables.get_item(**kwargs)
+            seen.append(kwargs["Key"])
+            if bad == "raises":
+                raise RuntimeError("secret text")
+            never.wait(2)
+
+    w.patch.setattr("checkout_service_u27._scope_ddb", Reads())
+    started = time.monotonic()
+    status, _ = w.close()
+    never.set()
+    assert status == 200 and w.task["status"] == "closed" and seen and time.monotonic() - started < 1.5
+    assert "[SCOPE] error=components_unreadable point=closed task=PRJ-TSK-1" in caplog.text and "secret text" not in caplog.text
+
+
+def test_at10_a_close_that_fails_its_own_gate_answers_as_before(world):
+    w = at_close(world, "enforce", "comp-their-docs")
+    status, code, _ = envelope(w.advance("closed"))
+    assert status == 400 and code != FOREIGN
 
 
 def test_at11_the_stored_evidence_gives_the_same_verdict_again_and_names_no_file(world):

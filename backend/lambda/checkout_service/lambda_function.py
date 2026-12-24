@@ -811,6 +811,9 @@ def _build_tracker_event(
         event["queryStringParameters"] = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
     if body is not None:
         event["body"] = json.dumps(body)
+    # ENC-TSK-U27: how the tracker knows this service from another holder of the shared key. A caller that comes over
+    # HTTP cannot set a top-level key of the event, so this is never a header or a body field, and never sent over HTTP.
+    event["enceladus_internal_caller"] = "checkout_service"
     return event
 
 
@@ -4775,6 +4778,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                         transition_type=transition_type,
                         provider=provider or session_id,
                     )
+
+        # ENC-TSK-U27 (I7, AT-10): not under another project's documentation component. Follows ownership-mode#*.
+        foreign = _scope_call("close_refusal", project_id, task_id, task, components)
+        if foreign:
+            return _scope_error(foreign)
 
     else:
         # Generic advance — let tracker_mutation validate the transition
