@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-23.39",
-  "updated_at": "2026-12-23T16:22:05Z",
+  "version": "2026-12-23.51",
+  "updated_at": "2026-12-23T21:00:00Z",
   "last_change_summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
@@ -7841,6 +7841,14 @@
         "ESCALATION_MACHINE_EMAIL_DOMAINS": {
           "type": "string",
           "definition": "ENC-TSK-M12 / ENC-ISS-501. Optional env var: comma-separated email domains marking machine-operated Cognito principals (default 'enceladus.internal'). An otherwise-valid human-shaped ID token whose email falls under one of these domains is rejected 403 on the decision routes even if that email appears on the approver allowlist -- the allowlist must never be the only barrier between a machine principal and an escalation approval (the ENC-ISS-501 attacker identity terminal-agent@enceladus.internal is exactly this class)."
+        },
+        "decide_request_guard": {
+          "type": "rule",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "ENC-TSK-U13 / ENC-ISS-961: POST .../escalations/{projectId}/{escalationId}/approve|deny is checked before any card read. Content-Type must be application/json (parameters ignored), else 415 reason content_type_required, also for an empty body. An Origin header, when sent, must be this plane's CORS_ORIGIN or a HUB_SHELL_ORIGINS entry, else 403 reason origin_not_allowed (including 'null'). Sec-Fetch-Site: cross-site without an allowed Origin is also origin_not_allowed. An absent Origin is allowed."
         }
       },
       "pwa_surface": "Escalations item in the PWA hamburger menu -> /escalations page: pending feed newest-first (target id/title, mutation type, requesting session, justification, fresh diff, prominent drift warning that still permits informed approve/deny), Approve / Deny / Deny-with-Guidance actions, terminal escalations in a collapsed History section. Ships via the comp-enceladus-pwa gamma pipeline.",
@@ -11465,7 +11473,7 @@
       }
     }
   },
-  "change_summary": "ENC-TSK-T66-0Y (ENC-PLN-109 lane B3, found by the MCP-only walk): no refusal, dry-run preview or log line repeats an argument's value. validate_step_arguments no longer uses jsonschema's message (which repeated the whole instance: the sci, file content, a commit message); each detail names the field, the rule and what is expected (anyOf/oneOf: the alternatives' required names; unknown names: the names and the accepted ones), bounded to 300 characters, with the same pointers and codes. The coordination dry-run summary echoes through echo_arguments; the const refusal no longer repeats the value sent; exception text on the execute, coordination and search paths loses the caller's sci; echo_arguments for github.commit.create is an allow-list (unknown names, a non-list files and a non-string message are shown by kind only). New entity mcp_server.error_detail_no_values. Nothing accepted or refused changes.",
+  "change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -12911,27 +12919,32 @@
       "summary": "ENC-TSK-T66-0Z (ENC-ISS-953, ENC-PLN-109 last release): no answer and no log line holds a session's stored claim token. One function, agent_id_alloc.public_session, makes the public form of a session item (sci_token_id and any value shaped like an sci removed, has_sci true or false in their place) and the register, claim, list, get and retire handlers all use it; the claim answer keeps its own top-level sci field and nowhere else. The retire answer keeps sci_revoked and no longer carries sci_token_id; the idle sweep, the unclaim sweep and the checkout-release backfill keep revoked_sci_count and no longer return revoked_scis or sci_token_id; log lines name the session, never the token; the SCI gates in tracker_mutation and checkout_service remove an sci from their refusal text and log lines. The PWA session page shows has_sci instead of the token. Nothing accepted or refused changes; no new permission, no new table."
     },
     {
-      "version": "2026-12-23.35",
+      "version": "2026-12-23.46",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-23.47",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.36",
+      "version": "2026-12-23.48",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(). With the engine at neo4j every statement is byte-identical to the pre-seam text (proof: test_neo4j_noop_snapshot_t83, golden from v4/main 8b76abc4); the pathway-edge walk and _query_path keep their pre-seam Neo4j statements and elementId edge ids. Only other engines get the WITH-bound shortestPath pathway walk with stable triple ids and the Project-free relationship allowlist path search. Behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.37",
+      "version": "2026-12-23.49",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
     },
     {
-      "version": "2026-12-23.38",
+      "version": "2026-12-23.50",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendments A3 and A4 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded), vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); statements are textually unchanged on Neo4j. _query_adjacency, _query_sheaf_cohomology, the laplacian reads, dedup_convergence, inproc_ppr and the flow_weight_refresh watermark read through repo.session(). flow_weight_refresh keeps its pre-seam reinforcement and decay statements byte for byte on Neo4j (elementId edge ids); only other engines match the stable triple source|TYPE|target. _query_path reads the relationship type as r.type (same value as the class name). Behaviour on Aura unchanged (test_neo4j_noop_snapshot_t83)."
     },
     {
-      "version": "2026-12-23.39",
+      "version": "2026-12-23.51",
       "date": "2026-12-23",
       "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
     }
