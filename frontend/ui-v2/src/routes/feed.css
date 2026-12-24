@@ -250,3 +250,10 @@
 .feed-route__pane .ev2-rdh {
   padding-top: var(--space-0);
 }
+
+/* ENC-ISS-992: link under the plain line a record without a preview shows. */
+.feed-route__pane-link {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+}

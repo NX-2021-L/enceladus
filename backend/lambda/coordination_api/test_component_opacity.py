@@ -20,6 +20,7 @@ import os
 import sys
 import unittest
 from unittest import mock
+import pytest
 
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -44,6 +45,7 @@ def _ddb_item(component_id: str, lifecycle_status: str) -> dict:
     }
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class ComponentGetOpacityTests(unittest.TestCase):
 
     def _get_nonexistent_response(self):

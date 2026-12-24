@@ -75,6 +75,43 @@ export const usePhoneShellStore = create<PhoneShellState>((set) => ({
   setMenuIcons: (menuIcons) => set({ menuIcons }),
 }))
 
+/**
+ * The bubble is its own download and the phone's only menu. A failed download is tried once more, then `fallback`
+ * stands in: an import that rejects would otherwise take the whole page down with it.
+ */
+export async function loadOrFallback<T>(load: () => Promise<T>, fallback: T): Promise<{ default: T }> {
+  try {
+    return { default: await load().catch(load) }
+  } catch {
+    return { default: fallback }
+  }
+}
+
+/**
+ * Reload onto the newest release. A plain reload is answered by the old service worker with the old page, which asks for
+ * the same missing file again, so a waiting worker takes over first. Offline changes are not touched.
+ */
+export async function reloadToLatest(reload: () => void = () => window.location.reload(), patience = 5000): Promise<void> {
+  const workers = navigator.serviceWorker as ServiceWorkerContainer | undefined
+  const takeOver = async () => {
+    const registration = await workers?.getRegistration()
+    if (!registration) return
+    await registration.update().catch(() => undefined)
+    const next = registration.waiting ?? registration.installing
+    if (!next) return
+    await new Promise<void>((done) => {
+      workers?.addEventListener('controllerchange', () => done(), { once: true })
+      const activate = () => {
+        if (next.state === 'installed') next.postMessage({ type: 'SKIP_WAITING' })
+      }
+      next.addEventListener('statechange', activate)
+      activate()
+    })
+  }
+  await Promise.race([takeOver().catch(() => undefined), new Promise((done) => setTimeout(done, patience))])
+  reload()
+}
+
 interface PasteBridge {
   webkit?: { messageHandlers?: { shellPaste?: { postMessage: (body: null) => Promise<unknown> } } }
 }

@@ -557,6 +557,11 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(_check(
             "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
             lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
+        forms = _falkordb_forms()
+        checks.append(neighbors_check(fn, forms, "both", None, 2, "neighbors_falkordb_both"))
+        checks.append(neighbors_check(fn, forms, "outgoing", ["RELATES_TO", "PARENT_OF"], 2,
+                                      "neighbors_falkordb_outgoing_typed"))
+        checks.append(watermark_check(fn, forms))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
         try:
@@ -871,6 +876,63 @@ def _seam_modules() -> Tuple[Any, Any]:
     import graph_repo  # type: ignore[import-not-found]
 
     return graph_repo, embedding
+
+
+def _falkordb_forms() -> Any:
+    """graph_query_api/falkordb_forms.py (stdlib only), loaded by path so the check runs the SAME statement text the
+    function sends, without putting that folder on sys.path (it holds a lambda_function.py of its own)."""
+    import importlib.util
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "falkordb_forms.py"))
+    spec = importlib.util.spec_from_file_location("falkordb_forms", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+FIXTURE_EDGE_RE = re.compile(r"\((\w)\)-\[:(\w+)\]->\((\w)\)")
+
+
+def fixture_edges() -> List[Tuple[str, str, str]]:
+    return [(t, a.upper(), b.upper()) for a, t, b in FIXTURE_EDGE_RE.findall(FIXTURE)]
+
+
+def neighbors_check(fn: GraphFunction, forms: Any, direction: str, types: Optional[List[str]], depth: int,
+                    name: str) -> Dict[str, Any]:
+    """Run the FalkorDB neighbours form on the fixture and compare it with the reference semantics: the same neighbours, the
+    same path variants per neighbour, nearest first."""
+    left, right = {"outgoing": ("-", "->"), "incoming": ("<-", "-")}.get(direction, ("-", "-"))
+    cypher = forms.neighbors_cypher(left, right, "|".join(types) if types else None, depth,
+                                    returns="neighbor.record_id AS nid, start.record_id AS sid, path_lists")
+    want = forms.reference_neighbors(fixture_edges(), "A", depth, direction, types)
+
+    def expect(rows: List[Dict[str, Any]]) -> bool:
+        got: Dict[str, Dict[str, Any]] = {}
+        dists: List[int] = []
+        for r in rows:
+            paths = {tuple((m["type"], m["start"], m["end"]) for m in pl) for pl in (r.get("path_lists") or [])}
+            if r.get("sid") != "A" or r.get("nid") in got or not paths:
+                return False
+            got[r["nid"]] = {"dist": min(len(p) for p in paths), "paths": paths}
+            dists.append(got[r["nid"]]["dist"])
+        return (got == want and dists == sorted(dists)  # nearest first
+                and len(rows) == len(want))
+
+    return _check(name, cypher, lambda: fn.query(cypher, {"record_id": "A", "project_id": "x", "limit": 100}), expect)
+
+
+def watermark_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    stmt = "MERGE (m:GdsProjectionMeta {name: $name}) " + forms.WATERMARK_FALKORDB_SET
+    read = "MATCH (m:GdsProjectionMeta {name: 'fwr-probe'}) RETURN m.last_watermark_epoch_ms AS wm, m.last_refresh AS lr"
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query(stmt, {"name": "fwr-probe", "epoch_ms": 1234567890123})
+        return fn.query(read)
+
+    return _check("watermark_write_without_datetime", stmt, run,
+                  lambda rows: len(rows) == 1 and rows[0].get("wm") == 1234567890123 and rows[0].get("lr") == 1234567890123)
 
 
 def derived_index_spec() -> List[Tuple[str, str, int]]:
