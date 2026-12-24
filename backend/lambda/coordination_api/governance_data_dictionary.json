@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.46",
+  "version": "2026-12-23.51",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
+  "last_change_summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12922,6 +12922,31 @@
       "version": "2026-12-23.46",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-23.47",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.48",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(). With the engine at neo4j every statement is byte-identical to the pre-seam text (proof: test_neo4j_noop_snapshot_t83, golden from v4/main 8b76abc4); the pathway-edge walk and _query_path keep their pre-seam Neo4j statements and elementId edge ids. Only other engines get the WITH-bound shortestPath pathway walk with stable triple ids and the Project-free relationship allowlist path search. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.49",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.50",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendments A3 and A4 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded), vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); statements are textually unchanged on Neo4j. _query_adjacency, _query_sheaf_cohomology, the laplacian reads, dedup_convergence, inproc_ppr and the flow_weight_refresh watermark read through repo.session(). flow_weight_refresh keeps its pre-seam reinforcement and decay statements byte for byte on Neo4j (elementId edge ids); only other engines match the stable triple source|TYPE|target. _query_path reads the relationship type as r.type (same value as the class name). Behaviour on Aura unchanged (test_neo4j_noop_snapshot_t83)."
+    },
+    {
+      "version": "2026-12-23.51",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
     }
   ]
 }

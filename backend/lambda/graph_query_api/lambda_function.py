@@ -154,13 +154,8 @@ GRAPH_FALLBACK_DEFAULT_WEIGHT = 0.40
 
 # Per-label HNSW index name template (matches B90 migration 001).
 LABEL_VECTOR_INDEXES: Dict[str, str] = {
-    "Task": "governed_task_embedding",
-    "Issue": "governed_issue_embedding",
-    "Feature": "governed_feature_embedding",
-    "Plan": "governed_plan_embedding",
-    "Lesson": "governed_lesson_embedding",
-    "Document": "governed_document_embedding",
-}
+    label: name for (label, _prop), name in _graph_repo.VECTOR_INDEXES.items()
+}  # ENC-TSK-T83 amendment A3: the one mapping lives in graph_repo.VECTOR_INDEXES
 
 # FSRS-6 retrieval-invisible threshold for Lesson records (B62 scope item #4).
 # Lessons with stability S < T3 are suppressed from default context unless the
@@ -818,7 +813,7 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
             "RETURN DISTINCT n"
         )
 
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, record_id=record_id, project_id=project_id)
         nodes = [_node_to_dict(rec["n"]) for rec in result]
 
@@ -911,7 +906,7 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     edges = []
     seen_ids: set = set()
     seen_edges: set = set()
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS)
         for rec in result:
             start_node = rec.get("start")
@@ -944,6 +939,32 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     }
 
 
+_PATH_ALLOWLIST_CACHE: Dict[str, List[str]] = {}
+
+
+def _path_edge_allowlist(repo) -> List[str]:
+    """Relationship types a Project-avoiding path may use (engines without an in-search path
+    predicate). Cached per container. Raises when the live graph has a Project edge type this
+    code does not know, so a new Project-touching type fails loudly instead of leaking Project
+    hubs into paths (ENC-TSK-T83 contract amendment A2)."""
+    cached = _PATH_ALLOWLIST_CACHE.get(getattr(repo, "engine_name", "?"))
+    if cached is not None:
+        return cached
+    known = list(_graph_repo.PROJECT_EDGE_TYPES)
+    unexpected = [r.get("t") for r in repo.query(
+        "MATCH (:Project)-[r]-() WHERE NOT type(r) IN $known RETURN DISTINCT type(r) AS t LIMIT 5",
+        known=known)]
+    if unexpected:
+        raise RuntimeError(f"relationship types touching Project not in PROJECT_EDGE_TYPES: {unexpected}")
+    types = [r["relationshipType"] for r in repo.query(
+        "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")]
+    allowed = sorted(t for t in types if t not in known)
+    if not allowed:
+        raise RuntimeError("no relationship types available for path search")
+    _PATH_ALLOWLIST_CACHE[getattr(repo, "engine_name", "?")] = allowed
+    return allowed
+
+
 def _query_path(driver, project_id: str, params: Dict) -> Dict:
     """Find shortest path between two record_ids."""
     from_id = params.get("from_record_id", "")
@@ -952,23 +973,43 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
         return {"error": "from_record_id and to_record_id required for path search"}
     max_depth = min(int(params.get("depth", 5)), MAX_DEPTH)
 
-    cypher = (
-        f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
-        "WHERE a.record_id = $from_id AND a.project_id = $project_id "
-        "AND b.record_id = $to_id AND b.project_id = $project_id "
-        "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
-        "RETURN path"
-    )
+    _repo = _graph_repo.as_repository(driver)
+    if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+        # Aura keeps the in-search path predicate: the shortest path that avoids Project hubs.
+        cypher = (
+            f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
+            "RETURN path"
+        )
+    else:
+        # ENC-TSK-T83-0D / contract amendment A2: shortestPath bound in a WITH clause over every
+        # relationship type except those that touch a Project node (exact, ~50 ms on FalkorDB;
+        # shortest-then-filter is wrong on a third of pairs, a bounded variable-length match times out).
+        try:
+            allowed = _path_edge_allowlist(_repo)
+        except RuntimeError as exc:
+            logger.error("[ERROR] path search allowlist: %s", exc)
+            return {"error": f"path search unavailable: {exc}"}
+        cypher = (
+            "MATCH (a), (b) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            f"WITH a, b, shortestPath((a)-[:{'|'.join(allowed)}*..{max_depth}]-(b)) AS path "
+            "WHERE path IS NOT NULL "
+            "RETURN path"
+        )
 
     paths = []
     nodes = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, from_id=from_id, to_id=to_id, project_id=project_id)
         for rec in result:
             path = rec["path"]
             path_nodes = [_node_to_dict(n) for n in path.nodes]
             path_rels = [
-                {"type": type(r).__name__, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
+                {"type": r.type, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
                 for r in path.relationships
             ]
             paths.append({"nodes": path_nodes, "relationships": path_rels})
@@ -1027,7 +1068,7 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
 
     nodes = []
     seen = set()
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
         for rec in result:
             main_node = _node_to_dict(rec["n"])
@@ -1118,7 +1159,7 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "AND coalesce(b.is_placeholder, false) = false "
         "RETURN DISTINCT b.record_id AS nbr"
     )
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         seed = None
         for rec in session.run(seed_cypher, project_id=project_id):
             seed = rec.get("seed")
@@ -1208,7 +1249,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
         )
         run_params = {"project_id": project_id, "limit": limit}
 
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, **run_params)
         ids = [rec["rid"] for rec in result if rec.get("rid")]
     return {"ids": ids, "query_cypher": cypher, "sampling": "explicit_or_filtered"}
@@ -1278,7 +1319,7 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
         edge_run = {"project_id": project_id, "ids": ids}
 
     pairs: set = set()  # unordered {(i, j) : i < j} — binary, undirected adjacency
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(edge_cypher, **edge_run)
         for rec in result:
             s, t = rec.get("s"), rec.get("t")
@@ -1412,6 +1453,17 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
 # unless include_below_threshold=true is passed.
 
 
+def _gds_repo(driver):
+    """The repository for a graph-data-science call, or None when the engine refuses GDS
+    (FalkorDB). Callers degrade exactly as they do when the plugin is absent (ENC-TSK-T83-0E)."""
+    repo = _graph_repo.as_repository(driver)
+    try:
+        repo.require_gds()
+    except _graph_repo.UnsupportedOnEngine:
+        return None
+    return repo
+
+
 def _check_gds_available(driver) -> bool:
     """Probe gamma AuraDB for the GDS plugin. Cached for 5 minutes.
 
@@ -1419,6 +1471,9 @@ def _check_gds_available(driver) -> bool:
     """
     if _GDS_HARD_DISABLED:
         return False  # ENC-ISS-465/J41: force cypher_fallback; never create an AGA session
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return False
     import time as _time
     now = _time.time()
     if (
@@ -1429,7 +1484,7 @@ def _check_gds_available(driver) -> bool:
 
     available = False
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             session.run("CALL gds.list() YIELD name RETURN name LIMIT 1").consume()
         available = True
     except Exception as exc:
@@ -1480,13 +1535,12 @@ def _normalize_embedding(value: Any) -> Optional[List[float]]:
 def _read_anchor_embedding(driver, project_id: str, anchor_record_id: str):
     """One Cypher read: (stored embedding | None, record-derived query text)."""
     try:
-        with driver.session() as session:
-            rec = session.run(
-                "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
-                "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
-                rid=anchor_record_id,
-                project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
+            "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
+            rid=anchor_record_id,
+            project_id=project_id,
+        )
         if rec is None:
             return None, ""
         title, intent = rec.get("title"), rec.get("intent")
@@ -1548,33 +1602,18 @@ def _hybrid_vector_ranks(
     # not thread-safe, the driver is). Results are merged in the original label order, so
     # dedup (highest score wins, first label wins ties) and ranking match the sequential
     # implementation exactly. A failing label degrades only that label.
-    cypher = (
-        "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
-        "YIELD node, score "
-        "WHERE node.project_id = $project_id "
-        # ENC-TSK-I07 (Dedup P3): exclude superseded duplicates from the vector
-        # recall signal so a twin no longer competes with its canonical - the
-        # central precision@1 fix (DOC-DF651F07D5C2 section 3).
-        "AND node.superseded_by IS NULL "
-        "RETURN node.record_id AS rid, score, labels(node) AS labels"
-    )
-
     def _query_label(label: str) -> List[Any]:
         index_name = LABEL_VECTOR_INDEXES[label]
         rows: List[Any] = []
         try:
-            with driver.session() as session:
-                result = session.run(
-                    cypher,
-                    index_name=index_name,
-                    k=k_per_label,
-                    query_embedding=query_embedding,
-                    project_id=project_id,
-                )
-                for rec in result:
-                    rid = rec.get("rid")
-                    if rid:
-                        rows.append((rid, float(rec.get("score") or 0.0)))
+            # ENC-TSK-I07 (Dedup P3): superseded twins are excluded from the vector recall signal.
+            for rec in _graph_repo.as_repository(driver).vector_search(
+                label, "embedding", query_embedding, k_per_label,
+                project_id=project_id, exclude_superseded=True,
+            ):
+                rid = rec.get("rid")
+                if rid:
+                    rows.append((rid, float(rec.get("score") or 0.0)))
         except Exception as exc:
             # Index missing or unreachable - log and continue with other labels.
             logger.warning("[WARNING] vector index %s query failed: %s", index_name, exc)
@@ -1639,8 +1678,11 @@ def _hybrid_graph_ranks_gds(
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
 
     ranked: List[Dict[str, Any]] = []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection with this name.
             session.run(
                 f"CALL gds.graph.exists($name) YIELD exists "
@@ -1786,13 +1828,12 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
     Returns 0 on any failure (treated as a non-hub: the full 3-hop walk)."""
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     try:
-        with driver.session() as session:
-            rec = session.run(
-                f"MATCH (a)-[r:{edge_union}]-() "
-                f"WHERE a.record_id = $rid AND a.project_id = $project_id "
-                f"RETURN count(r) AS degree",
-                rid=anchor_record_id, project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            f"MATCH (a)-[r:{edge_union}]-() "
+            f"WHERE a.record_id = $rid AND a.project_id = $project_id "
+            f"RETURN count(r) AS degree",
+            rid=anchor_record_id, project_id=project_id,
+        )
         return int(rec["degree"]) if rec is not None else 0
     except Exception:
         logger.warning("[WARNING] anchor degree precheck failed for %s", anchor_record_id, exc_info=True)
@@ -1846,19 +1887,18 @@ def _hybrid_graph_ranks_cypher_fallback(
     )
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
-            result = session.run(
-                cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
-            )
-            for idx, rec in enumerate(result, start=1):
-                rid = rec.get("rid")
-                if not rid:
-                    continue
-                ranked.append({
-                    "record_id": rid,
-                    "score": float(rec.get("score") or 0.0),
-                    "rank": idx,
-                })
+        result = _graph_repo.as_repository(driver).query(
+            cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
+        )
+        for idx, rec in enumerate(result, start=1):
+            rid = rec.get("rid")
+            if not rid:
+                continue
+            ranked.append({
+                "record_id": rid,
+                "score": float(rec.get("score") or 0.0),
+                "rank": idx,
+            })
     except Exception:
         logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
         return []
@@ -1907,9 +1947,12 @@ def _hybrid_graph_ranks_gds_warm(
     graph_name = _standing_projection_name(project_id)
     if not graph_name:
         return []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,
@@ -2009,8 +2052,11 @@ def _refresh_standing_projection(driver, project_id: str) -> Dict[str, Any]:
     )
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     result: Dict[str, Any] = {"project_id": project_id, "graph_name": graph_name}
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return {"refreshed": False, "reason": "UNSUPPORTED_ON_ENGINE", "project_id": project_id}
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection of this name (idempotent rebuild). Meta
             # marker nodes are excluded from the projection node set below.
             session.run(
@@ -2069,8 +2115,12 @@ def _standing_projection_status(driver, project_id: str) -> Dict[str, Any]:
     status: Dict[str, Any] = {"configured": bool(graph_name), "name": graph_name or None}
     if not graph_name:
         return status
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        status.update({"exists": False, "reason": "UNSUPPORTED_ON_ENGINE"})
+        return status
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,
@@ -2324,7 +2374,7 @@ def _hybrid_keyword_ranks(
 
     _kt0 = time.perf_counter()
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             for index_name, ft_query in ft_attempts:
                 try:
                     _rows = _collect(session.run(
@@ -2412,13 +2462,11 @@ def _fetch_nodes_by_record_ids(
     )
     out: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
-            result = session.run(cypher, project_id=project_id, rids=record_ids)
-            for rec in result:
-                nd = _node_to_dict(rec["n"], include_embedding=True)
-                rid = nd.get("record_id")
-                if rid:
-                    out[rid] = nd
+        for rec in _graph_repo.as_repository(driver).query(cypher, project_id=project_id, rids=record_ids):
+            nd = _node_to_dict(rec["n"], include_embedding=True)
+            rid = nd.get("record_id")
+            if rid:
+                out[rid] = nd
     except Exception:
         logger.exception("[ERROR] bulk node fetch failed")
     return out
@@ -2625,6 +2673,11 @@ def _derive_intent_signature(query_text: str, anchor_record_id: str,
     return "sha256:" + hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
+def _edge_key(src: Any, rel_type: Any, dst: Any) -> str:
+    """Stable, engine-independent relationship key stored in pathway telemetry."""
+    return f"{src}|{rel_type}|{dst}"
+
+
 def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids):
     """AC-1 (edges_traversed + node_sequence) and AC-10 (edge_participation).
 
@@ -2656,22 +2709,38 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
         return [], [], [anchor_record_id]
 
     def _walk():
+        _repo = _graph_repo.as_repository(driver)
+        if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+            # Pre-seam statement and edge id, byte for byte (ENC-TSK-T83-0D, DOC-3E8A49AA7305 section 4).
+            cypher = (
+                "MATCH (anchor {record_id: $rid, project_id: $pid}) "
+                "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+                "AND target.record_id <> $rid "
+                f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+                "UNWIND relationships(path) AS rel "
+                "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
+                "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
+                "RETURN edge_id, etype, s, e"
+            )
+            rows = []
+            for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
+                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+            return rows
+        # Other engines: shortestPath bound in a WITH clause; the edge id is the stable triple.
         cypher = (
             "MATCH (anchor {record_id: $rid, project_id: $pid}) "
             "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
             "AND target.record_id <> $rid "
-            f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+            "WITH anchor, target, "
+            f"shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) AS path "
             "UNWIND relationships(path) AS rel "
-            "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
+            "WITH DISTINCT type(rel) AS etype, "
             "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
-            "RETURN edge_id, etype, s, e"
+            "RETURN etype, s, e"
         )
         rows = []
-        with driver.session() as session:
-            res = session.run(cypher, rid=anchor_record_id, pid=project_id,
-                              rids=targets)
-            for r in res:
-                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+        for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
+            rows.append((_edge_key(r["s"], r["etype"], r["e"]), r["etype"], r["s"], r["e"]))
         return rows
 
     _pex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -3519,7 +3588,7 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
     edges: List[Dict[str, str]] = []
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         if offset == 0:
             node_count = int(
                 session.run(
@@ -3567,7 +3636,7 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
         result["spurious_attractor_rate"] = _recent_spurious_attractor_rate(project_id)
         try:
             import flow_weight_entropy as _fwe
-            with driver.session() as entropy_session:
+            with _graph_repo.as_repository(driver).session() as entropy_session:
                 entropy_info = _fwe.compute_from_session(entropy_session, project_id)
             result.update(entropy_info)
         except Exception:  # noqa: BLE001 — enrichment must never break adjacency reads
@@ -3629,7 +3698,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
     embedding_dims: List[int] = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         for rec in session.run(node_cypher, **node_params):
             rid = rec.get("record_id")
             if not rid:
@@ -4209,7 +4278,7 @@ def _handle_embeddings_for(event: Dict) -> Dict:
     start = time.time()
     found: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             result = session.run(cypher, project_id=project_id, record_ids=record_ids)
             for record in result:
                 rid = record["record_id"]
@@ -4321,7 +4390,7 @@ def _handle_health(event: Dict) -> Dict:
 
     try:
         start = time.time()
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             session.run("RETURN 1 AS health").single()
 
         signals = {"vector": False, "graph": False, "keyword": False}
