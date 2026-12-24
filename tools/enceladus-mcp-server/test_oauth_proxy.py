@@ -377,6 +377,7 @@ class TestOauthWellKnownSuffixedRoutes(unittest.TestCase):
             ENCELADUS_COGNITO_CLIENT_ID="",
             ENCELADUS_COGNITO_CLIENT_SECRET="",
             ENCELADUS_COGNITO_DOMAIN="",
+            ENCELADUS_LEGACY_OAUTH_ENABLED="1",
         )
 
     def test_protected_resource_suffixed_matches_bare_cognito_mode(self):
