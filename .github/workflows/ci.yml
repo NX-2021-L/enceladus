@@ -442,8 +442,10 @@ jobs:
       - name: Shared-layer GitHub App mint tests and scope call-site guard (ENC-TSK-T63-0B)
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet boto3 pyjwt cryptography
-          python3 -m unittest backend/lambda/shared_layer/test_github_app_auth.py -v
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          # ENC-TSK-U51 (ENC-ISS-991): under pytest, not unittest: the live-request guard
+          # (backend/lambda/conftest.py behind pytest.ini) loads only there.
+          python3 -m pytest backend/lambda/shared_layer/test_github_app_auth.py -v -p no:cacheprovider
 
       # ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1 / D-09): one mint. The step above also runs
       # SingleMintTests, which fails the build when any code file other than the shared mint names
