@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.36",
+  "version": "2026-12-24.37",
   "updated_at": "2026-12-24T22:00:00Z",
-  "last_change_summary": "ENC-TSK-T84-0B (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. Read-only merge; nothing new is written and no version is assigned.",
+  "last_change_summary": "ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread.",
   "owners": [
     "enceladus-platform"
   ],
@@ -1761,7 +1761,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B)."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B). At most 5 pages of request# rows are read for them; the answer then carries recorded_only_page_cap_hit=true (ENC-TSK-T84-1H)."
         }
       }
     },
