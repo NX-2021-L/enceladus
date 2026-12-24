@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.47",
+  "version": "2026-12-23.48",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0A review: keep a shared SNS endpoint until its last device row goes; a refused device token answers 400, not 503.",
+  "last_change_summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11457,7 +11457,7 @@
       }
     },
     "notifications.native": {
-      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. A missing platform application (or empty ARN setting) answers 503 'native push not configured'. Two approvers may share one device token and so one SNS endpoint: removal or pruning deletes the endpoint only when no other device row uses it. A token SNS refuses answers 400 'invalid device token'; 503 is only for a platform application that does not exist.",
+      "description": "ENC-TSK-U10 (ENC-PLN-115, contract DOC-E7C59DE2B722): native iPhone devices and push on coordination_api. Registration is the existing POST /api/v1/coordination/notifications/subscribe with body {platform: ios_native, token, environment: development|production, device_name}; same approver-only in-Lambda auth as notifications.v2 (Bearer id token or the enceladus_id_token cookie). The server creates or re-enables an Amazon SNS platform endpoint and derives device_id from (environment, token). Rows live in the push-subscriptions table under PUSHDEV#<principal> with every notification type off. Device list, rename, preferences and removal work as for web devices; removal deletes the SNS endpoint. Anomaly, component_proposal and ping fan-outs skip native devices. A missing platform application (or empty ARN setting) answers 503 'native push not configured'. Two approvers may share one device token and so one SNS endpoint: removal or pruning deletes the endpoint only when no other device row uses it. A token SNS refuses answers 400 'invalid device token'; 503 is only for a platform application that does not exist. IAM: SNS has no resource type for the endpoint lifecycle actions (Resource *); sns:Publish is scoped to this plane's endpoints.",
       "fields": {
         "platform": {
           "type": "string",
@@ -11509,6 +11509,14 @@
         "open": {
           "type": "string",
           "definition": "/escalations/<escalation id>, opened on a plain tap."
+        },
+        "alert": {
+          "type": "object",
+          "definition": "Detailed devices: title '<project> · <kind> · <risk> risk'; body line one names the action and target from stored card fields (by the applier's subject type, else kind and target), line two 'Requester: <excerpt, at most 120 chars>'; aps.category set. Generic devices: title 'Escalation', generic body, no aps.category (no buttons)."
+        },
+        "server_risk": {
+          "type": "rule",
+          "definition": "Higher of the stored risk and the default for the card's kind (never below the escalation default for a card the hub applies). Used for native titles and the native min_risk filter; web push keeps the stored risk."
         }
       }
     },
@@ -11564,7 +11572,7 @@
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0A review: keep a shared SNS endpoint until its last device row goes; a refused device token answers 400, not 503.",
+  "change_summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *.",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13048,6 +13056,11 @@
       "version": "2026-12-23.47",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0A review: keep a shared SNS endpoint until its last device row goes; a refused device token answers 400, not 503."
+    },
+    {
+      "version": "2026-12-23.48",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0B review: the native push names the action in the server's words and uses the server's risk; generic devices get no buttons; endpoint lifecycle IAM actions on Resource *."
     }
   ]
 }

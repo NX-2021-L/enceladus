@@ -5314,8 +5314,7 @@ Resources:
   # ---------------------------------------------------------------------------
 
   # ENC-TSK-U10-0B (ENC-PLN-115): native iPhone push. A managed policy because CoordinationApiRole's
-  # inline policies are at IAM's 10240 byte aggregate limit. Scoped to this plane's two platform
-  # applications (enceladus-notify<suffix>) and their endpoints. The deploy role needs
+  # inline policies are at IAM's 10240 byte aggregate limit. The deploy role needs
   # CoordinationNativePushManagedPolicy (04-github-roles.yaml) BEFORE this stack applies.
   CoordinationApiNativePushPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -5326,19 +5325,20 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: NativePushCreateEndpoint
-            Effect: Allow
-            Action: sns:CreatePlatformEndpoint
-            Resource:
-              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}"
-              - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS/enceladus-notify${EnvironmentSuffix}"
-          - Sid: NativePushEndpoints
+          # SNS defines no IAM resource type for these four actions, so a statement naming app/ or
+          # endpoint/ ARNs would never match them.
+          - Sid: NativePushEndpointLifecycle
             Effect: Allow
             Action:
-              - sns:Publish
+              - sns:CreatePlatformEndpoint
               - sns:GetEndpointAttributes
               - sns:SetEndpointAttributes
               - sns:DeleteEndpoint
+            Resource: "*"
+          # Publish stays on this plane's two applications' endpoints.
+          - Sid: NativePushPublish
+            Effect: Allow
+            Action: sns:Publish
             Resource:
               - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}/*"
               - !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:endpoint/APNS/enceladus-notify${EnvironmentSuffix}/*"

@@ -9,7 +9,8 @@ import hashlib
 import json
 import os
 import re
-from typing import Any, Dict
+import unicodedata
+from typing import Any, Dict, List, Optional
 
 PLATFORM = "ios_native"
 TOKEN_RE = re.compile(r"\A[0-9a-fA-F]{64,200}\Z")
@@ -98,14 +99,114 @@ def escalation_notification_id(project_id: str, escalation_id: str, etag: str,
 
 
 def escalation_payload(space: str, project_id: str, escalation_id: str, notification_id: str,
-                       title: str, body: str) -> Dict[str, Any]:
-    """Contract section 2.1."""
-    return {
-        "aps": {"alert": {"title": title, "body": body}, "category": f"{space}.escalation",
-                "thread-id": project_id, "sound": "default"},
-        "spaces": {"space": space, "category": "escalation", "notification_id": notification_id,
-                   "open": f"/escalations/{escalation_id}"},
-    }
+                       title: str, body: str, buttons: bool) -> Dict[str, Any]:
+    """Contract section 2.1. Without ``buttons`` there is no aps.category, so no actions."""
+    aps: Dict[str, Any] = {"alert": {"title": title, "body": body}, "thread-id": project_id,
+                           "sound": "default"}
+    if buttons:
+        aps["category"] = f"{space}.escalation"
+    return {"aps": aps,
+            "spaces": {"space": space, "category": "escalation", "notification_id": notification_id,
+                       "open": f"/escalations/{escalation_id}"}}
+
+
+# ---------------------------------------------------------------------------
+# What the button approves, in the server's words (stored card fields only)
+# ---------------------------------------------------------------------------
+
+_ID_RE = re.compile(r"\A[A-Za-z0-9_.:\-]{1,64}\Z")
+_WORD_RE = re.compile(r"\A[A-Za-z0-9_.:\-]{1,40}\Z")
+_REPO_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,100}/[A-Za-z0-9_.\-]{1,100}\Z")
+_PATH_RE = re.compile(r"\A/[A-Za-z0-9_./{}:\-]{0,100}\Z")
+_EXCERPT_MAX = 120
+_NAMED_FIELDS_MAX = 4
+
+
+def _safe(value: Any, pattern: "re.Pattern" = _WORD_RE) -> str:
+    """``value`` when it is a plain token, else "" (never free text on the first line)."""
+    return value if isinstance(value, str) and pattern.match(value) else ""
+
+
+def server_risk(escalation: Dict[str, Any], subject_type: str, kind_defaults: Dict[str, tuple]) -> str:
+    """The higher of the stored risk and the server's default for the card.
+
+    The default is the kind's, and never below the escalation default for a card the hub itself
+    applies (a mutation), so a requester cannot label a state override "low"."""
+    order = ("low", "medium", "high", "critical")
+    fallback = kind_defaults["escalation"][2]
+    candidates = [kind_defaults.get(str(escalation.get("kind") or "escalation"),
+                                    kind_defaults["escalation"])[2]]
+    if escalation.get("mutation_type") or (subject_type and subject_type != "producer_delegated"):
+        candidates.append(fallback)
+    if escalation.get("risk") in order:
+        candidates.append(escalation["risk"])
+    return max(candidates, key=order.index)
+
+
+def _call_line(calls: Any) -> str:
+    """"capability (METHOD /path)" for the first proposed call, plus how many follow."""
+    if not isinstance(calls, list) or not calls or not isinstance(calls[0], dict):
+        return ""
+    name = _safe(calls[0].get("capability"))
+    if not name:
+        return ""
+    route = " ".join(x for x in (_safe(calls[0].get("method")), _safe(calls[0].get("path"), _PATH_RE)) if x)
+    more = f" and {len(calls) - 1} more" if len(calls) > 1 else ""
+    return f"{name} ({route}){more}" if route else f"{name}{more}"
+
+
+def action_line(escalation: Dict[str, Any], escalation_id: str, subject_type: str,
+                payload: Dict[str, Any], subject: Any, calls: Any) -> str:
+    """Line one of the push: the action and its target. ``subject_type`` is the one that picks the
+    applier. Anything that is not a plain token falls back to kind and target."""
+    target = _safe(escalation.get("target_record_id"), _ID_RE)
+    subject = subject if isinstance(subject, dict) else {}
+    record = _safe(subject.get("record_id"), _ID_RE)
+    if subject_type == "direct_state_override":
+        status = _safe(payload.get("target_status"))
+        if target and status:
+            line = f"Override {target} to status {status}"
+            fields = payload.get("field_values")
+            if isinstance(fields, dict) and fields:
+                names: List[str] = [_safe(k) or "(unnamed)" for k in sorted(fields, key=str)]
+                extra = len(names) - _NAMED_FIELDS_MAX
+                line += ", also writing " + ", ".join(names[:_NAMED_FIELDS_MAX])
+                line += f" and {extra} more" if extra > 0 else ""
+            return line
+    elif subject_type == "deploy_arc_change":
+        arc = _safe(payload.get("new_deploy_arc_type"))
+        if target and arc:
+            return f"Change the deploy arc of {target} to {arc}"
+    elif subject_type == "delivery_lease":
+        repo, holder = _safe(payload.get("repo"), _REPO_RE), _safe(payload.get("session_id"))
+        if repo and holder:
+            line = f"Grant a delivery lease on {repo} to {holder}"
+            ttl = payload.get("ttl_days")
+            if isinstance(ttl, int) and not isinstance(ttl, bool):
+                line += f" for {ttl} days"
+            if payload.get("merge_when_green") is True:
+                line += ", merging when green"
+            return line
+    elif subject_type == "recipe_version":
+        version = _safe(subject.get("version"))
+        if record:
+            return f"Apply recipe change {record}" + (f" version {version}" if version else "")
+    elif subject_type == "recipe_run_step":
+        if record:
+            return f"Continue recipe run {record} past its gate"
+    elif subject_type == "producer_delegated":
+        source = _safe(escalation.get("source_principal") or escalation.get("sourcePrincipal"))
+        call = _call_line(calls)
+        if source and call:
+            return f"Let {source} run {call}"
+    kind = _safe(escalation.get("kind")) or "escalation"
+    return f"{kind} on {target or record or escalation_id}"
+
+
+def excerpt(text: str) -> str:
+    """The requester's words, one line, control and formatting characters removed, shortened."""
+    text = " ".join("".join(c if not unicodedata.category(c).startswith("C") else " " for c in text).split())
+    return text if len(text) <= _EXCERPT_MAX else text[:_EXCERPT_MAX - 1].rstrip() + "…"
 
 
 def publish(sns: Any, item: Dict[str, Any], apns: Dict[str, Any], ttl_seconds: int) -> None:

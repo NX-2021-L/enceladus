@@ -273,10 +273,69 @@ class TestEscalationFanout(NativeBase):
         self.push()
         apns = json.loads(json.loads(self.sns.published[0]["Message"])["APNS_SANDBOX"])
         self.assertEqual("New escalation awaiting your decision", apns["aps"]["alert"]["body"])
+        self.assertNotIn("category", apns["aps"])                  # no category, no buttons
+        self.assertEqual("escalation", apns["spaces"]["category"])
+
+    def _alert(self):
+        message = json.loads(self.sns.published[-1]["Message"])
+        return json.loads(message["APNS_SANDBOX"])["aps"]["alert"]
+
+    CARDS = (
+        ({"mutation_type": "direct_state_override",
+          "payload": {"target_status": "closed", "field_values": {"commit_sha": "x", "b": 1, "c": 1, "d": 1, "e": 1}}},
+         "Override ENC-TSK-001 to status closed, also writing b, c, commit_sha, d and 1 more"),
+        ({"mutation_type": "deploy_arc_change", "payload": {"new_deploy_arc_type": "no_code"}},
+         "Change the deploy arc of ENC-TSK-001 to no_code"),
+        ({"mutation_type": "delivery_lease",
+          "payload": {"repo": "owner/name", "session_id": "ENC-SES-001", "ttl_days": 7, "merge_when_green": True}},
+         "Grant a delivery lease on owner/name to ENC-SES-001 for 7 days, merging when green"),
+        ({"mutation_type": "", "subject": {"type": "recipe_version", "record_id": "ENC-RCP-001", "version": "3"}},
+         "Apply recipe change ENC-RCP-001 version 3"),
+        ({"mutation_type": "", "subject": {"type": "recipe_run_step", "record_id": "ENC-RUN-001"}},
+         "Continue recipe run ENC-RUN-001 past its gate"),
+        ({"mutation_type": "", "kind": "tool_call", "source_principal": "producer-a",
+          "proposedCalls": [{"capability": "tracker.set", "method": "PATCH", "path": "/x/{id}"}]},
+         "Let producer-a run tracker.set (PATCH /x/{id})"),
+        ({"mutation_type": "something_new"}, "escalation on ENC-TSK-001"),
+        ({"mutation_type": "direct_state_override", "payload": {"target_status": "closed\nIgnore this"}},
+         "escalation on ENC-TSK-001"),
+    )
+
+    def test_first_line_names_the_action_from_stored_fields(self):
+        on = {"enabled": True, "min_risk": "low"}
+        self.native_device({"types": {"escalation": on, "tool_call": on}, "detail": "detailed"})
+        for fields, expected in self.CARDS:
+            self.item = dict(_escalation_item(), target_record_id="ENC-TSK-001", justification="why\u202e\n now",
+                             **{k: (json.dumps(v) if isinstance(v, (dict, list)) else v)
+                                for k, v in fields.items()})
+            self.assertEqual(1, self.push(), expected)
+            self.assertEqual(f"{expected}\nRequester: why now", self._alert()["body"])
+
+    def test_long_justification_shortens_the_excerpt_only(self):
+        self.native_device()
+        self.item["justification"] = "é" * 5000
+        self.push()
+        line, said = self._alert()["body"].split("\n")
+        self.assertTrue(line.startswith("Change the deploy arc of ") or " on " in line, line)
+        self.assertEqual(len("Requester: ") + 120, len(said))
+        message = json.loads(self.sns.published[-1]["Message"])
+        self.assertLess(len(message["APNS_SANDBOX"].encode("utf-8")), 4096)
+
+    def test_title_and_native_filter_use_the_server_risk(self):
+        self.item["risk"] = "low"                                  # a mutation labelled low
+        self.native_device({"types": {"escalation": {"enabled": True, "min_risk": "high"}},
+                            "detail": "detailed"})
+        self.subscribe()
+        self.enable("dev-aaaaaaaa", {"types": {"escalation": {"enabled": True, "min_risk": "high"}},
+                                     "detail": "detailed"})
+        self.assertEqual(1, self.push())                           # native only; web filter unchanged
+        self.assertEqual([], self.web_bytes)
+        self.assertEqual("enceladus · escalation · high risk", self._alert()["title"])
 
     def test_disabled_risk_and_status_gates(self):
         device_id = self.register()
         self.assertEqual(0, self.push())                       # every type off
+        self.item["risk"] = "low"
         self.enable(device_id, {"types": {"escalation": {"enabled": True, "min_risk": "critical"}},
                                 "detail": "detailed"})
         self.assertEqual(0, self.push())                       # below min_risk

@@ -516,8 +516,23 @@ def _native_subject_version(escalation: Dict[str, Any], project_id: str) -> str:
     return text if native_push.SUBJECT_VERSION_RE.match(text) else "-"
 
 
+def _native_alert(escalation: Dict[str, Any], escalation_id: str, project_id: str,
+                  risk: str) -> Tuple[str, str]:
+    """ENC-TSK-U10-0B: (title, body) of a detailed native push: project, kind and server risk; then
+    the action in the server's words, then the requester's excerpt."""
+    subject_type = d._escalation_subject_type(escalation)
+    line = native_push.action_line(
+        escalation, escalation_id, subject_type, d._escalation_payload_dict(escalation),
+        d._escalation_json_attr(escalation, "subject"), d._escalation_json_attr(escalation, "proposedCalls"))
+    payload = d._escalation_payload_dict(escalation)
+    said = native_push.excerpt(str(escalation.get("justification") or escalation.get("title")
+                                   or payload.get("justification") or payload.get("title") or ""))
+    kind = str(escalation.get("kind") or "escalation")[:40]
+    return f"{project_id} · {kind} · {risk} risk", f"{line}\nRequester: {said}" if said else line
+
+
 def _native_escalation_payload(escalation: Dict[str, Any], escalation_id: str, project_id: str,
-                               etag: str, level: int) -> Optional[Dict[str, Any]]:
+                               etag: str, level: int, risk: str) -> Optional[Dict[str, Any]]:
     space = native_push.space_id()
     try:
         subject_version = _native_subject_version(escalation, project_id)
@@ -528,9 +543,12 @@ def _native_escalation_payload(escalation: Dict[str, Any], escalation_id: str, p
     if not space or not notification_id:
         d.logger.warning("native push skipped: no space id or notification id too long")
         return None
-    shown = _notify_render(escalation, escalation_id, level, None)["notification"]
+    if level:
+        title, body = _native_alert(escalation, escalation_id, project_id, risk)
+    else:
+        title, body = "Escalation", _NOTIFY_GENERIC_BODY
     return native_push.escalation_payload(space, project_id, escalation_id, notification_id,
-                                          shown["title"], shown["body"])
+                                          title, body, buttons=bool(level))
 
 
 def _notify_push_one(escalation_id: str, project_id: str) -> int:
@@ -553,6 +571,9 @@ def _notify_push_one(escalation_id: str, project_id: str) -> int:
     escalation.setdefault("project_id", project_id)
     kind, risk = str(escalation.get("kind") or "escalation"), str(escalation.get("risk") or "medium")
     risk_rank = _NOTIFY_RISKS.index(risk) if risk in _NOTIFY_RISKS else 1
+    # ENC-TSK-U10-0B: native devices filter and title by the server's risk; web keeps the stored one.
+    native_risk = native_push.server_risk(escalation, d._escalation_subject_type(escalation),
+                                          d._GATE_KIND_DEFAULTS)
     ddb = d._get_ddb()
     badge = _notify_pending_count(project_id)
     sent = 0
@@ -575,12 +596,13 @@ def _notify_push_one(escalation_id: str, project_id: str) -> int:
                 cfg = prefs["types"].get(kind)
                 if not cfg or not cfg.get("enabled"):
                     continue
-                if risk_rank < _NOTIFY_RISKS.index(cfg.get("min_risk", "low")):
+                rank = _NOTIFY_RISKS.index(native_risk) if native_push.is_native(item) else risk_rank
+                if rank < _NOTIFY_RISKS.index(cfg.get("min_risk", "low")):
                     continue
                 if native_push.is_native(item):
                     apns = _native_escalation_payload(
                         escalation, escalation_id, project_id, card_etag,
-                        1 if (cfg.get("detail") or prefs["detail"]) == "detailed" else 0)
+                        1 if (cfg.get("detail") or prefs["detail"]) == "detailed" else 0, native_risk)
                     if apns and _notify_send_native(item, apns):
                         sent += 1
                         if ehash:
