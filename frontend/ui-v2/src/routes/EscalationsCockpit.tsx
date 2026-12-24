@@ -34,8 +34,13 @@ import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import { PhoneSheet } from '../shell/PhoneSheet'
 import { copyText } from '../utils/copyText'
 import './escalations.css'
+import { CopyIdButton } from '../components/CopyIdButton'
+import { RecordId } from '../components/RecordId'
+import { TextWithIds } from '../components/TextWithIds'
 
 const POLL_INTERVAL_MS = 30_000
+/** An id in a table cell never breaks at its hyphens; the table scrolls sideways instead. */
+const ONE_LINE = { whiteSpace: 'nowrap' } as const
 const COMPACT_LIMIT = 8
 const FEED_KEY = ESCALATION_FEED_KEY
 
@@ -173,7 +178,10 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
     {
       id: 'id', header: 'Escalation', sortingField: 'id',
       cell: (row: EscalationRow) => (
-        <button className="ev2-esc__idlink" onClick={() => setOpenKey(row.key)}>{row.id}</button>
+        <span className="enc-record-link-copyable" style={ONE_LINE}>
+          <button className="ev2-esc__idlink" onClick={() => setOpenKey(row.key)}>{row.id}</button>
+          <CopyIdButton id={row.id} />
+        </span>
       ),
     },
     { id: 'project', header: 'Project', cell: (row: EscalationRow) => <Tag code>{row.projectId}</Tag> },
@@ -183,13 +191,13 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       id: 'target', header: 'Target record',
       cell: (row: EscalationRow) => (
         <span className="ev2-esc__mono">
-          <RecordLink id={row.targetRecordId} />
+          <span style={ONE_LINE}><RecordLink id={row.targetRecordId} /></span>
           {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
         </span>
       ),
     },
     { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.title}</span> },
-    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.requestedBy}</span> },
+    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono" style={ONE_LINE}><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
   ]
@@ -267,13 +275,13 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       {!compact && <EscalationPushNudge api={notifyApi} className="ev2-esc__notice" />}
       {focusId && !feedQuery.isPending && !focusRow && (
         <div className="ev2-esc__notice">
-          <Alert type="warning" header={`${focusId} was not found`}>It is not in the pending queue or the recent decisions; it may have expired or belong to a project you cannot see.</Alert>
+          <Alert type="warning" header={<TextWithIds text={`${focusId} was not found`} />}>It is not in the pending queue or the recent decisions; it may have expired or belong to a project you cannot see.</Alert>
         </div>
       )}
       {focusRow && (
         <div className="ev2-esc__focus" data-testid="escalation-focus">
           <div className="ev2-esc__focus-head">
-            <span className="ev2-esc__mono">{focusRow.id}</span> <Tag code>{focusRow.projectId}</Tag> <Tag>{focusRow.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={focusRow.risk} title="Gate risk" /> <StatusPill status={focusRow.status} kind="escalation" />
+            <RecordId id={focusRow.id} className="ev2-esc__mono" /> <Tag code>{focusRow.projectId}</Tag> <Tag>{focusRow.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={focusRow.risk} title="Gate risk" /> <StatusPill status={focusRow.status} kind="escalation" />
           </div>
           <div className="ev2-esc__prose">{focusRow.title}</div>
           {focusCanAct ? (
@@ -496,7 +504,7 @@ function BubbleDecision({ slots, id, note, onNote, deciding, onDeny, main }: {
 interface BulkFlashItem {
   id: string
   type: 'success' | 'warning' | 'error'
-  header: string
+  header: ReactNode
   content: ReactNode
   dismissible: boolean
 }
@@ -511,7 +519,7 @@ function bulkFlashFor(result: DecisionResult<DecideReceipt>, row: EscalationRow,
     const n = describeReceipt(row.card, verdict, result.outcome)
     return {
       id: row.key, type: 'success', dismissible: true,
-      header: `${verdict.type === 'approve' ? 'Approved' : 'Denied'} ${row.id}`,
+      header: <TextWithIds text={`${verdict.type === 'approve' ? 'Approved' : 'Denied'} ${row.id}`} />,
       content: (
         <details className="ev2-esc__flashmore">
           <summary>Show receipt</summary>
@@ -525,7 +533,7 @@ function bulkFlashFor(result: DecisionResult<DecideReceipt>, row: EscalationRow,
   const conflict = result.state === 'conflict'
   return {
     id: row.key, type: conflict ? 'warning' : 'error', dismissible: true,
-    header: conflict ? `Conflict: ${row.id} stays in Pending for a second look` : `Not recorded: ${row.id}`,
+    header: <TextWithIds text={conflict ? `Conflict: ${row.id} stays in Pending for a second look` : `Not recorded: ${row.id}`} />,
     content: (
       <details className="ev2-esc__flashmore">
         <summary>Show details</summary>
@@ -547,7 +555,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
   return (
     <div className="ev2-queue__item ev2-esc__bulkitem" data-testid="bulk-item" data-key={row.key}>
       <div className="ev2-esc__focus-head">
-        <span className="ev2-esc__mono">{row.id}</span> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
+        <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
       <div className="ev2-esc__mono">
         <RecordLink id={row.targetRecordId} /> {row.title}
@@ -597,10 +605,10 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
           { label: 'Risk', value: <UrgencyBadge value={row.risk} title="Gate risk" /> },
           { label: 'Project', value: row.projectId, mono: true },
           { label: 'Target record', value: <RecordLink id={row.targetRecordId} />, mono: true },
-          { label: 'Requested by', value: row.requestedBy, mono: true },
+          { label: 'Requested by', value: <TextWithIds text={row.requestedBy} />, mono: true },
           { label: 'Expires', value: card.expiresAt ? `${card.expiresAt} (${card.onExpire})` : '—', mono: true },
           { label: 'Created', value: row.createdAt ?? '—', mono: true },
-          { label: 'Decided by', value: card.decision?.decider ?? '—', mono: true },
+          { label: 'Decided by', value: <TextWithIds text={card.decision?.decider ?? '—'} />, mono: true },
         ]}
       />
       {prompt && (
@@ -646,7 +654,7 @@ export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
         <Container header={<Header variant="h3">Evidence</Header>}>
           <ul>
             {card.evidence.map((e, i) => (
-              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code>{e.ref}</code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
+              <li key={`${e.ref}-${i}`}><span>{e.label}</span> <code><TextWithIds text={e.ref} /></code>{e.excerpt ? <div className="ev2-esc__prose">{e.excerpt}</div> : null}</li>
             ))}
           </ul>
         </Container>

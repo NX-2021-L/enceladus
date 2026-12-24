@@ -15,8 +15,10 @@ const TRACKER_PREFIX_TO_TYPE: Record<string, TrackerType> = {
  *  so every record-ID mention gets the SS2 mono/teal "Record ID" treatment --
  *  not just the five routable tracker types. Only the recognized prefixes
  *  resolve to an actual href (see resolveIdHref); everything else still
- *  renders styled, just unlinked. */
-export const ID_TOKEN_SOURCE = String.raw`\b(?:ENC-[A-Z]{2,5}-[A-Za-z0-9]+|DOC-[A-Za-z0-9]+)\b`
+ *  renders styled, just unlinked.
+ *  ENC-TSK-U54: a sub-id (ENC-TSK-U05-0I) is one id, or its button copies the id of another record; ids of
+ *  other projects count too. */
+export const ID_TOKEN_SOURCE = String.raw`\b(?:(?:ENC-[A-Z]{2,5}|[A-Z]{2,5}-(?:TSK|ISS|FTR|PLN|LSN|ESC|SES|AGT))-[A-Za-z0-9]+(?:-[0-9][A-Za-z0-9]{1,3})*|DOC-[A-Za-z0-9]+)\b`
 
 /** Resolves a governed record-ID token to its detail route, or null when the
  *  prefix isn't one of the five routable tracker types / documents (e.g.
