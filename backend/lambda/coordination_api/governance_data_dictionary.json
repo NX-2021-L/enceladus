@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.28",
-  "updated_at": "2026-12-24T14:02:00Z",
+  "version": "2026-12-24.29",
+  "updated_at": "2026-12-24T14:06:00Z",
   "last_change_summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict.",
   "owners": [
     "enceladus-platform"
@@ -11724,7 +11724,7 @@
         },
         "SCOPE_REGISTRY_TABLE": {
           "type": "string",
-          "definition": "Environment variable of the checkout function: the component registry table as the scope check reads it, default COMPONENTS_TABLE. Its own setting (ENC-TSK-U27-0N), because on gamma COMPONENTS_TABLE is unset on purpose: the older component gates would refuse checkouts there until 27 incomplete rows are filled (ENC-ISS-947)."
+          "definition": "Environment variable of the checkout function: the component registry table as the scope check reads it. Without it production uses COMPONENTS_TABLE; gamma has no default, and every read is logged as unreadable. Its own setting (ENC-TSK-U27-0N), because on gamma COMPONENTS_TABLE is unset on purpose: the older component gates would refuse checkouts there until 27 incomplete rows are filled (ENC-ISS-947)."
         },
         "log_line": {
           "type": "string",
@@ -13344,7 +13344,7 @@
       "summary": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the registry and tracker side of the component scope check, in observe mode unless io sets another. New: the scope mode row of a repository and its route, scope_mode in the ownership read, the four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no mode row nothing is refused except a write of the four new fields."
     },
     {
-      "version": "2026-12-24.28",
+      "version": "2026-12-24.29",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict."
     }
