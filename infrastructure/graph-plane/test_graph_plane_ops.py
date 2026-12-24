@@ -2098,13 +2098,15 @@ class ExportPageChecksTests(unittest.TestCase):
         def __init__(self, vec_as=_UNSET, reject=None):
             self.vec_as, self.reject, self.log = vec_as, reject, []
             self.nodes = []
+            self.graphs_seen, self.params_seen = set(), []
 
         def query(self, cypher, params=None, graph=None):
             self.log.append(cypher)
             if self.reject and self.reject in cypher:
                 raise RuntimeError("engine refused")
             params = params or {}
-            if cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
+            self.graphs_seen.add(self.graph)
+            if cypher.startswith("MATCH (n) DETACH DELETE") or cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
                 self.nodes = []
                 return []
             if cypher.startswith("CREATE (a:ExpA"):
@@ -2113,7 +2115,10 @@ class ExportPageChecksTests(unittest.TestCase):
                               {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
                 return []
             if cypher.startswith("MATCH (n) WHERE id(n) >"):
-                return [dict(n) for n in self.nodes if n["eid"] > params["after"]][:params["page"]]
+                self.params_seen.append(params["min_id"])
+                if params["min_id"] < 0:  # the real engine wraps a negative bound and matches nothing (statement run 51592622819)
+                    return []
+                return [dict(n) for n in self.nodes if n["eid"] >= params["min_id"]][:params["page"]]
             if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
                 return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
                          "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
@@ -2123,6 +2128,19 @@ class ExportPageChecksTests(unittest.TestCase):
         checks = ops.export_page_checks(self._E())
         self.assertEqual([c["name"] for c in checks], ["exporter_node_page_by_id_with_vector_as_list", "exporter_relationship_page_by_id_with_end_keys"])
         self.assertTrue(all(c["ok"] and c["required"] for c in checks), checks)
+
+    def test_the_cases_run_on_their_own_key_and_never_send_a_negative_bound(self):
+        e = self._E()
+        e.graph = "scratch-t83-0d-abcdef12"
+        checks = ops.export_page_checks(e)
+        self.assertTrue(all(c["ok"] for c in checks), checks)
+        self.assertEqual(e.graphs_seen, {"scratch-t83-0d-abcdef12-exp"})  # not the run's scratch graph
+        self.assertEqual(e.graph, "scratch-t83-0d-abcdef12")              # restored, also after a refusal
+        self.assertTrue(e.params_seen and all(v >= 0 for v in e.params_seen), e.params_seen)
+        e2 = self._E(reject="id(n)")
+        e2.graph = "g"
+        ops.export_page_checks(e2)
+        self.assertEqual(e2.graph, "g")
 
     def test_a_vector_that_is_not_a_list_of_numbers_fails_the_node_case(self):
         for bad in ("<vecf32 object>", None, ["a", "b", "c", "d", "e", "f", "g", "h"], [0.5] * 3):
