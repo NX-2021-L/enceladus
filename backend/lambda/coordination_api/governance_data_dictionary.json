@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.20",
-  "updated_at": "2026-12-24T09:48:44Z",
-  "last_change_summary": "ENC-TSK-U43: with several writable repos on a project, a desk call by a task without github_repo uses the repo the project record's own repo field names, when that is one of the project's writable repos. REPO_AMBIGUOUS stays when the field is absent, unclear or names a repo that is not one of them; an unread project record answers 503 REGISTRY_UNAVAILABLE. The task's github_repo still wins; one writable repo behaves as before. No new field or grant.",
+  "version": "2026-12-24.21",
+  "updated_at": "2026-12-24T10:50:00Z",
+  "last_change_summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id).",
   "owners": [
     "enceladus-platform"
   ],
@@ -13167,6 +13167,11 @@
       "version": "2026-12-24.20",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U43: with several writable repos on a project, a desk call by a task without github_repo uses the repo the project record's own repo field names, when that is one of the project's writable repos. REPO_AMBIGUOUS stays when the field is absent, unclear or names a repo that is not one of them; an unread project record answers 503 REGISTRY_UNAVAILABLE. The task's github_repo still wins; one writable repo behaves as before. No new field or grant."
+    },
+    {
+      "version": "2026-12-24.21",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
     }
   ]
 }

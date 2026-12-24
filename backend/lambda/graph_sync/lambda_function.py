@@ -1927,6 +1927,13 @@ EDGE_OWNERSHIP = {
 }
 
 
+def _edge_end_label(node_id: str) -> str:
+    """ENC-TSK-T85-0P: ':Label' for an edge end whose label _infer_label_from_id knows, '' otherwise
+    (the match then stays label-less, as before). The label comes from a fixed map, never from input."""
+    label = _infer_label_from_id(node_id)
+    return f":{label}" if label else ""
+
+
 def _upsert_relationship_edge(tx, record: Dict[str, Any]) -> None:
     """MERGE a typed relationship edge with properties from a DynamoDB relationship record."""
     rel_type = record.get("relationship_type", "")
@@ -1954,8 +1961,13 @@ def _upsert_relationship_edge(tx, record: Dict[str, Any]) -> None:
         if n_label:
             _merge_placeholder(tx, n_label, nid, record.get("project_id"))
 
+    # ENC-TSK-T85-0P: name the label of each end when it is known (it is the label the placeholder above
+    # just guaranteed), so the lookup can use an index instead of scanning every node. An end whose label
+    # is not known keeps the label-less match it always had.
+    s_label = _edge_end_label(source_id)
+    t_label = _edge_end_label(target_id)
     cypher = (
-        f"MATCH (s {{record_id: $source_id}}), (t {{record_id: $target_id}}) "
+        f"MATCH (s{s_label} {{record_id: $source_id}}), (t{t_label} {{record_id: $target_id}}) "
         f"MERGE (s)-[r:{edge_label} {{source_id: $source_id, target_id: $target_id}}]->(t) "
         "SET r += $props "
         "RETURN count(*) AS n"
@@ -1979,9 +1991,10 @@ def _delete_relationship_edge(tx, record_id_sk: str) -> None:
     cypher = (
         # ENC-TSK-S33 (spec 2.4): match only the edge this relationship record owns, so the
         # field-projection edge of the same type between the same nodes survives.
-        f"MATCH (s {{record_id: $source_id}})-[r:{edge_label} "
+        # ENC-TSK-T85-0P: the labels of both ends when known, as in _upsert_relationship_edge.
+        f"MATCH (s{_edge_end_label(source_id)} {{record_id: $source_id}})-[r:{edge_label} "
         "{source_id: $source_id, target_id: $target_id}]->"
-        "(t {record_id: $target_id}) "
+        f"(t{_edge_end_label(target_id)} {{record_id: $target_id}}) "
         "DELETE r"
     )
     tx.run(cypher, source_id=source_id, target_id=target_id)
