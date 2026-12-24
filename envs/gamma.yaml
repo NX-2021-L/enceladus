@@ -49,8 +49,6 @@ graph_engine_stage: "neo4j"
 # the compute workflow passes it as GraphDualWriteGraph, which renders only where the stage condition is true.
 graph_dual_write_graph: ""
 codedeploy_app_name: "enceladus-lambda-gamma"
-# ENC-TSK-T75-0O: SNS topic NAME the monitoring stack's alarms notify (empty = nobody notified). Read and checked by cloudformation-monitoring-stack-deploy.yml through tools/resolve_monitoring_alarm_topic.py; gamma stays silent.
-monitoring_alarm_topic: ""
 
 # ENC-FTR-090 / ENC-TSK-F59 Phase 1 \u2014 artifact promotion fields.
 # artifact_commit_sha + artifact_version_ids are populated by F60 Phase 2

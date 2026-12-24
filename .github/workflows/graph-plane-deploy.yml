@@ -97,18 +97,18 @@ on:
         required: false
         default: ""
       command:
-        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes or compare-graphs (other parts ignore it)"
+        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (other parts ignore it)"
         type: choice
         required: false
         default: "probe"
-        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs]
+        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export]
       graph:
         description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key); empty-graph counts or empties exactly this key (give it again as confirm_graph)"
         type: string
         required: false
         default: ""
       dry_run:
-        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
+        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. repair-from-export with this true only reports; with false it WRITES what is missing or different from the last verified export (confirm_graph must repeat the graph key); it never deletes. RULE: a write needs a dry run directly before it and the lead's word on its numbers. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
         type: boolean
         required: false
         default: true
@@ -119,7 +119,7 @@ on:
         default: "none"
         options: [none, vecf32, plain, skip]
       confirm_graph:
-        description: "ops, empty-graph only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
+        description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
         type: string
         required: false
         default: ""
@@ -604,7 +604,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "${VECTORS}" != "none" ] || VECTORS=""
-          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes or compare-graphs (got '${COMMAND}')"; exit 1 ;; esac
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs|repair-from-export) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (got '${COMMAND}')"; exit 1 ;; esac
           printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
           if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
             echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
@@ -615,8 +615,11 @@ jobs:
           if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
             echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
           fi
-          if [ "${COMMAND}" != "empty-graph" ] && [ -n "${CONFIRM_GRAPH}" ]; then
-            echo "::error::confirm_graph applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          if [ "${COMMAND}" != "empty-graph" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${CONFIRM_GRAPH}" ]; then
+            echo "::error::confirm_graph applies to empty-graph and repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
+            [ "${CONFIRM_GRAPH}" = "${GRAPH}" ] || { echo "::error::a repair-from-export that writes needs confirm_graph equal to graph (the key typed twice)"; exit 1; }
           fi
           if [ "${COMMAND}" != "empty-graph" ] && [ "${TRIAL}" = "true" ]; then
             echo "::error::trial applies to empty-graph only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
@@ -645,6 +648,9 @@ jobs:
           fi
           if [ "${COMMAND}" = "ensure-indexes" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--apply)
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
+            args+=(--confirm-graph "${CONFIRM_GRAPH}" --apply)
           fi
           if [ "${COMMAND}" = "empty-graph" ]; then
             args+=(--confirm-graph "${CONFIRM_GRAPH}")
