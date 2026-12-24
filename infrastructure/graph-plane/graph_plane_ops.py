@@ -617,7 +617,6 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
         checks.extend(export_page_checks(fn))  # ENC-TSK-T85-0J: the exporter's page statements, proven on the engine before any export
         checks.extend(repair_shape_checks(fn))  # ENC-TSK-T85-0R: the repair's write shapes, proven on the engine before any apply
-        checks.extend(read_flip_checks(fn))  # ENC-TSK-T87-0E: typed values, counters, version and the transaction op of the graph function
         try:
             import os as _os
             golden = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), GOLDEN_REL)
@@ -631,6 +630,9 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
                 after_delete=lambda: evidence.__setitem__("delete_readback", run_readbacks(fn, [DELETE_READBACK])))
         except Exception as exc:  # noqa: BLE001 - the shapes are evidence, not a gate
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
+        # ENC-TSK-T87-0E: typed values, counters, version and the transaction op of the graph function. Last, on the run's own key: they empty the
+        # key first, and the run's last step empties it again (the function has no drop operation, so no second key is left behind).
+        checks.extend(read_flip_checks(fn))
     finally:
         try:
             fn.query("MATCH (n) DETACH DELETE n")
@@ -1840,13 +1842,13 @@ READ_FLIP_VECTOR_QUERY = ("MATCH (m:RfV {k: 1}) CALL db.idx.vector.queryNodes('R
 
 
 def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
-    """What the read flip needs of the function (ENC-TSK-T87-0E), proven on the engine on the run's own scratch key: a node, a relationship and
+    """What the read flip needs of the function (ENC-TSK-T87-0E), proven on the engine on the run's own scratch key (last in the run): a node, a relationship and
     a path come back as marked values ($graph) and plain values, even a map with kind = 'node', stay plain; write counters; the module
     version; an op transaction answers per statement, runs the statements after a failed one (the engine has no rollback) and names the first
     failure; and, read only and informative, whether the engine takes a matched node's own vector as the argument of the vector query.
     These use the function's raw replies, not fn.query."""
     out: List[Dict[str, Any]] = []
-    key = f"{fn.graph}-rf"
+    key = fn.graph
 
     def call(op: str, **kw: Any) -> Dict[str, Any]:
         body = fn._invoke({"op": op, "graph": key, **kw})
@@ -1888,6 +1890,7 @@ def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
         q("MATCH (n) DETACH DELETE n")
         done = call("transaction", statements=[
             {"query": "UNWIND $rows AS r MERGE (n:RfT {k: r.k}) SET n += r.props", "params": {"rows": [{"k": 1, "props": {"a": 1}}, {"k": 2, "props": {"a": 2}}]}},
+            {"query": "MATCH (n:RfT) RETURN count(n) AS c", "params": {}},  # order: it sees the first statement's writes
             {"query": "CREATE (:RfZ {k: $x})", "params": {"x": 1}},
             {"query": "MATCH (a:RfT {k: $x}) SET a.q = 1 / 0", "params": {"x": 1}},
             {"query": "MATCH (a:RfT {k: $x}), (b:RfT {k: $y}) MERGE (a)-[:RF_T]->(b)", "params": {"x": 1, "y": 2}}])
@@ -1896,10 +1899,11 @@ def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
     def transaction_ok(r: List[Dict[str, Any]]) -> bool:
         d = r[0]["done"]
         res = d.get("results", [])
-        return (len(res) == 4 and d.get("failed_index") == 2 and res[0].get("counters", {}).get("nodes_created") == 2
-                and "error" not in res[0] and "error" not in res[1] and "error" in res[2] and "error" not in res[3]
-                and res[3]["counters"].get("relationships_created") == 1  # the statement after the failed one still ran
-                and r[0]["kept_before"] == 1 and r[0]["after"] == 2)  # and nothing was rolled back (the engine has no rollback)
+        return (len(res) == 5 and d.get("failed_index") == 3 and res[0].get("counters", {}).get("nodes_created") == 2
+                and res[1].get("rows") == [[2]]  # order and isolation: the second statement reads the first one's writes, in the same reply
+                and all("error" not in res[i] for i in (0, 1, 2, 4)) and "error" in res[3]
+                and res[4]["counters"].get("relationships_created") == 1  # the statement after the failed one still ran
+                and r[0]["kept_before"] == 1 and r[0]["after"] == 2)  # and the earlier statements stay: nothing was rolled back
 
     out.append(_check("function_transaction_runs_all_and_names_the_first_failure", "op transaction", transaction, transaction_ok))
 

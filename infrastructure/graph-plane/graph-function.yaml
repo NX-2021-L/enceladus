@@ -130,7 +130,7 @@ Resources:
           AUTH_BUCKET: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
           AUTH_KEY: auth/engine
       # Ops (ENC-TSK-T87-0E). Inline code limit: AWS allows up to 4 MB of inline zip text; the template as text is limited to 51200 bytes.
-      #   health      -> {"ok": true, "module_version": <int, e.g. 60003, or null>, "config": {"RESULTSET_SIZE": int, "TIMEOUT": int}}
+      #   health      -> {"ok": true, "module_version": <int, e.g. 60003, or null>, "config": {"RESULTSET_SIZE": int|null, "TIMEOUT_DEFAULT": int|null}}
       #   query       -> {"header", "rows", "counters": {nodes_created, nodes_deleted, relationships_created, relationships_deleted, properties_set}}
       #                  request {graph, cypher, params, read_only}: read_only true runs it as GRAPH.RO_QUERY
       #                  graph values in rows: {"$graph": "node", id, labels, properties} | {"$graph": "relationship", id, type, properties, start, end}
@@ -246,7 +246,10 @@ Resources:
                       results.append({"error": str(exc)[:300]})
                       if failed is None:
                           failed = i
-              return {"results": results, "failed_index": failed}
+              out = {"results": results}
+              if failed is not None:
+                  out["failed_index"] = failed
+              return out
 
 
           def handler(event, context):
@@ -271,18 +274,21 @@ Resources:
                   db = _db()
                   if op == "health":
                       db.connection.ping()
-                      if "info" not in _state:
-                          # The engine's module version (an integer such as 60003) and the two limits a reader needs; read once per container.
+                      out = _state.get("info")
+                      if out is None:
+                          # The engine's module version (an integer such as 60003) and the two limits a reader needs. A value the engine does not
+                          # answer is null and health still answers; only a complete answer (no null) is kept for the life of the container.
                           mods = db.connection.execute_command("MODULE", "LIST")
                           version = next((m[3] for m in mods if m[1] in ("graph", b"graph")), None)
                           config = {}
-                          for key in ("RESULTSET_SIZE", "TIMEOUT"):
+                          for key in ("RESULTSET_SIZE", "TIMEOUT_DEFAULT"):
                               try:
                                   config[key] = int(db.connection.execute_command("GRAPH.CONFIG", "GET", key)[1])
                               except Exception:
-                                  pass
-                          _state["info"] = {"ok": True, "module_version": version, "config": config}
-                      out = _state["info"]
+                                  config[key] = None
+                          out = {"ok": True, "module_version": version, "config": config}
+                          if version is not None and None not in config.values():
+                              _state["info"] = out
                   elif op == "memory":
                       # Numbers only (the engine's INFO memory): the host's memory headroom, read without a shell or a new right.
                       info = db.connection.info("memory")

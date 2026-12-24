@@ -2440,11 +2440,11 @@ class ReadFlipChecksTests(unittest.TestCase):
                 return {"ok": True, "module_version": version, "config": {}}
             if op == "transaction":
                 ok = {"header": [], "rows": [], "counters": dict(self.C0)}
-                res = [dict(ok, counters=dict(self.C0, nodes_created=2)), dict(ok), {"error": "Division by zero"},
+                res = [dict(ok, counters=dict(self.C0, nodes_created=2)), dict(ok, rows=[[2]]), dict(ok), {"error": "Division by zero"},
                        dict(ok, counters=dict(self.C0, relationships_created=1))]
                 if stops_at_failure:
-                    res[3] = {"error": "not run"}
-                return {"results": res, "failed_index": 2}
+                    res[4] = {"error": "not run"}
+                return {"results": res, "failed_index": 3}
             c = p["cypher"]
             if c == ops.READ_FLIP_SEED:
                 return {"header": [], "rows": [], "counters": dict(self.C0, nodes_created=2, relationships_created=1, properties_set=4)}

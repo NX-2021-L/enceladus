@@ -166,7 +166,7 @@ class ParamsTests(unittest.TestCase):
 
 def _fake_execute(*a):
     if a[:2] == ("GRAPH.CONFIG", "GET"):
-        return [a[2], {"RESULTSET_SIZE": 10000, "TIMEOUT": 1000}[a[2]]]
+        return [a[2], {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}[a[2]]]
     return [["name", "vectorset", "ver", 1], ["name", "graph", "ver", 60003]]
 
 
@@ -373,7 +373,7 @@ class OpsWorkflowTests(unittest.TestCase):
         ns = self._ns()
         buf = io.StringIO()
         with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(buf):
-            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT": 1000}})
+            self.assertEqual(ns["handler"]({"op": "health"}, None), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}})
             ns["handler"]({"op": "health"}, None)
         cold = [line for line in buf.getvalue().splitlines() if line.startswith("[GRAPH-COLD]")]
         self.assertEqual(len(cold), 1)  # once per container, not once per call
@@ -412,7 +412,7 @@ class GraphFunctionReadsTests(OpsWorkflowTests):
 
     @staticmethod
     def _result(rows, header=None, **counters):
-        return types.SimpleNamespace(header=header or [[1, "x"]], result_set=rows, **counters)
+        return types.SimpleNamespace(header=header if header is not None else [[1, "x"]], result_set=rows, **counters)
 
     def _client(self, result=None, seen=None, pipeline_replies=None, pipe_seen=None):
         class _Graph:
@@ -477,7 +477,7 @@ class GraphFunctionReadsTests(OpsWorkflowTests):
         self.assertEqual(out["rows"], [[na, rel, {"$graph": "path", "nodes": [na, nb], "relationships": [rel]}, [na], {"m": nb}, lookalike]])
 
     def test_health_returns_the_module_version_and_the_two_limits(self):
-        self.assertEqual(self._run({"op": "health"}), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT": 1000}})
+        self.assertEqual(self._run({"op": "health"}), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}})
 
     def test_a_read_only_query_runs_as_ro_query(self):
         seen = []
@@ -520,6 +520,106 @@ class GraphFunctionReadsTests(OpsWorkflowTests):
         for bad in (None, [], [{"params": {}}]):
             with self.assertRaises(ValueError):
                 self._run({"op": "transaction", "graph": "g", "statements": bad}, pipeline_replies=[], pipe_seen=[])
+
+    # The shared sample file (one request and reply per kind, the same bytes on the seam side): the real inline code must give exactly these replies.
+    SAMPLES = pathlib.Path(__file__).with_name("graph-function-samples.json")
+
+    @staticmethod
+    def _engine_value(v):
+        """The client object the engine's driver would hand the function for a tagged reply value (the inverse of the function's encoding)."""
+        if isinstance(v, dict) and "$graph" in v:
+            kind = v["$graph"]
+            if kind == "node":
+                n = type("Node", (), {})()
+                n.id, n.labels, n.properties = v["id"], v["labels"], v["properties"]
+                return n
+            if kind == "relationship":
+                e = type("Edge", (), {})()
+                e.id, e.relation, e.src_node, e.dest_node, e.properties = v["id"], v["type"], v["start"], v["end"], v["properties"]
+                return e
+            p = type("Path", (), {})()
+            nodes = [GraphFunctionReadsTests._engine_value(x) for x in v["nodes"]]
+            edges = [GraphFunctionReadsTests._engine_value(x) for x in v["relationships"]]
+            p.nodes, p.edges = (lambda: nodes), (lambda: edges)
+            return p
+        if isinstance(v, dict):
+            return {k: GraphFunctionReadsTests._engine_value(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [GraphFunctionReadsTests._engine_value(x) for x in v]
+        return v
+
+    def _engine_result(self, entry):
+        return self._result(self._engine_value(entry["rows"]), header=entry["header"], **entry["counters"])
+
+    def test_the_real_function_gives_exactly_the_sample_replies(self):
+        import sys
+        cases = json.loads(self.SAMPLES.read_text())["cases"]
+        self.assertEqual([c["name"] for c in cases], [
+            "query_rows_and_counters", "query_graph_values", "transaction_ok", "transaction_entry_error_later_statements_still_ran", "reply_too_large", "health"])
+        for case in cases:
+            with self.subTest(case["name"]):
+                req, reply = case["request"], case["reply"]
+                if req["op"] == "query" and "error" in reply:
+                    filler = {"header": [[1, "x"]], "rows": [[""]], "counters": dict(self.COUNTERS0)}
+                    row = "x" * (reply["bytes"] - len(json.dumps(filler)))
+                    got = self._run(req, result=self._result([[row]], header=[[1, "x"]]))
+                elif req["op"] == "query":
+                    seen = []
+                    got = self._run(req, result=self._engine_result(reply), seen=seen)
+                    self.assertEqual(seen[0][0], "ro_query" if req.get("read_only") else "query")
+                    self.assertEqual((seen[0][1], seen[0][2]), (req["cypher"], req["params"]))
+                elif req["op"] == "transaction":
+                    entries = reply["results"]
+                    replies = [RuntimeError(e["error"]) if "error" in e else ("ok", i) for i, e in enumerate(entries)]
+                    fake_mod = types.ModuleType("falkordb.query_result")
+                    fake_mod.QueryResult = lambda graph, r: self._engine_result(entries[r[1]])
+                    pipe_seen = []
+                    saved = sys.modules.get("falkordb.query_result")
+                    sys.modules["falkordb.query_result"] = fake_mod
+                    try:
+                        got = self._run(req, pipeline_replies=replies, pipe_seen=pipe_seen)
+                    finally:
+                        if saved is None:
+                            sys.modules.pop("falkordb.query_result", None)
+                        else:
+                            sys.modules["falkordb.query_result"] = saved
+                    self.assertEqual(len(pipe_seen), len(req["statements"]))
+                else:
+                    cfg = reply["config"]
+
+                    def execute(*a, _cfg=cfg):
+                        if a[:2] == ("GRAPH.CONFIG", "GET"):
+                            return [a[2], _cfg[a[2]]]
+                        return [["name", "graph", "ver", reply["module_version"]]]
+
+                    ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(
+                        connection=types.SimpleNamespace(ping=lambda: True, execute_command=execute)))
+                    with mock.patch.dict("os.environ", self.ENV):
+                        got = ns["handler"](req, None)
+                self.assertEqual(got, reply)
+
+    def test_health_is_not_kept_while_a_value_is_missing_and_is_kept_when_complete(self):
+        answers = {"RESULTSET_SIZE": None}
+        calls = []
+
+        def execute(*a):
+            calls.append(a)
+            if a[:2] == ("GRAPH.CONFIG", "GET"):
+                if answers.get(a[2], 1) is None:
+                    raise RuntimeError("unknown config")
+                return [a[2], 7]
+            return [["name", "graph", "ver", 60003]]
+
+        ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, execute_command=execute)))
+        with mock.patch.dict("os.environ", self.ENV):
+            first = ns["handler"]({"op": "health"}, None)
+            self.assertEqual(first["config"], {"RESULTSET_SIZE": None, "TIMEOUT_DEFAULT": 7})
+            answers.clear()
+            second = ns["handler"]({"op": "health"}, None)  # asked again: the incomplete answer was not kept
+            self.assertEqual(second["config"], {"RESULTSET_SIZE": 7, "TIMEOUT_DEFAULT": 7})
+            n = len(calls)
+            ns["handler"]({"op": "health"}, None)
+            self.assertEqual(len(calls), n)  # the complete answer is kept for the life of the container
 
     @unittest.skipUnless(os.environ.get("T87_SCRATCH_ENGINE_PORT"), "needs a scratch engine on loopback (T87_SCRATCH_ENGINE_PORT)")
     def test_on_a_scratch_engine_the_transaction_keeps_what_the_engine_keeps_and_values_are_typed(self):
