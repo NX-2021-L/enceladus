@@ -4465,6 +4465,9 @@ Resources:
       Threshold: 0.1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # SQS -> Lambda Event Source Mappings
@@ -9882,6 +9885,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # Recompute-failure alarm — the canonical record cannot rotate if the
   # storage-event recompute Lambda is erroring.
@@ -9904,6 +9910,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # The drift-checker itself failing is a blind-spot — alarm on its errors too.
   GovernanceDriftCheckErrorsAlarm:
@@ -9925,6 +9934,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # ENC-PLN-068 / DOC-BDDE755DB874 — Rhythm Cycle (gamma only)
