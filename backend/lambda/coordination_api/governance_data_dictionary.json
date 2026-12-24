@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.46",
-  "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed).",
+  "version": "2026-12-24.01",
+  "updated_at": "2026-12-24T02:24:40Z",
+  "last_change_summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -12906,6 +12906,11 @@
       "version": "2026-12-23.46",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.01",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
     }
   ]
 }
