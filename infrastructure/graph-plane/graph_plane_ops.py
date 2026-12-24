@@ -1527,8 +1527,9 @@ def vector_digest(vec: List[float]) -> str:
 
 # Properties the comparison LEAVES OUT, named in its evidence (ENC-TSK-T85-0T): Neo4j's nightly flow-weight refresh rewrites them and nothing
 # replays that to the second engine (graph_query_api/flow_weight_refresh.py:161/:295/:359, ENC-TSK-T85-0K), so from the first night of dual-write
-# they differ on nearly every weighted edge and the refresh meta node, and would hide real differences. flow_weight is compared again after
-# the reload at the switch (the property then drops out of this list in the change that builds the reload).
+# they differ on nearly every weighted edge and the refresh meta node, and would hide real differences in the main digest. They are not
+# ignored: compare_graphs counts them apart, and in strict mode (the default) any difference is red, which is the check of a fresh load
+# against the export it was loaded from; the nightly comparison during dual-write passes info explicitly (counted, not deciding).
 COMPARE_LEFT_OUT_PROPERTIES = {
     "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
     "last_watermark_epoch_ms": "the refresh watermark of the FlowWeightMeta node, same cause",
