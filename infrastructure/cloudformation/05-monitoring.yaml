@@ -55,7 +55,7 @@ Resources:
   # ~35-minute fleet-wide windows observed on 2026-08-17.
   GitHubValidationFailAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-github-validation-fail${EnvironmentSuffix}"
       AlarmDescription: >
@@ -385,7 +385,7 @@ Resources:
   # CodeSize stomp sentinel — any Lambda < 1024 bytes
   CodeSizeMinimumAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-codesize-minimum${EnvironmentSuffix}"
       AlarmDescription: >
@@ -408,7 +408,7 @@ Resources:
   # ENC-TSK-S28-0E: stream-consumer IteratorAge + on-failure queue alarms.
   AppSyncFeedPublisherIteratorAgeAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-devops-appsync-feed-publisher-iteratorage${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-S28-0E: devops-appsync-feed-publisher IteratorAge p95 > 60s over 5 min"
@@ -428,12 +428,12 @@ Resources:
         - [!Ref SnsTopicArn]
         - !Ref "AWS::NoValue"
 
-  # ENC-TSK-EB4: GraphSyncIteratorAgeAlarm (gamma-only, no alarm action) removed; see the pull request text.
+  # ENC-TSK-T75-0M: GraphSyncIteratorAgeAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-S28-0E: ONE metric-math alarm over the two tested on-failure destinations (O7 alarm envelope).
   WritePathOnFailureDepthAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-write-path-onfailure-depth${EnvironmentSuffix}"
       AlarmDescription: "ENC-TSK-S28-0E: the AppSync feed publisher DLQ or (gamma) the graph-sync tracker on-failure queue has visible messages."
@@ -492,7 +492,7 @@ Resources:
   # Lambda error rate alarm — Errors > 5 in 5 minutes across all functions
   LambdaErrorRateAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-lambda-error-rate${EnvironmentSuffix}"
       AlarmDescription: >
@@ -521,7 +521,7 @@ Resources:
   # 15-minute health-probe window pages (dashboard: DynamoDB-throttle panel).
   DynamoDBThrottleAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-dynamodb-throttle${EnvironmentSuffix}"
       AlarmDescription: >
@@ -546,7 +546,7 @@ Resources:
   # graph_sync queue backlog — dashboard: graph_sync-lag panel.
   GraphSyncLagAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-graph-sync-lag${EnvironmentSuffix}"
       AlarmDescription: >
@@ -622,7 +622,7 @@ Resources:
 
   FeedQueueLossAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-feed-queue-loss${EnvironmentSuffix}"
       AlarmDescription: >
@@ -670,7 +670,7 @@ Resources:
   # MCP cold-start baseline — dashboard: MCP-cold-start panel.
   MCPColdStartAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-prod-mcp-cold-start${EnvironmentSuffix}"
       AlarmDescription: >
@@ -869,7 +869,7 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt McpGammaSyntheticSchedule.Arn
 
-  # ENC-TSK-EB4: McpGammaHealthAlarm (gamma-only, no alarm action) removed; see the pull request text.
+  # ENC-TSK-T75-0M: McpGammaHealthAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ---------------------------------------------------------------------------
   # ENC-TSK-P84 AC-3 — T-E3 readiness gate. Fires when Enceladus/Docstore
@@ -886,7 +886,7 @@ Resources:
   # ---------------------------------------------------------------------------
   DocstoreLegacyUnguardedWritesAlarm:
     Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-EB4: gamma twin removed (no alarm action, nobody notified); production keeps it
+    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-docstore-legacy-unguarded-writes${EnvironmentSuffix}"
       AlarmDescription: >
