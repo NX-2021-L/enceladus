@@ -87,6 +87,10 @@ IO_WORD_RULE_RUN = (
 #: the GitHub roles stack, and the failover drill. A prefix matches a file name's start.
 IOS_WORKFLOW_PREFIXES = ("iam-",)
 IOS_WORKFLOWS = frozenset({
+    # ENC-TSK-U07 (lead's ruling 2026-12-24): started by events, never by an agent, whatever the baseline says about their gates.
+    "promote-gamma-to-prod-request.yml",
+    "promote-merged-dispatch.yml",
+    "surgical-fix-request.yml",
     "governance-prod-backstop-grant.yml",
     "cloudformation-github-roles-stack-deploy.yml",
     "opensearch-failover-drill.yml",
