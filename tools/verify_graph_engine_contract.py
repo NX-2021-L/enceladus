@@ -61,6 +61,14 @@ IMPLICIT_ENGINE = "neo4j"
 GRAPH_CALLERS = frozenset(
     {"GraphSyncFunction", "GraphQueryApiFunction", "ProdHealthMonitorFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"}
 )
+# ENC-TSK-T85-0T: the graph callers that carry the engine stage and NO dual-write sink. Pinned by name: a function that gets the stage and
+# no sink is a failed test or a changed line here, never only a WARNING at graph_repo.py line 926 at run time.
+NO_SINK_CALLERS = frozenset({"GraphQueryApiFunction", "ProdHealthMonitorFunction"})
+
+
+def no_sink_line(carriers: "set[str]", dual: "set[str]") -> str:
+    """The one line the dual-write evidence carries: every function with the engine stage on and no sink."""
+    return "engine stage on, no dual-write sink: " + ", ".join(sorted(set(carriers) - set(dual)))
 
 
 def signals(env: Dict[str, str], layers: List[str]) -> Dict[str, Any]:
@@ -215,6 +223,9 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
             and DUAL_WRITE_VAR in ((((res.get("Properties") or {}).get("Environment") or {}).get("Variables")) or {})}
     if dual != DUAL_WRITE_CALLERS:
         failures.append(f"{DUAL_WRITE_VAR} sites are on {sorted(dual)} but must be exactly {sorted(DUAL_WRITE_CALLERS)}")
+    if carriers - dual != NO_SINK_CALLERS:
+        failures.append(f"functions with {ENGINE_VAR} and no {DUAL_WRITE_VAR} are {sorted(carriers - dual)} but the pinned no-sink set is "
+                        f"{sorted(NO_SINK_CALLERS)}: change both lists on purpose")
     if carriers != GRAPH_CALLERS:
         failures.append(
             f"GRAPH_ENGINE sites are on {sorted(carriers)} but the graph callers are {sorted(GRAPH_CALLERS)}; "
@@ -305,6 +316,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if failures:
         print(f"[ERROR] graph engine contract FAILED: {len(failures)} disagreement(s)")
         return 1
+    print(f"[INFO] {no_sink_line(GRAPH_CALLERS, DUAL_WRITE_CALLERS)}")
     print(f"[SUCCESS] graph engine contract: plane(s) {', '.join(planes)} agree with expected_graph_engine {expected}")
     return 0
 

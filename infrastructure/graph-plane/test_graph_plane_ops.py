@@ -380,6 +380,11 @@ class ExportLoadTests(unittest.TestCase):
             ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
 
 
+class NoSinkLineTests(unittest.TestCase):
+    def test_the_evidence_names_every_function_with_the_stage_and_no_sink(self):
+        self.assertEqual(ops.no_sink_functions(), ["GraphQueryApiFunction", "ProdHealthMonitorFunction"])
+
+
 class StatementRunTests(unittest.TestCase):
     def setUp(self):
         from unittest import mock

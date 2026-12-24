@@ -214,6 +214,17 @@ WRITE_RE = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE)\b", re.I)
 SINK_CALLERS = ("gs", "backfill", "ghm")
 
 
+def no_sink_functions() -> List[str]:
+    """ENC-TSK-T85-0T: the Lambda functions that carry the engine stage and have NO dual-write sink, from the contract gate's pinned set
+    (tools/verify_graph_engine_contract.py; its template check keeps the set equal to 02-compute.yaml). One line in the evidence."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "verify_graph_engine_contract.py")
+    spec = importlib.util.spec_from_file_location("verify_graph_engine_contract_t85_0t", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return sorted(mod.NO_SINK_CALLERS)
+
+
 def _fixture_value(name: str) -> Any:
     n = name.lower().lstrip("_")
     if n in ("k", "top_k", "limit", "max_depth", "depth", "n", "offset", "page", "skip", "maxiter"):
@@ -537,7 +548,8 @@ def vector_roundtrip(fn: GraphFunction) -> Dict[str, Any]:
 def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
     scratch = f"{fn.graph}-t83-0d-{run_id[:8]}"
     fn.graph = scratch
-    evidence: Dict[str, Any] = {"command": "statement-run", "run_id": run_id, "graph": scratch, "checks": []}
+    evidence: Dict[str, Any] = {"command": "statement-run", "run_id": run_id, "graph": scratch, "checks": [],
+                                "engine_stage_on_no_dual_write_sink": no_sink_functions()}
     try:
         version = fn.query("CALL dbms.procedures() YIELD name RETURN count(name) AS procedures")
         evidence["procedures_listed"] = version[0]["procedures"] if version else None

@@ -131,6 +131,17 @@ class TemplateShapeTests(unittest.TestCase):
         t["Resources"][other]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
 
+    def test_the_functions_with_the_stage_and_no_sink_are_a_pinned_set(self):
+        self.assertEqual(G.NO_SINK_CALLERS, G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)
+        t = self.with_callers(self.tpl())
+        self.assertEqual(G.check_template_shape(t), [])
+        # a function that gets the stage without a sink and is not in the pinned set fails; so does a pinned one that gains a sink
+        gone = sorted(G.NO_SINK_CALLERS)[0]
+        t["Resources"][gone]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        self.assertTrue(any("no-sink set" in f or "sites are on" in f for f in G.check_template_shape(t)))
+        self.assertEqual(G.no_sink_line(G.GRAPH_CALLERS, G.DUAL_WRITE_CALLERS),
+                         "engine stage on, no dual-write sink: " + ", ".join(sorted(G.NO_SINK_CALLERS)))
+
     def test_the_real_template_passes(self):
         import cfn_env_resolver as R
         self.assertEqual(G.check_template_shape(R.load_template(G.COMPUTE_TEMPLATE)), [])
