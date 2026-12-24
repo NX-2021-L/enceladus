@@ -77,7 +77,8 @@ jobs:
     needs: guard-gamma-only
     # ENC-TSK-U07-0K (G5): the job takes cloud credentials, so it waits at Environment prod like every other job that does
     # (DOC-0084FDA399CA; the desk proves this at call time before it would ever start a run on the production branch).
-    environment: prod
+    # The drill is gamma-only (the guard above refuses any ref but v4/**), so it must resolve to gamma there; prod only on main.
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'gamma' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

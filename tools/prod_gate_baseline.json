@@ -300,7 +300,7 @@
       "gated_jobs": [
         "grant"
       ],
-      "notes": "v4/main-only file; mutates devops-coordination-api-lambda-role-GAMMA policy only; ENC-TSK-U07-0K: the grant job now waits at environment prod (G5)."
+      "notes": "v4/main-only file; mutates devops-coordination-api-lambda-role-GAMMA policy only; ENC-TSK-U07-0K: the grant job's Environment is gamma on a v4/** ref and prod on main (G5), so it waits for the gamma or prod reviewers."
     },
     "iam-v4gamma-deploy-role-lambda-lifecycle-patch.yml": {
       "class": "prod-mutating",
@@ -337,7 +337,7 @@
       "gated_jobs": [
         "drill"
       ],
-      "notes": "ENC-TSK-M13 (L46 AC-2 carrier): workflow_dispatch OpenSearch failover drill. guard-gamma-only refuses non-v4/** refs; SSM systemctl stop/start of the gamma-only opensearch-node instance via BackendDeployRole (no prod resources exist; node is gamma-only, DOC-499FA089EC30) ENC-TSK-U07-0K: the drill job now waits at environment prod (G5, DOC-0084FDA399CA)."
+      "notes": "ENC-TSK-M13 (L46 AC-2 carrier): workflow_dispatch OpenSearch failover drill. guard-gamma-only refuses non-v4/** refs; SSM systemctl stop/start of the gamma-only opensearch-node instance via BackendDeployRole (no prod resources exist; node is gamma-only, DOC-499FA089EC30) ENC-TSK-U07-0K: the drill job's Environment is gamma on a v4/** ref (its only legal ref) and prod on main (G5, DOC-0084FDA399CA)."
     },
     "parity-report.yml": {
       "class": "inert",
