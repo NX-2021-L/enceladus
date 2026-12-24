@@ -802,7 +802,7 @@ def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
 # ----------------------------------------------------------------------------------------------------------------
 GRAPH_MARKER = "__t"   # reserved key of a graph value in a function reply (DOC-8522F1D7D3E8, agreed with ENC-TSK-T87-0E)
 MIN_VECTOR_MODULE = 60000
-FUNCTION_CALL_TIMEOUT_S = 25.0   # under the function's 30 s: a call over it raises, it is never cut
+FUNCTION_CALL_TIMEOUT_S = 15.0   # the engine ends a statement after 10 s on gamma (TIMEOUT_DEFAULT); a call over this raises, it is never cut. Check against each caller's own timeout.
 FUNCTION_PAGE_SIZE = 200         # nodes per vector_neighbors page; setting GRAPH_FUNCTION_PAGE_SIZE (measure on the host)
 _COUNTER_KEYS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1000,6 +1000,9 @@ class FunctionEngine:
         if not stmts:
             return []
         body = self._invoke("transaction", graph=self.graph, statements=stmts)
+        if body.get("failed_index") is not None:
+            raise GraphFunctionError(f"graph function error in transaction statement {body.get('failed_index')}: "
+                                     f"{str(body.get('error') or 'failed')[:300]}")
         results = body.get("results")
         if not isinstance(results, list) or len(results) != len(stmts):
             raise GraphFunctionError("graph function transaction reply does not hold one result per statement")
@@ -1049,10 +1052,16 @@ def _result_cap_of(engine: Any) -> Optional[int]:
 
 
 def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param: str, cursor_column: str, page_size: int,
-               start: Any = None, deadline: Optional[float] = None) -> Iterable[List[Dict[str, Any]]]:
+               start: Any, deadline: Optional[float] = None) -> Iterable[List[Dict[str, Any]]]:
     """Yield the pages of a read whose statement orders by ``cursor_column`` and takes ``$cursor_param`` (rows strictly after
-    it) and LIMIT ``page_size`` itself. Stops when a page is short. A page that would start after ``deadline``
-    (perf_counter) raises GraphPageBudgetExceeded: a paged read is complete or it fails, never silently partial."""
+    it) and LIMIT ``page_size`` itself. ``start`` is required and must not be None (in Cypher ``x > null`` is null: no rows,
+    and the read would end as if complete). The cursor column MUST be unique per row (for the edges of the projection load
+    the edge id, not the source id): rows with the same value would be lost at a page border. Stops when a page is short;
+    engine.query raises when a page reaches the engine's row cap (a page cut by the cap would look like the last page).
+    A page that would start after ``deadline`` (perf_counter) raises GraphPageBudgetExceeded: a paged read is complete or
+    it fails, never silently partial."""
+    if start is None:
+        raise ValueError("paged_rows needs a start value for the cursor (None would read no rows)")
     cursor = start
     while True:
         if deadline is not None and time.perf_counter() >= deadline:
@@ -1066,8 +1075,8 @@ def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param:
 
 
 NEIGHBORS_PAGE_QUERY = (
-    "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL AND n.superseded_by IS NULL AND n.record_id > $after "
-    "WITH n ORDER BY n.record_id LIMIT $page "
+    "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL AND n.superseded_by IS NULL AND n.record_id > $after AND n.record_id <= $last "
+    "WITH n "
     "CALL db.idx.vector.queryNodes('{label}', '{prop}', $fetch, n.{prop}) YIELD node AS m, score "
     "WITH n, m, score WHERE m.project_id = $pid AND m.superseded_by IS NULL AND m.record_id <> n.record_id "
     "AND (1.0 - score / 2.0) >= $thr "
@@ -1136,7 +1145,8 @@ class _FunctionRepositoryMixin:
             if not ids:
                 break
             last = ids[-1]["rid"]
-            rows = self.engine.query(statement, {"pid": project_id, "after": after, "page": page, "fetch": min(k * 5 + 20, 1000),
+            # the pair statement takes the page's border, not a limit: a node written between the two reads cannot move it
+            rows = self.engine.query(statement, {"pid": project_id, "after": after, "last": last, "fetch": min(k * 5 + 20, 1000),
                                                  "thr": float(threshold), "k": k}, read_only=True)
             for r in rows:
                 out.append({"a": r["a"], "b": r["b"], "score": float(r["score"]), "a_ts": r.get("a_ts"), "b_ts": r.get("b_ts")})
@@ -1156,8 +1166,11 @@ def function_engine_from_env(creds: Optional[Dict[str, str]] = None, *, client: 
     (the graph key), GRAPH_FUNCTION_CALL_TIMEOUT_S (optional, default 25)."""
     fn = (os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
     graph = (os.environ.get("GRAPH_DUAL_WRITE_GRAPH") or os.environ.get("FALKORDB_GRAPH") or (creds or {}).get("FALKORDB_GRAPH") or "").strip()
-    if not fn or not graph:
+    if not fn and not graph:
         return None
+    if not fn or not graph:  # one of the two is set: a wrong setting, never a silent fall back to the direct connection
+        raise GraphEngineUnavailable("function-backed engine: " + ("FALKORDB_FUNCTION_NAME" if not fn else
+                                     "GRAPH_DUAL_WRITE_GRAPH (or FALKORDB_GRAPH)") + " is not set")
     try:
         timeout = float(os.environ.get("GRAPH_FUNCTION_CALL_TIMEOUT_S", FUNCTION_CALL_TIMEOUT_S))
     except ValueError:

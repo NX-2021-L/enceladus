@@ -134,7 +134,7 @@ def test_the_client_never_retries_and_times_out_under_the_function_limit():
     finally:
         del sys.modules["boto3"]
     assert seen["cfg"].retries["total_max_attempts"] == 1
-    assert seen["cfg"].read_timeout == graph_repo.FUNCTION_CALL_TIMEOUT_S < 30
+    assert seen["cfg"].read_timeout == graph_repo.FUNCTION_CALL_TIMEOUT_S <= 15
 
 
 # ---- selection by the caller's settings, and the repository overrides ----
@@ -166,7 +166,10 @@ def test_the_function_engine_is_selected_only_by_the_falkordb_stage_and_the_func
     monkeypatch.delenv("GRAPH_DUAL_WRITE_GRAPH", raising=False)
     assert graph_repo.open_repository({"FALKORDB_URL": "u"}) == "direct"          # no function setting: the layer's own way
     monkeypatch.setenv("FALKORDB_FUNCTION_NAME", "fn-gamma")
-    assert graph_repo.open_repository({"FALKORDB_URL": "u"}) == "direct"          # no graph key: still direct
+    seen.clear()
+    with pytest.raises(graph_repo.GraphEngineUnavailable) as exc:              # a function without a graph key is a wrong setting
+        graph_repo.open_repository({"FALKORDB_URL": "u"})
+    assert "GRAPH_DUAL_WRITE_GRAPH" in str(exc.value) and "open" not in seen
     monkeypatch.setenv("GRAPH_DUAL_WRITE_GRAPH", "enceladus")
     repo = graph_repo.open_repository({})
     assert isinstance(seen["bind"][0], graph_repo.FunctionEngine) and seen["bind"][0].graph == "enceladus"
@@ -201,9 +204,11 @@ def _neighbors_handler(pages, health=None, rows_by_after=None):
         params = p["params"]
         log.append((q, params))
         after = params["after"]
-        ids = [i for i in pages if i > after][: params["page"]]
         if "RETURN n.record_id AS rid" in q:
+            ids = [i for i in pages if i > after][: params["page"]]
             return {"header": ["rid"], "rows": [[i] for i in ids]}
+        assert "LIMIT" not in q and "<= $last" in q and "page" not in params   # the border, not a limit
+        ids = [i for i in pages if after < i <= params["last"]]
         rows = [[i, "B" + i, 0.9, "t", "t2"] for i in ids if (rows_by_after is None or i in rows_by_after)]
         return {"header": ["a", "b", "score", "a_ts", "b_ts"], "rows": rows}
     return h, log
@@ -226,7 +231,7 @@ def test_vector_neighbors_runs_one_statement_per_page_and_no_embedding_leaves_th
     q, p = page_calls[0]
     assert "db.idx.vector.queryNodes('Task', 'embedding', $fetch, n.embedding)" in q
     assert "RETURN n.embedding" not in q and "AS embedding" not in q
-    assert (p["k"], p["fetch"], p["thr"], p["page"]) == (25, 145, 0.8, 200)   # cap 10000: 200 x 25 stays below it
+    assert (p["k"], p["fetch"], p["thr"]) == (25, 145, 0.8) and p["last"] == "T199"
     assert [p["after"] for _, p in page_calls] == ["", "T199", "T399"]   # the cursor is the last id of the page
     assert repo.flushed == 1
 
@@ -236,7 +241,7 @@ def test_a_page_is_kept_under_the_engines_result_cap():
     repo, _ = _repo(h)
     repo.__class__ = type("R", (graph_repo._FunctionRepositoryMixin, FakeRepo), {})
     repo.vector_neighbors("Task", "embedding", 25, 0.8, project_id="p")
-    assert {p["page"] for q, p in log if "queryNodes" in q} == {3}      # (100 - 1) // k 25: a page stays below the cap
+    assert {p["page"] for q, p in log if "RETURN n.record_id AS rid" in q} == {3}      # (100 - 1) // k 25: a page stays below the cap
 
 
 def test_a_page_without_pairs_still_advances_the_cursor():
@@ -294,15 +299,15 @@ def test_paged_rows_walks_pages_by_cursor_and_stops_on_a_short_page():
     def h(op, p):
         if op == "health":
             return {"ok": True}
-        ids = [i for i in data if p["params"]["after"] is None or i > p["params"]["after"]][:3]
+        ids = [i for i in data if i > p["params"]["after"]][:3]
         return {"header": ["eid"], "rows": [[i] for i in ids]}
     e, cl = engine(h)
-    pages = list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3))
+    pages = list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3, start=""))
     assert [len(x) for x in pages] == [3, 3, 1] and len([c for c in cl.calls if c[1]["op"] == "query"]) == 3
     import time
     with pytest.raises(graph_repo.GraphPageBudgetExceeded):
         list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3,
-                                   deadline=time.perf_counter() - 1))
+                                   start="", deadline=time.perf_counter() - 1))
 
 
 def test_a_read_that_reaches_the_result_cap_raises_instead_of_returning_a_cut_list():
@@ -328,7 +333,7 @@ def test_the_result_cap_and_page_size_settings(monkeypatch):
     repo.__class__ = type("R", (graph_repo._FunctionRepositoryMixin, FakeRepo), {})
     monkeypatch.setenv("GRAPH_FUNCTION_PAGE_SIZE", "7")
     repo.vector_neighbors("Task", "embedding", 5, 0.5, project_id="p")
-    assert {p["page"] for q, p in log if "queryNodes" in q} == {7}
+    assert {p["page"] for q, p in log if "RETURN n.record_id AS rid" in q} == {7}
 
 
 def test_a_failed_transaction_statement_raises_with_its_index():
@@ -336,3 +341,43 @@ def test_a_failed_transaction_statement_raises_with_its_index():
     with pytest.raises(graph_repo.GraphFunctionError) as exc:
         e.transaction([("A", {}), ("B", {})])
     assert "statement 1" in str(exc.value)
+
+
+def test_a_function_name_without_a_graph_key_or_the_reverse_is_a_wrong_setting_not_a_fall_back(monkeypatch):
+    monkeypatch.delenv("FALKORDB_GRAPH", raising=False)
+    monkeypatch.delenv("FALKORDB_FUNCTION_NAME", raising=False)
+    monkeypatch.setenv("GRAPH_DUAL_WRITE_GRAPH", "enceladus")
+    with pytest.raises(graph_repo.GraphEngineUnavailable) as exc:
+        graph_repo.function_engine_from_env({})
+    assert "FALKORDB_FUNCTION_NAME" in str(exc.value)
+    monkeypatch.delenv("GRAPH_DUAL_WRITE_GRAPH")
+    assert graph_repo.function_engine_from_env({}) is None                     # neither set: not a function setup
+
+
+def test_a_transaction_reply_with_a_failed_index_or_a_failed_entry_raises_never_looks_successful():
+    e, _ = engine(lambda op, p: {"failed_index": 0, "results": [{"header": [], "rows": []}]})
+    with pytest.raises(graph_repo.GraphFunctionError):
+        e.transaction([("A", {})])
+    e2, _ = engine(lambda op, p: {"results": [{"error": "constraint"}]})
+    with pytest.raises(graph_repo.GraphFunctionError):
+        e2.transaction([("A", {})])
+    built, _ = engine(lambda op, p: {"results": [[], []], "stats": {"nodes_created": 2}})   # the builder's form: one empty list per statement
+    assert built.transaction([("A", {}), ("B", {})]) == [[], []]
+
+
+def test_paged_rows_refuses_a_missing_start_and_a_page_cut_by_the_cap_raises():
+    e, _ = engine(lambda op, p: {"ok": True})
+    with pytest.raises(ValueError):
+        list(graph_repo.paged_rows(e, "Q", {}, cursor_param="after", cursor_column="eid", page_size=3, start=None))
+
+    def h(op, p):
+        if op == "health":
+            return {"ok": True, "result_cap": 3}
+        return {"header": ["eid"], "rows": [["a"], ["b"], ["c"]]}       # a page of 3 under cap 3: cut, not the last page
+    capped, _ = engine(h)
+    with pytest.raises(graph_repo.GraphResultCapReached):
+        list(graph_repo.paged_rows(capped, "Q", {}, cursor_param="after", cursor_column="eid", page_size=10, start=""))
+
+
+def test_the_default_call_timeout_is_under_the_engines_statement_limit_plus_margin():
+    assert graph_repo.FUNCTION_CALL_TIMEOUT_S == 15.0
