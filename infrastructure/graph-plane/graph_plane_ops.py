@@ -46,7 +46,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1128,6 +1128,86 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
 
 
 # ------------------------------------------------------------------------------------------------
+# compare-graphs (ENC-TSK-T85-0Q): the loaded graph against a verified export, READ ONLY on both sides. Counts alone can hide an add
+# and a delete that offset, so it also compares the key of every node (record_id, else project_id) as missing and extra COUNTS per
+# label set and a sha256 of each side's sorted keys; no key appears in the output.
+COMPARE_PAGE = 2000
+
+
+def _label_key(labels: Any) -> str:
+    return ":".join(sorted(labels or [])) or "(no label)"
+
+
+def _digest(keys: List[str]) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for k in sorted(keys):
+        h.update(k.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE) -> Dict[str, Any]:
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
+    ex_no_key: Dict[str, int] = collections.defaultdict(int)
+    for row in _read_ndjson_gz(nodes_raw):
+        _nid, labels, props = _node_fields(row)
+        key = props.get("record_id") or props.get("project_id")
+        lk = _label_key(labels)
+        if isinstance(key, str) and key:
+            ex_keys[lk].append(key.split("#", 1)[-1] if props.get("record_id") else key)
+        else:
+            ex_no_key[lk] += 1
+    ex_types: Dict[str, int] = collections.defaultdict(int)
+    for row in _read_ndjson_gz(rels_raw):
+        ex_types[_rel_fields(row)[0]] += 1
+
+    fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
+    fk_no_key: Dict[str, int] = collections.defaultdict(int)
+    skip = 0
+    while True:
+        rows = fn.query("MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
+                        {"skip": skip, "n": page})
+        for row in rows:
+            lk = _label_key(row.get("l"))
+            r, pj = row.get("r"), row.get("p")
+            if isinstance(r, str) and r:
+                fk_keys[lk].append(r.split("#", 1)[-1])
+            elif isinstance(pj, str) and pj:
+                fk_keys[lk].append(pj)
+            else:
+                fk_no_key[lk] += 1
+        if len(rows) < page:
+            break
+        skip += page
+    fk_types: Dict[str, int] = {}
+    for row in fn.query("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c"):
+        fk_types[row["t"]] = int(row["c"])
+
+    per_label: Dict[str, Any] = {}
+    for lk in sorted(set(ex_keys) | set(fk_keys) | set(ex_no_key) | set(fk_no_key)):
+        e, f = collections.Counter(ex_keys.get(lk, [])), collections.Counter(fk_keys.get(lk, []))
+        missing, extra = sum((e - f).values()), sum((f - e).values())
+        per_label[lk] = {"export": sum(e.values()) + ex_no_key.get(lk, 0), "falkordb": sum(f.values()) + fk_no_key.get(lk, 0),
+                         "missing": missing, "extra": extra,
+                         "without_key": {"export": ex_no_key.get(lk, 0), "falkordb": fk_no_key.get(lk, 0)},
+                         "sha256_export": _digest(ex_keys.get(lk, [])), "sha256_falkordb": _digest(fk_keys.get(lk, []))}
+    per_type = {t: {"export": ex_types.get(t, 0), "falkordb": fk_types.get(t, 0)} for t in sorted(set(ex_types) | set(fk_types))}
+    nodes_ok = all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
+                   and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in per_label.values())
+    rels_ok = all(v["export"] == v["falkordb"] for v in per_type.values())
+    return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
+            "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
+            "per_label": per_label, "per_type": per_type,
+            "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values())},
+                       "relationships": {"export": sum(ex_types.values()), "falkordb": sum(fk_types.values())},
+                       "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
+            "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok)}
+
+
+
 # ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
 # MERGE or MATCH by record_id scans a whole label. Derived, never typed by hand: the union of (a) the lookup keys of the pre-seam
 # statements (the golden capture: a node pattern {prop: $param} or a WHERE var.prop = $param on a labelled node) and (b) the keys
@@ -1430,6 +1510,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     si.add_argument("--evidence-log-group", default="")
     si.add_argument("--evidence-stream", default="")
     si.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    sc = sub.add_parser("compare-graphs")
+    sc.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    sc.add_argument("--graph", required=True, help="graph key compared with the export (read only on both sides)")
+    sc.add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sc.add_argument("--prefix", default="neo4j-backups/gamma/")
+    sc.add_argument("--evidence-log-group", default="")
+    sc.add_argument("--evidence-stream", default="")
+    sc.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -1466,6 +1554,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
             evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply)
             evidence["run_id"] = run_id
+        elif a.cmd == "compare-graphs":
+            fn.health()
+            import boto3
+
+            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id)
         elif a.cmd == "ensure-vector-indexes":
             fn.health()
             evidence = ensure_vector_indexes(fn)

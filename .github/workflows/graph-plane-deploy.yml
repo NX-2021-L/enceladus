@@ -97,18 +97,18 @@ on:
         required: false
         default: ""
       command:
-        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph or ensure-indexes (other parts ignore it)"
+        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes or compare-graphs (other parts ignore it)"
         type: choice
         required: false
         default: "probe"
-        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes]
+        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs]
       graph:
         description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key); empty-graph counts or empties exactly this key (give it again as confirm_graph)"
         type: string
         required: false
         default: ""
       dry_run:
-        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
+        description: "ops, export-load, empty-graph and ensure-indexes: report only (export-load: what would load; empty-graph: the node and relationship counts), change nothing. empty-graph with this false deletes everything in the graph key (or, with trial, runs the scratch trial); ensure-indexes with this false creates the missing ordinary indexes. compare-graphs is read only and ignores it. ensure-vector-indexes WRITES and has no dry run: it is refused unless this is false. probe and statement-run ignore it (they only touch a scratch graph they clean)"
         type: boolean
         required: false
         default: true
@@ -604,7 +604,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "${VECTORS}" != "none" ] || VECTORS=""
-          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph or ensure-indexes (got '${COMMAND}')"; exit 1 ;; esac
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes or compare-graphs (got '${COMMAND}')"; exit 1 ;; esac
           printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
           if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
             echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1

@@ -1204,6 +1204,89 @@ class EdgeLabelCensusTests(unittest.TestCase):
             self.assertEqual(ops.infer_label_from_id(rid), gs._infer_label_from_id(rid), rid)
 
 
+class CompareGraphsTests(unittest.TestCase):
+    """ENC-TSK-T85-0Q: the loaded graph against a verified export, read only, counts and sha256 only, no ids in the output."""
+
+    NODES = [(["Task"], {"record_id": "ENC-TSK-A01"}), (["Task"], {"record_id": "ENC-TSK-A02"}), (["Issue"], {"record_id": "ENC-ISS-A01"}),
+             (["Project"], {"project_id": "enceladus"}), (["Task"], {"record_id": "task#ENC-TSK-A03"})]
+
+    def _s3(self):
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(self.NODES)]
+        rels = [_rrow("5:abc:1", "RELATED_TO", "4:abc:0", "4:abc:1", {}, ["Task"], ["Task"]),
+                _rrow("5:abc:2", "BELONGS_TO", "4:abc:0", "4:abc:3", {}, ["Task"], ["Project"])]
+        return _export(node_rows=rows, rel_rows=rels)
+
+    class _Fake:
+        graph = "g"
+
+        def __init__(self, nodes, types):
+            self.nodes, self.types, self.log = list(nodes), dict(types), []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if cypher.startswith("MATCH (n) RETURN labels(n)"):
+                return [{"l": l, "r": p.get("record_id"), "p": p.get("project_id")}
+                        for l, p in self.nodes[params["skip"]:params["skip"] + params["n"]]]
+            if cypher.startswith("MATCH ()-[r]->()"):
+                return [{"t": t, "c": c} for t, c in self.types.items()]
+            raise AssertionError(cypher)
+
+    def _same(self):
+        return self._Fake(self.NODES, {"RELATED_TO": 1, "BELONGS_TO": 1})
+
+    def test_an_identical_graph_passes_with_equal_digests_and_no_ids_in_the_output(self):
+        fn = self._same()
+        ev = ops.compare_graphs(fn, self._s3(), "b", "neo4j-backups/gamma/", "r", page=2)  # 5 nodes, pages of 2
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["totals"]["nodes"], {"export": 5, "falkordb": 5})
+        self.assertEqual((ev["totals"]["missing"], ev["totals"]["extra"]), (0, 0))
+        self.assertEqual(ev["per_label"]["Task"]["sha256_export"], ev["per_label"]["Task"]["sha256_falkordb"])
+        text = json.dumps(ev)
+        for ident in ("ENC-TSK-A01", "ENC-ISS-A01", "enceladus\""):
+            self.assertNotIn(ident, text)
+        self.assertTrue(all(not c.lstrip().upper().startswith(("CREATE", "MERGE", "DELETE", "SET", "DROP")) for c in fn.log))  # read only
+
+    def test_a_missing_and_an_extra_node_that_offset_are_still_caught(self):
+        fn = self._Fake([n for n in self.NODES if n[1].get("record_id") != "ENC-TSK-A02"] + [(["Task"], {"record_id": "ENC-TSK-ZZZ"})],
+                        {"RELATED_TO": 1, "BELONGS_TO": 1})
+        ev = ops.compare_graphs(fn, self._s3(), "b", "neo4j-backups/gamma/", "r")
+        t = ev["per_label"]["Task"]
+        self.assertEqual((t["export"], t["falkordb"], t["missing"], t["extra"]), (3, 3, 1, 1))  # the counts agree; the ids do not
+        self.assertNotEqual(t["sha256_export"], t["sha256_falkordb"])
+        self.assertFalse(ev["nodes_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_relationship_type_count_difference_fails(self):
+        ev = ops.compare_graphs(self._Fake(self.NODES, {"RELATED_TO": 1, "BELONGS_TO": 0}), self._s3(), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["per_type"]["BELONGS_TO"], {"export": 1, "falkordb": 0})
+        self.assertTrue(ev["nodes_agree"])
+        self.assertFalse(ev["relationships_agree"])
+        self.assertFalse(ev["passed"])
+
+    def test_a_label_only_in_one_graph_is_listed(self):
+        ev = ops.compare_graphs(self._Fake(self.NODES + [(["Widget"], {"record_id": "w1"})], {"RELATED_TO": 1, "BELONGS_TO": 1}),
+                                self._s3(), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["per_label"]["Widget"]["export"], 0)
+        self.assertEqual(ev["per_label"]["Widget"]["extra"], 1)
+        self.assertFalse(ev["passed"])
+
+    def test_the_composite_record_id_prefix_is_stripped_on_both_sides(self):
+        fn = self._Fake([(l, dict(p, record_id="task#ENC-TSK-A03") if p.get("record_id") == "ENC-TSK-A03" else p) for l, p in self.NODES],
+                        {"RELATED_TO": 1, "BELONGS_TO": 1})
+        self.assertTrue(ops.compare_graphs(fn, self._s3(), "b", "neo4j-backups/gamma/", "r")["passed"])
+
+    def test_a_changed_export_file_is_refused_before_any_comparison(self):
+        s3 = self._s3()
+        key = _run_prefix(s3) + "nodes.ndjson.gz"
+        s3.files[key] = s3.files[key][:-1] + bytes([s3.files[key][-1] ^ 1])  # one flipped bit, same size
+        with self.assertRaises(ops.ExportFormatError):
+            ops.compare_graphs(self._same(), s3, "b", "neo4j-backups/gamma/", "r")
+
+    def test_the_cli_accepts_only_gamma(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["compare-graphs", "--plane", "prod", "--graph", "g"])
+
+
 class CouldNotRunTests(unittest.TestCase):
     """A failure before any evidence used to be visible only in the job log, which no session can read."""
 

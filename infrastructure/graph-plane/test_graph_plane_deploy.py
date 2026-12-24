@@ -343,7 +343,7 @@ class OpsPartRoutingTests(unittest.TestCase):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs"])
         self.assertEqual(self.inputs["confirm_graph"]["default"], "")
         self.assertIs(self.inputs["trial"]["default"], False)
         self.assertEqual(self.inputs["trial"]["type"], "boolean")
@@ -470,6 +470,11 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertNotEqual(self._validate("ensure-indexes", "enceladus", "true", "none", "enceladus"), 0)
         self.assertNotEqual(self._validate("ensure-indexes", "enceladus", "true", "none", "", "true"), 0)
         self.assertNotEqual(self._validate("ensure-indexes", "bad key", "true", "none"), 0)
+        self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none"), 0)
+        self.assertEqual(self._args("compare-graphs", "enceladus", "true"),
+                         ["compare-graphs", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
+                          "--evidence-stream", "compare-graphs/1"])
+        self.assertEqual(self._args("compare-graphs", "enceladus", "false"), self._args("compare-graphs", "enceladus", "true"))  # read only: no --apply
         base = ["ensure-indexes", "--plane", "gamma", "--graph", "enceladus", "--evidence-sink", "function",
                 "--evidence-stream", "ensure-indexes/1"]
         self.assertEqual(self._args("ensure-indexes", "enceladus", "true"), base)

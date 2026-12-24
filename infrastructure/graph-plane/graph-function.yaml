@@ -147,7 +147,7 @@ Resources:
           _state = {}
           _MAX_EVIDENCE = 200000
           # Must equal the ops script's EVIDENCE_COMMANDS and the workflow's command options (a test compares the three).
-          _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes")
+          _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs")
 
 
           def _db():
