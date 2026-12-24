@@ -612,7 +612,9 @@ def _text_args(body: Mapping[str, Any], current_cci: str) -> Tuple[Optional[str]
 
 
 def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    caller = check_caller(deps, project_id, task_id, body)
+    # G7 (ENC-TSK-U07): opening the task's own pull request needs no delivery lease. Everything else still holds: the session claim, the
+    # task's checkout, the registry write flag, the validated commit and CCI, and the refusal of a production base (below).
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
     task = caller.task
     status_now = str(task.get("status") or "").lower()
     sha = str(task.get("commit_sha") or "").lower()
@@ -1084,8 +1086,11 @@ def _write_pr_text(
 
 
 def update_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
-    """github.pr.update: the title, the description or both on the task's own open pull request (ENC-TSK-T66-0Q)."""
-    caller = check_caller(deps, project_id, task_id, body)
+    """github.pr.update: the title, the description or both on the task's own open pull request (ENC-TSK-T66-0Q).
+
+    G7 (ENC-TSK-U07): no delivery lease. The pull request must carry a CCI this task held (_load_pr), be in this repo, and not
+    have the repo's production branch as its base (_load_pr refuses PRODUCTION_IS_IOS); the checkout, session claim and write flag still hold."""
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
     number = _pr_number(body)
     cci = _task_cci(caller)
     title, description = _text_args(body, cci)
@@ -1174,7 +1179,8 @@ def _check_head(pr: Mapping[str, Any], asked_head: str) -> str:
 def ready_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     """github.pr.ready: take a draft pull request out of draft (ENC-TSK-U07, DOC-0084FDA399CA G1)."""
     on_io_word, asked_head = _io_word_args(body)
-    caller = check_caller(deps, project_id, task_id, body, skip_lease=on_io_word)
+    # G7: the task's own pull request (checked below by _own_pr: its CCI, this repo, not a production base) needs no lease either.
+    caller = check_caller(deps, project_id, task_id, body, skip_lease=True)
     number = _pr_number(body)
     if on_io_word:
         pr = _load_pr(deps, caller, number, "", on_io_word=True)
