@@ -160,6 +160,8 @@ PATH_STATEMENT = (
     "WHERE path IS NOT NULL "
     "RETURN length(path) AS hops, [n IN nodes(path) | n.record_id] AS ids"
 )
+# the same form at the bound the API allows as its largest depth (ENC-TSK-T85-0K): the shortest path is still 2 hops
+PATH_STATEMENT_DEPTH_9 = PATH_STATEMENT.replace("*..5", "*..9")
 # the non-Neo4j branch of the pathway walk (about line 2800)
 WALK_STATEMENT = (
     "MATCH (anchor {record_id: $rid, project_id: $pid}) "
@@ -562,8 +564,15 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(neighbors_check(fn, forms, "outgoing", ["RELATES_TO", "PARENT_OF"], 2,
                                       "neighbors_falkordb_outgoing_typed"))
         checks.append(watermark_check(fn, forms))
+        checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
+        checks.append(lookup_cost_check(fn, forms))  # informative, not required
+        checks.append(_check(
+            "path_search_depth_9", PATH_STATEMENT_DEPTH_9,
+            lambda: fn.query(PATH_STATEMENT_DEPTH_9, {"from_id": "A", "to_id": "C", "project_id": "x"}),
+            lambda rows: len(rows) == 1 and rows[0]["hops"] == 2 and "P" not in rows[0]["ids"]))
         vr = vector_roundtrip(fn)
         checks.append({"name": "vecf32_index_and_nearest_neighbour", "required": True, "ok": vr["ok"], "detail": vr})
+        checks.extend(export_page_checks(fn))  # ENC-TSK-T85-0J: the exporter's page statements, proven on the engine before any export
         checks.extend(repair_shape_checks(fn))  # ENC-TSK-T85-0R: the repair's write shapes, proven on the engine before any apply
         try:
             import os as _os
@@ -934,6 +943,188 @@ def watermark_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
 
     return _check("watermark_write_without_datetime", stmt, run,
                   lambda rows: len(rows) == 1 and rows[0].get("wm") == 1234567890123 and rows[0].get("lr") == 1234567890123)
+
+
+FLOW_SEED = ("CREATE (:FlowT {record_id: 'FA'}), (:FlowT {record_id: 'FB'}), (:FlowT {record_id: 'FC'}), (:FlowT {record_id: 'FD'}), "
+             "(:FlowT {record_id: 'FE'}), (:FlowT {record_id: 'FF'})")
+FLOW_EDGES = ("MATCH (a:FlowT {record_id: 'FA'}), (b:FlowT {record_id: 'FB'}), (c:FlowT {record_id: 'FC'}), (d:FlowT {record_id: 'FD'}), "
+              "(e:FlowT {record_id: 'FE'}), (f:FlowT {record_id: 'FF'}) "
+              "CREATE (a)-[:RELATED_TO]->(b), (c)-[:RELATED_TO]->(d), (e)-[:OTHER_KIND]->(f)")
+FLOW_READ = ("MATCH (a:FlowT)-[r]->(b:FlowT) RETURN a.record_id AS s, type(r) AS t, b.record_id AS e, r.flow_weight AS w")
+
+
+def flow_weight_check(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
+    """The FalkorDB forms of the flow-weight writes, with a read-back of every weight (ENC-TSK-T85-0K): the reinforcement by triple
+    changes only the touched edge to default + delta*flow - mu*default; the decay changes every eligible edge that was NOT touched
+    to default*(1-mu), and leaves the touched edge and an edge of a type outside the eligible set alone."""
+    delta, mu, default, flow = 0.5, 0.1, 1.0, 2.0
+    decay_q = forms.decay_cypher("RELATED_TO")
+
+    def seed() -> None:
+        fn.query("MATCH (n:FlowT) DETACH DELETE n")
+        fn.query(FLOW_SEED)
+        fn.query(FLOW_EDGES)
+
+    def weights() -> Dict[Tuple[str, str, str], Any]:
+        return {(r["s"], r["t"], r["e"]): r["w"] for r in fn.query(FLOW_READ)}
+
+    def close(a: Any, b: float) -> bool:
+        return isinstance(a, (int, float)) and abs(float(a) - b) < 1e-9
+
+    def reinforce() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(forms.REINFORCEMENT_TRIPLES_CYPHER,
+                 {"rows": [{"src": "FA", "rtype": "RELATED_TO", "dst": "FB", "flow": flow},
+                           {"src": "NOPE", "rtype": "RELATED_TO", "dst": "FB", "flow": flow}],  # an unmatched triple changes nothing
+                  "delta": delta, "mu": mu, "default": default})
+        return [{"w": {"|".join(k): v for k, v in weights().items()}}]
+
+    want_touched = default + delta * flow - mu * default
+
+    def expect_reinforce(rows: List[Dict[str, Any]]) -> bool:
+        w = rows[0]["w"]
+        return (close(w.get("FA|RELATED_TO|FB"), want_touched) and w.get("FC|RELATED_TO|FD") is None
+                and w.get("FE|OTHER_KIND|FF") is None)
+
+    def decay() -> List[Dict[str, Any]]:
+        seed()
+        fn.query(forms.REINFORCEMENT_TRIPLES_CYPHER,
+                 {"rows": [{"src": "FA", "rtype": "RELATED_TO", "dst": "FB", "flow": flow}], "delta": delta, "mu": mu, "default": default})
+        fn.query(decay_q, {"touched": ["FA|RELATED_TO|FB"], "mu": mu, "default": default})
+        return [{"w": {"|".join(k): v for k, v in weights().items()}}]
+
+    def expect_decay(rows: List[Dict[str, Any]]) -> bool:
+        w = rows[0]["w"]
+        return (close(w.get("FA|RELATED_TO|FB"), want_touched)            # touched: NOT decayed
+                and close(w.get("FC|RELATED_TO|FD"), default * (1 - mu))  # untouched and eligible: decayed
+                and w.get("FE|OTHER_KIND|FF") is None)                    # not an eligible type: untouched
+
+    out = [_check("flow_weight_reinforcement_by_triple_readback", forms.REINFORCEMENT_TRIPLES_CYPHER, reinforce, expect_reinforce),
+           _check("flow_weight_decay_untouched_only_readback", decay_q, decay, expect_decay)]
+    try:
+        fn.query("MATCH (n:FlowT) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+LOOKUP_NODES = 3000
+LOOKUP_ROWS = 200
+
+
+def lookup_cost_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    """INFORMATIVE (required false), ENC-TSK-T85-0K: what an unlabelled node lookup costs on this engine. The graph function has no EXPLAIN
+    operation and gets none, so the plan is not read; the cost is MEASURED instead: the reinforcement statement as written
+    (a {record_id: ...} with no label) against the same statement with the label named, on a scratch graph of LOOKUP_NODES nodes with an
+    ordinary index on the label's record_id, for LOOKUP_ROWS rows; then the same neighbours form. Wall clock including the invoke; the
+    numbers say whether the unlabelled form scans (its time grows with the graph) and what the labelled form gains."""
+    label = "LookupT"
+
+    def timed(cypher: str, params: Dict[str, Any], n: int = 3) -> float:
+        best = None
+        for _ in range(n):
+            t0 = time.perf_counter()
+            fn.query(cypher, params)
+            ms = (time.perf_counter() - t0) * 1000.0
+            best = ms if best is None or ms < best else best
+        return round(best or 0.0, 1)
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query(f"MATCH (n:{label}) DETACH DELETE n")
+        fn.query(f"UNWIND range(1, {LOOKUP_NODES}) AS i CREATE (:{label} {{record_id: 'L' + toString(i)}})")
+        try:
+            fn.query(f"CREATE INDEX FOR (n:{label}) ON (n.record_id)")
+        except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
+            index = f"not created: {str(exc)[:120]}"
+        else:
+            index = "created"
+        fn.query(f"UNWIND range(1, {LOOKUP_ROWS}) AS i MATCH (a:{label} {{record_id: 'L' + toString(i)}}), "
+                 f"(b:{label} {{record_id: 'L' + toString(i + 1)}}) CREATE (a)-[:RELATED_TO]->(b)")
+        rows = [{"src": f"L{i}", "rtype": "RELATED_TO", "dst": f"L{i + 1}", "flow": 1.0} for i in range(1, LOOKUP_ROWS + 1)]
+        params = {"rows": rows, "delta": 0.5, "mu": 0.1, "default": 1.0}
+        unlabelled = timed(forms.REINFORCEMENT_TRIPLES_CYPHER, params)
+        labelled_q = forms.REINFORCEMENT_TRIPLES_CYPHER.replace("(a {record_id", f"(a:{label} {{record_id").replace("(b {record_id", f"(b:{label} {{record_id")
+        labelled = timed(labelled_q, params)
+        neigh_q = forms.neighbors_cypher("-", "-", None, 2, returns="neighbor.record_id AS nid")
+        neighbours = timed(neigh_q, {"record_id": "L1", "project_id": None, "limit": 100})
+        return [{"nodes": LOOKUP_NODES, "rows": LOOKUP_ROWS, "index": index, "reinforcement_unlabelled_ms": unlabelled,
+                 "reinforcement_labelled_ms": labelled, "neighbours_ms": neighbours,
+                 "per_row_unlabelled_ms": round(unlabelled / LOOKUP_ROWS, 2), "per_row_labelled_ms": round(labelled / LOOKUP_ROWS, 2)}]
+
+    out = _check("flow_weight_lookup_cost_informative", forms.REINFORCEMENT_TRIPLES_CYPHER, run, lambda rows: bool(rows), required=False)
+    try:
+        fn.query(f"MATCH (n:{label}) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+def _backup_module() -> Any:
+    """neo4j_backup/lambda_function.py loaded by path, so the check runs the SAME page statements the exporter sends."""
+    import importlib.util
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "lambda_function.py"))
+    spec = importlib.util.spec_from_file_location("neo4j_backup_for_plane", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def export_page_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
+    """The exporter's two FalkorDB page statements run on the scratch graph with a read-back (ENC-TSK-T85-0J): ids are integers and keyset
+    paging by id works; a node that carries a vector returns it as a LIST OF NUMBERS (the export needs the floats); the relationship page
+    carries integer start/end ids that are the node ids and the end keys."""
+    bk = _backup_module()
+    out: List[Dict[str, Any]] = []
+
+    def seed() -> None:
+        fn.query("MATCH (n:ExpA) DETACH DELETE n")
+        fn.query("CREATE (a:ExpA {record_id: 'E1', title: 't', embedding: vecf32([0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0])}), "
+                 "(b:ExpA {record_id: 'E2'}), (a)-[:RELATED_TO {w: 1}]->(b)")
+
+    def nodes() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})
+        one = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 1})
+        nxt = fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": one[0]["eid"], "page": 10}) if one else []
+        return [{"rows": rows, "first_page": one, "next_page": nxt}]
+
+    def nodes_ok(r: List[Dict[str, Any]]) -> bool:
+        d = r[0]
+        rows = d["rows"]
+        by = {x["props"].get("record_id"): x for x in rows}
+        vec = by.get("E1", {}).get("props", {}).get("embedding")
+        return (len(rows) == 2 and all(isinstance(x["eid"], int) and isinstance(x["labels"], list) and x["labels"] == ["ExpA"] for x in rows)
+                and isinstance(vec, list) and len(vec) == 8 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vec)
+                and abs(vec[0] - 0.5) < 1e-6 and len(d["first_page"]) == 1 and len(d["next_page"]) == 1
+                and d["next_page"][0]["eid"] > d["first_page"][0]["eid"]
+                and {d["first_page"][0]["eid"], d["next_page"][0]["eid"]} == {x["eid"] for x in rows})
+
+    out.append(_check("exporter_node_page_by_id_with_vector_as_list", bk.NODE_PAGE_CYPHER_FALKORDB, nodes, nodes_ok))
+
+    def rels() -> List[Dict[str, Any]]:
+        seed()
+        n = {x["props"].get("record_id"): x["eid"] for x in fn.query(bk.NODE_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10})}
+        return [{"rows": fn.query(bk.REL_PAGE_CYPHER_FALKORDB, {"after": -1, "page": 10}), "ids": n}]
+
+    def rels_ok(r: List[Dict[str, Any]]) -> bool:
+        rows, ids = r[0]["rows"], r[0]["ids"]
+        if len(rows) != 1:
+            return False
+        x = rows[0]
+        return (isinstance(x["eid"], int) and x["type"] == "RELATED_TO" and x["props"].get("w") == 1
+                and x["start_eid"] == ids.get("E1") and x["end_eid"] == ids.get("E2")
+                and x["start_key"] == "E1" and x["end_key"] == "E2"
+                and x["start_labels"] == ["ExpA"] and x["end_labels"] == ["ExpA"])
+
+    out.append(_check("exporter_relationship_page_by_id_with_end_keys", bk.REL_PAGE_CYPHER_FALKORDB, rels, rels_ok))
+    try:
+        fn.query("MATCH (n:ExpA) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
 
 
 def derived_index_spec() -> List[Tuple[str, str, int]]:

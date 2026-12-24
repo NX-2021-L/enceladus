@@ -386,6 +386,9 @@ class StatementRunTests(unittest.TestCase):
         p = mock.patch.object(ops, "repair_shape_checks", lambda fn: [])  # their own class below runs them against an emulated engine
         p.start()
         self.addCleanup(p.stop)
+        p2 = mock.patch.object(ops, "export_page_checks", lambda fn: [])  # ENC-TSK-T85-0J: its own class runs them against an emulated engine
+        p2.start()
+        self.addCleanup(p2.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
@@ -400,6 +403,35 @@ class StatementRunTests(unittest.TestCase):
                                                       for p in sorted(v["paths"])]}
                 for k, v in sorted(want.items(), key=lambda kv: (kv[1]["dist"], kv[0]))]
         return self.neighbor_tamper(rows) if self.neighbor_tamper else rows
+    flow_state = None
+    flow_decays_touched = False  # a broken engine/statement for the negative test
+
+    def flow_engine(self, cypher, params):
+        """The flow-weight statements on a tiny model of the FlowT scratch edges; None for any other statement."""
+        if cypher == ops.FLOW_EDGES:
+            self.flow_state = {("FA", "RELATED_TO", "FB"): None, ("FC", "RELATED_TO", "FD"): None, ("FE", "OTHER_KIND", "FF"): None}
+            return []
+        if cypher in (ops.FLOW_SEED, "MATCH (n:FlowT) DETACH DELETE n"):
+            return []
+        forms = ops._falkordb_forms()
+        if cypher == forms.REINFORCEMENT_TRIPLES_CYPHER:
+            for r in params["rows"]:
+                k = (r["src"], r["rtype"], r["dst"])
+                if k in self.flow_state:
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w + params["delta"] * r["flow"] - params["mu"] * w
+            return []
+        if cypher == forms.decay_cypher("RELATED_TO"):
+            for k in self.flow_state:
+                triple = "|".join(k)
+                if k[1] == "RELATED_TO" and (self.flow_decays_touched or triple not in params["touched"]):
+                    w = self.flow_state[k] if self.flow_state[k] is not None else params["default"]
+                    self.flow_state[k] = w * (1 - params["mu"])
+            return []
+        if cypher == ops.FLOW_READ:
+            return [{"s": k[0], "t": k[1], "e": k[2], "w": v} for k, v in self.flow_state.items()]
+        return None
+
     GOOD_WALK = [{"etype": "RELATES_TO", "s": "A", "e": "B"}, {"etype": "PARENT_OF", "s": "B", "e": "C"},
                  {"etype": "RELATES_TO", "s": "A", "e": "D"}]
     left = 0
@@ -412,8 +444,11 @@ class StatementRunTests(unittest.TestCase):
 
         def q(cypher, params=None, graph=None):
             seen.append(cypher)
-            if cypher == ops.PATH_STATEMENT:
+            if cypher in (ops.PATH_STATEMENT, ops.PATH_STATEMENT_DEPTH_9):
                 return path_rows
+            flow = outer.flow_engine(cypher, params)
+            if flow is not None:
+                return flow
             if cypher == ops.WALK_STATEMENT:
                 return walk_rows
             if cypher.startswith("MATCH p = (start)"):
@@ -453,6 +488,68 @@ class StatementRunTests(unittest.TestCase):
         names = {c["name"]: c["ok"] for c in ev["checks"]}
         for n in ("neighbors_falkordb_both", "neighbors_falkordb_outgoing_typed", "watermark_write_without_datetime"):
             self.assertTrue(names[n], n)
+
+    def test_flow_weight_and_depth_9_checks_pass_on_the_reference_model(self):
+        ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        names = {c["name"]: c for c in ev["checks"]}
+        for n in ("flow_weight_reinforcement_by_triple_readback", "flow_weight_decay_untouched_only_readback", "path_search_depth_9"):
+            self.assertTrue(names[n]["ok"] and names[n]["required"], n)
+        self.assertTrue(ev["passed"])
+
+    def test_the_lookup_cost_check_is_informative_and_reports_both_forms(self):
+        calls = []
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        fn.query = lambda c, p=None, graph=None: calls.append(c) or []
+        ev = ops._falkordb_forms()
+        c = ops.lookup_cost_check(fn, ev)
+        self.assertFalse(c["required"])
+        self.assertTrue(c["ok"])
+        r = c["rows"][0]
+        for k in ("reinforcement_unlabelled_ms", "reinforcement_labelled_ms", "neighbours_ms", "index", "per_row_unlabelled_ms"):
+            self.assertIn(k, r)
+        self.assertTrue(any("(a:`LookupT`" in x or "(a:LookupT" in x for x in calls))      # the labelled form was run
+        self.assertTrue(any("(a {record_id: row.src})" in x for x in calls))              # and the one the function sends
+        self.assertTrue(any("CREATE INDEX FOR (n:LookupT)" in x for x in calls))
+        self.assertEqual(calls[-1], "MATCH (n:LookupT) DETACH DELETE n")
+
+    def test_a_lookup_cost_check_that_breaks_never_fails_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK)
+        orig = fn.query
+
+        def q(cypher, params=None, graph=None):
+            if "LookupT" in cypher:
+                raise RuntimeError("engine said no")
+            return orig(cypher, params, graph)
+
+        fn.query = q
+        ev = ops.statement_run(fn, "abcdef123456")
+        c = [x for x in ev["checks"] if x["name"] == "flow_weight_lookup_cost_informative"][0]
+        self.assertFalse(c["ok"])
+        self.assertFalse(c["required"])
+        self.assertTrue(ev["passed"])
+
+    def test_a_decay_that_hits_the_touched_edge_fails_the_run(self):
+        self.flow_decays_touched = True
+        try:
+            ev = ops.statement_run(self._fn([{"hops": 2, "ids": ["A", "B", "C"]}], self.GOOD_WALK), "abcdef123456")
+        finally:
+            self.flow_decays_touched = False
+        names = {c["name"]: c["ok"] for c in ev["checks"]}
+        self.assertFalse(names["flow_weight_decay_untouched_only_readback"])
+        self.assertTrue(names["flow_weight_reinforcement_by_triple_readback"])
+        self.assertFalse(ev["passed"])
+
+    def test_the_code_sends_the_texts_the_plane_proves(self):
+        import importlib.util
+        import os
+        here = os.path.join(os.path.dirname(os.path.abspath(ops.__file__)), "..", "..", "backend", "lambda", "graph_query_api")
+        forms = ops._falkordb_forms()
+        src = open(os.path.join(here, "flow_weight_refresh.py")).read()
+        self.assertIn("_fforms.REINFORCEMENT_TRIPLES_CYPHER", src)
+        self.assertIn("_fforms.decay_cypher(edge_union)", src)
+        self.assertIn("decay(", "decay(")  # the texts themselves live in falkordb_forms only
+        self.assertNotIn("(s.record_id + '|' + type(r)", src)
+        self.assertIn("WHERE NOT (s.record_id + '|' + type(r) + '|' + d.record_id) IN $touched", forms.decay_cypher("X"))
 
     def test_a_wrong_neighbours_answer_fails_the_run(self):
         def extra_path(rows):
@@ -812,6 +909,8 @@ class DualWriteFormTests(unittest.TestCase):
 
     def test_accepted_without_a_matching_read_back_fails_the_run(self):
         t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
         for name, bad in (("node_upsert", [{"title": "x"}]), ("batched_upsert_property", []),
                           ("embedding_set", [{"has": False, "hash": None}]),
                           ("delete_effect", [{"c": 1}]),  # the node is still there after the delete shapes
@@ -1940,6 +2039,65 @@ class RepairShapeChecksTests(unittest.TestCase):
         with mock.patch.object(ops, "repair_shape_checks", lambda f: red):
             ev = ops.statement_run(fn, "abcdef123456")
         self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
+        self.assertFalse(ev["passed"])
+
+
+class ExportPageChecksTests(unittest.TestCase):
+    """ENC-TSK-T85-0J: the exporter's page statements as statement-run cases, against a small emulation of the engine."""
+
+    class _E:
+        graph = "scratch"
+
+        _UNSET = object()
+
+        def __init__(self, vec_as=_UNSET, reject=None):
+            self.vec_as, self.reject, self.log = vec_as, reject, []
+            self.nodes = []
+
+        def query(self, cypher, params=None, graph=None):
+            self.log.append(cypher)
+            if self.reject and self.reject in cypher:
+                raise RuntimeError("engine refused")
+            params = params or {}
+            if cypher.startswith("MATCH (n:ExpA) DETACH DELETE"):
+                self.nodes = []
+                return []
+            if cypher.startswith("CREATE (a:ExpA"):
+                vec = [0.5, 0.25, 0.125, 1.0, 2.0, 3.0, 4.0, 5.0]
+                self.nodes = [{"eid": 7, "labels": ["ExpA"], "props": {"record_id": "E1", "title": "t", "embedding": vec if self.vec_as is self._UNSET else self.vec_as}},
+                              {"eid": 9, "labels": ["ExpA"], "props": {"record_id": "E2"}}]
+                return []
+            if cypher.startswith("MATCH (n) WHERE id(n) >"):
+                return [dict(n) for n in self.nodes if n["eid"] > params["after"]][:params["page"]]
+            if cypher.startswith("MATCH (a)-[r]->(b) WHERE id(r)"):
+                return [{"eid": 3, "type": "RELATED_TO", "props": {"w": 1}, "start_eid": 7, "end_eid": 9, "start_labels": ["ExpA"],
+                         "end_labels": ["ExpA"], "start_key": "E1", "end_key": "E2"}]
+            raise AssertionError(cypher)
+
+    def test_both_pass_and_the_vector_is_a_list_of_numbers(self):
+        checks = ops.export_page_checks(self._E())
+        self.assertEqual([c["name"] for c in checks], ["exporter_node_page_by_id_with_vector_as_list", "exporter_relationship_page_by_id_with_end_keys"])
+        self.assertTrue(all(c["ok"] and c["required"] for c in checks), checks)
+
+    def test_a_vector_that_is_not_a_list_of_numbers_fails_the_node_case(self):
+        for bad in ("<vecf32 object>", None, ["a", "b", "c", "d", "e", "f", "g", "h"], [0.5] * 3):
+            checks = ops.export_page_checks(self._E(vec_as=bad))
+            self.assertFalse(checks[0]["ok"], bad)
+
+    def test_an_engine_that_refuses_a_page_statement_makes_that_case_red(self):
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(r)"))[1]["ok"])
+        self.assertFalse(ops.export_page_checks(self._E(reject="id(n)"))[0]["ok"])
+
+    def test_the_cases_are_part_of_the_statement_run_and_gate_it(self):
+        from unittest import mock
+        t = StatementRunTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        fn = t._fn([{"hops": 2, "ids": ["A", "B", "C"]}], t.GOOD_WALK)
+        red = [{"name": "exporter_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
+        with mock.patch.object(ops, "export_page_checks", lambda f: red):
+            ev = ops.statement_run(fn, "abcdef123456")
+        self.assertIn("exporter_x", [c["name"] for c in ev["checks"]])
         self.assertFalse(ev["passed"])
 
 
