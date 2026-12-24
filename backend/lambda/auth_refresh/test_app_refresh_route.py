@@ -73,6 +73,7 @@ def test_cross_site_loads_cannot_make_a_browser_wipe_its_storage(site, caplog):
     assert "app_refresh" not in caplog.text
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 def test_only_get_is_served():
     post = _event(headers={"content-type": "application/json"}, method="POST")
     assert lf.lambda_handler(post, None)["statusCode"] in (401, 405)
