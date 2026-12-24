@@ -719,6 +719,24 @@ def _is_vector(value: Any) -> bool:
             and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value))
 
 
+def _non_primitive(value: Any) -> bool:
+    """A value neither engine can store as a property (ENC-TSK-T85-0N): a map, or a list that holds a map or a list. FalkorDB
+    refuses them (statement run 51562078443: a nested map failed every upsert); Neo4j refuses them too, so a Neo4j export
+    should hold none, and the dry run counts them to prove it."""
+    if isinstance(value, dict):
+        return True
+    return isinstance(value, list) and any(isinstance(x, (dict, list)) for x in value)
+
+
+def _count_non_primitive(counts: Dict[str, int], examples: List[Dict[str, Any]], owner: str, ident: str,
+                         props: Dict[str, Any]) -> None:
+    for k, v in props.items():
+        if _non_primitive(v) and not _is_vector(v):
+            counts[f"{owner}.{k}"] = counts.get(f"{owner}.{k}", 0) + 1
+            if len(examples) < 5:
+                examples.append({"where": f"{owner}.{k}", "id": ident})
+
+
 def _split_vectors(props: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
     plain = {k: v for k, v in props.items() if not _is_vector(v)}
     vecs = {k: v for k, v in props.items() if _is_vector(v)}
@@ -766,9 +784,13 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     unlabeled: List[Dict[str, Any]] = []
     vector_fields: Dict[str, Dict[str, Any]] = {}
     n_total = 0
+    np_nodes: Dict[str, int] = {}
+    np_rels: Dict[str, int] = {}
+    np_examples: List[Dict[str, Any]] = []
     for row in _read_ndjson_gz(nodes_raw):
         nid, labels, props = _node_fields(row)
         key = tuple(sorted(labels))
+        _count_non_primitive(np_nodes, np_examples, ":".join(key) or "(no label)", nid, props)
         plain, vecs = _split_vectors(props)
         for vk, vv in vecs.items():
             f = vector_fields.setdefault(f"{':'.join(key)}.{vk}", {"nodes": 0, "dimensions": set()})
@@ -790,6 +812,7 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
     r_total = 0
     for row in _read_ndjson_gz(rels_raw):
         rtype, start, end, props = _rel_fields(row)
+        _count_non_primitive(np_rels, np_examples, rtype, f"{start}->{end}", props)
         r_total += 1
         if start not in first_label:
             not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "start node missing from export"})
@@ -800,6 +823,9 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         else:
             by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
     evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    evidence["non_primitive_properties"] = {"nodes": np_nodes, "relationships": np_rels,
+                                            "total": sum(np_nodes.values()) + sum(np_rels.values()),
+                                            "examples": np_examples}
     evidence["vector_fields"] = {k: {"nodes": v["nodes"], "dimensions": sorted(v["dimensions"])}
                                  for k, v in sorted(vector_fields.items())}
     evidence["vectors_mode"] = vectors or "(not chosen)"
@@ -812,6 +838,10 @@ def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: st
         existing = None
         evidence["existing_nodes_in_target"] = f"unknown: {str(exc)[:200]}"
         evidence["target_is_empty"] = None
+    if evidence["non_primitive_properties"]["total"] and not dry_run:
+        raise ValueError("the export carries " + str(evidence["non_primitive_properties"]["total"])
+                         + " map or nested-list property value(s) that the second engine refuses (the dry run lists them); "
+                         "a batch holding one would fail mid-load, so nothing is loaded")
     if vector_fields and not vectors and not dry_run:
         raise ValueError("the export carries vector properties " + ", ".join(sorted(vector_fields))
                          + "; pass --vectors vecf32, plain or skip (see the dry run for what was seen)")

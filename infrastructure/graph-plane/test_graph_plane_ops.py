@@ -73,6 +73,52 @@ class _Fn(ops.GraphFunction):
 GOOD = {"labels": {"Task": 2, "Project": 1}, "types": {"BELONGS_TO": 1, "RELATES_TO": 1}, "nodes": 3, "rels": 2}
 
 
+class NonPrimitiveTests(unittest.TestCase):
+    """ENC-TSK-T85-0N: the dry run counts property values the second engine refuses (a map, a list that holds a map or a list)."""
+
+    NODES = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+    RELS = "neo4j-backups/gamma/2026/12/24/r1/relationships.ndjson.gz"
+
+    def _s3(self, node_props=None, rel_props=None):
+        s3 = _export()
+        s3.files[self.NODES] = _gz([
+            {"id": "1", "labels": ["Task"], "properties": dict({"record_id": "T1", "tags": ["a", "b"]}, **(node_props or {}))},
+            {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
+            {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}])
+        s3.files[self.RELS] = _gz([
+            {"type": "BELONGS_TO", "start": "1", "end": "3", "properties": {}},
+            {"type": "RELATES_TO", "start": "1", "end": "2", "properties": dict({"w": 1}, **(rel_props or {}))}])
+        return s3
+
+    def test_a_clean_export_counts_zero(self):
+        ev = ops.export_load(_Fn(GOOD), self._s3(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["non_primitive_properties"], {"nodes": {}, "relationships": {}, "total": 0, "examples": []})
+
+    def test_maps_and_nested_lists_are_counted_per_label_and_type_with_examples(self):
+        ev = ops.export_load(_Fn(GOOD), self._s3({"meta": {"a": 1}, "grid": [[1, 2], [3]], "ok": [1, 2, 3]},
+                                                 {"extra": {"k": "v"}}),
+                             "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        npp = ev["non_primitive_properties"]
+        self.assertEqual(npp["nodes"], {"Task.meta": 1, "Task.grid": 1})
+        self.assertEqual(npp["relationships"], {"RELATES_TO.extra": 1})
+        self.assertEqual(npp["total"], 3)
+        self.assertIn({"where": "Task.meta", "id": "1"}, npp["examples"])
+        self.assertIn({"where": "RELATES_TO.extra", "id": "1->2"}, npp["examples"])
+        self.assertTrue(ev["dry_run"])  # a dry run only reports
+
+    def test_a_real_load_refuses_to_start_when_one_exists_and_writes_nothing(self):
+        fn = _Fn(GOOD)
+        with self.assertRaises(ValueError) as cm:
+            ops.export_load(fn, self._s3({"meta": {"a": 1}}), "b", "neo4j-backups/gamma/", "r")
+        self.assertIn("map or nested-list", str(cm.exception))
+        self.assertFalse([c for c, _ in fn.log if c.startswith("UNWIND $rows")])
+
+    def test_a_flat_list_of_numbers_is_not_counted(self):
+        ev = ops.export_load(_Fn(GOOD), self._s3({"nums": [1.5, 2.5], "words": ["x"], "empty": []}),
+                             "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(ev["non_primitive_properties"]["total"], 0)
+
+
 class ExportLoadTests(unittest.TestCase):
     def test_load_and_count_check_pass(self):
         fn = _Fn(GOOD)
