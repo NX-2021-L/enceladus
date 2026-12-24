@@ -1,0 +1,176 @@
+"""ENC-TSK-T83-0D / ENC-TSK-T85-0A: the plane scripts, against fakes (no AWS, no engine)."""
+import gzip
+import io
+import json
+import unittest
+from unittest.mock import MagicMock
+
+import graph_plane_ops as ops
+
+
+def _gz(rows):
+    return gzip.compress("\n".join(json.dumps(r) for r in rows).encode())
+
+
+class _S3:
+    def __init__(self, files):
+        self.files = files
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.files[Key])}
+
+
+def _export(extra_rel=None):
+    nodes = [{"id": "1", "labels": ["Task"], "properties": {"record_id": "T1"}},
+             {"id": "2", "labels": ["Task"], "properties": {"record_id": "T2"}},
+             {"id": "3", "labels": ["Project"], "properties": {"record_id": "P"}}]
+    rels = [{"type": "BELONGS_TO", "start": "1", "end": "3", "properties": {}},
+            {"type": "RELATES_TO", "start": "1", "end": "2", "properties": {"w": 1}}]
+    if extra_rel:
+        rels.append(extra_rel)
+    pre = "neo4j-backups/gamma/"
+    run = pre + "2026/12/24/r1/"
+    manifest = {"node_count": 3, "rel_count": len(rels), "per_label_counts": {"Task": 2, "Project": 1},
+                "per_type_counts": {"BELONGS_TO": 1, "RELATES_TO": 1}}
+    if extra_rel:
+        manifest["per_type_counts"]["RELATES_TO"] = 2
+    return _S3({pre + "latest.json": json.dumps({"prefix": run}).encode(),
+                run + "manifest.json": json.dumps(manifest).encode(),
+                run + "nodes.ndjson.gz": _gz(nodes), run + "relationships.ndjson.gz": _gz(rels)})
+
+
+class _Fn(ops.GraphFunction):
+    """Answers the count queries from what was 'loaded' (statement text is recorded)."""
+
+    def __init__(self, counts):
+        super().__init__("gamma", "scratch", invoke=lambda p: {})
+        self.log = []
+        self.counts = counts
+
+    def query(self, cypher, params=None, graph=None):
+        self.log.append((cypher, params))
+        if "UNWIND labels(n)" in cypher:
+            return [{"label": k, "c": v} for k, v in self.counts["labels"].items()]
+        if "type(r) AS t" in cypher:
+            return [{"t": k, "c": v} for k, v in self.counts["types"].items()]
+        if "RETURN count(n) AS c" in cypher:
+            return [{"c": self.counts["nodes"]}]
+        if "RETURN count(r) AS c" in cypher:
+            return [{"c": self.counts["rels"]}]
+        return []
+
+
+GOOD = {"labels": {"Task": 2, "Project": 1}, "types": {"BELONGS_TO": 1, "RELATES_TO": 1}, "nodes": 3, "rels": 2}
+
+
+class ExportLoadTests(unittest.TestCase):
+    def test_load_and_count_check_pass(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertTrue(ev["passed"])
+        self.assertEqual(ev["not_loaded"], [])
+        writes = [c for c, _ in fn.log if c.startswith("UNWIND")]
+        self.assertEqual(len(writes), 4)  # two label sets, two relationship groups
+        self.assertTrue(any("REMOVE n.__eid" in c for c, _ in fn.log))
+        self.assertTrue(any(c.startswith("CREATE INDEX") for c, _ in fn.log))
+
+    def test_relationship_with_missing_start_is_listed_with_reason(self):
+        extra = {"type": "RELATES_TO", "start": "999", "end": "2", "properties": {}}
+        fn = _Fn(GOOD)  # graph has 2 relationships; the export has 3, one unloadable
+        ev = ops.export_load(fn, _export(extra), "b", "neo4j-backups/gamma/", "r")
+        self.assertEqual(ev["not_loaded_count"], 1)
+        self.assertEqual(ev["not_loaded"][0]["reason"], "start node missing from export")
+        self.assertEqual(ev["relationships_unexplained"], 0)
+        self.assertTrue(ev["passed"])
+
+    def test_a_short_load_fails_loudly(self):
+        bad = dict(GOOD, rels=1, types={"BELONGS_TO": 1})
+        ev = ops.export_load(_Fn(bad), _export(), "b", "neo4j-backups/gamma/", "r")
+        self.assertFalse(ev["passed"])
+        self.assertEqual(ev["relationships_unexplained"], 1)
+        self.assertIn("RELATES_TO", ev["type_differences"])
+
+    def test_dry_run_writes_nothing(self):
+        fn = _Fn(GOOD)
+        ev = ops.export_load(fn, _export(), "b", "neo4j-backups/gamma/", "r", dry_run=True)
+        self.assertEqual(fn.log, [])
+        self.assertEqual(ev["export_rows"], {"nodes": 3, "relationships": 2})
+
+    def test_unsafe_label_is_refused(self):
+        s3 = _export()
+        key = "neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"
+        s3.files[key] = _gz([{"id": "1", "labels": ["Task`) DETACH DELETE (n"], "properties": {}}])
+        with self.assertRaises(ValueError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
+
+    def test_row_without_id_is_refused(self):
+        s3 = _export()
+        s3.files["neo4j-backups/gamma/2026/12/24/r1/nodes.ndjson.gz"] = _gz([{"labels": ["Task"], "properties": {}}])
+        with self.assertRaises(ValueError):
+            ops.export_load(_Fn(GOOD), s3, "b", "neo4j-backups/gamma/", "r")
+
+
+class StatementRunTests(unittest.TestCase):
+    def _fn(self, path_rows, walk_rows, probe=None, fail_probe=False):
+        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: {})
+        seen = []
+
+        def q(cypher, params=None, graph=None):
+            seen.append(cypher)
+            if cypher == ops.PATH_STATEMENT:
+                return path_rows
+            if cypher == ops.WALK_STATEMENT:
+                return walk_rows
+            if cypher == ops.ID_PROBE:
+                if fail_probe:
+                    raise RuntimeError("no id()")
+                return probe if probe is not None else [{"rid": 7}]
+            return []
+
+        fn.query = q
+        fn.seen = seen
+        return fn
+
+    def test_passes_and_cleans_up(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                      [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}])
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertEqual(fn.seen[-1], "MATCH (n) DETACH DELETE n")
+        self.assertIn("t83-0d", ev["graph"])
+
+    def test_path_through_the_project_hub_fails(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "P", "C"]}], [])
+        self.assertFalse(ops.statement_run(fn, "abcdef123456")["passed"])
+
+    def test_optional_probe_failure_does_not_fail_the_run(self):
+        fn = self._fn([{"hops": 2, "ids": ["A", "B", "C"]}],
+                      [{"etype": "RELATES_TO", "s": "A", "e": "D"}, {"etype": "PARENT_OF", "s": "D", "e": "C"}],
+                      fail_probe=True)
+        ev = ops.statement_run(fn, "abcdef123456")
+        self.assertTrue(ev["passed"])
+        self.assertFalse(ev["checks"][-1]["ok"])
+
+
+class EmitTests(unittest.TestCase):
+    def test_log_events_written_to_stream(self):
+        logs = MagicMock()
+        out = io.StringIO()
+        ops.emit("export-load", "rid", {"passed": True}, "/g/evidence", logs_client=logs, out=out)
+        self.assertIn('"passed": true', out.getvalue())
+        self.assertEqual(logs.create_log_stream.call_args.kwargs["logStreamName"], "export-load/rid")
+        events = logs.put_log_events.call_args.kwargs["logEvents"]
+        self.assertEqual(json.loads(events[0]["message"]), {"passed": True})
+
+    def test_no_log_group_means_stdout_only(self):
+        logs = MagicMock()
+        ops.emit("x", "r", {"a": 1}, None, logs_client=logs, out=io.StringIO())
+        logs.put_log_events.assert_not_called()
+
+    def test_plane_is_gamma_only(self):
+        with self.assertRaises(SystemExit):
+            ops.main(["statement-run", "--plane", "prod", "--graph", "g"])
+
+
+if __name__ == "__main__":
+    unittest.main()

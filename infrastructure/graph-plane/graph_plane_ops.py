@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Graph plane operations that need the engine host (ENC-TSK-T83-0D, ENC-TSK-T85-0A, ENC-PLN-111).
+
+Run by a dispatch part of .github/workflows/graph-plane-deploy.yml under the deploy role. The engine host is in a private
+network, so every statement goes through the plane's in-network graph function (enceladus-graph-<plane>-fn, op=query);
+nothing here opens a connection to the engine, reads Secrets Manager or touches production.
+
+  statement-run   run the two ENC-TSK-T83-0D statements (shortestPath bound in a WITH clause, distinct edge triples) and
+                  an id(rel) probe on a small scratch graph, compare with the expected rows, delete the scratch graph
+  export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
+                  and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
+                  not loaded with its reason
+
+Evidence is ONE JSON document. It is printed to stdout and, with --evidence-log-group, written as CloudWatch Logs events
+(stream <command>/<run_id>) so a session can read it; a workflow run summary is not readable by sessions.
+Exit 0 = every check passed, 1 = a check failed (evidence still written), 2 = could not run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import gzip
+import io
+import json
+import re
+import sys
+import time
+import uuid
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
+GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+BATCH = 500
+EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
+
+
+class GraphFunction:
+    """The plane's graph function. ``invoke`` is injectable for tests."""
+
+    def __init__(self, plane: str, graph: str, invoke: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None):
+        self.name = f"enceladus-graph-{plane}-fn"
+        self.graph = graph
+        self._invoke = invoke or self._boto_invoke
+        self.calls = 0
+
+    def _boto_invoke(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import boto3
+        from botocore.config import Config
+
+        client = boto3.client("lambda", config=Config(retries={"max_attempts": 2}, read_timeout=60, connect_timeout=5))
+        resp = client.invoke(FunctionName=self.name, InvocationType="RequestResponse",
+                             Payload=json.dumps(payload, default=str).encode())
+        raw = resp["Payload"].read()
+        if resp.get("FunctionError"):
+            raise RuntimeError(f"graph function error: {raw[:300]!r}")
+        return json.loads(raw or b"{}")
+
+    def query(self, cypher: str, params: Optional[Dict[str, Any]] = None, graph: Optional[str] = None
+              ) -> List[Dict[str, Any]]:
+        self.calls += 1
+        body = self._invoke({"op": "query", "graph": graph or self.graph, "cypher": cypher, "params": params or {}})
+        header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
+        return [dict(zip(header, row)) for row in body.get("rows") or []]
+
+    def health(self) -> None:
+        self._invoke({"op": "health"})
+
+
+def emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str],
+         logs_client: Any = None, out: Any = None) -> None:
+    text = json.dumps(evidence, indent=2, sort_keys=True, default=str)
+    (out or sys.stdout).write(text + "\n")
+    if not log_group:
+        return
+    client = logs_client
+    if client is None:
+        import boto3
+
+        client = boto3.client("logs")
+    stream = f"{command}/{run_id}"
+    try:
+        client.create_log_group(logGroupName=log_group)
+    except Exception as exc:  # noqa: BLE001 - already exists is the normal case
+        if "ResourceAlreadyExistsException" not in repr(exc):
+            raise
+    client.create_log_stream(logGroupName=log_group, logStreamName=stream)
+    # one event per 200 KB chunk keeps each under the 256 KB event limit
+    chunks = [text[i:i + 200_000] for i in range(0, len(text), 200_000)] or [""]
+    now = int(time.time() * 1000)
+    client.put_log_events(logGroupName=log_group, logStreamName=stream,
+                          logEvents=[{"timestamp": now + i, "message": c} for i, c in enumerate(chunks)])
+
+
+# ------------------------------------------------------------------------------------------------
+# statement-run
+# ------------------------------------------------------------------------------------------------
+FIXTURE = (
+    "CREATE (p:Project {record_id: 'P', project_id: 'x'}), "
+    "(a:Task {record_id: 'A', project_id: 'x'}), (b:Task {record_id: 'B', project_id: 'x'}), "
+    "(c:Task {record_id: 'C', project_id: 'x'}), (d:Task {record_id: 'D', project_id: 'x'}), "
+    "(a)-[:RELATES_TO]->(b), (b)-[:RELATES_TO]->(c), (a)-[:RELATES_TO]->(d), (d)-[:PARENT_OF]->(c), "
+    "(a)-[:BELONGS_TO]->(p), (c)-[:BELONGS_TO]->(p)"
+)
+ALLOWED = "RELATES_TO|PARENT_OF"
+
+# graph_query_api/lambda_function.py, the non-Neo4j branch of the path search (about line 996)
+PATH_STATEMENT = (
+    "MATCH (a), (b) "
+    "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+    "AND b.record_id = $to_id AND b.project_id = $project_id "
+    f"WITH a, b, shortestPath((a)-[:{ALLOWED}*..5]-(b)) AS path "
+    "WHERE path IS NOT NULL "
+    "RETURN length(path) AS hops, [n IN nodes(path) | n.record_id] AS ids"
+)
+# the non-Neo4j branch of the pathway walk (about line 2800)
+WALK_STATEMENT = (
+    "MATCH (anchor {record_id: $rid, project_id: $pid}) "
+    "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+    "AND target.record_id <> $rid "
+    "WITH anchor, target, "
+    f"shortestPath((anchor)-[:{ALLOWED}*1..3]-(target)) AS path "
+    "UNWIND relationships(path) AS rel "
+    "WITH DISTINCT type(rel) AS etype, "
+    "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
+    "RETURN etype, s, e"
+)
+ID_PROBE = "MATCH (a {record_id: 'A'})-[r:RELATES_TO]->(b {record_id: 'B'}) RETURN id(r) AS rid"
+
+
+def _check(name: str, cypher: str, run: Callable[[], List[Dict[str, Any]]],
+           expect: Callable[[List[Dict[str, Any]]], bool], required: bool = True) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        rows = run()
+        ok = bool(expect(rows))
+        return {"name": name, "cypher": cypher, "ok": ok, "required": required, "rows": rows,
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+    except Exception as exc:  # noqa: BLE001
+        return {"name": name, "cypher": cypher, "ok": False, "required": required, "error": str(exc)[:400],
+                "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+
+def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
+    scratch = f"{fn.graph}-t83-0d-{run_id[:8]}"
+    fn.graph = scratch
+    evidence: Dict[str, Any] = {"command": "statement-run", "run_id": run_id, "graph": scratch, "checks": []}
+    try:
+        version = fn.query("CALL dbms.procedures() YIELD name RETURN count(name) AS procedures")
+        evidence["procedures_listed"] = version[0]["procedures"] if version else None
+    except Exception as exc:  # noqa: BLE001 - informational only
+        evidence["procedures_listed"] = f"unavailable: {str(exc)[:120]}"
+    try:
+        fn.query(FIXTURE)
+        checks = evidence["checks"]
+        checks.append(_check(
+            "path_search_with_clause", PATH_STATEMENT,
+            lambda: fn.query(PATH_STATEMENT, {"from_id": "A", "to_id": "C", "project_id": "x"}),
+            # A-B-C and A-D-C are both two hops; neither may pass through the Project hub
+            lambda rows: len(rows) == 1 and rows[0]["hops"] == 2 and "P" not in rows[0]["ids"]
+            and rows[0]["ids"][0] == "A" and rows[0]["ids"][-1] == "C"))
+        checks.append(_check(
+            "pathway_walk_edge_triples", WALK_STATEMENT,
+            lambda: fn.query(WALK_STATEMENT, {"rid": "A", "pid": "x", "rids": ["C", "D"]}),
+            lambda rows: {(r["etype"], r["s"], r["e"]) for r in rows} >= {
+                ("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C")}
+            and all(r["etype"] in ALLOWED.split("|") for r in rows)))
+        checks.append(_check(
+            "id_of_relationship_probe", ID_PROBE, lambda: fn.query(ID_PROBE),
+            lambda rows: len(rows) == 1 and isinstance(rows[0]["rid"], int), required=False))
+    finally:
+        try:
+            fn.query("MATCH (n) DETACH DELETE n")
+        except Exception as exc:  # noqa: BLE001
+            evidence["cleanup_error"] = str(exc)[:200]
+    evidence["passed"] = all(c["ok"] for c in evidence["checks"] if c["required"]) and bool(evidence["checks"])
+    return evidence
+
+
+# ------------------------------------------------------------------------------------------------
+# export-load
+# ------------------------------------------------------------------------------------------------
+def _read_ndjson_gz(data: bytes) -> Iterable[Dict[str, Any]]:
+    with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+
+def _ident(value: str) -> str:
+    if not IDENT_RE.match(value):
+        raise ValueError(f"unsafe identifier in export: {value!r}")
+    return f"`{value}`"
+
+
+def _node_fields(row: Dict[str, Any]) -> Tuple[str, List[str], Dict[str, Any]]:
+    nid = row.get("id", row.get("element_id", row.get("elementId")))
+    labels = row.get("labels") or []
+    if nid in (None, "None", ""):
+        raise ValueError(f"export node row has no id (keys: {sorted(row)})")
+    return str(nid), list(labels), dict(row.get("properties") or row.get("props") or {})
+
+
+def _rel_fields(row: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]]:
+    start = row.get("start", row.get("start_id", row.get("startNode")))
+    end = row.get("end", row.get("end_id", row.get("endNode")))
+    if row.get("type") is None or start is None or end is None:
+        raise ValueError(f"export relationship row lacks type or endpoints (keys: {sorted(row)})")
+    return str(row.get("type")), str(start), str(end), dict(row.get("properties") or row.get("props") or {})
+
+
+def _batches(rows: List[Any], n: int = BATCH) -> Iterable[List[Any]]:
+    for i in range(0, len(rows), n):
+        yield rows[i:i + n]
+
+
+def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False
+                ) -> Dict[str, Any]:
+    prefix = prefix.rstrip("/") + "/"
+    latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
+    run_prefix = (latest.get("prefix") or latest.get("run_prefix") or latest.get("key") or "").rstrip("/") + "/"
+    if run_prefix == "/":
+        raise RuntimeError(f"latest.json names no run prefix (keys: {sorted(latest)})")
+    manifest = json.loads(s3.get_object(Bucket=bucket, Key=run_prefix + "manifest.json")["Body"].read())
+    evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
+                                "run_prefix": run_prefix, "manifest_counts": {
+                                    "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
+                                    "per_label": manifest.get("per_label_counts"),
+                                    "per_type": manifest.get("per_type_counts")}}
+    nodes_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "nodes.ndjson.gz")["Body"].read()
+    rels_raw = s3.get_object(Bucket=bucket, Key=run_prefix + "relationships.ndjson.gz")["Body"].read()
+
+    by_labels: Dict[Tuple[str, ...], List[Dict[str, Any]]] = collections.defaultdict(list)
+    first_label: Dict[str, str] = {}
+    n_total = 0
+    for row in _read_ndjson_gz(nodes_raw):
+        nid, labels, props = _node_fields(row)
+        key = tuple(sorted(labels))
+        by_labels[key].append({"id": nid, "props": props})
+        first_label[nid] = key[0] if key else ""
+        n_total += 1
+
+    by_rel: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    not_loaded: List[Dict[str, Any]] = []
+    r_total = 0
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, start, end, props = _rel_fields(row)
+        r_total += 1
+        if start not in first_label:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "start node missing from export"})
+        elif end not in first_label:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "end node missing from export"})
+        elif not first_label[start] or not first_label[end]:
+            not_loaded.append({"type": rtype, "start": start, "end": end, "reason": "an endpoint has no label"})
+        else:
+            by_rel[(first_label[start], rtype, first_label[end])].append({"s": start, "e": end, "props": props})
+    evidence["export_rows"] = {"nodes": n_total, "relationships": r_total}
+    if dry_run:
+        evidence["not_loaded"] = not_loaded
+        evidence["passed"] = None
+        return evidence
+
+    labels_used = sorted({k[0] for k in by_labels if k})
+    for label in labels_used:
+        fn.query(f"CREATE INDEX FOR (n:{_ident(label)}) ON (n.{EID})")
+    for labels, rows in by_labels.items():
+        label_expr = ":".join(_ident(x) for x in labels)
+        for chunk in _batches(rows):
+            fn.query(f"UNWIND $rows AS r CREATE (n:{label_expr}) SET n = r.props, n.{EID} = r.id", {"rows": chunk})
+    for (l1, rtype, l2), rows in by_rel.items():
+        for chunk in _batches(rows):
+            fn.query(
+                f"UNWIND $rows AS r MATCH (a:{_ident(l1)} {{{EID}: r.s}}), (b:{_ident(l2)} {{{EID}: r.e}}) "
+                f"CREATE (a)-[x:{_ident(rtype)}]->(b) SET x = r.props", {"rows": chunk})
+    got_labels = {r["label"]: r["c"] for r in fn.query(
+        "MATCH (n) UNWIND labels(n) AS label RETURN label, count(n) AS c")}
+    got_types = {r["t"]: r["c"] for r in fn.query("MATCH ()-[r]->() RETURN type(r) AS t, count(r) AS c")}
+    got_nodes = fn.query("MATCH (n) RETURN count(n) AS c")[0]["c"]
+    got_rels = fn.query("MATCH ()-[r]->() RETURN count(r) AS c")[0]["c"]
+    fn.query(f"MATCH (n) REMOVE n.{EID}")
+    for label in labels_used:
+        try:
+            fn.query(f"DROP INDEX FOR (n:{_ident(label)}) ON (n.{EID})")
+        except Exception as exc:  # noqa: BLE001 - an index left behind is harmless but is reported
+            evidence.setdefault("index_drop_errors", []).append(f"{label}: {str(exc)[:120]}")
+
+    want_labels = manifest.get("per_label_counts") or {}
+    want_types = manifest.get("per_type_counts") or {}
+    label_diff = {k: {"manifest": want_labels.get(k), "graph": got_labels.get(k)}
+                  for k in sorted(set(want_labels) | set(got_labels)) if want_labels.get(k) != got_labels.get(k)}
+    type_diff = {k: {"manifest": want_types.get(k), "graph": got_types.get(k)}
+                 for k in sorted(set(want_types) | set(got_types)) if want_types.get(k) != got_types.get(k)}
+    listed = len(not_loaded)
+    unexplained = (manifest.get("rel_count") or r_total) - got_rels - listed
+    evidence.update({"graph_counts": {"nodes": got_nodes, "relationships": got_rels},
+                     "label_differences": label_diff, "type_differences": type_diff,
+                     "not_loaded": not_loaded, "not_loaded_count": listed,
+                     "relationships_unexplained": unexplained})
+    nodes_equal = got_nodes == manifest.get("node_count") and not label_diff
+    # V1 as filed: every count equals the manifest, and any relationship that is not loaded is listed with its reason
+    evidence["passed"] = bool(nodes_equal and unexplained == 0
+                              and all(d["graph"] == d["manifest"] - sum(
+                                  1 for nl in not_loaded if nl["type"] == t) for t, d in type_diff.items()))
+    return evidence
+
+
+# ------------------------------------------------------------------------------------------------
+def main(argv: Optional[List[str]] = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("statement-run", "export-load"):
+        s = sub.add_parser(name)
+        s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
+        s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
+        s.add_argument("--evidence-log-group", default="")
+    sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
+    sub.choices["export-load"].add_argument("--dry-run", action="store_true")
+    a = p.parse_args(argv)
+    if not PLANE_RE.match(a.plane) or not GRAPH_RE.match(a.graph):
+        print("refused: plane or graph name is not valid", file=sys.stderr)
+        return 2
+    run_id = uuid.uuid4().hex
+    fn = GraphFunction(a.plane, a.graph)
+    try:
+        fn.health()
+        if a.cmd == "statement-run":
+            evidence = statement_run(fn, run_id)
+        else:
+            import boto3
+
+            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run)
+    except Exception as exc:  # noqa: BLE001
+        print(f"could not run: {exc}", file=sys.stderr)
+        return 2
+    emit(a.cmd, run_id, evidence, a.evidence_log_group or None)
+    return 0 if evidence.get("passed") in (True, None) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
