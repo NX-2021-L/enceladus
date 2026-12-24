@@ -513,6 +513,14 @@ def test_at11_a_second_session_gets_the_same_result(point):
     assert (stored["merge_base"], stored["files"], stored["result"]) == (working, 6, "pass")
 
 
+def test_at11_holds_for_a_commit_that_was_judged_alone():
+    gh, _, working, _ = github_with_branches()  # v4/main already contains it
+    ddb = FakeDdb(manifest_row(("comp-a", "*")))
+    first = judge(gh, ddb, working, ["comp-a"], point="committed")
+    assert (first["files"], first["merge_base"]) == (1, gh.commits[working][0][0])
+    assert judge(gh, ddb, working, first["pinned"], point="committed", base=first["merge_base"]) == first
+
+
 def test_at11_holds_for_a_change_over_300_files():
     gh, start, head, expected = big_change(450)
     ddb = FakeDdb(manifest_row(("comp-a", "pkg/**"), ("comp-b", "*"), ("comp-c", "vendor/**")))
