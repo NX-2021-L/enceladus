@@ -119,8 +119,10 @@ PASSTHROUGH_TOOLS = frozenset({
 
 # Tools whose "required" cannot be expressed as a plain list (alias pairs): the
 # schema carries an ``anyOf`` of ``required`` clauses instead.
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_commit_create"})
-ALIAS_REQUIRED_TOOLS = frozenset({"telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_run_jobs", "github_run_list"})
+ALIAS_REQUIRED_TOOLS = frozenset({
+    "telemetry_rank", "code_tree", "code_get", "code_search", "github_ci_failure", "github_commit_create",
+    "github_run_jobs", "github_run_list", "component_owner",
+})
 
 ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
     # ------------------------------------------------------------------ search
@@ -1008,12 +1010,40 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "required_cfn_resources": _arr("CloudFormation resources the component requires."),
             "required_lambda_env_vars": _arr("Lambda environment variables the component requires."),
             "deploy_targets": _arr("Deploy targets of the component."),
+            "ownership_claims": _arr("Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."),
+            "proposal_type": _str(
+                "component (default) proposes one component. manifest proposes a whole repository's ownership "
+                "as one decision: give repo and changes.",
+                enum=["component", "manifest"],
+            ),
+            "repo": _str("Repository as owner/name, for a manifest proposal."),
+            "changes": _arr(
+                "Changes of a manifest proposal. action create: every field a single proposal has, component_id "
+                "required. action set_claims: component_id and ownership_claims (replaces its claims in this repository).",
+                {"type": "object"},
+            ),
         },
     ),
     "component_get": _schema(
         {"component_id": _str("Component id (comp-...) or proposal ref (cprop-...). A proposal returns its status; the minted component id appears only after approval.")},
         ["component_id"],
     ),
+    "component_list": _schema(
+        {
+            "project_id": _str("Project whose components to list."),
+            "lifecycle_status": _str("Only components with this lifecycle status, for example production."),
+        },
+        ["project_id"],
+    ),
+    "component_owner": _schema(
+        {
+            "repo": _str("Repository as owner/name."),
+            "path": _str("One file path in the repository. Give path or paths."),
+            "paths": _arr("File paths in the repository, at most 50. Give path or paths."),
+        },
+        anyOf=[{"required": ["repo", "path"]}, {"required": ["repo", "paths"]}],
+    ),
+    "component_manifest": _schema({"repo": _str("Repository as owner/name.")}, ["repo"]),
     "component_advance": _governed(
         {
             "component_id": _str("Component id."),

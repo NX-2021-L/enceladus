@@ -109,10 +109,26 @@ class TemplateShapeTests(unittest.TestCase):
         t.update(over)
         return t
 
+    DUAL = {"Fn::If": ["FalkorDBStageOn", {"Ref": "GraphDualWriteGraph"}, {"Ref": "AWS::NoValue"}]}
+
     def with_callers(self, t):
         for name in G.GRAPH_CALLERS:
             t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
+        for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G: the dual-write graph key rides two of the five callers
+            t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         return t
+
+    def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_two_callers(self):
+        t = self.with_callers(self.tpl())
+        self.assertEqual(G.check_template_shape(t), [])
+        t["Resources"]["GraphSyncFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = "bare"
+        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH is set outside a plane-keyed condition" in x for x in G.check_template_shape(t)))
+        t = self.with_callers(self.tpl())
+        del t["Resources"]["GraphHealthMetricsFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"]
+        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
+        t = self.with_callers(self.tpl())
+        t["Resources"]["Neo4jBackupFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites are on" in x for x in G.check_template_shape(t)))
 
     def test_the_real_template_passes(self):
         import cfn_env_resolver as R
@@ -172,13 +188,24 @@ class StageDeclarationTests(unittest.TestCase):
             return G.check_stage_declaration(p, {"gamma": gamma, "prod": "neo4j"})
 
     def test_matching_value_passes(self):
-        self.assertEqual(self.check('graph_engine_stage: "neo4j"\n'), [])
+        self.assertEqual(self.check('graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'), [])
 
     def test_mismatch_fails(self):
         self.assertEqual(len(self.check('graph_engine_stage: "dual-write"\n')), 1)
 
     def test_missing_key_fails(self):
         self.assertEqual(len(self.check("env_name: x\n")), 1)
+
+    def test_the_dual_write_key_must_match_the_script_pattern(self):
+        for bad in ("1graph", "has.dot", "x" * 65):
+            self.assertEqual(len(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "%s"\n' % bad, gamma="dual-write")), 1, bad)
+        self.assertEqual(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "enceladus"\n', gamma="dual-write"), [])
+
+    def test_the_dual_write_key_is_required_and_non_empty_off_neo4j(self):
+        self.assertEqual(self.check('graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'), [])
+        self.assertEqual(len(self.check('graph_engine_stage: "neo4j"\n')), 1)  # the key line is missing
+        self.assertEqual(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: "g1"\n', gamma="dual-write"), [])
+        self.assertEqual(len(self.check('graph_engine_stage: "dual-write"\ngraph_dual_write_graph: ""\n', gamma="dual-write")), 1)
 
     def test_the_real_file_agrees_with_the_manifest(self):
         self.assertEqual(G.check_stage_declaration(G.GAMMA_ENV_FILE, G.load_expected()), [])

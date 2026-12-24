@@ -237,7 +237,8 @@ class ComponentAdvanceTests(unittest.TestCase):
         fake = _fake_ddb("approved")
         with mock.patch.object(
             coordination_lambda, "_get_component_record",
-            return_value=_component_at("proposed"),
+            # ENC-TSK-U25-0F: a code component with no claim can no longer be minted.
+            return_value={**_component_at("proposed"), "required_transition_type": "external_deploy"},
         ), mock.patch.object(coordination_lambda, "_get_ddb", return_value=fake):
             resp = coordination_lambda._handle_components_advance(
                 "comp-x", _event({"target_status": "approved"}), IO_CLAIMS
