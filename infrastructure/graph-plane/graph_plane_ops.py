@@ -1148,64 +1148,105 @@ def _digest(keys: List[str]) -> str:
     return h.hexdigest()
 
 
+def _node_key(labels: Any, record_id: Any, project_id: Any) -> Tuple[str, Optional[str]]:
+    """(label set, key): record_id with any 'type#' prefix stripped, else project_id, else None."""
+    lk = _label_key(labels)
+    if isinstance(record_id, str) and record_id:
+        return lk, record_id.split("#", 1)[-1]
+    if isinstance(project_id, str) and project_id:
+        return lk, project_id
+    return lk, None
+
+
+def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: Dict[str, int], fk_none: Dict[str, int]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for name in sorted(set(ex) | set(fk) | set(ex_none) | set(fk_none)):
+        e, f = collections.Counter(ex.get(name, [])), collections.Counter(fk.get(name, []))  # a multiset: a duplicate counts
+        out[name] = {"export": sum(e.values()) + ex_none.get(name, 0), "falkordb": sum(f.values()) + fk_none.get(name, 0),
+                     "missing": sum((e - f).values()), "extra": sum((f - e).values()),
+                     "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
+                     "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+    return out
+
+
+def _side_ok(summary: Dict[str, Any]) -> bool:
+    return all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
+               and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in summary.values())
+
+
+def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], what: str) -> Iterable[Dict[str, Any]]:
+    skip = 0
+    while True:
+        t0 = time.monotonic()
+        rows = fn.query(cypher, {"skip": skip, "n": page})
+        ms = int((time.monotonic() - t0) * 1000)
+        timing["calls"] += 1
+        timing["ms_total"] += ms
+        timing["ms_max_call"] = max(timing["ms_max_call"], ms)
+        timing.setdefault("by", {}).setdefault(what, 0)
+        timing["by"][what] += 1
+        yield from rows
+        if len(rows) < page:
+            return
+        skip += page
+
+
 def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, page: int = COMPARE_PAGE) -> Dict[str, Any]:
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
     ex_no_key: Dict[str, int] = collections.defaultdict(int)
+    eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
     for row in _read_ndjson_gz(nodes_raw):
-        _nid, labels, props = _node_fields(row)
-        key = props.get("record_id") or props.get("project_id")
-        lk = _label_key(labels)
-        if isinstance(key, str) and key:
-            ex_keys[lk].append(key.split("#", 1)[-1] if props.get("record_id") else key)
+        eid, labels, props = _node_fields(row)
+        lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
+        eid_key[eid] = (lk, key)
+        if key is not None:
+            ex_keys[lk].append(key)
         else:
             ex_no_key[lk] += 1
-    ex_types: Dict[str, int] = collections.defaultdict(int)
+    # a relationship is identified by (type, start label set and key, end label set and key); a repeat is a repeat
+    ex_rels: Dict[str, List[str]] = collections.defaultdict(list)
+    ex_rel_no_key: Dict[str, int] = collections.defaultdict(int)
     for row in _read_ndjson_gz(rels_raw):
-        ex_types[_rel_fields(row)[0]] += 1
+        rtype, start, end, _props = _rel_fields(row)
+        (sl, sk), (el, ek) = eid_key.get(start, ("(missing node)", None)), eid_key.get(end, ("(missing node)", None))
+        if sk is None or ek is None:
+            ex_rel_no_key[rtype] += 1
+        else:
+            ex_rels[rtype].append(f"{sl}|{sk}|{el}|{ek}")
 
+    timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
     fk_keys: Dict[str, List[str]] = collections.defaultdict(list)
     fk_no_key: Dict[str, int] = collections.defaultdict(int)
-    skip = 0
-    while True:
-        rows = fn.query("MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
-                        {"skip": skip, "n": page})
-        for row in rows:
-            lk = _label_key(row.get("l"))
-            r, pj = row.get("r"), row.get("p")
-            if isinstance(r, str) and r:
-                fk_keys[lk].append(r.split("#", 1)[-1])
-            elif isinstance(pj, str) and pj:
-                fk_keys[lk].append(pj)
-            else:
-                fk_no_key[lk] += 1
-        if len(rows) < page:
-            break
-        skip += page
-    fk_types: Dict[str, int] = {}
-    for row in fn.query("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c"):
-        fk_types[row["t"]] = int(row["c"])
+    for row in _paged(fn, "MATCH (n) RETURN labels(n) AS l, n.record_id AS r, n.project_id AS p ORDER BY id(n) SKIP $skip LIMIT $n",
+                      page, timing, "nodes"):
+        lk, key = _node_key(row.get("l"), row.get("r"), row.get("p"))
+        if key is not None:
+            fk_keys[lk].append(key)
+        else:
+            fk_no_key[lk] += 1
+    fk_rels: Dict[str, List[str]] = collections.defaultdict(list)
+    fk_rel_no_key: Dict[str, int] = collections.defaultdict(int)
+    for row in _paged(fn, "MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                          "labels(b) AS bl, b.record_id AS br, b.project_id AS bp ORDER BY id(r) SKIP $skip LIMIT $n",
+                      page, timing, "relationships"):
+        (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
+        if sk is None or ek is None:
+            fk_rel_no_key[row["t"]] += 1
+        else:
+            fk_rels[row["t"]].append(f"{sl}|{sk}|{el}|{ek}")
 
-    per_label: Dict[str, Any] = {}
-    for lk in sorted(set(ex_keys) | set(fk_keys) | set(ex_no_key) | set(fk_no_key)):
-        e, f = collections.Counter(ex_keys.get(lk, [])), collections.Counter(fk_keys.get(lk, []))
-        missing, extra = sum((e - f).values()), sum((f - e).values())
-        per_label[lk] = {"export": sum(e.values()) + ex_no_key.get(lk, 0), "falkordb": sum(f.values()) + fk_no_key.get(lk, 0),
-                         "missing": missing, "extra": extra,
-                         "without_key": {"export": ex_no_key.get(lk, 0), "falkordb": fk_no_key.get(lk, 0)},
-                         "sha256_export": _digest(ex_keys.get(lk, [])), "sha256_falkordb": _digest(fk_keys.get(lk, []))}
-    per_type = {t: {"export": ex_types.get(t, 0), "falkordb": fk_types.get(t, 0)} for t in sorted(set(ex_types) | set(fk_types))}
-    nodes_ok = all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
-                   and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in per_label.values())
-    rels_ok = all(v["export"] == v["falkordb"] for v in per_type.values())
+    per_label = _side_summary(ex_keys, fk_keys, ex_no_key, fk_no_key)
+    per_type = _side_summary(ex_rels, fk_rels, ex_rel_no_key, fk_rel_no_key)
+    nodes_ok, rels_ok = _side_ok(per_label), _side_ok(per_type)
     return {"command": "compare-graphs", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
             "export_integrity": block.get("integrity"), "export_latest": block.get("latest"),
-            "per_label": per_label, "per_type": per_type,
-            "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values())},
-                       "relationships": {"export": sum(ex_types.values()), "falkordb": sum(fk_types.values())},
-                       "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
+            "per_label": per_label, "per_type": per_type, "timing": timing,
+            "totals": {"nodes": {"export": sum(v["export"] for v in per_label.values()), "falkordb": sum(v["falkordb"] for v in per_label.values()),
+                                 "missing": sum(v["missing"] for v in per_label.values()), "extra": sum(v["extra"] for v in per_label.values())},
+                       "relationships": {"export": sum(v["export"] for v in per_type.values()), "falkordb": sum(v["falkordb"] for v in per_type.values()),
+                                         "missing": sum(v["missing"] for v in per_type.values()), "extra": sum(v["extra"] for v in per_type.values())}},
             "nodes_agree": nodes_ok, "relationships_agree": rels_ok, "passed": bool(nodes_ok and rels_ok)}
-
 
 
 # ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
