@@ -24,6 +24,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -230,6 +231,7 @@ class SubtypepatternGraduatedTests(unittest.TestCase):
         fake_ddb.update_item.assert_not_called()
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class LegacyBrdMigrationPatchTests(unittest.TestCase):
     """The backfill PATCH: doc + subtypepattern=brd -> document_subtype=brd, metadata-only."""
 

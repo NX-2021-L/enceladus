@@ -577,7 +577,8 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
   )
 }
 
-function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
+/** The card's full data, read by the cockpit's modal and by the feed's reading pane (EscalationPane.tsx). */
+export function EscalationDetail({ row, candidateId, onCandidate, disabled }: {
   row: EscalationRow
   candidateId: string | undefined
   onCandidate: (id: string) => void

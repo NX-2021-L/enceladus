@@ -94,6 +94,20 @@ jobs:
           stack_name="${{ github.event.inputs.stack_name || env.DEFAULT_STACK_NAME }}${ENVIRONMENT_SUFFIX}"
           echo "stack_name=${stack_name}" >> "${GITHUB_OUTPUT}"
 
+      # ENC-TSK-T75-0O: the SNS topic the stack's alarms notify is a REVIEWED value of the plane (envs/<plane>.yaml
+      # monitoring_alarm_topic: a topic NAME, "" = nobody notified), never a literal ARN in the template and never a click in
+      # GitHub. The ARN is built from this run's region and account. A missing key or a name that is not a plain topic
+      # name fails the run before any change set exists (tools/resolve_monitoring_alarm_topic.py, tested).
+      - name: Resolve the alarm notification topic (envs/<plane>.yaml monitoring_alarm_topic)
+        id: topic
+        run: |
+          set -euo pipefail
+          if [ -n "${ENVIRONMENT_SUFFIX}" ]; then ENV_FILE="envs/gamma.yaml"; else ENV_FILE="envs/prod.yaml"; fi
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          TOPIC_ARN="$(python3 tools/resolve_monitoring_alarm_topic.py --env-file "${ENV_FILE}" --region "${AWS_REGION}" --account "${ACCOUNT_ID}")"
+          echo "alarm_topic_arn=${TOPIC_ARN}" >> "${GITHUB_OUTPUT}"
+          echo "alarm topic: ${TOPIC_ARN:-<none: nobody is notified>} (${ENV_FILE})"
+
       - name: Clean up ROLLBACK_COMPLETE stack if present (gamma self-heal, prod fail-closed)
         run: |
           set -euo pipefail
@@ -121,6 +135,8 @@ jobs:
 
       - name: Create Monitoring stack change-set (no execute)
         id: changeset
+        env:
+          ALARM_TOPIC_ARN: ${{ steps.topic.outputs.alarm_topic_arn }}
         run: |
           set -euo pipefail
 
@@ -134,7 +150,8 @@ jobs:
             --s3-bucket enceladus-cfn-staging-us-west-2 \
             --s3-prefix 05-monitoring/ \
             --parameter-overrides \
-              EnvironmentSuffix="${ENVIRONMENT_SUFFIX}" 2>&1 | tee /tmp/plan.log
+              EnvironmentSuffix="${ENVIRONMENT_SUFFIX}" \
+              SnsTopicArn="${ALARM_TOPIC_ARN}" 2>&1 | tee /tmp/plan.log
 
           if grep -q "No changes to deploy" /tmp/plan.log; then
             echo "has_changes=false" >> "${GITHUB_OUTPUT}"

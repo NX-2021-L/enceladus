@@ -141,6 +141,53 @@
     height: 1.5rem;
     margin-top: var(--space-0);
   }
+  /* The component queue sizes every span in the cell for the thumb, the drawn box too; the outer one is enough. */
+  :root .ev2-table .ev2-table__cb {
+    min-width: 0;
+    min-height: 0;
+  }
+  :root .ev2-table .ev2-table__sel > span {
+    justify-content: flex-start;
+  }
+  /* Small controls that sit outside the button component: the thumb gets 44px, the drawing stays where it was. */
+  :root .ev2-header__actions > button:not([class]),
+  :root .ev2-alert .ev2-alert__dismiss,
+  :root .ev2-flash .ev2-flash__dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--control-h);
+    min-height: var(--control-h);
+  }
+  :root .ev2-header__actions > button:not([class]) {
+    margin-inline-end: calc(-1 * var(--space-3));
+  }
+  :root .ev2-alert .ev2-alert__dismiss,
+  :root .ev2-flash .ev2-flash__dismiss {
+    margin: calc(-1 * var(--space-3));
+  }
+  :root .ev2-copy::after {
+    content: '';
+    position: absolute;
+    inset: calc(-1 * var(--space-2));
+  }
+  :root .ev2-esc__idlink {
+    min-height: var(--control-h);
+  }
+  /* The larger buttons no longer fit beside every title: they go below it when its longest word needs the room. The
+   * header sets min-width inline. */
+  :root .ev2-header--h1 {
+    flex-wrap: wrap;
+  }
+  :root .ev2-header--h1 > :first-child {
+    flex: 1 1 0;
+    min-width: min-content !important;
+  }
+  /* An id that wraps keeps whole ends on both lines. */
+  :root code {
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
   :root .ev2-toggle .ev2-toggle__track {
     box-sizing: border-box;
     width: 3.25rem;
@@ -162,6 +209,8 @@
   :root .ev2-date__trigger,
   :root .ev2-textarea,
   :root .ev2-esc__textarea,
+  :root .ev2-reg__search,
+  :root .ev2-queue__input,
   :root .ev2-rdh__note-textarea {
     border-color: var(--border);
     border-radius: var(--ev2-field-radius);
@@ -249,6 +298,10 @@
   }
 
   /* The app's own sheets (PhoneSheet.tsx): grab bar, scrolling body, footer that stays. */
+  /* The sheet takes the focus when it opens, for screen readers; a ring round all of it says nothing. */
+  .ev2-psheet .io-sheet__panel:focus-visible {
+    outline: none;
+  }
   .ev2-psheet .io-sheet__body {
     display: flex;
     flex-direction: column;
