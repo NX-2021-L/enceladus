@@ -761,16 +761,43 @@ class VectorTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
-    def _fn(self, health_ok=True, rows=None, raises=False):
-        fn = ops.GraphFunction("gamma", "scratch", invoke=lambda p: (_ for _ in ()).throw(RuntimeError("down"))
-                               if (p["op"] == "health" and not health_ok) else {
-                                   "header": [[1, "one"]], "rows": rows if rows is not None else [[1]]})
-        return fn
+    MEM_OK = {"used_memory": 100, "used_memory_rss": 300, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000}
+
+    def _fn(self, health_ok=True, rows=None, raises=False, memory=None):
+        mem = self.MEM_OK if memory is None else memory
+
+        def invoke(p):
+            if p["op"] == "health" and not health_ok:
+                raise RuntimeError("down")
+            if p["op"] == "memory":
+                if mem == "refused":
+                    raise RuntimeError("unknown op: memory")
+                return dict(mem)
+            return {"header": [[1, "one"]], "rows": rows if rows is not None else [[1]]}
+        return ops.GraphFunction("gamma", "scratch", invoke=invoke)
 
     def test_probe_passes(self):
         ev = ops.probe(self._fn(), "abcdef123456")
         self.assertTrue(ev["passed"])
-        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1"])
+        self.assertEqual([c["name"] for c in ev["checks"]], ["health", "return_1", "memory_headroom"])
+        self.assertEqual(ev["memory"]["used_memory_rss"], 300)
+        self.assertEqual(ev["memory"]["share_of_total_after_doubling"], 0.3)
+
+    def test_memory_headroom_rule_two_times_rss_under_seventy_percent_of_total(self):
+        edge = dict(self.MEM_OK, used_memory_rss=700)            # 2 x 700 = 1400 = exactly 70 percent of 2000: not under
+        self.assertFalse(ops.memory_headroom(edge)["ok"])
+        self.assertTrue(ops.memory_headroom(dict(edge, used_memory_rss=699))["ok"])
+        self.assertFalse(ops.memory_headroom(dict(self.MEM_OK, total_system_memory=0))["ok"])    # unknown total is red
+        ev = ops.probe(self._fn(memory=edge), "abcdef123456")
+        self.assertFalse(ev["passed"])
+        self.assertEqual([c for c in ev["checks"] if c["name"] == "memory_headroom"][0]["required"], True)
+
+    def test_a_function_without_op_memory_fails_the_check_with_the_reason(self):
+        ev = ops.probe(self._fn(memory="refused"), "abcdef123456")
+        c = [c for c in ev["checks"] if c["name"] == "memory_headroom"][0]
+        self.assertFalse(c["ok"])
+        self.assertIn("unknown op", c["error"])
+        self.assertTrue(ev["checks"][0]["ok"] and ev["checks"][1]["ok"])
 
     def test_probe_reports_a_dead_function_with_evidence_not_a_crash(self):
         ev = ops.probe(self._fn(health_ok=False), "abcdef123456")

@@ -315,6 +315,32 @@ class OpsWorkflowTests(unittest.TestCase):
             self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
         self.assertTrue(script.exists())
 
+    def test_op_memory_returns_the_five_numbers_only(self):
+        info = {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000,
+                "mem_fragmentation_ratio": 1.5, "used_memory_human": "100B", "secret_like": "x"}
+        seen = []
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: seen.append(section) or info))
+
+        import types
+        ns = self._ns(falkordb=falkor)
+        with mock.patch.dict("os.environ", self.ENV):
+            out = ns["handler"]({"op": "memory"}, None)
+        self.assertEqual(seen, ["memory"])
+        self.assertEqual(out, {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000})
+
+    def test_a_missing_number_is_zero_not_an_error(self):
+        import types
+
+        def falkor(**kw):
+            return types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True, info=lambda section: {"used_memory": 5}))
+
+        with mock.patch.dict("os.environ", self.ENV):
+            out = self._ns(falkordb=falkor)["handler"]({"op": "memory"}, None)
+        self.assertEqual(out["used_memory_rss"], 0)
+        self.assertEqual(out["total_system_memory"], 0)
+
     def test_the_imports_and_the_s3_client_are_built_at_start_and_the_connection_stays_lazy(self):
         ns = self._ns()
         names = [c[0] for c in ns["_calls"]]

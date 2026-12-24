@@ -55,6 +55,21 @@ BATCH_BYTES = 3_000_000  # a request is one synchronous invoke (6 MB limit); kee
 EID = "__eid"  # temporary node key used to join relationships to nodes; removed at the end
 
 
+MEMORY_KEYS = ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")
+MEMORY_RSS_FACTOR = 2.0       # a background save can double the resident memory for a moment (copy on write)
+MEMORY_LIMIT_SHARE = 0.70     # twice used_memory_rss must stay under this share of total_system_memory
+
+
+def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
+    """The rule: MEMORY_RSS_FACTOR x used_memory_rss stays under MEMORY_LIMIT_SHARE of total_system_memory. Unknown (a zero total) is red."""
+    rss, total = int(numbers.get("used_memory_rss") or 0), int(numbers.get("total_system_memory") or 0)
+    need = MEMORY_RSS_FACTOR * rss
+    ok = total > 0 and need < MEMORY_LIMIT_SHARE * total
+    return {"ok": ok, "rule": f"{MEMORY_RSS_FACTOR:g} x used_memory_rss < {int(MEMORY_LIMIT_SHARE * 100)} percent of total_system_memory",
+            "doubled_rss": int(need), "limit": int(MEMORY_LIMIT_SHARE * total) if total else None,
+            "share_of_total_after_doubling": round(need / total, 4) if total else None}
+
+
 class GraphFunction:
     """The plane's graph function. ``invoke`` is injectable for tests."""
 
@@ -85,6 +100,11 @@ class GraphFunction:
 
     def health(self) -> None:
         self._invoke({"op": "health"})
+
+    def memory(self) -> Dict[str, int]:
+        """The engine's own INFO memory numbers through op=memory of the graph function (numbers only)."""
+        body = self._invoke({"op": "memory"})
+        return {k: int(body.get(k) or 0) for k in MEMORY_KEYS}
 
 
 EVIDENCE_CHUNK = 150_000  # characters; the document is ASCII-only JSON, so this is also bytes (limit 200 KB)
@@ -653,6 +673,13 @@ def probe(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         fn.query("MATCH (n) DETACH DELETE n")  # leaves at most an empty scratch key
     except Exception as exc:  # noqa: BLE001
         ev["cleanup_error"] = str(exc)[:200]
+    try:  # ENC-TSK-T85-0U: the host's memory headroom, numbers only (a function without op=memory fails this check, which is the signal to deploy it)
+        numbers = fn.memory()
+        verdict = memory_headroom(numbers)
+        ev["memory"] = {**numbers, **{k: v for k, v in verdict.items() if k != "ok"}}
+        ev["checks"].append({"name": "memory_headroom", "ok": verdict["ok"], "required": True})
+    except Exception as exc:  # noqa: BLE001
+        ev["checks"].append({"name": "memory_headroom", "ok": False, "required": True, "error": str(exc)[:300]})
     ev["passed"] = all(c["ok"] for c in ev["checks"])
     return ev
 

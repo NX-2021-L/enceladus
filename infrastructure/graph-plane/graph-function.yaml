@@ -195,6 +195,10 @@ Resources:
                   if op == "health":
                       db.connection.ping()
                       out = {"ok": True}
+                  elif op == "memory":
+                      # Numbers only (the engine's INFO memory): the host's memory headroom, read without a shell or a new right.
+                      info = db.connection.info("memory")
+                      out = {k: int(info.get(k) or 0) for k in ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")}
                   elif op == "query":
                       res = db.select_graph(event["graph"]).query(event["cypher"], event.get("params") or {})
                       out = json.loads(json.dumps({"header": res.header, "rows": res.result_set}, default=str))
