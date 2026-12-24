@@ -115,8 +115,31 @@ MCP = event(MCP_UA)
 SHARED_KEY_HTTP = event("Python-urllib/3.12", headers={"x-coordination-internal-key": "shared"})
 #: The checkout service's direct invoke of the tracker.
 DIRECT = event("enceladus-checkout-service", headers={"x-coordination-internal-key": "shared"}, top=MARKER)
-#: The marker anywhere an HTTP caller can put it, and a top-level key with another value.
+#: The two other functions that may invoke the tracker directly, in the exact shapes they send
+#: (server.py _build_tool_event, coordination_api _invoke_tracker_mutation_api). Both carry agent input
+#: in body, query or headers only, so a marker an agent sends through them never reaches the top level.
+CONNECTOR_DIRECT = {
+    "version": "2.0", "routeKey": "$default", "rawPath": "/api/v1/tracker/enceladus/task/ENC-TSK-1",
+    "rawQueryString": "enceladus_internal_caller=checkout_service",
+    "queryStringParameters": {"enceladus_internal_caller": ["checkout_service"]},
+    "headers": {"x-coordination-internal-key": "shared", "user-agent": MCP_UA, **MARKER},
+    "requestContext": {"http": {"method": "PATCH", "path": "/api/v1/tracker/enceladus/task/ENC-TSK-1",
+                                "protocol": "HTTP/1.1", "sourceIp": "127.0.0.1", "userAgent": MCP_UA},
+                       "routeKey": "$default", "stage": "$default", "requestId": "r"},
+    "isBase64Encoded": False, "body": json.dumps(MARKER),
+}
+COORDINATION_DIRECT = {
+    "version": "2.0", "routeKey": "PATCH /api/v1/tracker/enceladus/task/ENC-TSK-1",
+    "rawPath": "/api/v1/tracker/enceladus/task/ENC-TSK-1", "httpMethod": "PATCH",
+    "requestContext": {"http": {"method": "PATCH", "path": "/api/v1/tracker/enceladus/task/ENC-TSK-1"}},
+    "headers": {"Accept": "application/json", "X-Coordination-Internal-Key": "shared"},
+    "isBase64Encoded": False, "body": json.dumps(MARKER),
+}
+#: The marker anywhere an HTTP caller can put it, a top-level key with another value, and the direct
+#: invokes that do not come from the checkout service.
 FORGED = (
+    CONNECTOR_DIRECT,
+    COORDINATION_DIRECT,
     event(headers=MARKER),
     event(body=json.dumps(MARKER)),
     event(queryStringParameters=MARKER),
@@ -305,6 +328,23 @@ class FieldsOnlyTheCheckoutServiceWrites(Base):
 
     def test_the_four_fields_are_the_contract_ones(self):
         self.assertEqual(sorted(scope.SCOPE_FIELDS), sorted(self.VALUES))
+
+    def test_only_the_checkout_service_sends_the_marker(self):
+        """The marker proves the caller only while no other function's code sets it."""
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        found = set()
+        for top in ("backend/lambda", "tools/enceladus-mcp-server"):
+            for folder, dirs, files in os.walk(os.path.join(root, top)):
+                dirs[:] = [d for d in dirs if d not in ("node_modules", "__pycache__", "dist", "build")]
+                for name in files:
+                    if not name.endswith(".py") or name.startswith("test_"):
+                        continue
+                    with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                        text = handle.read()
+                    if scope.INTERNAL_CALLER_KEY in text or "INTERNAL_CALLER_KEY" in text:
+                        found.add(os.path.relpath(folder, root).replace(os.sep, "/"))
+        self.assertIn("backend/lambda/tracker_mutation", found)
+        self.assertLessEqual(found, {"backend/lambda/tracker_mutation", "backend/lambda/checkout_service"})
 
     def test_create_refuses_them_from_anyone(self):
         for field, value in self.VALUES.items():
