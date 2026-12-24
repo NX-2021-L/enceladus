@@ -542,6 +542,18 @@ class LegacyRuleTests(Base):
         self.assertEqual((resp["statusCode"], code_of(resp)), (422, "CLAIMS_REQUIRED"), resp["body"])
         self.assertEqual(self.row("comp-docs")["required_transition_type"], "documentation")
 
+    def test_the_checkout_service_type_write_on_a_claimless_code_row_still_passes(self):
+        self.seed(component("comp-old", required_transition_type="lambda_deploy", transition_type="lambda_deploy"))
+        request = event({"required_transition_type": "code", "transition_type": "code",
+                         "assistant_reason": "checkout"})
+        request["headers"] = {"x-checkout-assistant-key": "assistant-test-key"}
+        with mock.patch.object(L, "CHECKOUT_ASSISTANT_KEY", "assistant-test-key"):
+            resp = L._handle_components_update("comp-old", request, AGENT)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(self.row("comp-old")["required_transition_type"], "code")
+        self.assertNotIn("ownership_claims", self.row("comp-old"))
+        self.assertEqual((self.transactions, self.github.calls), ([], []))
+
     def test_a_restore_cannot_make_a_second_documentation_component(self):
         self.seed(self.docs("comp-old-docs"))
         self.assertEqual(L._handle_components_deprecate("comp-old-docs", event(), HUMAN)["statusCode"], 200)
@@ -718,6 +730,25 @@ class ManifestProposalTests(Base):
         self.assertEqual(listed["review"]["claims_before"]["comp-api"], claims_of("api/handler.py"))
         single = self.proposed(proposal_body("comp-one", claims_of("web/**")))
         self.assertEqual(self.view(single)["review"]["claims_before"], {})
+
+    def test_the_list_shows_conflicts_and_an_approval_needs_only_if_match(self):
+        """What the review screen relies on: conflicts on each listed proposal, and a
+        manifest approval with no body at all."""
+        ref = self.proposed(self.manifest_body(self.changes()))
+        listed = body_of(self.read(kind="proposal"))["proposals"]
+        self.assertEqual([p["review"]["conflicts"] for p in listed], [[]])
+        self.seed(component("comp-util"))
+        self.patch("comp-util", {"ownership_claims": claims_of("web/app.ts")})
+        listed = body_of(self.read(kind="proposal"))["proposals"]
+        self.assertEqual(listed[0]["review"]["conflicts"], [
+            {"claim": f"{APP}:web/**", "component_id": "comp-web",
+             "conflicts_with": {"component_id": "comp-util", "claim": f"{APP}:web/app.ts"}}])
+        bare = {"headers": {"If-Match": "1"}}
+        self.assertEqual(L._handle_components_approve(ref, bare, HUMAN)["statusCode"], 409)
+        self.assertEqual(self.patch("comp-util", {"ownership_claims": claims_of("tools/elr/**")})["statusCode"], 200)
+        self.patch("comp-util", {"ownership_claims": [f"{KIT}:package.json"]})
+        resp = L._handle_components_approve(ref, bare, HUMAN)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
 
     def test_approval_is_all_or_nothing(self):
         ref = self.proposed(self.manifest_body(self.changes()))
