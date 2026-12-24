@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.04",
-  "updated_at": "2026-12-24T03:00:00Z",
+  "version": "2026-12-24.05",
+  "updated_at": "2026-12-24T02:43:40Z",
   "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
@@ -12970,6 +12970,11 @@
     },
     {
       "version": "2026-12-24.04",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.05",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
