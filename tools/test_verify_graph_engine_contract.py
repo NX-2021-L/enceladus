@@ -11,6 +11,11 @@ import verify_graph_engine_contract as G  # noqa: E402
 LAYER = "arn:aws:lambda:us-west-2:000000000000:layer:io-kit-graph:7"
 
 
+def copy_of(x):
+    import copy
+    return copy.deepcopy(x)
+
+
 def fns(**per):
     return {n: {"env": e.get("env", {}), "layers": e.get("layers", [])} for n, e in per.items()}
 
@@ -85,3 +90,95 @@ class ManifestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TemplateShapeTests(unittest.TestCase):
+    """ENC-TSK-T84-0U: how the engine is selected."""
+
+    PLANE = {"Fn::Not": [{"Fn::Equals": [{"Ref": "EnvironmentSuffix"}, ""]}]}
+
+    def tpl(self, **over):
+        t = {
+            "Parameters": {"GraphEngineStage": {"Type": "String"}},
+            "Conditions": {"IsFalkorDB": self.PLANE, "FalkorDBStageOn": {"Fn::And": [self.PLANE, {"Fn::Not": []}]}},
+            "Resources": {
+                "F": {"Type": "AWS::Lambda::Function", "Properties": {"Environment": {"Variables": {
+                    "GRAPH_ENGINE": {"Fn::If": ["FalkorDBStageOn", {"Ref": "GraphEngineStage"}, {"Ref": "AWS::NoValue"}]}}}}},
+            },
+        }
+        t.update(over)
+        return t
+
+    def with_callers(self, t):
+        for name in G.GRAPH_CALLERS:
+            t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
+        return t
+
+    def test_the_real_template_passes(self):
+        import cfn_env_resolver as R
+        self.assertEqual(G.check_template_shape(R.load_template(G.COMPUTE_TEMPLATE)), [])
+
+    def test_well_formed_template_passes(self):
+        t = self.with_callers(self.tpl())
+        self.assertEqual(G.check_template_shape(t), [])
+
+    def test_a_missing_or_extra_caller_fails(self):
+        t = self.with_callers(self.tpl())
+        gone = t["Resources"].pop("Neo4jBackupFunction")
+        self.assertTrue(any("missing=['Neo4jBackupFunction']" in x for x in G.check_template_shape(t)))
+        t["Resources"]["Neo4jBackupFunction"] = gone
+        t["Resources"]["Other"] = copy_of(gone)
+        self.assertTrue(any("extra=['Other']" in x for x in G.check_template_shape(t)))
+
+    def test_ifalkordb_as_parameter_fails(self):
+        t = self.tpl()
+        t["Parameters"]["IsFalkorDB"] = {"Type": "String"}
+        self.assertTrue(any("never a Parameter" in x for x in G.check_template_shape(t)))
+
+    def test_not_the_plane_expression_fails(self):
+        t = self.tpl()
+        t["Conditions"]["IsFalkorDB"] = {"Fn::Equals": [{"Ref": "Environment"}, "gamma"]}
+        self.assertTrue(any("exactly" in x for x in G.check_template_shape(t)))
+
+    def test_bare_engine_value_fails(self):
+        t = self.tpl()
+        t["Resources"]["F"]["Properties"]["Environment"]["Variables"]["GRAPH_ENGINE"] = "falkordb"
+        self.assertTrue(any("outside a plane-keyed condition" in x for x in G.check_template_shape(t)))
+
+    def test_bare_connection_variable_and_layer_fail(self):
+        t = self.tpl()
+        t["Resources"]["F"]["Properties"]["Environment"]["Variables"]["FALKORDB_HOST"] = "h"
+        t["Resources"]["F"]["Properties"]["Layers"] = [LAYER]
+        out = G.check_template_shape(t)
+        self.assertEqual(len([x for x in out if "outside a plane-keyed condition" in x or "layer is attached" in x]), 2)
+
+    def test_if_on_a_non_plane_condition_fails(self):
+        t = self.tpl()
+        t["Resources"]["F"]["Properties"]["Environment"]["Variables"]["GRAPH_ENGINE"] = {"Fn::If": ["IsProduction", "x", "y"]}
+        self.assertTrue(any("outside a plane-keyed condition" in x for x in G.check_template_shape(t)))
+
+    def test_conditioned_resource_may_carry_the_layer(self):
+        t = self.tpl()
+        t = self.with_callers(t)
+        t["Resources"]["P"] = {"Condition": "FalkorDBStageOn", "Type": "X", "Properties": {"Layers": [LAYER]}}
+        self.assertEqual(G.check_template_shape(t), [])
+
+
+class StageDeclarationTests(unittest.TestCase):
+    def check(self, text, gamma="neo4j"):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "gamma.yaml"
+            p.write_text(text)
+            return G.check_stage_declaration(p, {"gamma": gamma, "prod": "neo4j"})
+
+    def test_matching_value_passes(self):
+        self.assertEqual(self.check('graph_engine_stage: "neo4j"\n'), [])
+
+    def test_mismatch_fails(self):
+        self.assertEqual(len(self.check('graph_engine_stage: "dual-write"\n')), 1)
+
+    def test_missing_key_fails(self):
+        self.assertEqual(len(self.check("env_name: x\n")), 1)
+
+    def test_the_real_file_agrees_with_the_manifest(self):
+        self.assertEqual(G.check_stage_declaration(G.GAMMA_ENV_FILE, G.load_expected()), [])
