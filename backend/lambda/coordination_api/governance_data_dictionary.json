@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.31",
-  "updated_at": "2026-12-24T20:20:00Z",
-  "last_change_summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word.",
+  "version": "2026-12-24.32",
+  "updated_at": "2026-12-24T20:15:00Z",
+  "last_change_summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13366,6 +13366,11 @@
       "version": "2026-12-24.31",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
+    },
+    {
+      "version": "2026-12-24.32",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0F (ENC-PLN-111 W2.5): the six graph callers (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill; neo4j_backup unchanged) gain a function-backed engine in the shared graph seam, selected only when GRAPH_ENGINE=falkordb AND FALKORDB_FUNCTION_NAME are both set (plus the graph key GRAPH_DUAL_WRITE_GRAPH or FALKORDB_GRAPH); optional settings GRAPH_FUNCTION_CALL_TIMEOUT_S (15), GRAPH_FUNCTION_PAGE_SIZE (200), GRAPH_FUNCTION_RESULT_CAP. At every other stage (neo4j, dual-write) nothing changes: the Neo4j statements and the statements dual-write sends to the second engine are unchanged. At the stage falkordb graph_query_api opens no Neo4j driver or secret, pages the projection edge load by engine edge id, and reads the sheaf node embedding dimension as a parameter. Ships with every setting at its default."
     }
   ]
 }
