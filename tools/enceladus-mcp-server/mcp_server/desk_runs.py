@@ -34,19 +34,21 @@ from typing import Any, Dict, Mapping, Tuple
 from . import desk_write as _dw
 from .code_read import CodeReadError
 
-RUN_WRITE_ACTIONS: Tuple[str, ...] = ("github.run.rerun", "github.run.start", "github.run.dispatch")
+RUN_WRITE_ACTIONS: Tuple[str, ...] = ("github.run.rerun", "github.run.start", "github.run.dispatch", "github.run.cancel")
 
 VERBS: Dict[str, str] = {
     "github.run.rerun": "run_rerun",
     "github.run.start": "run_start",
     "github.run.dispatch": "run_dispatch",
+    "github.run.cancel": "run_cancel",  # ENC-TSK-U07
 }
 
 _COMMON = ("record_id", "provider", "sci", "governance_hash")
 ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
-    "github.run.rerun": _COMMON + ("run_id", "failed_only", "io_word"),
+    "github.run.rerun": _COMMON + ("run_id", "failed_only", "io_word", "head_sha"),
     "github.run.start": _COMMON + ("run_id", "io_word"),
-    "github.run.dispatch": _COMMON + ("workflow", "ref", "inputs"),
+    "github.run.dispatch": _COMMON + ("workflow", "ref", "inputs", "io_word", "head_sha"),
+    "github.run.cancel": _COMMON + ("run_id", "io_word", "head_sha"),  # ENC-TSK-U07
 }
 
 NEAR_MISSES: Dict[str, str] = {
@@ -66,6 +68,7 @@ TIMEOUT_SECONDS: Dict[str, float] = {
     "github.run.rerun": 24.0,
     "github.run.start": 24.0,
     "github.run.dispatch": 26.0,
+    "github.run.cancel": 24.0,
 }
 
 _ENV_GATE = (
@@ -90,15 +93,34 @@ _STALE_RUN = (
     "read github.run.list for the run on that commit, or push again."
 )
 _PRODUCTION_PR_RUN = (
-    "A run on the production branch is io's, and so is a run of a pull request into it unless io, or the session coordinating "
-    "you, told you to merge that pull request: then call again with io_word true (pull_request runs only; never a push or "
-    "dispatch run, a waiting run or a dispatch). Otherwise report the run and stop."
+    "A run on the production branch is io's, and so is a run of a pull request into it. If io, or the session coordinating you, told "
+    "you to merge that pull request, call again with io_word true (pull_request runs). For a run OF the production branch (a push or "
+    "dispatch run) and for a dispatch on it, io's word comes with the head_sha you read, and the desk then acts only on a workflow "
+    "whose gate it can prove or on a repo io has marked run_mark io_word; a run waiting at an Environment is never touched. "
+    "Otherwise report the run and stop."
+)
+_GATE_NOT_PROVEN = (
+    "On the production branch the desk acts only on a workflow whose gate it can prove at call time: every job that deploys must "
+    "wait at an Environment with required reviewers and no admin bypass. The message names what is missing. Do not run the workflow "
+    "another way; report it to io (or the session coordinating you) and stop."
+)
+_GATE_UNAVAILABLE = (
+    "The desk could not read the workflow or its Environments (the Enceladus GitHub App may lack contents, environments or variables "
+    "read on this repo, which is io's setting). Nothing was done; report it and stop."
+)
+_RUN_MARK_OFF = (
+    "This repo has no separate working branch and io has not switched the desk on for production runs (run_mark io_word on the repo's "
+    "registry entry), and the workflow's gate was not proven. Only io sets the mark. Report it and stop."
 )
 _READ_FIRST = "Read github.run.list (and github.run.jobs for the jobs) before trying again."
 
 # code -> (rule, next-step owner, next step). Added to the pull request verbs' table; a code that is already there keeps its row.
 _RUN_REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "ENVIRONMENT_GATE_IS_IOS": (_dw._R7, "io", _ENV_GATE),
+    "GATE_NOT_PROVEN": (_dw._R7, "io", _GATE_NOT_PROVEN),
+    "GATE_CHECK_UNAVAILABLE": (_dw._R7, "io", _GATE_UNAVAILABLE),
+    "RUN_MARK_OFF": (_dw._R7, "io", _RUN_MARK_OFF),
+    "NOT_CANCELLABLE": (_dw._R9, "caller", "Only a queued or running run can be cancelled. " + _READ_FIRST),
     "NOT_RERUNNABLE": (_dw._R9, "caller", "Only a finished run can be re-run, and a run that did not fail has no failed jobs: call with failed_only false to run it all again. " + _READ_FIRST),
     "NOT_STARTABLE": (_dw._R9, "caller", "github.run.start only starts a run GitHub holds as action_required. " + _READ_FIRST),
     "NOT_ALLOWED_NOW": (_dw._R9, "caller", "GitHub will not do that now (its reason is in the message). " + _READ_FIRST),
@@ -151,6 +173,12 @@ _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _INPUT_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")
 
 
+def _head_payload(value: Any) -> Dict[str, Any]:
+    if not isinstance(value, str) or not _SHA_RE.match(value.strip()):
+        raise refusal(400, "INVALID_INPUT", "head_sha must be the 40-hex head commit as you read it (the run's head, or the branch tip for a dispatch). Nothing was written.")
+    return {"head_sha": value.strip().lower()}
+
+
 def _run_id(args: Mapping[str, Any]) -> int:
     value = args.get("run_id")
     if isinstance(value, str) and value.strip().isdigit():
@@ -167,7 +195,7 @@ class RunWriteClient(_dw.DeskWriteClient):
     _word_allowed: bool = False
 
     def write(self, action: str, args: Mapping[str, Any]) -> Dict[str, Any]:
-        self._word_allowed = action in ("github.run.rerun", "github.run.start")
+        self._word_allowed = action in ("github.run.rerun", "github.run.start", "github.run.dispatch", "github.run.cancel")
         try:
             if action not in VERBS:
                 raise refusal(400, "INVALID_INPUT", f"{action} is not an Actions run write action.")
@@ -222,14 +250,17 @@ class RunWriteClient(_dw.DeskWriteClient):
                     f"{name} is required: {hint}. Register and claim a session (coordination agent.register, agent.claim) and check the task out with it first. Nothing was written.",
                 )
 
-        if action in ("github.run.rerun", "github.run.start"):
+        if action in ("github.run.rerun", "github.run.start", "github.run.cancel"):
             payload["run_id"] = _run_id(args)
             word = args.get("io_word")
             if word is not None:
                 if not isinstance(word, bool):
-                    raise refusal(400, "INVALID_INPUT", "io_word must be true or false. Send true only when io, or the session coordinating you, told you to start or re-run this pull request's run. Nothing was written.")
+                    raise refusal(400, "INVALID_INPUT", "io_word must be true or false. Send true only when io, or the session coordinating you, told you to start, re-run or cancel this run. Nothing was written.")
                 if word:
                     payload["io_word"] = True
+            head = args.get("head_sha")
+            if head is not None and action != "github.run.start":
+                payload.update(_head_payload(head))
             if action == "github.run.rerun" and args.get("failed_only") is not None:
                 if not isinstance(args["failed_only"], bool):
                     raise refusal(400, "INVALID_INPUT", "failed_only must be true or false (default true). Nothing was written.")
@@ -243,6 +274,14 @@ class RunWriteClient(_dw.DeskWriteClient):
             if not isinstance(ref, str) or not _REF_RE.match(ref.strip()) or ".." in ref or ref.strip().startswith(("/", "-")) or _SHA_RE.match(ref.strip()):
                 raise refusal(400, "INVALID_INPUT", "ref is required: a branch or tag name (not a commit sha). Nothing was written.")
             payload["workflow"], payload["ref"] = workflow.strip(), ref.strip()
+            word = args.get("io_word")
+            if word is not None:
+                if not isinstance(word, bool):
+                    raise refusal(400, "INVALID_INPUT", "io_word must be true or false. Nothing was written.")
+                if word:
+                    payload["io_word"] = True
+            if args.get("head_sha") is not None:
+                payload.update(_head_payload(args["head_sha"]))
             inputs = args.get("inputs")
             if inputs is not None:
                 if not isinstance(inputs, dict):

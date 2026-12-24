@@ -484,8 +484,8 @@ def test_the_one_token_scope_is_actions_write_and_nothing_else():
     assert "workflows" not in dr.RUN_WRITE_PERMISSIONS and "contents" not in dr.RUN_WRITE_PERMISSIONS
 
 
-def test_the_route_table_has_exactly_the_three_verbs_and_they_are_not_the_pull_request_verbs():
-    assert set(dr.VERBS) == {"run_rerun", "run_start", "run_dispatch"}
+def test_the_route_table_has_exactly_the_four_verbs_and_they_are_not_the_pull_request_verbs():
+    assert set(dr.VERBS) == {"run_rerun", "run_start", "run_dispatch", "run_cancel"}  # ENC-TSK-U07: + run_cancel
     assert not (set(dr.VERBS) & set(dw.VERBS))
 
 
@@ -609,9 +609,17 @@ def test_io_word_also_lifts_the_delivery_lease_for_a_pull_request_run_and_only_f
 
 @pytest.mark.parametrize("verb,conclusion,event", [("run_start", "action_required", "push"), ("run_rerun", "failure", "push"),
                                                    ("run_start", "action_required", "workflow_dispatch"), ("run_rerun", "failure", "workflow_dispatch")])
-def test_io_word_never_lifts_the_production_rule_for_a_push_or_dispatch_run(verb, conclusion, event):
+def test_io_word_alone_never_lifts_the_production_rule_for_a_push_or_dispatch_run(verb, conclusion, event):
+    # ENC-TSK-U07: io's word on a production-branch run now needs the head_sha too and then the decision order (test_desk_gates_u07.py);
+    # io_word alone is refused before anything is read or written.
     env = Env(run=run_obj(branch="main", conclusion=conclusion, event=event))
     st, out = call(verb, env, io_word=True)
+    if verb == "run_rerun":
+        assert st == 400 and out["code"] == "INVALID_INPUT" and "head_sha" in out["message"] and not env.writes() and not env.log_lines
+    else:  # run_start is for runs GitHub holds as action_required (pull_request runs); it never takes the production word
+        assert st == 403 and out["code"] == "PRODUCTION_IS_IOS" and not env.writes() and not env.log_lines
+    env = Env(run=run_obj(branch="main", conclusion=conclusion, event=event))
+    st, out = call(verb, env)
     assert st == 403 and out["code"] == "PRODUCTION_IS_IOS" and not env.writes() and not env.log_lines
 
 
@@ -641,11 +649,14 @@ def test_a_non_boolean_io_word_is_refused(verb, bad):
     assert st == 400 and out["code"] == "INVALID_INPUT" and not env.calls
 
 
-def test_dispatch_takes_no_io_word_at_all():
-    for word in (True, False, "true"):
+def test_dispatch_takes_io_word_only_for_the_production_branch():
+    # ENC-TSK-U07: io_word with head_sha on a ref that is not the production branch, or io_word alone, or a non-boolean, is refused untouched
+    for over in ({"io_word": True, "head_sha": HEAD}, {"io_word": True}, {"io_word": "true"}, {"head_sha": HEAD}):
         env = Env()
-        st, out = call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref="v4/main", io_word=word)
-        assert st == 400 and out["code"] == "INVALID_INPUT" and "never takes io's word" in out["message"] and not env.calls
+        st, out = call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref="v4/main", **over)
+        assert st == 400 and out["code"] == "INVALID_INPUT" and not env.writes() and not env.log_lines, over
+    env = Env()
+    assert call("run_dispatch", env, run_id=None, workflow="deploy.yml", ref="v4/main", io_word=False)[0] == 200
 
 
 def test_re_running_an_old_push_run_of_the_working_branch_is_refused_and_names_the_tip():

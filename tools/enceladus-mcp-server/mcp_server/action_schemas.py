@@ -112,7 +112,7 @@ PASSTHROUGH_TOOLS = frozenset({
     "github_pr_status", "github_pr_list", "github_ci_failure", "github_deploy_status",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch", "github_commit_create",
     "github_pr_open", "github_pr_merge", "github_pr_update_branch",
-    "github_run_jobs", "github_run_list", "github_deploy_lambda", "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
+    "github_run_jobs", "github_run_list", "github_deploy_lambda", "github_run_rerun", "github_run_start", "github_run_dispatch", "github_run_cancel",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",
     "github_pr_ready", "github_pr_label",  # ENC-TSK-U07
 })
@@ -873,8 +873,25 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "io_word": _bool(
                 "true only when io, or the session coordinating you, told you to re-run this pull request's run (pull_request runs only). "
                 "It lets you act on a run of a pull request into the production branch, which starts held, and needs no delivery lease. "
-                "The desk cannot verify it: it records that you stated it. Never for a push or dispatch run or a waiting run."
+                "The desk cannot verify it: it records that you stated it. Never for a waiting run. For a run OF the production branch "
+                "(a push or dispatch run) send it with head_sha: the desk then re-runs it only if the workflow's gate is proven at call "
+                "time or the repo carries io's run_mark (ENC-TSK-U07)."
             ),
+            "head_sha": _str("Required with io_word for a run of the production branch: the run's head commit (40 hex) as you read it; it must be the branch tip."),
+            "provider": _PROVIDER,
+            "sci": _SCI,
+        },
+        ["record_id", "run_id", "provider", "sci"],
+    ),
+    "github_run_cancel": _governed(
+        {
+            "record_id": _str("The task you are delivering."),
+            "run_id": _int("A queued or running run to cancel. A run waiting at an Environment gate is io's and is refused."),
+            "io_word": _bool(
+                "true only when io, or the session coordinating you, told you to cancel this run of the production branch. Send it with head_sha. "
+                "Off the production branch the delivery lease applies and io_word does not stand in for it."
+            ),
+            "head_sha": _str("Required with io_word: the run's head commit (40 hex) as you read it."),
             "provider": _PROVIDER,
             "sci": _SCI,
         },
@@ -898,8 +915,10 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
         {
             "record_id": _str("The task you are delivering."),
             "workflow": _str("Workflow file name such as deploy.yml, or its numeric id (github.run.list shows workflow_file). It needs a workflow_dispatch trigger."),
-            "ref": _str("Branch or tag to run it on, not a commit sha. The production branch is io's and is refused. IAM, governance and infrastructure workflows are io's too (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."),
+            "ref": _str("Branch or tag to run it on, not a commit sha. The production branch needs io_word and head_sha and then a proven gate or io's run_mark (ENC-TSK-U07). IAM, governance and infrastructure workflows are io's (WORKFLOW_IS_IOS); shared-layer-build.yml only with the input dry_run true."),
             "inputs": _obj("Workflow inputs: a flat object of names to string, number or true/false values (at most 25)."),
+            "io_word": _bool("true only when io, or the session coordinating you, told you to dispatch this workflow on the production branch. Send it with head_sha. The desk cannot verify it: it records that you stated it."),
+            "head_sha": _str("Required with io_word: the production branch's tip (40 hex) as you read it; a different tip is refused HEAD_MOVED."),
             "provider": _PROVIDER,
             "sci": _SCI,
         },

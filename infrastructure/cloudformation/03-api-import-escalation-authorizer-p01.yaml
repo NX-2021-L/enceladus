@@ -2112,6 +2112,23 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_rerun
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-U07: github.run.cancel, in checkout_service (desk_runs.py). Route only.
+  RoutePostCheckoutByProjectTaskByTaskIdRunCancel:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/run_cancel
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteOptCheckoutByProjectTaskByTaskIdRunCancel:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/run_cancel
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   RoutePostCheckoutByProjectTaskByTaskIdRunStart:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain
