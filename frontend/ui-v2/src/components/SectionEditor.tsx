@@ -5,12 +5,11 @@ import {
   patchSection,
   isContentHashMismatch,
   isSectionPatchError,
+  SectionPatchError,
   type PatchSectionResponse,
-  type SectionPatchError,
 } from '../api/documentSections'
-import { fetchDocumentManifest } from '../api/documentManifest'
 import { fetchDocumentRecord } from '../api/client'
-import { sliceDocumentSections, type DocumentSection } from '../utils/documentSections'
+import { storedSectionText, type DocumentSection } from '../utils/documentSections'
 import { getViewingUserSub } from '../utils/viewerIdentity'
 import { SectionConflictView } from './SectionConflictView'
 import './documentSections.css'
@@ -50,23 +49,12 @@ function readableSectionError(err: SectionPatchError): string {
   return err.message || `Save failed (${err.code}).`
 }
 
-/** Find the same logical section inside a freshly fetched outline+body. */
-function findCurrentSection(
-  target: DocumentSection,
-  currentSections: DocumentSection[],
-): DocumentSection | undefined {
-  if (target.entry.block_id) {
-    const byBlock = currentSections.find((s) => s.entry.block_id === target.entry.block_id)
-    if (byBlock) return byBlock
-  }
-  return (
-    currentSections.find((s) => s.key === target.key) ??
-    currentSections.find(
-      (s) =>
-        s.entry.ordinal === target.entry.ordinal &&
-        s.entry.heading_path.join(' ') === target.entry.heading_path.join(' '),
-    )
-  )
+const NOT_SENT =
+  'Nothing was saved: the text you opened is not the text stored for this section. Copy your edit, close the editor and reload.'
+
+interface StoredDocument {
+  content?: string
+  content_hash?: string
 }
 
 export function SectionEditor({
@@ -79,6 +67,8 @@ export function SectionEditor({
   onSaved,
 }: SectionEditorProps) {
   const [draft, setDraft] = useState(section.body)
+  // The stored text this edit replaces, as the user saw it.
+  const [replaces, setReplaces] = useState(section.body)
   const [includeHeading, setIncludeHeading] = useState(false)
   const [rebaseHeadings, setRebaseHeadings] = useState(true)
   const [ifMatch, setIfMatch] = useState(ifMatchInitial)
@@ -91,8 +81,17 @@ export function SectionEditor({
     : { heading_path: section.entry.heading_path, ordinal: section.entry.ordinal }
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      patchSection(documentId, {
+    mutationFn: async () => {
+      // ENC-ISS-A04: never send in doubt. What this anchor holds at if_match
+      // must be the text the user opened.
+      const stored = await fetchDocumentRecord<StoredDocument>(documentId)
+      if (stored.content_hash && stored.content_hash !== ifMatch) {
+        throw new SectionPatchError(412, 'CONTENT_HASH_MISMATCH', 'The document changed.')
+      }
+      if (!stored.content_hash || storedSectionText(stored.content ?? '', anchor) !== replaces) {
+        throw new Error(NOT_SENT)
+      }
+      return patchSection(documentId, {
         document_id: documentId,
         project_id: projectId,
         anchor,
@@ -102,7 +101,8 @@ export function SectionEditor({
         include_heading: includeHeading,
         rebase_headings: rebaseHeadings,
         caused_by: getViewingUserSub(),
-      }),
+      })
+    },
     onSuccess: (response) => {
       setIfMatch(response.content_hash)
       onSaved(response)
@@ -125,13 +125,13 @@ export function SectionEditor({
   async function loadConflictState() {
     setLoadingConflict(true)
     try {
-      const [manifest, doc] = await Promise.all([
-        fetchDocumentManifest(documentId),
-        fetchDocumentRecord<{ content?: string }>(documentId),
-      ])
-      const currentSections = sliceDocumentSections(doc.content ?? '', manifest.outline)
-      const match = findCurrentSection(section, currentSections)
-      setConflict({ currentText: match?.body ?? '', currentContentHash: manifest.content_hash })
+      const doc = await fetchDocumentRecord<StoredDocument>(documentId)
+      const currentText = storedSectionText(doc.content ?? '', anchor)
+      if (currentText === null || !doc.content_hash) {
+        setError(readableSectionError(new SectionPatchError(404, 'ANCHOR_NOT_FOUND', '')))
+        return
+      }
+      setConflict({ currentText, currentContentHash: doc.content_hash })
     } catch {
       setError('Could not load the current version for comparison. Close and retry.')
     } finally {
@@ -149,6 +149,7 @@ export function SectionEditor({
     // "Rebase" per AC-3: keep the user's draft untouched, adopt the fresh
     // hash so a subsequent Save can succeed. No content merge happens here.
     setIfMatch(conflict.currentContentHash)
+    setReplaces(conflict.currentText)
     setConflict(null)
   }
 

@@ -5,9 +5,10 @@ ENC-TSK-U25-0C and 0D (ENC-PLN-116 stage S1; build contract DOC-55C8B13918F7 sec
 the storage shapes and the one read of a repository's tracked files.
 
 Everything lives in the existing component registry table. One row per repository holds
-the manifest and one the companion list; neither has ``project_id`` or ``category``, so
-the two indexes never carry them. Nothing here writes: the two ``*_transact_items``
-functions return ``transact_write_items`` entries for the caller's one transaction.
+the manifest, one the companion list and one the scope mode (ENC-TSK-U27-0H, stage S3;
+contract DOC-BAB9E188BDBD section 6); none has ``project_id`` or ``category``, so the two
+indexes never carry them. Nothing here writes: the ``*_transact_items`` functions return
+``transact_write_items`` entries for the caller's one transaction.
 
 The manifest row is the lock. A stored manifest has ``compiled_at``; one compiled here
 because the row is missing has not, and its write is conditioned on the row still not
@@ -17,6 +18,7 @@ existing.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import re
 import urllib.parse
@@ -42,7 +44,27 @@ __all__ = [
     "companion_transact_items",
     "list_tracked_files",
     "github_transport",
+    "SCOPE_MODE_RECORD_KIND",
+    "SCOPE_MODE_ALL",
+    "SCOPE_MODES",
+    "SCOPE_STAGES",
+    "scope_mode_key",
+    "scope_mode_of",
+    "read_scope_mode",
+    "load_scope_mode",
+    "scope_mode_transact_items",
 ]
+
+logger = logging.getLogger()
+
+#: The mode of the scope check, one row per repository (contract DOC-BAB9E188BDBD section 6).
+#: ``*`` is the row for checks that have no repository (tracker.create and tracker.set).
+SCOPE_MODE_RECORD_KIND = "scope_mode"
+SCOPE_MODE_KEY_PREFIX = "ownership-mode#"
+SCOPE_MODE_ALL = "*"
+SCOPE_MODES = ("off", "observe", "enforce")
+SCOPE_STAGES = ("A", "B")
+_DEFAULT_MODE, _DEFAULT_STAGE = "observe", "A"
 
 #: transport(path) -> (status, parsed JSON body) for a GitHub REST GET.
 Transport = Callable[[str], Tuple[int, Any]]
@@ -95,12 +117,12 @@ def _serialize(item: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def is_ownership_row(row: Mapping[str, Any]) -> bool:
-    """Whether a registry row is a manifest or companion row. Every reader of
-    whole-table results skips these. Takes a plain or a DynamoDB-typed item."""
+    """Whether a registry row is a manifest, companion or scope mode row. Every reader
+    of whole-table results skips these. Takes a plain or a DynamoDB-typed item."""
     kind = row.get("record_kind") if row else None
     if isinstance(kind, Mapping):
         kind = kind.get("S")
-    return kind in (MANIFEST_RECORD_KIND, COMPANION_RECORD_KIND)
+    return kind in (MANIFEST_RECORD_KIND, COMPANION_RECORD_KIND, SCOPE_MODE_RECORD_KIND)
 
 
 def _get_row(ddb: Any, table: str, key: str) -> Optional[Dict[str, Any]]:
@@ -199,6 +221,85 @@ def companion_transact_items(
             "repo": before["repo"],
             "version": version + 1,
             "entries": new_entries,
+        }),
+    }
+    if version:
+        put["ConditionExpression"] = "#v = :read_version"
+        put["ExpressionAttributeNames"] = {"#v": "version"}
+        put["ExpressionAttributeValues"] = {":read_version": {"N": str(version)}}
+    else:
+        put["ConditionExpression"] = "attribute_not_exists(component_id)"
+    return [{"Put": put}]
+
+
+def scope_mode_key(repo: str) -> str:
+    return SCOPE_MODE_KEY_PREFIX + repo.lower()
+
+
+def scope_mode_of(row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """{mode, stage, version} of a stored row. A missing row or an unknown value reads as
+    observe, stage A, version 0, so that nothing refuses by accident (R4.6)."""
+    default = {"mode": _DEFAULT_MODE, "stage": _DEFAULT_STAGE, "version": 0}
+    if not row or row.get("record_kind") != SCOPE_MODE_RECORD_KIND:
+        return default
+    if row.get("mode") not in SCOPE_MODES or row.get("stage") not in SCOPE_STAGES:
+        return default
+    try:
+        version = int(row.get("version") or 0)
+    except (TypeError, ValueError):
+        return default
+    return {"mode": row["mode"], "stage": row["stage"], "version": version}
+
+
+def read_scope_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
+    """The stored row, or what a repository with none has (``version`` 0). Raises on a
+    read error: a writer must not take a failed read for a missing row."""
+    row = _get_row(ddb, table, scope_mode_key(repo))
+    if row is None:
+        return {"component_id": scope_mode_key(repo), "record_kind": SCOPE_MODE_RECORD_KIND,
+                "repo": repo, "mode": _DEFAULT_MODE, "stage": _DEFAULT_STAGE, "version": 0}
+    row["version"] = int(row.get("version") or 0)
+    return row
+
+
+def load_scope_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
+    """{mode, stage, version} of one repository. Never raises: a read error is observe."""
+    try:
+        return scope_mode_of(_get_row(ddb, table, scope_mode_key(repo)))
+    except Exception as exc:  # noqa: BLE001 -- contract section 6
+        logger.warning("[SCOPE] error=mode read for %s failed: %s", repo, type(exc).__name__)
+        return scope_mode_of(None)
+
+
+def scope_mode_transact_items(
+    before: Mapping[str, Any],
+    mode: str,
+    stage: str,
+    actor: str,
+    now: str,
+    *,
+    table: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """The put of one mode row. Empty when neither value changes. ``before`` is what
+    ``read_scope_mode`` returned; ``mode`` and ``stage`` are already checked.
+
+    The caller compares ``expected_version`` with ``before['version']`` (412); the
+    condition here covers a write that lands in between.
+    """
+    if (before.get("mode"), before.get("stage")) == (mode, stage):
+        return []
+    version = int(before.get("version") or 0)
+    put: Dict[str, Any] = {
+        "TableName": _table_name(table),
+        "Item": _serialize({
+            "component_id": scope_mode_key(before["repo"]),
+            "record_kind": SCOPE_MODE_RECORD_KIND,
+            "repo": before["repo"],
+            "mode": mode,
+            "stage": stage,
+            "version": version + 1,
+            "updated_at": now,
+            "updated_by": actor,
         }),
     }
     if version:
