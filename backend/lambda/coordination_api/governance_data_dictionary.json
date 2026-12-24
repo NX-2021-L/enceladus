@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.09",
-  "updated_at": "2026-12-24T05:03:00Z",
-  "last_change_summary": "ENC-TSK-U22 (ENC-ISS-976): PUT /api/v1/governance/{file_name} and the MCP server's governance_update tool take if_match, the SHA256 of the live content the writer started from. An update of an existing file without it is refused 428 PRECONDITION_REQUIRED and one whose value is not the live version's is refused 412 PRECONDITION_FAILED; a refusal archives and writes nothing. A new file needs none. The read route returns content_hash, the value to send. governance.resource gains if_match and content_hash.",
+  "version": "2026-12-24.11",
+  "updated_at": "2026-12-24T05:44:42Z",
+  "last_change_summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13025,6 +13025,16 @@
       "version": "2026-12-24.08",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.10",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.11",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
   ]
 }
