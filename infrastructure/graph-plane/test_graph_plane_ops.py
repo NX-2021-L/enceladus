@@ -2425,49 +2425,55 @@ class ExportPageChecksTests(unittest.TestCase):
 class ReadFlipChecksTests(unittest.TestCase):
     """ENC-TSK-T87-0E: the function's read-flip cases as statement-run cases, against canned replies of the function."""
 
-    STATS0 = {"nodes_created": 0, "nodes_deleted": 0, "relationships_created": 0, "relationships_deleted": 0, "properties_set": 0}
+    C0 = {"nodes_created": 0, "nodes_deleted": 0, "relationships_created": 0, "relationships_deleted": 0, "properties_set": 0}
 
-    @classmethod
-    def node(cls, i, k):
-        return {"__t": "node", "id": i, "labels": ["RfA"], "props": {"k": k}}
+    @staticmethod
+    def node(i, k):
+        return {"$graph": "node", "id": i, "labels": ["RfA"], "properties": {"k": k}}
 
-    def _invoke(self, typed=True, version=60003, atomic=True):
-        rel = {"__t": "rel", "id": 5, "type": "RF_REL", "src": 1, "dst": 2, "props": {"w": 2}}
-        state = {"tx": 0}
+    def _invoke(self, typed=True, version=60003, rolled_back=False, stops_at_failure=False, vector_ok=True):
+        rel = {"$graph": "relationship", "id": 5, "type": "RF_REL", "properties": {"w": 2}, "start": 1, "end": 2}
 
         def invoke(p):
             op = p["op"]
             if op == "health":
-                return {"ok": True, "module_version": version}
+                return {"ok": True, "module_version": version, "config": {}}
             if op == "transaction":
-                state["tx"] += 1
-                if state["tx"] == 2:
-                    if atomic:
-                        raise RuntimeError("Division by zero")
-                    state["leak"] = 1
-                    return {"results": [[], []], "stats": self.STATS0}
-                return {"results": [[], []], "stats": dict(self.STATS0, nodes_created=2, relationships_created=1)}
+                ok = {"header": [], "rows": [], "counters": dict(self.C0)}
+                res = [dict(ok, counters=dict(self.C0, nodes_created=2)), dict(ok), {"error": "Division by zero"},
+                       dict(ok, counters=dict(self.C0, relationships_created=1))]
+                if stops_at_failure:
+                    res[3] = {"error": "not run"}
+                return {"results": res, "failed_index": 2}
             c = p["cypher"]
             if c == ops.READ_FLIP_SEED:
-                return {"header": [], "rows": [], "stats": dict(self.STATS0, nodes_created=2, relationships_created=1, properties_set=4)}
+                return {"header": [], "rows": [], "counters": dict(self.C0, nodes_created=2, relationships_created=1, properties_set=4)}
             if c == ops.READ_FLIP_VALUES:
                 a = self.node(1, 1) if typed else "(:RfA {k: 1})"
-                path = {"__t": "path", "nodes": [self.node(1, 1), self.node(2, 2)], "rels": [rel]} if typed else "<path>"
-                return {"header": [], "rows": [[a, rel if typed else "[:RF_REL]", path, 1, [1], {"m": 1}]], "stats": self.STATS0}
+                path = {"$graph": "path", "nodes": [self.node(1, 1), self.node(2, 2)], "relationships": [rel]} if typed else "<path>"
+                return {"header": [], "rows": [[a, rel if typed else "[:RF_REL]", path, 1, [1], {"kind": "node"}]], "counters": dict(self.C0)}
+            if c == ops.READ_FLIP_VECTOR_QUERY:
+                if not vector_ok:
+                    raise RuntimeError("Type mismatch: expected Vector")
+                return {"header": [], "rows": [[1, 0.0], [2, 0.01]], "counters": dict(self.C0)}
             if "count(n)" in c:
-                n = 2 if "RfT" in c else state.get("leak", 0)
-                return {"header": [], "rows": [[n]], "stats": self.STATS0}
-            return {"header": [], "rows": [], "stats": self.STATS0}
+                n = 0 if rolled_back and "RfZ" in c else (1 if "RfZ" in c else 2)
+                return {"header": [], "rows": [[n]], "counters": dict(self.C0)}
+            return {"header": [], "rows": [], "counters": dict(self.C0)}
         return invoke
 
     def cases(self, **kw):
         fn = ops.GraphFunction("gamma", "scratch", invoke=self._invoke(**kw))
         return {c["name"]: c for c in ops.read_flip_checks(fn)}
 
-    def test_all_three_cases_pass_on_a_function_that_does_what_the_task_says(self):
+    NAMES = ["function_health_reports_module_version", "function_transaction_runs_all_and_names_the_first_failure",
+             "function_typed_values_and_counters", "vector_query_with_a_matched_nodes_own_vector"]
+
+    def test_all_cases_pass_on_a_function_that_does_what_the_task_says(self):
         got = self.cases()
-        self.assertEqual(sorted(got), ["function_health_reports_module_version", "function_transaction_keeps_all_or_nothing", "function_typed_values_and_counters"])
-        self.assertTrue(all(c["ok"] and c["required"] for c in got.values()), got)
+        self.assertEqual(sorted(got), self.NAMES)
+        self.assertTrue(all(c["ok"] for c in got.values()), got)
+        self.assertEqual([n for n, c in got.items() if not c["required"]], ["vector_query_with_a_matched_nodes_own_vector"])
 
     def test_a_function_that_still_returns_text_for_graph_values_is_red(self):
         self.assertFalse(self.cases(typed=False)["function_typed_values_and_counters"]["ok"])
@@ -2476,8 +2482,15 @@ class ReadFlipChecksTests(unittest.TestCase):
         self.assertFalse(self.cases(version=None)["function_health_reports_module_version"]["ok"])
         self.assertFalse(self.cases(version=50000)["function_health_reports_module_version"]["ok"])
 
-    def test_a_failing_transaction_that_leaves_a_statement_behind_is_red(self):
-        self.assertFalse(self.cases(atomic=False)["function_transaction_keeps_all_or_nothing"]["ok"])
+    def test_a_transaction_that_stops_at_the_failure_or_rolls_back_is_red(self):
+        self.assertFalse(self.cases(stops_at_failure=True)["function_transaction_runs_all_and_names_the_first_failure"]["ok"])
+        self.assertFalse(self.cases(rolled_back=True)["function_transaction_runs_all_and_names_the_first_failure"]["ok"])
+
+    def test_an_engine_that_refuses_the_vector_query_is_recorded_and_does_not_gate(self):
+        c = self.cases(vector_ok=False)["vector_query_with_a_matched_nodes_own_vector"]
+        self.assertFalse(c["ok"])
+        self.assertFalse(c["required"])
+        self.assertIn("Vector", c["error"])
 
     def test_the_cases_gate_the_statement_run(self):
         from unittest import mock

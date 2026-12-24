@@ -1831,16 +1831,22 @@ REPAIR_REL_PROPERTIES_READ = "MATCH (:`RepairA` {record_id: $a})-[r:`RELATED_TO`
 
 
 READ_FLIP_SEED = ("CREATE (a:RfA {k: 1, title: 't'})-[:RF_REL {w: 2}]->(b:RfA {k: 2})")
-READ_FLIP_VALUES = "MATCH p = (a:RfA {k: 1})-[r:RF_REL]->(b:RfA {k: 2}) RETURN a, r, p, 1 AS one, [a.k] AS ks, {m: a.k} AS mp"
+READ_FLIP_VALUES = "MATCH p = (a:RfA {k: 1})-[r:RF_REL]->(b:RfA {k: 2}) RETURN a, r, p, 1 AS one, [a.k] AS ks, {kind: 'node'} AS mp"
+READ_FLIP_VECTOR_SEED = "CREATE (:RfV {k: 1, embedding: vecf32([0.5, 0.25, 0.125, 1.0])}), (:RfV {k: 2, embedding: vecf32([0.5, 0.25, 0.25, 1.0])})"
+READ_FLIP_VECTOR_INDEX = "CREATE VECTOR INDEX FOR (n:RfV) ON (n.embedding) OPTIONS {dimension: 4, similarityFunction: 'cosine'}"
+# The nearest neighbours of a MATCHED node's own vector, in one statement, read only (the seam asks whether the engine accepts it).
+READ_FLIP_VECTOR_QUERY = ("MATCH (m:RfV {k: 1}) CALL db.idx.vector.queryNodes('RfV', 'embedding', 2, m.embedding) YIELD node, score "
+                          "RETURN node.k AS k, score ORDER BY score")
 
 
 def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
-    """What the read flip needs of the function (ENC-TSK-T87-0E), proven on the engine on the run's scratch key: a node, a relationship and a
-    path come back as tagged values and plain values stay plain; write counters; the module version; an op transaction keeps all its
-    statements, and a failing one leaves nothing of the list behind (read back). These use the function's raw replies, not fn.query."""
+    """What the read flip needs of the function (ENC-TSK-T87-0E), proven on the engine on the run's own scratch key: a node, a relationship and
+    a path come back as marked values ($graph) and plain values, even a map with kind = 'node', stay plain; write counters; the module
+    version; an op transaction answers per statement, runs the statements after a failed one (the engine has no rollback) and names the first
+    failure; and, read only and informative, whether the engine takes a matched node's own vector as the argument of the vector query.
+    These use the function's raw replies, not fn.query."""
     out: List[Dict[str, Any]] = []
-    run_graph = fn.graph
-    key = f"{run_graph}-rf"
+    key = f"{fn.graph}-rf"
 
     def call(op: str, **kw: Any) -> Dict[str, Any]:
         body = fn._invoke({"op": op, "graph": key, **kw})
@@ -1848,29 +1854,27 @@ def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
             raise RuntimeError(f"op {op} did not return an object")
         return body
 
-    def q(cypher: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return call("query", cypher=cypher, params=params or {})
+    def q(cypher: str, params: Optional[Dict[str, Any]] = None, read_only: bool = False) -> Dict[str, Any]:
+        return call("query", cypher=cypher, params=params or {}, read_only=read_only)
 
     def count(label: str) -> int:
-        return int(q(f"MATCH (n:{label}) RETURN count(n) AS c")["rows"][0][0])
+        return int(q(f"MATCH (n:{label}) RETURN count(n) AS c", read_only=True)["rows"][0][0])
 
     def values() -> List[Dict[str, Any]]:
         q("MATCH (n) DETACH DELETE n")
-        seeded = q(READ_FLIP_SEED)
-        read = q(READ_FLIP_VALUES)
-        return [{"seeded": seeded, "read": read}]
+        return [{"seeded": q(READ_FLIP_SEED), "read": q(READ_FLIP_VALUES, read_only=True)}]
 
     def values_ok(r: List[Dict[str, Any]]) -> bool:
         s, rd = r[0]["seeded"], r[0]["read"]
+        a, rel, path = rd["rows"][0][0], rd["rows"][0][1], rd["rows"][0][2]
         row = rd["rows"][0]
-        a, rel, path = row[0], row[1], row[2]
-        return (s["stats"].get("nodes_created") == 2 and s["stats"].get("relationships_created") == 1 and s["stats"].get("properties_set", 0) >= 3
-                and isinstance(a, dict) and a.get("__t") == "node" and a.get("labels") == ["RfA"] and a.get("props", {}).get("k") == 1
-                and isinstance(rel, dict) and rel.get("__t") == "rel" and rel.get("type") == "RF_REL" and rel.get("props", {}).get("w") == 2
-                and isinstance(rel.get("src"), int) and rel.get("src") == a.get("id")
-                and isinstance(path, dict) and path.get("__t") == "path" and [n.get("id") for n in path["nodes"]][0] == a.get("id")
-                and len(path["nodes"]) == 2 and len(path["rels"]) == 1 and path["rels"][0].get("type") == "RF_REL"
-                and row[3] == 1 and row[4] == [1] and row[5] == {"m": 1} and rd["stats"].get("nodes_created") == 0)
+        return (s["counters"].get("nodes_created") == 2 and s["counters"].get("relationships_created") == 1 and s["counters"].get("properties_set", 0) >= 3
+                and isinstance(a, dict) and a.get("$graph") == "node" and a.get("labels") == ["RfA"] and a.get("properties", {}).get("k") == 1 and isinstance(a.get("id"), int)
+                and isinstance(rel, dict) and rel.get("$graph") == "relationship" and rel.get("type") == "RF_REL" and rel.get("properties", {}).get("w") == 2
+                and rel.get("start") == a.get("id") and isinstance(rel.get("end"), int)
+                and isinstance(path, dict) and path.get("$graph") == "path" and len(path["nodes"]) == 2 and len(path["relationships"]) == 1
+                and path["nodes"][0].get("id") == a.get("id") and path["relationships"][0].get("type") == "RF_REL"
+                and row[3] == 1 and row[4] == [1] and row[5] == {"kind": "node"} and rd["counters"].get("nodes_created") == 0)
 
     out.append(_check("function_typed_values_and_counters", READ_FLIP_VALUES, values, values_ok))
 
@@ -1882,22 +1886,31 @@ def read_flip_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
 
     def transaction() -> List[Dict[str, Any]]:
         q("MATCH (n) DETACH DELETE n")
-        kept = call("transaction", statements=[
-            {"cypher": "UNWIND $rows AS r MERGE (n:RfT {k: r.k}) SET n += r.props", "params": {"rows": [{"k": 1, "props": {"a": 1}}, {"k": 2, "props": {"a": 2}}]}},
-            {"cypher": "MATCH (a:RfT {k: $x}), (b:RfT {k: $y}) MERGE (a)-[:RF_T]->(b)", "params": {"x": 1, "y": 2}}])
-        before = count("RfT")
-        failed, error = False, ""
-        try:
-            call("transaction", statements=[{"cypher": "CREATE (:RfZ {k: $x})", "params": {"x": 1}},
-                                            {"cypher": "MATCH (a:RfT {k: $x}) SET a.q = 1 / 0", "params": {"x": 1}}])
-        except Exception as exc:  # noqa: BLE001 - the refusal is what is proven
-            failed, error = True, str(exc)[:200]
-        return [{"kept": kept, "kept_nodes": before, "failed": failed, "error": error, "left_behind": count("RfZ"), "after": count("RfT")}]
+        done = call("transaction", statements=[
+            {"query": "UNWIND $rows AS r MERGE (n:RfT {k: r.k}) SET n += r.props", "params": {"rows": [{"k": 1, "props": {"a": 1}}, {"k": 2, "props": {"a": 2}}]}},
+            {"query": "CREATE (:RfZ {k: $x})", "params": {"x": 1}},
+            {"query": "MATCH (a:RfT {k: $x}) SET a.q = 1 / 0", "params": {"x": 1}},
+            {"query": "MATCH (a:RfT {k: $x}), (b:RfT {k: $y}) MERGE (a)-[:RF_T]->(b)", "params": {"x": 1, "y": 2}}])
+        return [{"done": done, "kept_before": count("RfZ"), "after": count("RfT")}]
 
-    out.append(_check("function_transaction_keeps_all_or_nothing", "op transaction", transaction,
-                      lambda r: r[0]["kept"].get("stats", {}).get("nodes_created") == 2 and r[0]["kept"]["stats"].get("relationships_created") == 1
-                      and len(r[0]["kept"].get("results", [])) == 2 and r[0]["kept_nodes"] == 2
-                      and r[0]["failed"] and r[0]["left_behind"] == 0 and r[0]["after"] == 2))
+    def transaction_ok(r: List[Dict[str, Any]]) -> bool:
+        d = r[0]["done"]
+        res = d.get("results", [])
+        return (len(res) == 4 and d.get("failed_index") == 2 and res[0].get("counters", {}).get("nodes_created") == 2
+                and "error" not in res[0] and "error" not in res[1] and "error" in res[2] and "error" not in res[3]
+                and res[3]["counters"].get("relationships_created") == 1  # the statement after the failed one still ran
+                and r[0]["kept_before"] == 1 and r[0]["after"] == 2)  # and nothing was rolled back (the engine has no rollback)
+
+    out.append(_check("function_transaction_runs_all_and_names_the_first_failure", "op transaction", transaction, transaction_ok))
+
+    def vector() -> List[Dict[str, Any]]:
+        q("MATCH (n) DETACH DELETE n")
+        q(READ_FLIP_VECTOR_SEED)
+        q(READ_FLIP_VECTOR_INDEX)
+        return [q(READ_FLIP_VECTOR_QUERY, read_only=True)]
+
+    out.append(_check("vector_query_with_a_matched_nodes_own_vector", READ_FLIP_VECTOR_QUERY, vector,
+                      lambda r: [x[0] for x in r[0]["rows"]] == [1, 2], required=False))
     try:
         q("MATCH (n) DETACH DELETE n")
     except Exception as exc:  # noqa: BLE001
