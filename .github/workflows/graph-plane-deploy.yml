@@ -129,6 +129,11 @@ on:
         type: string
         required: false
         default: ""
+      updates_digest:
+        description: "ops, repair-from-export only: the digest of the relationship property updates a dry run printed (relationship_property_updates.digest, 64 hex). Empty (default): a writing run writes NO property update and reports them as not_confirmed. Given: a writing run compares it with its own new plan before the first write of any kind and refuses if they differ, or if the plan holds more updates than the evidence lists. Any other command refuses a value here"
+        type: string
+        required: false
+        default: ""
       confirm_graph:
         description: "ops, empty-graph and a writing repair-from-export only: the graph key again (typed twice); the command refuses unless it equals graph. Any other command refuses a value here"
         type: string
@@ -602,6 +607,7 @@ jobs:
       VECTORS: ${{ github.event.inputs.vectors }}
       CONFIRM_GRAPH: ${{ github.event.inputs.confirm_graph }}
       SWITCH_TIME: ${{ github.event.inputs.switch_time }}
+      UPDATES_DIGEST: ${{ github.event.inputs.updates_digest }}
       FLOW_WEIGHT_MODE: ${{ github.event.inputs.flow_weight_mode }}
       TRIAL: ${{ github.event.inputs.trial }}
     steps:
@@ -633,6 +639,13 @@ jobs:
           fi
           if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
             echo "::error::switch_time applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${UPDATES_DIGEST:-}" ]; then
+            echo "::error::updates_digest applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
+          fi
+          if [ -n "${UPDATES_DIGEST:-}" ]; then
+            printf '%s' "${UPDATES_DIGEST}" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::updates_digest must be the 64 hex characters of relationship_property_updates.digest"; exit 1; }
+            if [ "${DRY_RUN}" = "true" ]; then echo "::error::updates_digest is for a writing repair-from-export; a dry run prints the digest and takes none"; exit 1; fi
           fi
           if [ -n "${SWITCH_TIME:-}" ]; then
             printf '%s' "${SWITCH_TIME}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "::error::switch_time must be UTC as YYYYMMDDTHHMMSSZ"; exit 1; }
@@ -679,6 +692,9 @@ jobs:
           fi
           if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
             args+=(--switch-time "${SWITCH_TIME}")
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${UPDATES_DIGEST:-}" ]; then
+            args+=(--updates-digest "${UPDATES_DIGEST}")
           fi
           if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--confirm-graph "${CONFIRM_GRAPH}" --apply)
