@@ -2641,16 +2641,17 @@ def _is_checkout_service_request(event: Optional[Dict]) -> bool:
     return bool(presented and presented == CHECKOUT_SERVICE_KEY)
 
 
-def _is_checkout_service_writer(event: Optional[Dict], claims: Optional[Dict] = None) -> bool:
+def _is_checkout_service_writer(event: Optional[Dict]) -> bool:
     """ENC-TSK-U27-0B: who may write the scope fields and pass a scope latch.
 
-    The gate above, and, while CHECKOUT_SERVICE_KEY is not configured and it lets
-    everyone through, not from a surface the checkout service never uses (a signed-in
-    person, the MCP server).
+    The checkout service's direct invoke, marked by a top-level key of the event, or,
+    while CHECKOUT_SERVICE_KEY is configured, a request that presents it. The shared
+    internal key alone is neither. The older gate above is unchanged and does not decide
+    this while the key is unset.
     """
-    if not _is_checkout_service_request(event):
-        return False
-    return bool(CHECKOUT_SERVICE_KEY) or not component_scope.is_agent_surface(event, claims)
+    if (event or {}).get(component_scope.INTERNAL_CALLER_KEY) == component_scope.CHECKOUT_SERVICE_CALLER:
+        return True
+    return bool(CHECKOUT_SERVICE_KEY) and _is_checkout_service_request(event)
 
 
 def _scope_field_refusal(field: str) -> Dict:
@@ -6797,7 +6798,7 @@ def _handle_update_field(
             rule_citation="ENC-TSK-F41 / DOC-546B896390EA §5",
         )
 
-    if field in component_scope.SCOPE_FIELDS and not _is_checkout_service_writer(event, claims):
+    if field in component_scope.SCOPE_FIELDS and not _is_checkout_service_writer(event):
         return _scope_field_refusal(field)
 
     # ENC-FTR-052: Lesson append-only mutation enforcement
@@ -7024,7 +7025,7 @@ def _handle_update_field(
     # --- ENC-TSK-U27-0G (R4.5): while a scope latch is set, only the checkout service writes
     # fields. Checkout and release stay open, and so does io's signed-in advance above (R4.8).
     if (record_type == "task" and field != "active_agent_session" and item_data.get("scope_latch")
-            and not _is_checkout_service_writer(event, claims)):
+            and not _is_checkout_service_writer(event)):
         _latched = component_scope.latch_refusal(_get_ddb(), COMPONENTS_TABLE, item_data, task_id=record_id)
         if _latched:
             return _error(

@@ -40,33 +40,16 @@ MODE_ALL = "*"
 _MODE_RECORD_KIND = "scope_mode"
 _MODES = ("off", "observe", "enforce")
 
-#: The User-Agent of the MCP server, the surface an agent's tracker.set arrives on.
-MCP_SERVER_USER_AGENT = "enceladus-mcp-server"
+#: The top-level event key, and its value, by which the checkout service marks its direct
+#: Lambda invoke of the tracker (contract section 7). API Gateway builds the event of an
+#: HTTP request, so its caller sets headers, query and body and never a key at the top.
+INTERNAL_CALLER_KEY = "enceladus_internal_caller"
+CHECKOUT_SERVICE_CALLER = "checkout_service"
 
 #: Registry rows that are not components.
 _NOT_A_COMPONENT = ("proposal", "ownership_manifest", "companion_list", _MODE_RECORD_KIND)
 _NOT_LIVE_STATES = frozenset({"proposed", "rejected", "archived"})
 _BATCH_KEYS = 100
-
-
-# ---------------------------------------------------------------------------
-# Who is writing
-# ---------------------------------------------------------------------------
-
-
-def is_agent_surface(event: Optional[Mapping[str, Any]], claims: Optional[Mapping[str, Any]]) -> bool:
-    """Whether a request cannot be the checkout service's: a signed-in person, or the
-    MCP server. Used while CHECKOUT_SERVICE_KEY is not configured, when the key gate
-    lets everyone through. It is a guard rail and not an authentication: a caller that
-    holds the internal key chooses its own User-Agent.
-    """
-    if claims and claims.get("auth_mode") != "internal-key":
-        return True
-    event = event or {}
-    headers = event.get("headers") or {}
-    http = (event.get("requestContext") or {}).get("http") or {}
-    agents = (headers.get("user-agent"), headers.get("User-Agent"), http.get("userAgent"))
-    return any(str(value or "").startswith(MCP_SERVER_USER_AGENT) for value in agents)
 
 
 # ---------------------------------------------------------------------------

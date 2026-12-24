@@ -99,20 +99,31 @@ class FakeDDB:
         return tm._deser_val(self.updates[-1]["ExpressionAttributeValues"][":val"])
 
 
-def event(user_agent=None, key_header=None, context_agent=None):
-    headers = {}
+def event(user_agent=None, key_header=None, headers=None, top=None, **parts):
+    headers = dict(headers or {})
     if user_agent:
         headers["user-agent"] = user_agent
     if key_header:
         headers["x-checkout-service-key"] = key_header
-    http = {"userAgent": context_agent or user_agent or ""}
-    return {"headers": headers, "requestContext": {"http": http}}
+    http = {"userAgent": user_agent or ""}
+    return {"headers": headers, "requestContext": {"http": http}, **parts, **(top or {})}
 
 
+MARKER = {"enceladus_internal_caller": "checkout_service"}
 MCP = event(MCP_UA)
-#: The two ways the checkout service reaches the tracker today, with no key configured.
-CHECKOUT_HTTP = event("Python-urllib/3.12")
-CHECKOUT_DIRECT = event(context_agent="enceladus-checkout-service")
+#: A holder of the shared internal key over HTTP, the checkout service's own HTTP path included.
+SHARED_KEY_HTTP = event("Python-urllib/3.12", headers={"x-coordination-internal-key": "shared"})
+#: The checkout service's direct invoke of the tracker.
+DIRECT = event("enceladus-checkout-service", headers={"x-coordination-internal-key": "shared"}, top=MARKER)
+#: The marker anywhere an HTTP caller can put it, and a top-level key with another value.
+FORGED = (
+    event(headers=MARKER),
+    event(body=json.dumps(MARKER)),
+    event(queryStringParameters=MARKER),
+    {"headers": {}, "requestContext": {"http": {}, **MARKER}},
+    event(top={"enceladus_internal_caller": "someone_else"}),
+    event(top={"enceladus_internal_caller": True}),
+)
 
 
 def body_of(response):
@@ -297,36 +308,40 @@ class FieldsOnlyTheCheckoutServiceWrites(Base):
 
     def test_create_refuses_them_from_anyone(self):
         for field, value in self.VALUES.items():
-            for evt in (MCP, CHECKOUT_HTTP, CHECKOUT_DIRECT):
+            for evt in (MCP, SHARED_KEY_HTTP, DIRECT):
                 response = self.create(evt=evt, **{field: value})
                 self.assertEqual((response["statusCode"], code_of(response)), (400, "RESERVED_FIELD"), field)
         self.assertEqual(self.ddb.puts, [])
 
-    def test_set_refuses_the_mcp_server_and_a_signed_in_person(self):
+    def test_the_marker_is_the_one_the_contract_names(self):
+        self.assertEqual({scope.INTERNAL_CALLER_KEY: scope.CHECKOUT_SERVICE_CALLER}, MARKER)
+
+    def test_set_refuses_everyone_but_the_direct_invoke(self):
         self.ddb.task()
+        callers = [(MCP, INTERNAL), (SHARED_KEY_HTTP, INTERNAL), (event("Mozilla/5.0"), HUMAN),
+                   (None, INTERNAL), *((forged, INTERNAL) for forged in FORGED)]
         for field, value in self.VALUES.items():
-            for evt, claims in ((MCP, INTERNAL), (event(context_agent=MCP_UA), INTERNAL),
-                                (event("Mozilla/5.0"), HUMAN)):
+            for evt, claims in callers:
                 response = self.set(field, value, evt=evt, claims=claims)
-                self.assertEqual((response["statusCode"], code_of(response)), (400, "RESERVED_FIELD"), field)
+                self.assertEqual((response["statusCode"], code_of(response)), (400, "RESERVED_FIELD"),
+                                 (field, evt))
         self.assertEqual(self.ddb.updates, [])
 
-    def test_set_accepts_both_paths_of_the_checkout_service(self):
+    def test_set_accepts_the_direct_invoke(self):
         self.ddb.task()
         for field, value in self.VALUES.items():
-            for evt in (CHECKOUT_HTTP, CHECKOUT_DIRECT):
-                response = self.set(field, value, evt=evt)
-                self.assertEqual(response["statusCode"], 200, (field, response["body"]))
-                self.assertEqual(self.ddb.stored_value(), value, field)
+            response = self.set(field, value, evt=DIRECT)
+            self.assertEqual(response["statusCode"], 200, (field, response["body"]))
+            self.assertEqual(self.ddb.stored_value(), value, field)
 
-    def test_with_the_key_configured_only_its_header_writes_them(self):
+    def test_with_the_key_configured_its_header_writes_them_too(self):
         self.ddb.task()
         with mock.patch.object(tm, "CHECKOUT_SERVICE_KEY", "k1"):
             for field, value in self.VALUES.items():
-                for evt in (CHECKOUT_HTTP, CHECKOUT_DIRECT, event(key_header="wrong"), None):
+                for evt in (SHARED_KEY_HTTP, event(key_header="wrong"), None, *FORGED):
                     self.assertEqual(code_of(self.set(field, value, evt=evt)), "RESERVED_FIELD", field)
-                allowed = self.set(field, value, evt=event(MCP_UA, key_header="k1"))
-                self.assertEqual(allowed["statusCode"], 200, field)
+                for evt in (event(MCP_UA, key_header="k1"), DIRECT):
+                    self.assertEqual(self.set(field, value, evt=evt)["statusCode"], 200, field)
 
     def test_an_escalation_override_never_writes_them(self):
         self.assertLessEqual(set(scope.SCOPE_FIELDS), tm._RESERVED_OVERRIDE_PATHS)
@@ -357,7 +372,8 @@ class Latched(Base):
 
     def test_in_enforce_tracker_set_is_refused_to_everyone_but_the_checkout_service(self):
         self.ddb.mode(REPO, "enforce")
-        for evt, claims in ((MCP, INTERNAL), (event("Mozilla/5.0"), HUMAN)):
+        for evt, claims in ((MCP, INTERNAL), (SHARED_KEY_HTTP, INTERNAL), (event("Mozilla/5.0"), HUMAN),
+                            *((forged, INTERNAL) for forged in FORGED)):
             for field, value in (("priority", "P1"), ("components", ["comp-api"]), ("title", "x")):
                 response = self.set(field, value, evt=evt, claims=claims)
                 self.assertEqual((response["statusCode"], code_of(response)), (409, "SCOPE_LATCHED"), field)
@@ -368,10 +384,9 @@ class Latched(Base):
 
     def test_the_checkout_service_passes_and_clears_it(self):
         self.ddb.mode(REPO, "enforce")
-        for evt in (CHECKOUT_HTTP, CHECKOUT_DIRECT):
-            self.assertEqual(self.set("priority", "P1", evt=evt)["statusCode"], 200)
-            self.assertEqual(self.set("scope_latch", None, evt=evt)["statusCode"], 200)
-            self.assertIsNone(self.ddb.stored_value())
+        self.assertEqual(self.set("priority", "P1", evt=DIRECT)["statusCode"], 200)
+        self.assertEqual(self.set("scope_latch", None, evt=DIRECT)["statusCode"], 200)
+        self.assertIsNone(self.ddb.stored_value())
 
     def test_release_and_checkout_stay_open(self):
         self.ddb.mode(REPO, "enforce")
@@ -415,13 +430,17 @@ class Latched(Base):
 
 
 class ThroughTheRoute(Base):
-    """The same rules through lambda_handler, with the internal key, as the MCP server calls."""
+    """The same rules through lambda_handler, with the shared internal key."""
 
-    def call(self, method, path, body, user_agent=MCP_UA):
+    BASE = "/api/v1/tracker/enceladus/task"
+
+    def call(self, method, path, body, headers=None, top=None, query=None):
         request = {
-            "requestContext": {"http": {"method": method, "userAgent": user_agent}},
+            "requestContext": {"http": {"method": method, "userAgent": MCP_UA}},
             "rawPath": path, "body": json.dumps(body),
-            "headers": {"x-coordination-internal-key": "test-key", "user-agent": user_agent},
+            "headers": {"x-coordination-internal-key": "test-key", **(headers or {})},
+            **({"queryStringParameters": query} if query else {}),
+            **(top or {}),
         }
         with mock.patch.object(tm, "COORDINATION_INTERNAL_API_KEYS", ("test-key",)), \
                 mock.patch.object(tm, "_internal_key_has_scopes", return_value=True), \
@@ -429,19 +448,45 @@ class ThroughTheRoute(Base):
                 mock.patch.object(tm, "_verify_governance_hash", return_value=None):
             return tm.lambda_handler(request, None)
 
+    def patch_field(self, field, value, **kwargs):
+        return self.call("PATCH", f"{self.BASE}/{TASK}",
+                         {"field": field, "value": value, "provider": "codex"}, **kwargs)
+
     def test_create_and_set(self):
         self.ddb.mode("*", "enforce")
         self.ddb.task()
-        base = "/api/v1/tracker/enceladus/task"
-        created = self.call("POST", base, {"title": "t", "acceptance_criteria": [{"description": "x"}],
-                                           "components": ["comp-nowhere"]})
+        created = self.call("POST", self.BASE, {"title": "t", "acceptance_criteria": [{"description": "x"}],
+                                                "components": ["comp-nowhere"]})
         self.assertEqual(code_of(created), "COMPONENT_NOT_REGISTERED", created["body"])
-        changed = self.call("PATCH", f"{base}/{TASK}", {"field": "components", "value": ["comp-nowhere"],
-                                                        "provider": "codex"})
+        changed = self.patch_field("components", ["comp-nowhere"])
         self.assertEqual(code_of(changed), "COMPONENT_NOT_REGISTERED", changed["body"])
-        reserved = self.call("PATCH", f"{base}/{TASK}", {"field": "scope_latch", "value": {},
-                                                         "provider": "codex"})
-        self.assertEqual(code_of(reserved), "RESERVED_FIELD", reserved["body"])
+
+    def test_the_shared_key_over_http_writes_none_of_the_four_fields(self):
+        self.ddb.task()
+        for field, value in FieldsOnlyTheCheckoutServiceWrites.VALUES.items():
+            for kwargs in ({}, {"headers": MARKER}, {"query": MARKER}):
+                response = self.patch_field(field, value, **kwargs)
+                self.assertEqual(code_of(response), "RESERVED_FIELD", (field, response["body"]))
+            in_body = self.call("PATCH", f"{self.BASE}/{TASK}",
+                                {"field": field, "value": value, "provider": "codex", **MARKER})
+            self.assertEqual(code_of(in_body), "RESERVED_FIELD", (field, in_body["body"]))
+        self.assertEqual(self.ddb.updates, [])
+
+    def test_the_shared_key_over_http_does_not_pass_a_latch(self):
+        self.ddb.mode(REPO, "enforce")
+        self.ddb.task(scope_latch=Latched.LATCH)
+        for kwargs in ({}, {"headers": MARKER}, {"query": MARKER}):
+            response = self.patch_field("priority", "P1", **kwargs)
+            self.assertEqual((response["statusCode"], code_of(response)), (409, "SCOPE_LATCHED"),
+                             response["body"])
+        self.assertEqual(self.ddb.updates, [])
+
+    def test_the_direct_event_is_accepted(self):
+        self.ddb.mode(REPO, "enforce")
+        self.ddb.task(scope_latch=Latched.LATCH)
+        for field, value in (("priority", "P1"), ("scope_latch", None), ("scope_corrections", 1)):
+            response = self.patch_field(field, value, top=MARKER)
+            self.assertEqual(response["statusCode"], 200, (field, response["body"]))
 
 
 class Packaging(unittest.TestCase):
