@@ -15,6 +15,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -481,6 +482,8 @@ class KeepSessionCachingTests(_TmpPathsMixin, unittest.TestCase):
 
     def test_fresh_cached_session_is_reused_without_reregistering(self):
         identity = self._credential_bound_identity()
+        # "fresh" must be relative to now: a fixed timestamp expires with its own TTL.
+        identity.sci_issued_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         elr_identity._write_session_cache(identity)  # simulate an earlier --keep-session run
 
         with self._clean_env({"ENCELADUS_AGENT_CREDENTIAL": _credential_json()}):
