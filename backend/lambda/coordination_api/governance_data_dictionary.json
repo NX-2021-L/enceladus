@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.27",
-  "updated_at": "2026-12-24T13:45:00Z",
-  "last_change_summary": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the registry and tracker side of the component scope check, in observe mode unless io sets another. New: the scope mode row of a repository and its route, scope_mode in the ownership read, the four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no mode row nothing is refused except a write of the four new fields.",
+  "version": "2026-12-24.28",
+  "updated_at": "2026-12-24T12:00:00Z",
+  "last_change_summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id).",
   "owners": [
     "enceladus-platform"
   ],
@@ -13289,6 +13289,11 @@
       "version": "2026-12-24.27",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the registry and tracker side of the component scope check, in observe mode unless io sets another. New: the scope mode row of a repository and its route, scope_mode in the ownership read, the four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no mode row nothing is refused except a write of the four new fields."
+    },
+    {
+      "version": "2026-12-24.28",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
     }
   ]
 }
