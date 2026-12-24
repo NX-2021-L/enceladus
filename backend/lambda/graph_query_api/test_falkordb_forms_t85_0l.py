@@ -74,9 +74,9 @@ PRE_SEAM_TYPED_OUT_WEIGHT = (
     "end: endNode(rel).record_id}])[..8] AS path_lists, min(size(r)) AS dist ORDER BY dist ASC "
     "RETURN neighbor, start, path_lists LIMIT $limit")
 
-# the plane script's fixture graph: A-B-C is the short way to C, A-D-C and A-P-C are also two hops
-EDGES = [("RELATES_TO", "A", "B"), ("RELATES_TO", "B", "C"), ("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C"),
-         ("BELONGS_TO", "A", "P"), ("BELONGS_TO", "C", "P")]
+# the plane script's fixture graph: A-B-C and A-P-C are two hops to C, A-D-E is two hops to E
+EDGES = [("RELATES_TO", "A", "B"), ("PARENT_OF", "B", "C"), ("RELATES_TO", "A", "D"), ("RELATES_TO", "D", "E"),
+         ("PARENT_OF", "E", "C"), ("BELONGS_TO", "A", "P"), ("BELONGS_TO", "C", "P")]
 
 
 class Neo4jIsByteForByte(unittest.TestCase):
@@ -150,21 +150,20 @@ class ReferenceSemantics(unittest.TestCase):
 
     def test_both_directions_depth_two(self):
         r = ff.reference_neighbors(EDGES, "A", 2)
-        self.assertEqual({k: v["dist"] for k, v in r.items()}, {"B": 1, "D": 1, "P": 1, "C": 2})
+        self.assertEqual({k: v["dist"] for k, v in r.items()}, {"B": 1, "D": 1, "P": 1, "C": 2, "E": 2})
         self.assertEqual(r["C"]["paths"], {
-            (("RELATES_TO", "A", "B"), ("RELATES_TO", "B", "C")),
-            (("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C")),
+            (("RELATES_TO", "A", "B"), ("PARENT_OF", "B", "C")),
             (("BELONGS_TO", "A", "P"), ("BELONGS_TO", "C", "P"))})
+        self.assertEqual(r["E"]["paths"], {(("RELATES_TO", "A", "D"), ("RELATES_TO", "D", "E"))})
         self.assertEqual(r["B"]["paths"], {(("RELATES_TO", "A", "B"),)})
 
     def test_outgoing_and_typed(self):
         r = ff.reference_neighbors(EDGES, "A", 2, "outgoing", ["RELATES_TO", "PARENT_OF"])
-        self.assertEqual(set(r), {"B", "D", "C"})  # P needs BELONGS_TO; C only through A->B->C (D->C is PARENT_OF out of D)
-        self.assertEqual(r["C"]["paths"], {(("RELATES_TO", "A", "B"), ("RELATES_TO", "B", "C")),
-                                           (("RELATES_TO", "A", "D"), ("PARENT_OF", "D", "C"))})
+        self.assertEqual(set(r), {"B", "D", "C", "E"})  # P needs BELONGS_TO
+        self.assertEqual(r["C"]["paths"], {(("RELATES_TO", "A", "B"), ("PARENT_OF", "B", "C"))})
 
     def test_incoming_and_depth_one(self):
-        self.assertEqual(set(ff.reference_neighbors(EDGES, "C", 1, "incoming")), {"B", "D"})
+        self.assertEqual(set(ff.reference_neighbors(EDGES, "C", 1, "incoming")), {"B", "E"})
         self.assertEqual(set(ff.reference_neighbors(EDGES, "C", 1, "outgoing")), {"P"})
 
     def test_a_relationship_is_never_used_twice(self):
