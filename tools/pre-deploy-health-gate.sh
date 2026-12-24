@@ -378,7 +378,9 @@ fi
 # engine signals it names. A plane that disagrees fails the gate; the negative control proves the gate still bites.
 echo ""
 echo "[CHECK 10/10] Validating the graph engine contract (expected_graph_engine)..."
-GRAPH_ENGINE_ARGS=(--negative-control)
+# ENC-TSK-U61: this gate runs in the compute PLAN job before the change set that moves gamma's graph stage exists, so live gamma may be one
+# stage from the declared stage (--pre-deploy); production stays strict in every mode. The proof after an apply is the tool WITHOUT the flag.
+GRAPH_ENGINE_ARGS=(--negative-control --pre-deploy)
 if aws sts get-caller-identity > /dev/null 2>&1; then
     GRAPH_ENGINE_ARGS+=(--live)
 else
