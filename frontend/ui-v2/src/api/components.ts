@@ -105,6 +105,54 @@ export interface ComponentProposal {
   proposal_status?: string
   approved_component_id?: string
   rejection_reason?: string
+  component_class?: string
+  /* Ownership claims (ENC-TSK-U25-0G; shapes of build contract DOC-55C8B13918F7 section 9). Absent on older proposals. */
+  proposal_type?: 'component' | 'manifest' | string
+  ownership_claims?: string[]
+  changes?: ProposalChange[]
+  repo?: string
+  review?: ProposalReview
+}
+
+export interface ProposalChange {
+  action: 'create' | 'set_claims' | string
+  component_id: string
+  ownership_claims?: string[]
+  display_name?: string
+}
+
+export interface ClaimConflict {
+  claim?: string
+  component_id?: string
+  conflicts_with?: { component_id?: string; claim?: string }
+  message?: string
+  proposal_ref?: string
+}
+
+export interface ProposalReview {
+  commit?: string | null
+  /** repo -> commit read. Empty when every claimed repository is excluded. */
+  commits?: Record<string, string>
+  manifest_hash?: string | null
+  files_total?: number
+  newly_owned_count?: number
+  newly_owned?: { component_id?: string | null; count: number; sample?: string[] }[]
+  released_count?: number
+  unowned_after?: number
+  /** What each set_claims component holds in the repository now (contract section 13.2). Absent on older responses. */
+  claims_before?: Record<string, string[]>
+  conflicts?: ClaimConflict[]
+  pending_conflicts?: ClaimConflict[]
+  warnings?: (string | { message?: string })[]
+  existence?: string | { status?: string; reason?: string }
+  existence_reason?: string
+}
+
+export interface DecisionOutcome {
+  component_id?: string
+  proposal_status?: string
+  repo?: string
+  components?: { component_id: string; action: string }[]
 }
 
 export type ComponentFloor = 'code' | 'external_deploy' | 'documentation'
@@ -112,7 +160,9 @@ export const COMPONENT_ID_PATTERN = /^comp-[a-z0-9][a-z0-9-]*$/
 export const MIN_REJECT_REASON = 10
 
 export type ProposalPayload =
-  | { verdict: 'approve'; component_id: string; required_transition_type: ComponentFloor }
+  | { verdict: 'approve'; component_id: string; required_transition_type: ComponentFloor; ownership_claims?: string[] }
+  /* A repository manifest is one decision (ruling D1): the body names no component. */
+  | { verdict: 'approve'; manifest: true }
   | { verdict: 'reject'; rejection_reason: string }
 
 /** The S82 proposal view uses proposal_ref/display_name and a list for source_paths; map it onto ComponentProposal. */
@@ -146,10 +196,14 @@ export async function decideProposal(
   item: ComponentProposal,
   verdict: Verdict,
   payload: ProposalPayload,
-): Promise<{ component_id?: string; proposal_status?: string }> {
-  const body = verdict === 'approve'
-    ? { component_id: (payload as { component_id: string }).component_id, required_transition_type: (payload as { required_transition_type: string }).required_transition_type }
-    : { rejection_reason: (payload as { rejection_reason: string }).rejection_reason }
+): Promise<DecisionOutcome> {
+  let body: Record<string, unknown>
+  if (payload.verdict === 'reject') body = { rejection_reason: payload.rejection_reason }
+  else if ('manifest' in payload) body = {}
+  else {
+    const { component_id, required_transition_type, ownership_claims } = payload
+    body = { component_id, required_transition_type, ...(ownership_claims?.length ? { ownership_claims } : {}) }
+  }
   const res = await fetch(`${API_BASE}/coordination/components/${encodeURIComponent(item.component_id)}/${verdict}`, {
     method: 'POST',
     credentials: 'include',
@@ -163,7 +217,10 @@ export async function decideProposal(
   if (res.status === 401) throw new SessionExpiredError()
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
-    const message = typeof json.error === 'string' ? json.error : typeof json.message === 'string' ? json.message : `Request failed (${res.status})`
+    // A refusal lists every problem (contract section 6); each message is kept, one per line.
+    const problems = Array.isArray(json.problems) ? (json.problems as { message?: string; code?: string }[]) : []
+    const listed = problems.map((p) => p.message || p.code).filter(Boolean).join('\n')
+    const message = listed || (typeof json.error === 'string' ? json.error : typeof json.message === 'string' ? json.message : `Request failed (${res.status})`)
     const rawFresh = (json.proposal ?? json.current) as Record<string, unknown> | undefined
     const fresh = rawFresh ? toProposal(rawFresh) : undefined
     throw new ApprovalDecisionError<ComponentProposal>(res.status, message, res.status === 412 ? fresh : undefined)
@@ -172,10 +229,27 @@ export async function decideProposal(
   return {
     component_id: (json.approved_component_id ?? c.approved_component_id ?? json.component_id ?? c.component_id) as string | undefined,
     proposal_status: (json.proposal_status ?? c.proposal_status) as string | undefined,
+    repo: json.repo as string | undefined,
+    components: json.components as DecisionOutcome['components'],
   }
 }
 
-export const componentProposalAdapter: ApprovalAdapter<ComponentProposal, ProposalPayload, { component_id?: string; proposal_status?: string }> = {
+export interface ProposalFilesPage {
+  commit?: string
+  files: { path: string; component_id?: string }[]
+  count: number
+  next_cursor?: string | null
+}
+
+/** The full list of files a proposal would newly own, 500 at a time. */
+export function listProposalFiles(ref: string, opts: { componentId?: string; cursor?: string } = {}): Promise<ProposalFilesPage> {
+  const q = new URLSearchParams({ kind: 'ownership', proposal_ref: ref })
+  if (opts.componentId) q.set('component_id', opts.componentId)
+  if (opts.cursor) q.set('cursor', opts.cursor)
+  return getJson<ProposalFilesPage>(`${API_BASE}/coordination/components?${q.toString()}`)
+}
+
+export const componentProposalAdapter: ApprovalAdapter<ComponentProposal, ProposalPayload, DecisionOutcome> = {
   list: () => listPendingProposals(),
   key: (i) => i.component_id,
   version: (i) => i.version,

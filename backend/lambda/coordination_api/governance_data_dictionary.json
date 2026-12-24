@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.22",
-  "updated_at": "2026-12-24T11:50:02Z",
-  "last_change_summary": "ENC-TSK-U25-0J (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg of ENC-TSK-U25-0A to 0H, server half: registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule.",
+  "version": "2026-12-24.23",
+  "updated_at": "2026-12-24T11:57:23Z",
+  "last_change_summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13076,6 +13076,11 @@
       "version": "2026-12-24.22",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U25-0J (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg of ENC-TSK-U25-0A to 0H, server half: registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule."
+    },
+    {
+      "version": "2026-12-24.23",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J."
     }
   ]
 }
