@@ -496,7 +496,7 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertIn("--evidence-sink function", run)
         self.assertNotIn("inputs.plane", run)
         self.assertEqual(mine["Configure AWS credentials (CloudFormation deploy role)"]["with"]["role-to-assume"], "${{ secrets.AWS_CLOUDFORMATION_ROLE_TO_ASSUME }}")
-        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME"})
+        self.assertEqual(set(self.jobs["ops"]["env"]), {"COMMAND", "GRAPH", "DRY_RUN", "VECTORS", "CONFIRM_GRAPH", "TRIAL", "FLOW_WEIGHT_MODE", "SWITCH_TIME", "UPDATES_DIGEST"})
         # every command the workflow offers is a command the script has
         script = (pathlib.Path(__file__).with_name("graph_plane_ops.py")).read_text()
         for command in self.inputs["command"]["options"]:
