@@ -431,3 +431,18 @@ def test_the_shared_sample_file_round_trips_through_the_engine():
 
     c, e, _ = run("health")
     assert e.module_version() == 60003 and e.graph_config("RESULTSET_SIZE") == 10000 and e.graph_config("TIMEOUT_DEFAULT") == 10000
+
+
+def test_a_top_level_error_body_still_raises_with_the_index_although_the_function_does_not_send_one():
+    """The function reports a failed statement as an entry; a top-level error body (with or without failed_index) is not in the shared
+    sample file any more, but the engine keeps refusing it: a failed write must never look successful."""
+    e, _ = engine(lambda op, p: {"error": "constraint", "failed_index": 0, "results": []})
+    with pytest.raises(graph_repo.GraphFunctionError) as exc:
+        e.transaction([("A", {})])
+    assert "statement 0" in str(exc.value)
+    e2, _ = engine(lambda op, p: {"error": "engine unreachable"})
+    with pytest.raises(graph_repo.GraphFunctionError):
+        e2.transaction([("A", {})])
+    e3, _ = engine(lambda op, p: {"error": "engine unreachable"})
+    with pytest.raises(graph_repo.GraphFunctionError):
+        e3.query("RETURN 1")
