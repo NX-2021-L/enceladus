@@ -1,0 +1,311 @@
+{
+ "about": "ENC-TSK-T87-0E/0F: ONE sample file for the graph function reply format (DOC-8522F1D7D3E8, the lead's final format). Both sides test against it: the function's tests must produce these replies for these requests, the seam engine's tests consume them (backend/lambda/graph_sync/test_function_engine_t87_0f.py). Agreed corrections (function side, with the seam lane): headers are the driver's [type, name] pairs; transaction_ok has no failed_index key when nothing failed; there is no top-level transaction error (a failed statement is an entry, the statements after it still run); reply_too_large bytes is the size of the serialised reply.",
+ "cases": [
+  {
+   "name": "query_rows_and_counters",
+   "request": {
+    "op": "query",
+    "graph": "enceladus",
+    "cypher": "MATCH (n:Task) RETURN n.record_id AS rid, n.version_seq AS v",
+    "params": {
+     "project_id": "enceladus"
+    },
+    "read_only": true
+   },
+   "reply": {
+    "header": [
+     [
+      1,
+      "rid"
+     ],
+     [
+      1,
+      "v"
+     ]
+    ],
+    "rows": [
+     [
+      "ENC-TSK-1",
+      3
+     ],
+     [
+      "ENC-TSK-2",
+      5
+     ]
+    ],
+    "counters": {
+     "nodes_created": 0,
+     "nodes_deleted": 0,
+     "relationships_created": 0,
+     "relationships_deleted": 0,
+     "properties_set": 0
+    }
+   },
+   "expect_rows": [
+    {
+     "rid": "ENC-TSK-1",
+     "v": 3
+    },
+    {
+     "rid": "ENC-TSK-2",
+     "v": 5
+    }
+   ],
+   "expect_counters": {
+    "nodes_created": 0
+   }
+  },
+  {
+   "name": "query_graph_values",
+   "request": {
+    "op": "query",
+    "graph": "enceladus",
+    "cypher": "MATCH p=(a)-[r]->(b) RETURN a AS n, r AS r, p AS p, {kind: 'node'} AS plain, [0.5, 0.25] AS v",
+    "params": {},
+    "read_only": true
+   },
+   "reply": {
+    "header": [
+     [
+      1,
+      "n"
+     ],
+     [
+      1,
+      "r"
+     ],
+     [
+      1,
+      "p"
+     ],
+     [
+      1,
+      "plain"
+     ],
+     [
+      1,
+      "v"
+     ]
+    ],
+    "rows": [
+     [
+      {
+       "$graph": "node",
+       "id": 7,
+       "labels": [
+        "Task"
+       ],
+       "properties": {
+        "record_id": "ENC-TSK-1"
+       }
+      },
+      {
+       "$graph": "relationship",
+       "id": 3,
+       "type": "RELATED_TO",
+       "start": 7,
+       "end": 9,
+       "properties": {
+        "weight": 0.5
+       }
+      },
+      {
+       "$graph": "path",
+       "nodes": [
+        {
+         "$graph": "node",
+         "id": 7,
+         "labels": [
+          "Task"
+         ],
+         "properties": {
+          "record_id": "ENC-TSK-1"
+         }
+        },
+        {
+         "$graph": "node",
+         "id": 9,
+         "labels": [
+          "Issue"
+         ],
+         "properties": {
+          "record_id": "ENC-ISS-1"
+         }
+        }
+       ],
+       "relationships": [
+        {
+         "$graph": "relationship",
+         "id": 3,
+         "type": "RELATED_TO",
+         "start": 7,
+         "end": 9,
+         "properties": {
+          "weight": 0.5
+         }
+        }
+       ]
+      },
+      {
+       "kind": "node"
+      },
+      [
+       0.5,
+       0.25
+      ]
+     ]
+    ],
+    "counters": {
+     "nodes_created": 0,
+     "nodes_deleted": 0,
+     "relationships_created": 0,
+     "relationships_deleted": 0,
+     "properties_set": 0
+    }
+   }
+  },
+  {
+   "name": "transaction_ok",
+   "request": {
+    "op": "transaction",
+    "graph": "enceladus",
+    "statements": [
+     {
+      "query": "MERGE (n:Task {record_id: $r}) SET n.title = $t",
+      "params": {
+       "r": "ENC-TSK-1",
+       "t": "x"
+      }
+     },
+     {
+      "query": "RETURN 1 AS one",
+      "params": {}
+     }
+    ]
+   },
+   "reply": {
+    "results": [
+     {
+      "header": [],
+      "rows": [],
+      "counters": {
+       "nodes_created": 1,
+       "nodes_deleted": 0,
+       "relationships_created": 0,
+       "relationships_deleted": 0,
+       "properties_set": 2
+      }
+     },
+     {
+      "header": [
+       [
+        1,
+        "one"
+       ]
+      ],
+      "rows": [
+       [
+        1
+       ]
+      ],
+      "counters": {
+       "nodes_created": 0,
+       "nodes_deleted": 0,
+       "relationships_created": 0,
+       "relationships_deleted": 0,
+       "properties_set": 0
+      }
+     }
+    ]
+   },
+   "expect_results": [
+    [],
+    [
+     {
+      "one": 1
+     }
+    ]
+   ]
+  },
+  {
+   "name": "transaction_entry_error_later_statements_still_ran",
+   "request": {
+    "op": "transaction",
+    "graph": "enceladus",
+    "statements": [
+     {
+      "query": "A",
+      "params": {}
+     },
+     {
+      "query": "B",
+      "params": {}
+     },
+     {
+      "query": "C",
+      "params": {}
+     }
+    ]
+   },
+   "reply": {
+    "results": [
+     {
+      "header": [],
+      "rows": [],
+      "counters": {
+       "nodes_created": 0,
+       "nodes_deleted": 0,
+       "relationships_created": 0,
+       "relationships_deleted": 0,
+       "properties_set": 0
+      }
+     },
+     {
+      "error": "bad statement"
+     },
+     {
+      "header": [],
+      "rows": [],
+      "counters": {
+       "nodes_created": 1,
+       "nodes_deleted": 0,
+       "relationships_created": 0,
+       "relationships_deleted": 0,
+       "properties_set": 0
+      }
+     }
+    ],
+    "failed_index": 1
+   }
+  },
+  {
+   "name": "reply_too_large",
+   "request": {
+    "op": "query",
+    "graph": "enceladus",
+    "cypher": "MATCH (n) RETURN n",
+    "params": {},
+    "read_only": true
+   },
+   "reply": {
+    "error": "reply_too_large",
+    "bytes": 7000000
+   }
+  },
+  {
+   "name": "health",
+   "request": {
+    "op": "health",
+    "graph": "enceladus"
+   },
+   "reply": {
+    "ok": true,
+    "module_version": 60003,
+    "config": {
+     "RESULTSET_SIZE": 10000,
+     "TIMEOUT_DEFAULT": 10000
+    }
+   }
+  }
+ ]
+}

@@ -55,6 +55,12 @@ VECTOR_INDEXES = {
 }
 
 
+# The length of every stored embedding (graph_sync/embedding.py EMBEDDING_DIMENSIONS rejects any other; a test pins the two). FalkorDB has no
+# function for the dimension of a vecf32 value (size() refuses it: "expected List, String, or Null but was VecF32"), so a reader on that
+# engine passes this number where the Neo4j statement computes size(n.embedding).
+EMBEDDING_DIMENSIONS = 256
+
+
 def vector_index_name(label: str, prop: str) -> str:
     try:
         return VECTOR_INDEXES[(label, prop)]
@@ -791,6 +797,427 @@ def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
                                   budget_s=_f("GRAPH_STATS_COMPARE_BUDGET_S", 20.0))
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-0F (ENC-PLN-111 W2.5): the function-backed engine. With the stage falkordb and FALKORDB_FUNCTION_NAME set
+# the readers run on FalkorDB THROUGH the in-network graph function (op query / transaction / health) instead of a direct
+# connection. The engine below is the object io-kit's FalkorDBRepository needs (query, execute, transaction,
+# module_version, graph_config); nothing changes while the stage is neo4j or dual-write because this code is only
+# reached from the falkordb branch of open_repository / bind_repository. Reply shape (DOC-8522F1D7D3E8): rows as
+# header + rows, graph values as {"$graph": "node" | "relationship" | "path", ...} with ids, counters on every reply,
+# {"error": "reply_too_large"} instead of a cut list.
+# ----------------------------------------------------------------------------------------------------------------
+GRAPH_MARKER = "$graph"   # marker key of a graph value in a function reply (DOC-8522F1D7D3E8, the lead's final format)
+MIN_VECTOR_MODULE = 60000
+FUNCTION_CALL_TIMEOUT_S = 15.0   # the engine ends a statement after 10 s on gamma (TIMEOUT_DEFAULT); a call over this raises, it is never cut. Check against each caller's own timeout.
+DEFAULT_RESULT_CAP = 10000        # the engine's own RESULTSET_SIZE default, checked against when the function does not report one
+FUNCTION_PAGE_SIZE = 200         # nodes per vector_neighbors page; setting GRAPH_FUNCTION_PAGE_SIZE (measure on the host)
+_COUNTER_KEYS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class GraphReplyTooLarge(RuntimeError):
+    """A function reply passed the size limit (the function says so, or Lambda refused the payload). Never a cut result."""
+
+
+class GraphFunctionError(RuntimeError):
+    """The graph function (or the engine behind it) answered with an error."""
+
+
+class GraphResultCapReached(RuntimeError):
+    """A read returned as many rows as the engine's RESULTSET_SIZE: the engine may have cut it, so it is an error, not a result."""
+
+
+class GraphPageBudgetExceeded(RuntimeError):
+    """A paged read would start after its time budget; the pages read so far are NOT returned as if complete."""
+
+
+class _GraphNode(dict):
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, props: Dict[str, Any], labels: List[str], ident: Any = None) -> None:
+        super().__init__(props)
+        self.labels = list(labels)
+        self.id = ident
+
+
+class _GraphRel(dict):
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, props: Dict[str, Any], rel_type: str, start: Any, end: Any, ident: Any = None) -> None:
+        super().__init__(props)
+        self.type, self.start_node, self.end_node, self.id = rel_type, start, end, ident
+
+
+class _GraphPath:
+    def __init__(self, nodes: List[Any], relationships: List[Any]) -> None:
+        self.nodes, self.relationships = nodes, relationships
+
+    def __len__(self) -> int:
+        return len(self.relationships)
+
+
+def _value_classes() -> Tuple[Any, Any, Any]:
+    """io-kit's own value classes when its layer is attached (isinstance checks there keep working), else ours."""
+    try:
+        from iokit_graph.seam import NodeValue, PathValue, RelValue  # type: ignore[import-not-found]
+        return NodeValue, RelValue, PathValue
+    except Exception:  # noqa: BLE001 - layer not attached (tests, tools)
+        return _GraphNode, _GraphRel, _GraphPath
+
+
+def decode_graph_value(v: Any) -> Any:
+    """A function-reply value to a contract value. Only a map that carries the marker key "$graph" is a graph value (node:
+    id, labels, properties; relationship: id, type, start, end, properties; path: nodes, relationships in order); any other
+    map, even one with a key "kind" equal to "node", stays a plain map."""
+    if isinstance(v, list):
+        return [decode_graph_value(x) for x in v]
+    if not isinstance(v, dict):
+        return v
+    kind = v.get(GRAPH_MARKER)
+    if kind is None:
+        return {k: decode_graph_value(x) for k, x in v.items()}
+    node_cls, rel_cls, path_cls = _value_classes()
+    props = {k: decode_graph_value(x) for k, x in (v.get("properties") or {}).items()}
+    if kind == "node":
+        return node_cls(props, list(v.get("labels") or []), v.get("id"))
+    if kind == "relationship":
+        return rel_cls(props, v.get("type"), v.get("start"), v.get("end"), v.get("id"))
+    if kind == "path":
+        nodes = [decode_graph_value(n) for n in v.get("nodes") or []]
+        by_id = {n.id: n for n in nodes}
+        rels = []
+        for r in v.get("relationships") or []:
+            rel = decode_graph_value(r)
+            rel.start_node = by_id.get(rel.start_node, rel.start_node)
+            rel.end_node = by_id.get(rel.end_node, rel.end_node)
+            rels.append(rel)
+        return path_cls(nodes, rels)
+    raise GraphFunctionError(f"unknown graph value kind {kind!r}")
+
+
+class _Counters:
+    def __init__(self, raw: Optional[Dict[str, Any]]) -> None:
+        raw = raw or {}
+        for k in _COUNTER_KEYS:
+            setattr(self, k, int(raw.get(k, 0) or 0))
+
+
+class _ExecuteResult:
+    """What FunctionEngine.execute returns: the rows and the write counters (read through getattr by the repository)."""
+
+    def __init__(self, rows: List[Dict[str, Any]], counters: Optional[Dict[str, Any]]) -> None:
+        self.rows = rows
+        self.counters = _Counters(counters)
+        for k in _COUNTER_KEYS:
+            setattr(self, k, getattr(self.counters, k))
+        self.result_set = rows
+
+
+def _header_names(header: Any) -> List[str]:
+    return [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in header or []]
+
+
+def _decode_rows(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows = body.get("rows") or []
+    names = _header_names(body.get("header"))
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append({k: decode_graph_value(v) for k, v in row.items()})
+        else:
+            out.append({n: decode_graph_value(v) for n, v in zip(names, row)})
+    return out
+
+
+class FunctionEngine:
+    """The engine object io-kit's FalkorDBRepository runs over: every call is one invoke of the in-network graph function.
+    No retry (a timed-out or failed call raises: a read is never repeated behind the caller's back), each call times out
+    after ``call_timeout_s``. ``last_response_bytes`` is the size of the last reply."""
+
+    def __init__(self, function_name: str, graph: str, *, client: Any = None, call_timeout_s: float = FUNCTION_CALL_TIMEOUT_S,
+                 endpoint_url: Optional[str] = None) -> None:
+        self.function_name = function_name
+        self.graph = graph
+        self.name = graph
+        self._client = client
+        self._timeout_s = float(call_timeout_s)
+        self._endpoint_url = endpoint_url
+        self._health: Optional[Dict[str, Any]] = None
+        self.last_response_bytes = 0
+
+    # -- transport --
+    def _lambda(self) -> Any:
+        if self._client is None:
+            import boto3
+            from botocore.config import Config
+
+            kwargs: Dict[str, Any] = {"config": Config(retries={"total_max_attempts": 1}, read_timeout=max(self._timeout_s, 0.5),
+                                                       connect_timeout=min(max(self._timeout_s, 0.5), 2.0))}
+            if self._endpoint_url:
+                kwargs["endpoint_url"] = self._endpoint_url
+            self._client = boto3.client("lambda", **kwargs)
+        return self._client
+
+    def _invoke(self, op: str, **fields: Any) -> Dict[str, Any]:
+        payload = json.dumps(dict(fields, op=op), default=str).encode()
+        resp = self._lambda().invoke(FunctionName=self.function_name, InvocationType="RequestResponse", Payload=payload)
+        raw = resp["Payload"].read() if hasattr(resp.get("Payload"), "read") else resp.get("Payload")
+        raw = raw or b"{}"
+        self.last_response_bytes = len(raw)
+        if resp.get("FunctionError"):
+            text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            if "payload size exceeded" in text.lower() or "response size" in text.lower():  # Lambda's own limit, not a name of ours
+                raise GraphReplyTooLarge(f"graph function reply passed the invoke limit: {text[:200]}")
+            raise GraphFunctionError(f"graph function error: {text[:300]}")
+        body = json.loads(raw)
+        if isinstance(body, dict) and body.get("error"):
+            if body.get("error") == "reply_too_large":
+                raise GraphReplyTooLarge(f"graph function reply too large ({body.get('bytes')} bytes); use a smaller page")
+            raise GraphFunctionError(f"graph function error: {str(body.get('error'))[:300]} "
+                                     f"(statement {body.get('failed_index')})" if "failed_index" in body else
+                                     f"graph function error: {str(body.get('error'))[:300]}")
+        return body if isinstance(body, dict) else {"rows": body}
+
+    # -- the five engine methods --
+    def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> _ExecuteResult:
+        # An embedding assignment is stored as vecf32(...) on FalkorDB, as the dual-write replay does (a plain list is an ordinary array that
+        # no vector index sees); every other statement is sent unchanged.
+        body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only))
+        return _ExecuteResult(_decode_rows(body), body.get("counters"))
+
+    def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
+        rows = self.execute(q, params, read_only=read_only).rows
+        cap = self.result_cap()
+        if cap and len(rows) >= cap:
+            raise GraphResultCapReached(f"a read returned {len(rows)} rows, the engine's RESULTSET_SIZE ({cap}): it may be cut")
+        return rows
+
+    def result_cap(self) -> Optional[int]:
+        """RESULTSET_SIZE as the function reports it (health config); -1 or 0 = unlimited (None here). Unknown is NOT 'no
+        check': when health gives no value the optional setting GRAPH_FUNCTION_RESULT_CAP, else the engine's own default
+        10000, is checked against."""
+        try:
+            v = self.graph_config("RESULTSET_SIZE")
+            if v is None:
+                v = os.environ.get("GRAPH_FUNCTION_RESULT_CAP", DEFAULT_RESULT_CAP)
+            v = int(v)
+        except (TypeError, ValueError):
+            v = DEFAULT_RESULT_CAP
+        return v if v > 0 else None
+
+    def transaction(self, statements: Iterable[Tuple[str, Dict[str, Any]]]) -> List[List[Dict[str, Any]]]:
+        stmts = [{"query": to_secondary_dialect(q), "params": p or {}} for q, p in statements]
+        if not stmts:
+            return []
+        body = self._invoke("transaction", graph=self.graph, statements=stmts)
+        if body.get("failed_index") is not None:
+            raise GraphFunctionError(f"graph function error in transaction statement {body.get('failed_index')}: "
+                                     f"{str(body.get('error') or 'failed')[:300]}")
+        results = body.get("results")
+        if not isinstance(results, list) or len(results) != len(stmts):
+            raise GraphFunctionError("graph function transaction reply does not hold one result per statement")
+        out: List[List[Dict[str, Any]]] = []
+        for i, r in enumerate(results):
+            if isinstance(r, dict) and r.get("error"):  # the function reports the first failure and does not raise; so do we
+                raise GraphFunctionError(f"graph function error in transaction statement {i}: {str(r['error'])[:300]}")
+            out.append(_decode_rows(r) if isinstance(r, dict) else [{k: decode_graph_value(v) for k, v in row.items()} for row in r])
+        return out
+
+    def _health_body(self) -> Dict[str, Any]:
+        if self._health is None:
+            self._health = self._invoke("health", graph=self.graph)
+        return self._health
+
+    def module_version(self) -> Optional[int]:
+        """The engine module's integer version (60003 for 6.0.3) as the function's health reports it; None when unknown."""
+        v = self._health_body().get("module_version")
+        try:
+            return int(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def graph_config(self, name: str) -> Any:
+        """A server setting from the function's health reply (config: RESULTSET_SIZE, TIMEOUT_DEFAULT); None when absent."""
+        return (self._health_body().get("config") or {}).get(name)
+
+    def ping(self) -> None:
+        self._health = None
+        self._invoke("health", graph=self.graph)
+
+    def verify_connectivity(self) -> None:
+        """Same name the callers use on a driver (the per-container liveness check): one op health call."""
+        self.ping()
+
+    def close(self) -> None:
+        self._client = None
+
+
+def _ident(name: str) -> str:
+    if not _IDENT_RE.match(str(name)):
+        raise ValueError(f"not a label or property name: {name!r}")
+    return str(name)
+
+
+def _result_cap_of(engine: Any) -> Optional[int]:
+    cap = engine.result_cap() if hasattr(engine, "result_cap") else None
+    return cap if cap and cap > 0 else None
+
+
+def function_engine_stage() -> bool:
+    """True only for GRAPH_ENGINE=falkordb with FALKORDB_FUNCTION_NAME set: the one condition under which a caller takes the
+    function-backed engine (ENC-TSK-T87-0F). neo4j, dual-write and unset are False, so nothing changes for them."""
+    return os.environ.get("GRAPH_ENGINE", "").strip().lower() == "falkordb" and bool(
+        os.environ.get("FALKORDB_FUNCTION_NAME", "").strip())
+
+
+def function_engine_of(repo: Any) -> Optional["FunctionEngine"]:
+    """The FunctionEngine a repository runs over, or None (Neo4j family, direct FalkorDB connection, any other)."""
+    eng = getattr(repo, "engine", None)
+    return eng if isinstance(eng, FunctionEngine) else None
+
+
+def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param: str, cursor_column: str, page_size: int,
+               start: Any, deadline: Optional[float] = None, advance: Optional[Callable[[Any], Any]] = None) -> Iterable[List[Dict[str, Any]]]:
+    """Yield the pages of a read whose statement orders by ``cursor_column`` and takes ``$cursor_param`` (rows strictly after
+    it) and LIMIT ``page_size`` itself. ``start`` is required and must not be None (in Cypher ``x > null`` is null: no rows,
+    and the read would end as if complete). The cursor column MUST be unique per row (for the edges of the projection load
+    the edge id, not the source id): rows with the same value would be lost at a page border. Stops when a page is short;
+    engine.query raises when a page reaches the engine's row cap (a page cut by the cap would look like the last page).
+    A page that would start after ``deadline`` (perf_counter) raises GraphPageBudgetExceeded: a paged read is complete or
+    it fails, never silently partial."""
+    if start is None:
+        raise ValueError("paged_rows needs a start value for the cursor (None would read no rows)")
+    cursor = start
+    while True:
+        if deadline is not None and time.perf_counter() >= deadline:
+            raise GraphPageBudgetExceeded("paged read ran out of time")
+        rows = engine.query(query, dict(params, **{cursor_param: cursor}), read_only=True)
+        if rows:
+            yield rows
+        if len(rows) < page_size:
+            return
+        cursor = rows[-1][cursor_column]
+        if advance is not None:  # for a statement that reads ">= $cursor" (an engine id: "id(x) > negative" wraps on FalkorDB)
+            cursor = advance(cursor)
+
+
+NEIGHBORS_PAGE_QUERY = (
+    "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL AND n.superseded_by IS NULL AND n.record_id > $after AND n.record_id <= $last "
+    "WITH n "
+    "CALL db.idx.vector.queryNodes('{label}', '{prop}', $fetch, n.{prop}) YIELD node AS m, score "
+    "WITH n, m, score WHERE m.project_id = $pid AND m.superseded_by IS NULL AND m.record_id <> n.record_id "
+    "AND (1.0 - score / 2.0) >= $thr "
+    "WITH n, m, score ORDER BY n.record_id, score ASC "
+    "WITH n, collect({{b: m.record_id, s: 1.0 - score / 2.0, bts: m.created_at}})[0..$k] AS hits "
+    "UNWIND hits AS h RETURN n.record_id AS a, h.b AS b, h.s AS score, n.created_at AS a_ts, h.bts AS b_ts "
+    "ORDER BY a, score DESC"
+)
+# one page of nodes per statement; the page's anchor ids come back through a_ts-free count query below
+NEIGHBORS_CURSOR_QUERY = (
+    "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL AND n.superseded_by IS NULL AND n.record_id > $after "
+    "RETURN n.record_id AS rid ORDER BY rid LIMIT $page"
+)
+
+
+class _FunctionRepositoryMixin:
+    """Overrides for io-kit's FalkorDBRepository when its engine is a FunctionEngine."""
+
+    def verify_connectivity(self) -> None:
+        self.engine.ping()
+
+    def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        try:
+            self.engine.ping()
+            return {"engine": self.engine_name, "healthy": True, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+        except Exception as exc:  # noqa: BLE001 - a probe reports, never raises
+            return {"engine": self.engine_name, "healthy": False, "error": str(exc),
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+    def _function_vector_check(self) -> None:
+        v = self.engine.module_version()
+        if v is None or v < MIN_VECTOR_MODULE:
+            raise UnsupportedOnEngine(f"vector queries need the FalkorDB graph module 6.0 or later; "
+                                      f"this engine reports {v if v is not None else 'no readable version'}")
+
+    def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *, project_id: str,
+                         deadline: Optional[float] = None, page_size: Optional[int] = None) -> List[Any]:
+        """For every live node of ``label`` in ``project_id`` with a ``prop`` vector: its k nearest other live nodes of the
+        same project with score >= threshold (score = 1 - cosine distance / 2, the Neo4j scale). Rows a, b, score, a_ts,
+        b_ts. ONE statement per page of nodes: the vector index runs inside the engine per node, no embedding leaves it
+        (io-kit 0.4.0 reads every embedding and runs one function call per node; that cannot work through the function).
+        The index returns k * 5 + 20 (at most 1000) candidates per node before the project and superseded filters."""
+        self._function_vector_check()
+        label_i, prop_i, k = _ident(label), _ident(prop), int(k)
+        if k < 1:
+            return []
+        if hasattr(self, "flush"):
+            self.flush()
+        cap = _result_cap_of(self.engine)
+        try:
+            default_page = int(os.environ.get("GRAPH_FUNCTION_PAGE_SIZE", FUNCTION_PAGE_SIZE))
+        except ValueError:
+            default_page = FUNCTION_PAGE_SIZE
+        page = int(page_size or default_page)
+        page = max(1, min(page, (cap - 1) // k)) if cap else max(1, page)  # a page of rows below the cap: a full cap is an error
+        statement = NEIGHBORS_PAGE_QUERY.format(label=label_i, prop=prop_i)
+        out: List[Dict[str, Any]] = []
+        after = ""
+        while True:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise GraphPageBudgetExceeded("vector_neighbors ran out of time; the pages read so far are not a result")
+            # the page's last node id (the cursor) is needed even when no pair passes the threshold
+            ids = self.engine.query(NEIGHBORS_CURSOR_QUERY.format(label=label_i, prop=prop_i),
+                                    {"pid": project_id, "after": after, "page": page}, read_only=True)
+            if not ids:
+                break
+            last = ids[-1]["rid"]
+            # the pair statement takes the page's border, not a limit: a node written between the two reads cannot move it
+            rows = self.engine.query(statement, {"pid": project_id, "after": after, "last": last, "fetch": min(k * 5 + 20, 1000),
+                                                 "thr": float(threshold), "k": k}, read_only=True)
+            for r in rows:
+                out.append({"a": r["a"], "b": r["b"], "score": float(r["score"]), "a_ts": r.get("a_ts"), "b_ts": r.get("b_ts")})
+            if len(ids) < page:
+                break
+            after = last
+        try:
+            from iokit_graph.seam import wrap_rows  # type: ignore[import-not-found]
+            return wrap_rows(out)
+        except Exception:  # noqa: BLE001
+            return out
+
+
+def function_engine_from_env(creds: Optional[Dict[str, str]] = None, *, client: Any = None) -> Optional[FunctionEngine]:
+    """The function-backed engine the caller's settings name, or None (no function configured: the direct connection of the
+    layer is used as before). Settings: FALKORDB_FUNCTION_NAME (the function), GRAPH_DUAL_WRITE_GRAPH or FALKORDB_GRAPH
+    (the graph key), GRAPH_FUNCTION_CALL_TIMEOUT_S (optional, default 25)."""
+    fn = (os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
+    graph = (os.environ.get("GRAPH_DUAL_WRITE_GRAPH") or os.environ.get("FALKORDB_GRAPH") or (creds or {}).get("FALKORDB_GRAPH") or "").strip()
+    if not fn and not graph:
+        return None
+    if not fn:
+        # a graph key alone is a valid setting for the kit's direct connection, but only together with its URL
+        if (creds or {}).get("FALKORDB_URL") or os.environ.get("FALKORDB_URL"):
+            return None
+        raise GraphEngineUnavailable("a graph key is set without FALKORDB_FUNCTION_NAME and without FALKORDB_URL: "
+                                     "neither the function nor the direct connection can be used")
+    if not graph:  # a function name without a graph key is a wrong setting, never a silent fall back
+        raise GraphEngineUnavailable("function-backed engine: GRAPH_DUAL_WRITE_GRAPH (or FALKORDB_GRAPH) is not set")
+    try:
+        timeout = float(os.environ.get("GRAPH_FUNCTION_CALL_TIMEOUT_S", FUNCTION_CALL_TIMEOUT_S))
+    except ValueError:
+        timeout = FUNCTION_CALL_TIMEOUT_S
+    return FunctionEngine(fn, graph, client=client, call_timeout_s=timeout)
+
+
+def _with_function_overrides(repo: Any) -> Any:
+    """Give the layer's repository (over a FunctionEngine) the function overrides, in place (same object, new class)."""
+    cls = type(repo)
+    if not issubclass(cls, _FunctionRepositoryMixin):
+        repo.__class__ = type(f"Function{cls.__name__}", (_FunctionRepositoryMixin, cls), {})
+    return repo
+
+
 class _RecordingTx:
     """Transaction proxy that records every ``run`` while passing it through unchanged."""
 
@@ -996,7 +1423,8 @@ def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
         repo_options.pop("time_left_ms", None)
-        return _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
+        repo = _falkordb_layer().bind_repository(handle, engine=engine, **repo_options)
+        return _with_function_overrides(repo) if isinstance(handle, FunctionEngine) else repo
     raise GraphEngineUnavailable(f"no repository binding for engine {which!r}")
 
 
@@ -1033,6 +1461,10 @@ def open_repository(creds: Dict[str, str], *, engine: Optional[str] = None,
     if which == "falkordb":
         repo_options.pop("on_secondary", None)
         repo_options.pop("time_left_ms", None)
+        fe = function_engine_from_env(creds)
+        if fe is not None:  # ENC-TSK-T87-0F: the caller's settings name the in-network function: no direct connection
+            repo = _falkordb_layer().bind_repository(fe, engine=engine, **repo_options)
+            return _with_function_overrides(repo)
         return _falkordb_layer().open_repository(creds, engine=engine, driver_options=driver_options,
                                                  **repo_options)
     raise GraphEngineUnavailable(f"unknown graph engine {which!r}")

@@ -75,3 +75,28 @@
 .ev2-own__h3{margin:8px 0 4px;font-size:var(--text-row)}
 .ev2-own__lost{border-left:3px solid var(--danger);padding-left:8px}
 .ev2-own__none{color:var(--danger);font-size:var(--text-row)}
+
+/* ENC-TSK-U28-0G: scope check card */
+.ev2-scope{border:1px solid var(--border);border-radius:6px;margin:0 0 20px;background:var(--surface)}
+.ev2-scope>summary{min-height:44px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:6px 12px;cursor:pointer}
+.ev2-scope>summary::before{content:'▸';color:var(--text-dim)}
+.ev2-scope[open]>summary::before{content:'▾'}
+.ev2-scope__title{font-weight:600;color:var(--text)}
+.ev2-scope__body{padding:0 12px 12px;display:flex;flex-direction:column;gap:10px}
+.ev2-scope__rows{list-style:none;margin:0;padding:0}
+.ev2-scope__row{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between;padding:8px 0;border-top:1px solid var(--border)}
+.ev2-scope__repo{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 240px;overflow-wrap:anywhere}
+.ev2-scope__name{font-family:var(--font-mono,monospace);font-size:var(--text-row);color:var(--text)}
+.ev2-scope__mode{font-size:var(--text-xs);color:var(--text-dim)}
+.ev2-scope__mode[data-mode='enforce']{color:var(--danger);font-weight:600}
+.ev2-scope button{min-height:44px}
+.ev2-scope__choices{border:0;margin:0 0 12px;padding:0;display:flex;flex-direction:column;gap:4px}
+.ev2-scope__choices legend{padding:0 0 4px;font-weight:600}
+.ev2-scope__choice{display:flex;gap:10px;align-items:center;min-height:44px;cursor:pointer}
+.ev2-scope__choice input{flex:none;width:20px;height:20px;accent-color:var(--accent)}
+.ev2-scope__note{display:block;font-size:var(--text-xs);color:var(--text-dim)}
+.ev2-scope__first{margin:0 0 6px}
+.ev2-scope__notice{flex:1 0 100%}
+.ev2-scope__choices+.ev2-alert{margin-bottom:12px}
+.ev2-scope__file{display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border)}
+.ev2-scope__file:last-of-type{border-bottom:0}

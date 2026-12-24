@@ -532,21 +532,9 @@ def _message_of(req: Request, task_id: str, provider: str) -> str:
     return f"{text}\n\nEnceladus-Task: {task_id}\nEnceladus-Session: {provider}\n"
 
 
-def _branch_prefix(task_id: str) -> str:
-    return "agent/" + task_id.strip().lower()
-
-
-def _name_is_this_tasks(branch: str, task_id: str, task: Mapping[str, Any]) -> bool:
-    """agent/<task id, lower case> then the end or '-'. A parent's id is a prefix of its children's, so a branch that
-    belongs to one of the task's own children (by the task's subtask_ids) is not this task's."""
-    prefix = _branch_prefix(task_id)
-    if not (branch == prefix or branch.startswith(prefix + "-")):
-        return False
-    for child in task.get("subtask_ids") or []:
-        c = _branch_prefix(str(child))
-        if branch == c or branch.startswith(c + "-"):
-            return False
-    return True
+# One rule for whose branch it is, shared with pr_open and pr_update into the production branch (ENC-TSK-U07-0S).
+_branch_prefix = _dw.branch_prefix
+_name_is_this_tasks = _dw.is_own_branch
 
 
 def _branch_rule(task_id: str) -> str:

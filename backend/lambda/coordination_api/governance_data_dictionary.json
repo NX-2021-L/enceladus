@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.30",
-  "updated_at": "2026-12-24T20:15:00Z",
-  "last_change_summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key.",
+  "version": "2026-12-24.35",
+  "updated_at": "2026-12-24T22:00:00Z",
+  "last_change_summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3712,6 +3712,15 @@
         "ownership_claims_updated_by": {
           "type": "string",
           "definition": "The human decider who last wrote ownership_claims; server set."
+        },
+        "required_checks": {
+          "type": "array",
+          "item_type": "string",
+          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it.",
+          "usage_guidance": "Set it only where the repository has the workflow, and run that workflow on every pull request (no path filter), or tasks of the component cannot advance once the check enforces.",
+          "example": [
+            "NX-2021-L/intelligence:.github/workflows/design-fidelity.yml"
+          ]
         }
       }
     },
@@ -3767,7 +3776,7 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
         },
         "scope_mode": {
           "type": "object",
@@ -11222,11 +11231,11 @@
       "fields": {
         "route": {
           "type": "string",
-          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen | pr_ready | pr_label. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (merge only, sent together; see merge_on_io_word)."
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen | pr_ready | pr_label. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (sent together: merge, see merge_on_io_word; open and pr_update, see production_text_on_io_word; ready and label)."
         },
         "caller_checks": {
           "type": "array",
-          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo, else the project's one writable entry, else (several writable entries) the one the project record's repo field names, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease, EXCEPT for pr_open, pr_update and pr_ready of the calling task's own pull request into the working branch, which need no lease and do not read the route (ENC-TSK-U07-0N, G7; the production-base refusal below still applies to both) (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
+          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo, else the project's one writable entry, else (several writable entries) the one the project record's repo field names, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease, EXCEPT for pr_open, pr_update and pr_ready of the calling task's own pull request into the working branch, which need no lease and do not read the route (ENC-TSK-U07-0N, G7; the production-base refusal below still applies to both) (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; open and pr_update of the task's own pull request pass on io's stated word, see production_text_on_io_word; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
         },
         "pr_open": {
           "type": "object",
@@ -11254,7 +11263,7 @@
         },
         "pr_update": {
           "type": "object",
-          "definition": "ENC-TSK-T66-0Q. PATCHes the task's own open pull request (matched by the task's current CCI or one it held before; same caller checks as pr_update_branch; production base refused 403 PRODUCTION_IS_IOS; not open 409 NOT_OPEN). The body is the desk's block (task id, task title, the current CCI, deploy target, session, between <!-- enceladus-desk:begin --> and <!-- enceladus-desk:end -->) followed by the agent's text. With description the agent's text is the description; without it the existing text below the block stays (a body with no block keeps all its text, with this task's older CCIs replaced by the current one). With neither title nor description only the block is refreshed. Nothing is sent when nothing changes (updated false). Checked before any GitHub call: title one line, at most 200 characters, not empty; description at most 20000 characters; text shaped like a credential (the scrub patterns of the read side) is refused 422 TEXT_LOOKS_LIKE_A_SECRET, naming the field and never echoing the match; a CCI in the text that is not the task's current one is refused 422 TEXT_HAS_OTHER_CCI; over the limit 422 TEXT_TOO_LONG. The answer carries updated, title_set, description_set, cci_refreshed and no title or body. A body written before the block existed keeps every line the agent wrote below the new block; the old header lines (task heading, task title, Deploy target, Opened through the Enceladus desk) and every line holding a CCI this task has held are dropped. open's refresh (a PR already open with an older CCI) replaces only the CCI. An older CCI matches only when the checkout service's token record says it was issued to this project and task (a history line, even one copying the service's sentence, never counts)."
+          "definition": "ENC-TSK-T66-0Q. PATCHes the task's own open pull request (matched by the task's current CCI or one it held before; same caller checks as pr_update_branch; production base refused 403 PRODUCTION_IS_IOS without io's stated word, see production_text_on_io_word; not open 409 NOT_OPEN). The body is the desk's block (task id, task title, the current CCI, deploy target, session, between <!-- enceladus-desk:begin --> and <!-- enceladus-desk:end -->) followed by the agent's text. With description the agent's text is the description; without it the existing text below the block stays (a body with no block keeps all its text, with this task's older CCIs replaced by the current one). With neither title nor description only the block is refreshed. Nothing is sent when nothing changes (updated false). Checked before any GitHub call: title one line, at most 200 characters, not empty; description at most 20000 characters; text shaped like a credential (the scrub patterns of the read side) is refused 422 TEXT_LOOKS_LIKE_A_SECRET, naming the field and never echoing the match; a CCI in the text that is not the task's current one is refused 422 TEXT_HAS_OTHER_CCI; over the limit 422 TEXT_TOO_LONG. The answer carries updated, title_set, description_set, cci_refreshed and no title or body. A body written before the block existed keeps every line the agent wrote below the new block; the old header lines (task heading, task title, Deploy target, Opened through the Enceladus desk) and every line holding a CCI this task has held are dropped. open's refresh (a PR already open with an older CCI) replaces only the CCI. An older CCI matches only when the checkout service's token record says it was issued to this project and task (a history line, even one copying the service's sentence, never counts)."
         },
         "pr_close": {
           "type": "object",
@@ -11272,9 +11281,13 @@
           "type": "object",
           "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G2). Adds (default) or removes (remove true) exactly one of the labels in ALLOWED_LABELS, cost-approved and cost-approved-prod, on an open pull request of the caller's repo, through a token with pull_requests write and nothing else (LABEL_PERMISSIONS). Any other label name is refused 403 LABEL_NOT_ALLOWED before any call; the call is refused 403 LABEL_NEEDS_IO_WORD unless io_word true with a head_sha equal to the live head is sent (always, also on the task's own pull request); the audit line '[IO-WORD-LABEL] ...' is written on the caller's task before the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Removing a label that is not there is a quiet success (already_absent true). The answer names only allow-listed labels."
         },
+        "production_text_on_io_word": {
+          "type": "behavior",
+          "definition": "ENC-TSK-U07-0S (ENC-ISS-A16). pr_open and pr_update with io_word true and head_sha (40 hex, the head the caller read) reach the production branch, for the calling task's own pull request and nothing else: deploy_target prod (403 PRODUCTION_IS_IOS otherwise), the task's own agent branch, agent/<task id lower case> or that plus -<slug>, in the task's repo and not one of a child task (403 PR_NOT_THIS_TASKS), the task's validated commit equal to head_sha and to the live head (409 HEAD_MOVED), and, for a pull request that exists, a CCI issued to this task (403 PR_NOT_THIS_TASKS, 409 PR_EXISTS on open). The caller states that io, or the session coordinating it, said so; the desk cannot verify that and records that it was stated, never io's words. A half-formed pair is 400 INVALID_INPUT before any read. Right before the write to GitHub, one worklog line '[INFO] [IO-WORD-OPEN] ...' or '[INFO] [IO-WORD-UPDATE] ...' goes on the caller's task; if it cannot be written nothing is sent (503 AUDIT_WRITE_FAILED). A call that changes nothing on GitHub writes no line. The token is the usual one, pull_requests write and contents write, never workflows, also when the pull request changes a file under .github/workflows. The answer carries on_io_word true. It gives no right to merge, close, reopen, update the branch, commit or dispatch: those stay as they are. A change the surgical path can carry goes that way; this way is for what it refuses, such as a workflow file. The takeover of a release bot's pull request (ENC-ISS-A13) never reaches the production branch, with or without io_word, because that head branch is not the task's own. On open, only pull requests into the same kind of base (production or not) are looked at for a resume, so a call without the word never resumes or rewrites one into production. A head_sha that is not the live head is refused HEAD_MOVED on any base; io_word changes nothing else outside the production branch."
+        },
         "no_lease_own_pr": {
           "type": "behavior",
-          "definition": "ENC-TSK-U07-0N (G7 of DOC-0084FDA399CA). github.pr.open, github.pr.update and github.pr.ready act without a delivery lease when the pull request is the calling task's own (validated commit and CCI; the pull request carries a CCI the task held) and its base is the repo's working branch. The lease stays required for pr_update_branch, pr_close, pr_reopen, pr_label and a merge without io_word. Unchanged for open and update: the session claim, the active checkout, the registry write flag, and the refusal of a production base (PRODUCTION_IS_IOS)."
+          "definition": "ENC-TSK-U07-0N (G7 of DOC-0084FDA399CA). github.pr.open, github.pr.update and github.pr.ready act without a delivery lease when the pull request is the calling task's own (validated commit and CCI; the pull request carries a CCI the task held) and its base is the repo's working branch. The lease stays required for pr_update_branch, pr_close, pr_reopen, pr_label and a merge without io_word. Unchanged for open and update: the session claim, the active checkout, the registry write flag, and the refusal of a production base (PRODUCTION_IS_IOS), which only io_word with head_sha lifts (production_text_on_io_word)."
         }
       }
     },
@@ -11283,7 +11296,7 @@
       "fields": {
         "github.pr.open": {
           "type": "execute_action",
-          "definition": "execute(github.pr.open, {record_id, provider, sci, governance_hash, draft?, title?, description?}) -> repo, pr {number, url, state, draft, head {ref, sha}, base, merged}, created, resumed, label_applied, task {id, status}. Opens the committed task's pull request with its CCI in the body and advances the task to pr; a pull request already open with that CCI is resumed, not duplicated. Replaces the hand-pasted CCI. The answer carries no title and no body. ENC-TSK-T66-0Q: title and description are optional text for the pull request (the desk writes its own block above them); a pull request already open on the branch with an older CCI of this task has its CCI replaced and the answer carries refreshed true."
+          "definition": "execute(github.pr.open, {record_id, provider, sci, governance_hash, draft?, title?, description?, io_word?, head_sha?}) -> repo, pr {number, url, state, draft, head {ref, sha}, base, merged}, created, resumed, label_applied, task {id, status}. Opens the committed task's pull request with its CCI in the body and advances the task to pr; a pull request already open with that CCI is resumed, not duplicated. Replaces the hand-pasted CCI. The answer carries no title and no body. ENC-TSK-T66-0Q: title and description are optional text for the pull request (the desk writes its own block above them); a pull request already open on the branch with an older CCI of this task has its CCI replaced and the answer carries refreshed true. ENC-TSK-U07-0S: into the production branch only with io_word true and head_sha (the task's validated commit), sent when io, or the session coordinating you, told you to open this pull request; it covers the task's own pull request alone and gives no merge and no deploy."
         },
         "github.pr.merge": {
           "type": "execute_action",
@@ -11295,7 +11308,7 @@
         },
         "refusals": {
           "type": "behavior",
-          "definition": "error = {code, status, message, retryable false, details}. message is the server's words plus 'Rule: ... Next step (owner): ...'. Codes include WRITE_VERB_NOT_ALLOWED (403, the repo is in DELIVERY_LEASE_REPOS and the session has no lease: file an escalation with mutation_type delivery_lease, payload {repo, session_id}, and merge_when_green in the same card if it will also merge. A lease names one repo and one session and ends with the session: when it ends or has been idle 2 hours, and at most 24 hours after its claim; merge_when_green is refused at filing on a repo with no separate working branch), MERGE_NEEDS_IO_WORD (merge_when_green lease), PRODUCTION_IS_IOS (no open, update or merge into a repo's production branch; on a repo whose registry entry has no separate working branch a merge into the default branch is a production merge, so io merges it), DESK_NOT_CONFIGURED (503, the desk settings DELIVERY_LEASE_REPOS and DELIVERY_LEASE_API_BASE are missing on this plane; owner platform; details.missing lists them; nothing was done), REPO_AMBIGUOUS (422, the task has no github_repo, the project lists several writable repos and the project record's repo field names none of them; set github_repo on the task), WORKFLOW_CHANGE_NEEDS_HUMAN, CHECKS_NOT_GREEN, HEAD_MOVED, NOT_MERGEABLE, PR_EXISTS, NOT_COMMITTED, CHECKOUT_REQUIRED, REPO_NOT_REGISTERED, REPO_NOT_WRITABLE, UPSTREAM_GITHUB, UPSTREAM_TRACKER, UNKNOWN_ARGUMENT and WRITE_OUTCOME_UNKNOWN. ENC-TSK-T66-0Q adds NOT_OPEN, NOT_CLOSED, NOT_REOPENABLE (409) and TEXT_TOO_LONG, TEXT_LOOKS_LIKE_A_SECRET, TEXT_HAS_OTHER_CCI (422, details.field names the field; the text is never echoed)."
+          "definition": "error = {code, status, message, retryable false, details}. message is the server's words plus 'Rule: ... Next step (owner): ...'. Codes include WRITE_VERB_NOT_ALLOWED (403, the repo is in DELIVERY_LEASE_REPOS and the session has no lease: file an escalation with mutation_type delivery_lease, payload {repo, session_id}, and merge_when_green in the same card if it will also merge. A lease names one repo and one session and ends with the session: when it ends or has been idle 2 hours, and at most 24 hours after its claim; merge_when_green is refused at filing on a repo with no separate working branch), MERGE_NEEDS_IO_WORD (merge_when_green lease), PRODUCTION_IS_IOS (no open, update or merge into a repo's production branch without io's stated word, io_word with head_sha; never update_branch, close or reopen there; on a repo whose registry entry has no separate working branch a merge into the default branch is a production merge, so io merges it), DESK_NOT_CONFIGURED (503, the desk settings DELIVERY_LEASE_REPOS and DELIVERY_LEASE_API_BASE are missing on this plane; owner platform; details.missing lists them; nothing was done), REPO_AMBIGUOUS (422, the task has no github_repo, the project lists several writable repos and the project record's repo field names none of them; set github_repo on the task), WORKFLOW_CHANGE_NEEDS_HUMAN, CHECKS_NOT_GREEN, HEAD_MOVED, NOT_MERGEABLE, PR_EXISTS, NOT_COMMITTED, CHECKOUT_REQUIRED, REPO_NOT_REGISTERED, REPO_NOT_WRITABLE, UPSTREAM_GITHUB, UPSTREAM_TRACKER, UNKNOWN_ARGUMENT and WRITE_OUTCOME_UNKNOWN. ENC-TSK-T66-0Q adds NOT_OPEN, NOT_CLOSED, NOT_REOPENABLE (409) and TEXT_TOO_LONG, TEXT_LOOKS_LIKE_A_SECRET, TEXT_HAS_OTHER_CCI (422, details.field names the field; the text is never echoed)."
         },
         "unknown_outcome": {
           "type": "behavior",
@@ -11307,7 +11320,7 @@
         },
         "github.pr.update": {
           "type": "execute_action",
-          "definition": "execute(github.pr.update, {record_id, pr_number, provider, sci, governance_hash, title?, description?}) -> repo, pr_number, updated, title_set, description_set, cci_refreshed. Sets the title and/or the description of the task's own open pull request; the desk always writes its own block (task id, the task's current CCI, deploy target, session) at the top and your text below it, so the CCI cannot be lost; with neither field it only refreshes the block. Refused: text over 200 (title) or 20000 (description) characters, text shaped like a credential, a CCI of your own in the text. No title or body is returned."
+          "definition": "execute(github.pr.update, {record_id, pr_number, provider, sci, governance_hash, title?, description?, io_word?, head_sha?}) -> repo, pr_number, updated, title_set, description_set, cci_refreshed. Sets the title and/or the description of the task's own open pull request; the desk always writes its own block (task id, the task's current CCI, deploy target, session) at the top and your text below it, so the CCI cannot be lost; with neither field it only refreshes the block. Refused: text over 200 (title) or 20000 (description) characters, text shaped like a credential, a CCI of your own in the text. No title or body is returned. Into the production branch only with io_word true and head_sha, as for github.pr.open (ENC-TSK-U07-0S)."
         },
         "github.pr.close": {
           "type": "execute_action",
@@ -11729,6 +11742,41 @@
         "log_line": {
           "type": "string",
           "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+        }
+      }
+    },
+    "checkout_service.required_checks": {
+      "description": "The required workflow checks of a task's components at merged-main (ENC-TSK-U76, required_checks.py).",
+      "fields": {
+        "REQUIRED_CHECKS_MODE": {
+          "type": "string",
+          "definition": "Environment variable of the checkout service: off, observe or enforce. Unset or unknown is observe. It does not follow the scope check's mode row.",
+          "enum": [
+            "off",
+            "observe",
+            "enforce"
+          ]
+        },
+        "components": {
+          "type": "string",
+          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. In enforce, a move without a scope verdict is refused."
+        },
+        "run": {
+          "type": "string",
+          "definition": "The newest pull_request run of the workflow file on the head commit must have concluded success. Missing, skipped, neutral, unfinished and unreadable do not pass."
+        },
+        "error_code": {
+          "type": "string",
+          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_SCOPE_VERDICT, 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
+          "enum": [
+            "REQUIRED_CHECKS_NOT_PASSED",
+            "REQUIRED_CHECKS_NO_SCOPE_VERDICT",
+            "REQUIRED_CHECKS_UNREADABLE"
+          ]
+        },
+        "record": {
+          "type": "string",
+          "definition": "The advance answer carries required_checks (mode, head commit, each workflow's result and run URL) and a [REQUIRED-CHECKS] worklog line keeps it on the task."
         }
       }
     }
@@ -13357,6 +13405,26 @@
       "version": "2026-12-24.30",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key."
+    },
+    {
+      "version": "2026-12-24.31",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
+    },
+    {
+      "version": "2026-12-24.32",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0F (ENC-PLN-111 W2.5): the six graph callers (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill; neo4j_backup unchanged) gain a function-backed engine in the shared graph seam, selected only when GRAPH_ENGINE=falkordb AND FALKORDB_FUNCTION_NAME are both set (plus the graph key GRAPH_DUAL_WRITE_GRAPH or FALKORDB_GRAPH); optional settings GRAPH_FUNCTION_CALL_TIMEOUT_S (15), GRAPH_FUNCTION_PAGE_SIZE (200), GRAPH_FUNCTION_RESULT_CAP. At every other stage (neo4j, dual-write) nothing changes: the Neo4j statements and the statements dual-write sends to the second engine are unchanged. At the stage falkordb graph_query_api opens no Neo4j driver or secret, pages the projection edge load by engine edge id, and reads the sheaf node embedding dimension as a parameter. Ships with every setting at its default."
+    },
+    {
+      "version": "2026-12-24.33",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes."
+    },
+    {
+      "version": "2026-12-24.35",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs."
     }
   ]
 }

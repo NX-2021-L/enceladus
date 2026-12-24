@@ -238,10 +238,39 @@ def _load_edges(driver, project_id: str, edge_types: Sequence[str], flow_propert
         f"coalesce(r.{flow_property}, 1.0) AS fw"
     )
     rows: List[Sequence[Any]] = []
-    with _graph_repo.as_repository(driver).session() as session:
+    repo = _graph_repo.as_repository(driver)
+    fe = _graph_repo.function_engine_of(repo)
+    if fe is not None:
+        return _load_edges_paged(fe, project_id, edge_types, flow_property)
+    with repo.session() as session:
         for rec in session.run(cypher, project_id=project_id):
             rows.append((rec["src"], rec["dst"], rec["t"], rec["fw"]))
     return rows
+
+
+EDGE_PAGE_SIZE = 5000
+
+
+def _load_edges_paged(engine: Any, project_id: str, edge_types: Sequence[str], flow_property: str) -> List[Sequence[Any]]:
+    """ENC-TSK-T87-0F: the same edges through the in-network function, a page at a time by engine edge id (unique; ">=" and
+    start 0 because "id(x) > negative" wraps on FalkorDB). A page never reaches the engine's row cap (a full cap raises in the
+    engine); a read that cannot finish raises, the projection is never built from a partial list."""
+    types = "|".join(_graph_repo._ident(t) for t in edge_types)
+    prop = _graph_repo._ident(flow_property)
+    cap = engine.result_cap()
+    page = min(EDGE_PAGE_SIZE, cap - 1) if cap else EDGE_PAGE_SIZE
+    cypher = (
+        f"MATCH (s)-[r:{types}]->(d) "
+        "WHERE s.project_id = $project_id AND d.project_id = $project_id "
+        "AND s.record_id IS NOT NULL AND d.record_id IS NOT NULL AND id(r) >= $after "
+        f"RETURN id(r) AS eid, s.record_id AS src, d.record_id AS dst, type(r) AS t, coalesce(r.{prop}, 1.0) AS fw "
+        "ORDER BY eid LIMIT $page"
+    )
+    out: List[Sequence[Any]] = []
+    for batch in _graph_repo.paged_rows(engine, cypher, {"project_id": project_id, "page": page}, cursor_param="after",
+                                        cursor_column="eid", page_size=page, start=0, advance=lambda last: int(last) + 1):
+        out.extend((r["src"], r["dst"], r["t"], r["fw"]) for r in batch)
+    return out
 
 
 def get_projection(
