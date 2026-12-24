@@ -9,10 +9,11 @@ run that the merged pull request starts; nothing here replaces that.
 
 Rules (all must hold; any unreadable or malformed input fails CLOSED):
   1. the body names the governing document id, which is read from .github/surgical-fix.json on the BASE
-     (``{"governed_by": "DOC-..."}``), the task id taken from the head branch name, and exactly one
-     line ``gamma_commit: <40 hex>``;
-  2. gamma_commit is an ancestor of origin/v4/main and touches EVERY path the pull request changes
-     (gamma first: the same change was already proven on gamma);
+     (``{"governed_by": "DOC-..."}``), the task id taken from the head branch name, and one to
+     MAX_GAMMA lines ``gamma_commit: <40 hex>`` (no duplicates);
+  2. EVERY gamma_commit is an ancestor of origin/v4/main and the UNION of the paths they touch (first-parent
+     diff, so a merged pull request shows the files it brought) covers EVERY path the pull request changes
+     (gamma first: the same change was already proven on gamma, in one or several merges);
   3. no commit of the head is reachable from origin/v4/main and not from origin/main (nobody merges
      v4/main into a fix branch);
   4. small: at most MAX_COMMITS commits and MAX_FILES files, and at least one file;
@@ -44,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 MAX_COMMITS = 5
 MAX_FILES = 20
+MAX_GAMMA = 5
 SURGICAL_PREFIX = "surgical/"
 MARKER_PATH = ".github/surgical-fix.json"
 TOOL_PATH = "tools/surgical_fix.py"
@@ -88,8 +90,8 @@ def decide(facts: Dict[str, Any]) -> Dict[str, Any]:
       marker_text (str or None)           .github/surgical-fix.json on the base
       commits (list of sha)               commits in main..head
       files (list of path)                files changed by the pull request (merge base to head)
-      gamma_on_v4main (bool)              gamma_commit is an ancestor of origin/v4/main
-      gamma_files (list of path)          files the gamma commit touches
+      gamma_on_v4main (bool)              EVERY gamma_commit is an ancestor of origin/v4/main
+      gamma_files (list of path)          the UNION of the files the gamma commits touch (first-parent diffs)
       v4main_commits (list of sha)        commits of the head that are reachable from origin/v4/main
     A missing key is an unreadable fact and fails closed.
     """
@@ -129,19 +131,20 @@ def decide(facts: Dict[str, Any]) -> Dict[str, Any]:
     elif not re.search(r"(?<![A-Za-z0-9-])" + re.escape(task) + r"(?![A-Za-z0-9])", body):
         fail(f"the body does not name the task {task}")
     gammas = _GAMMA_LINE_RE.findall(body)
-    gamma = gammas[0] if len(gammas) == 1 else None
-    if len(gammas) != 1:
-        fail(f"the body must carry exactly one 'gamma_commit: <40 hex>' line, found {len(gammas)}")
+    if not 1 <= len(gammas) <= MAX_GAMMA:
+        fail(f"the body must carry one to {MAX_GAMMA} 'gamma_commit: <40 hex>' lines, found {len(gammas)}")
+    if len(set(gammas)) != len(gammas):
+        fail("the body repeats a gamma_commit line; each gamma commit may be named once")
 
-    # Rule 2: gamma first.
+    # Rule 2: gamma first. Every named commit is on v4/main; together they cover every changed path.
     files = [str(f) for f in facts["files"]]
-    if gamma:
+    if 1 <= len(gammas) <= MAX_GAMMA and len(set(gammas)) == len(gammas):
         if not facts["gamma_on_v4main"]:
-            fail(f"gamma_commit {gamma[:12]} is not an ancestor of origin/v4/main")
+            fail("a gamma_commit is not an ancestor of origin/v4/main")
         else:
             missing = sorted(set(files) - set(str(f) for f in facts["gamma_files"]))
             if missing:
-                fail(f"the gamma commit does not touch {len(missing)} changed path(s): {', '.join(missing[:5])}")
+                fail(f"the gamma commits together do not touch {len(missing)} changed path(s): {', '.join(missing[:5])}")
 
     # Rule 3: no v4/main history in the fix branch.
     if facts["v4main_commits"]:
@@ -204,12 +207,17 @@ def collect_facts(head_ref: str, base_ref: str, head_rev: str, main_rev: str, v4
     except Unreadable:
         pass
     gammas = _GAMMA_LINE_RE.findall(body or "")
-    if len(gammas) == 1:
-        g = gammas[0]
+    if 1 <= len(gammas) <= MAX_GAMMA and len(set(gammas)) == len(gammas):
         try:
-            facts["gamma_on_v4main"] = _is_ancestor(g, v4_rev)
-            # first-parent diff: a merge commit on v4/main (a merged pull request) shows the files it brought
-            facts["gamma_files"] = [f for f in git("diff", "--name-only", f"{g}^1", g).split("\n") if f]
+            on_v4 = True
+            union: List[str] = []
+            for g in gammas:
+                if not _is_ancestor(g, v4_rev):
+                    on_v4 = False
+                # first-parent diff: a merge commit on v4/main (a merged pull request) shows the files it brought
+                union.extend(f for f in git("diff", "--name-only", f"{g}^1", g).split("\n") if f)
+            facts["gamma_on_v4main"] = on_v4
+            facts["gamma_files"] = sorted(set(union))
         except Unreadable:
             pass
     else:
