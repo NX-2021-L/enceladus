@@ -818,6 +818,9 @@ def _manifest_change(host: Any, raw: Any, index: int, project_id: str) -> Dict[s
     if action == "set_claims":
         if "ownership_claims" not in raw:
             raise Refused(400, f"{where}.ownership_claims is required", field=f"{where}.ownership_claims")
+        if raw.get("required_checks") is not None:  # ENC-TSK-U84: refused, never dropped
+            raise Refused(400, f"{where}.required_checks is not accepted on set_claims, which changes claims only",
+                          field=f"{where}.required_checks")
         return {"action": action, "component_id": cid, "ownership_claims": claims}
 
     change: Dict[str, Any] = {"action": action, "component_id": cid, "ownership_claims": claims}

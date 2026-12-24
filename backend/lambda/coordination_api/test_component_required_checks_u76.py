@@ -71,6 +71,15 @@ class RequiredChecksTests(Base):
                                required_checks=[f"{APP}:README.md"])
         self.assertEqual(code_of(self.propose(self.manifest_body([change]))), "CLAIM_SYNTAX")
 
+    def test_a_set_claims_change_refuses_required_checks_by_name(self):
+        self.seed(component("comp-ui"))
+        for value in ([ENTRY], []):
+            change = {"action": "set_claims", "component_id": "comp-ui",
+                      "ownership_claims": [f"{APP}:web/**"], "required_checks": value}
+            resp = self.propose(self.manifest_body([change]))
+            self.assertEqual(resp["statusCode"], 400, resp["body"])
+            self.assertIn("changes[0].required_checks", resp["body"])
+
     def test_io_may_replace_the_list_at_approval(self):
         ref = self.proposed(proposal_body("comp-ui", [f"{APP}:web/**"], required_checks=[ENTRY]))
         self.assertEqual(self.approve(ref, {"required_checks": []})["statusCode"], 200)
