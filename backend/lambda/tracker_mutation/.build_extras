@@ -15,3 +15,7 @@ backend/lambda/coordination_api/cookie_write_guard.py
 
 # ENC-TSK-U34: the repo_add card (rules, and create-or-adopt). Imported as `repo_add`.
 backend/lambda/shared_layer/python/enceladus_shared/repo_add.py
+
+# ENC-TSK-U27-0B: the S1 ownership rules (ownership_class), vendored from their one source beside
+# coordination_api. Imported by component_scope.py.
+backend/lambda/coordination_api/component_ownership.py
