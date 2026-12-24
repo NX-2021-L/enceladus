@@ -11,8 +11,12 @@ find the card and to refuse a changed one. The host module is injected, as in no
 import base64
 import hashlib
 import json
+import os
 import re
 from typing import Any, Callable, Dict, Optional, Tuple
+
+from native_push import SUBJECT_VERSION_RE
+from notify_v2 import _NOTIFY_RISKS
 
 ROUTE = "/api/v1/coordination/notifications/answer"
 _BODY_MAX_BYTES = 16 * 1024
@@ -146,13 +150,23 @@ def _from_decide(d: Any, resp: Dict[str, Any], action_id: str) -> Optional[Outco
     return _ERROR
 
 
+def _within_approve_limit(escalation: Dict[str, Any]) -> bool:
+    """True when the card's stored risk is at or below NOTIFY_ANSWER_MAX_APPROVE_RISK (default
+    high). An unknown or missing risk, or an unknown setting, is above the limit."""
+    limit = os.environ.get("NOTIFY_ANSWER_MAX_APPROVE_RISK", "").strip().lower() or "high"
+    risk = escalation.get("risk")
+    return (limit in _NOTIFY_RISKS and risk in _NOTIFY_RISKS
+            and _NOTIFY_RISKS.index(risk) <= _NOTIFY_RISKS.index(limit))
+
+
 def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
                        event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     parts = notification_id.split(":")
-    if len(parts) != 4:
+    if len(parts) != 5:
         return _reply(d, _UNKNOWN)
-    _prefix, project_id, escalation_id, etag = parts
-    if not (_PROJECT_RE.match(project_id) and _ESCALATION_RE.match(escalation_id) and _ETAG_RE.match(etag)):
+    _prefix, project_id, escalation_id, etag, seen_version = parts
+    if not (_PROJECT_RE.match(project_id) and _ESCALATION_RE.match(escalation_id) and _ETAG_RE.match(etag)
+            and SUBJECT_VERSION_RE.match(seen_version)):
         return _reply(d, _UNKNOWN)
     verdict = _ACTIONS.get(action_id)
     if verdict is None:
@@ -163,7 +177,7 @@ def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
     key = d._gate_header(event, "Idempotency-Key")
     if len(key) > _IDEMPOTENCY_KEY_MAX:
         return d._error(400, "Idempotency-Key is too long.")
-    key = key or hashlib.sha256(f"{notification_id}:{action_id}".encode("utf-8")).hexdigest()
+    key = key or hashlib.sha256(f"{notification_id}\n{action_id}".encode("utf-8")).hexdigest()
 
     escalation = d._read_escalation_item(project_id, escalation_id)
     if escalation is None:
@@ -178,6 +192,8 @@ def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
         return _reply(d, _CHANGED)
     if d._escalation_json_attr(escalation, "candidates"):
         return _reply(d, _CHOOSE)
+    if verdict == "approve" and not _within_approve_limit(escalation):
+        return _reply(d, _OPEN)
 
     body: Dict[str, Any] = {}
     if note:
@@ -185,12 +201,10 @@ def _answer_escalation(d: Any, notification_id: str, action_id: str, text: str,
     if verdict == "approve":
         basis, _stored = d._escalation_call_basis(escalation, None)
         body["callHash"] = d._gate_call_hash(basis)
-        target_id = str(escalation.get("target_record_id") or "")
-        if target_id:
-            target = d._read_escalation_target(project_id, target_id) or {}
-            version = target.get("sync_version", target.get("version"))
-            if version is not None:
-                body["subject_version"] = str(version)
+        # The target version the push showed, never a fresh read: the decide function's own
+        # subject check then refuses a record that moved since the send.
+        if seen_version != "-":
+            body["subject_version"] = seen_version
     # If-Match carries the etag the push showed: the decide function compares it again on its
     # own read and pins the card's updated_at in the conditional write.
     decide_event = {"headers": {"If-Match": f'"{etag}"', "Idempotency-Key": key}, "body": json.dumps(body)}

@@ -625,6 +625,8 @@ Resources:
           # platform applications are not a CloudFormation resource type: io creates them once per plane
           # under the names enceladus-notify<suffix>. Until then registration answers 503.
           NOTIFY_SPACE_ID: !If [IsGamma, enceladus-gamma, enceladus]
+          # ENC-TSK-U10-0C: highest card risk a notification button may approve (low|medium|high|critical).
+          NOTIFY_ANSWER_MAX_APPROVE_RISK: !If [IsGamma, high, high]
           NOTIFY_APNS_PLATFORM_APP_ARN_SANDBOX: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS_SANDBOX/enceladus-notify${EnvironmentSuffix}"
           NOTIFY_APNS_PLATFORM_APP_ARN_PRODUCTION: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:app/APNS/enceladus-notify${EnvironmentSuffix}"
           # ENC-TSK-I71 (ENC-FTR-117 AC#8), backported to v4 by ENC-TSK-J91: idle-sweep

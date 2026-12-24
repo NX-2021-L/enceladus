@@ -1,4 +1,5 @@
 """ENC-TSK-U10-0C (ENC-PLN-115): the notification answer route and its escalation handler."""
+import hashlib
 import json
 import os
 import sys
@@ -18,6 +19,7 @@ import notification_answers  # noqa: E402
 class Base(unittest.TestCase):
     def setUp(self):
         self.item = _escalation_item()
+        self.item["risk"] = "high"
         self.target = _target_item()
         self.writes = []
         self.ddb = mock.MagicMock()
@@ -49,9 +51,9 @@ class Base(unittest.TestCase):
             self.item["status"] = values[":new_status"]
         return {}
 
-    def nid(self, etag=None):
+    def nid(self, etag=None, version="4"):
         etag = etag or lf._gate_etag_norm(lf._escalation_etag(self.item))
-        return f"escalation:enceladus:ENC-ESC-001:{etag}"
+        return f"escalation:enceladus:ENC-ESC-001:{etag}:{version}"
 
     def answer(self, action="approve", nid=None, text=None, key="k-1", claims=None, raw=None, headers=None):
         body = {"notification_id": nid or self.nid(), "action_id": action}
@@ -87,7 +89,7 @@ class TestOutcomes(Base):
         self.assertTrue(lf._verify_decision_chain(self.log())[0])
 
     def test_strict_card_gets_server_read_preconditions(self):
-        self.item = _strict_item()
+        self.item = _strict_item(risk="high")
         code, out = self.answer()
         self.assertEqual((200, True), (code, out["ok"]), out)
         self.assertEqual("4", self.log()[0]["subject"]["version"])
@@ -127,22 +129,22 @@ class TestOutcomes(Base):
 
     def test_non_requested_status(self):
         self.item = _escalation_item(status="denied_with_guidance")
+        self.item["risk"] = "high"
         self.assert_refused(self.answer(), "already_decided", "Already denied with guidance.")
 
     def test_candidates_card(self):
-        self.item = _strict_item(candidates=json.dumps([{"id": "a"}, {"id": "b"}]))
+        self.item = _strict_item(risk="high", candidates=json.dumps([{"id": "a"}, {"id": "b"}]))
         for action in ("approve", "deny"):
             self.assert_refused(self.answer(action), "choose_in_app", "Open Enceladus to choose.")
 
     def test_self_review(self):
-        self.item = _escalation_item()
         self.item["requestedBy"] = "io@jreese.net"
         self.assert_refused(self.answer(), "self_review", "You filed this request.")
 
     def test_step_up_card_cannot_be_answered_by_a_button(self):
         # ES-R7 makes every card aal1 today. If step-up comes back, the override of
         # proof_method must not satisfy it.
-        self.item = _strict_item(risk="critical")
+        self.item = _strict_item(risk="high")
         with mock.patch.object(lf, "_escalation_required_assurance", return_value="aal2"):
             for action in ("approve", "deny"):
                 self.assert_refused(self.answer(action), "step_up_required")
@@ -153,11 +155,66 @@ class TestOutcomes(Base):
 
     def test_missing_card_and_unknown_ids(self):
         self.assert_refused(self.answer(nid="other:x"), "unknown_notification")
-        self.assert_refused(self.answer(nid="escalation:enceladus:ENC-ESC-001"), "unknown_notification")
+        four_parts = self.nid().rsplit(":", 1)[0]
+        for nid in ("escalation:enceladus:ENC-ESC-001", four_parts, self.nid(version=""),
+                    self.nid(version="a b"), self.nid(version="9" * 41)):
+            self.assert_refused(self.answer(nid=nid), "unknown_notification")
         self.assert_refused(self.answer("archive"), "unknown_action")
         nid = self.nid()
         self.item = None
         self.assert_refused(self.answer(nid=nid), "not_found")
+
+
+class TestSeenVersion(Base):
+    def test_target_moved_after_the_push_is_refused(self):
+        for item in (self.item, _strict_item(risk="high")):
+            self.item = item
+            nid = self.nid()
+            self.target = _target_item(sync_version=5)
+            self.assert_refused(self.answer(nid=nid), "card_changed", "This request changed. Open Enceladus.")
+
+    def test_target_gone_after_the_push_is_refused(self):
+        nid = self.nid()
+        self.target = None
+        self.assert_refused(self.answer(nid=nid), "card_changed")
+
+    def test_deny_does_not_check_the_target(self):
+        nid = self.nid()
+        self.target = _target_item(sync_version=5)
+        self.assertEqual("denied", self.answer("deny", nid=nid)[1]["state"])
+
+    def test_dash_omits_the_version(self):
+        self.assertTrue(self.answer(nid=self.nid(version="-"))[1]["ok"])
+
+    def test_dash_on_a_strict_card_with_a_target_is_refused(self):
+        self.item = _strict_item(risk="high")
+        self.assert_refused(self.answer(nid=self.nid(version="-")), "open_app")
+
+
+class TestApproveRiskLimit(Base):
+    LIMIT = "NOTIFY_ANSWER_MAX_APPROVE_RISK"
+
+    def test_at_the_limit_is_approved(self):
+        for limit, risk in (("", "high"), ("medium", "medium"), ("critical", "critical"), ("high", "low")):
+            self.item = _escalation_item()
+            self.item["risk"] = risk
+            with mock.patch.dict(os.environ, {self.LIMIT: limit}):
+                self.assertTrue(self.answer(key=f"k-{risk}")[1]["ok"], (limit, risk))
+
+    def test_above_the_limit_or_unknown_is_refused(self):
+        for limit, risk in (("", "critical"), ("low", "medium"), ("high", "severe"), ("critical", None),
+                            ("critical", ""), ("everything", "low")):
+            self.item["risk"] = risk
+            if risk is None:
+                del self.item["risk"]
+            with mock.patch.dict(os.environ, {self.LIMIT: limit}):
+                self.assert_refused(self.answer(), "open_app", "Open Enceladus to decide this one.")
+
+    def test_deny_is_always_allowed(self):
+        for action, text in (("deny", None), ("deny_with_note", "no")):
+            self.item = _escalation_item()                      # no stored risk
+            with mock.patch.dict(os.environ, {self.LIMIT: "low"}):
+                self.assertTrue(self.answer(action, text=text, key=f"k-{action}")[1]["ok"])
 
 
 class TestIdempotency(Base):
@@ -173,6 +230,7 @@ class TestIdempotency(Base):
     def test_without_a_header_the_key_is_derived(self):
         nid = self.nid()
         first = self.answer(nid=nid, key=None)
+        self.assertEqual(hashlib.sha256(f"{nid}\napprove".encode()).hexdigest(), self.log()[0]["idempotencyKey"])
         self.assertEqual(first, self.answer(nid=nid, key=None))
         self.invoke.assert_called_once()
 

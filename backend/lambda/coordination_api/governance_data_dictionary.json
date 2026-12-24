@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-23.44",
+  "version": "2026-12-23.45",
   "updated_at": "2026-12-23T21:00:00Z",
-  "last_change_summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints.",
+  "last_change_summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high).",
   "owners": [
     "enceladus-platform"
   ],
@@ -11505,7 +11505,7 @@
       }
     },
     "notifications.answer": {
-      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, then decides through the existing decide function with the server-read etag, callHash and subject version. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing.",
+      "description": "ENC-TSK-U10-0C (ENC-PLN-115, contract DOC-E7C59DE2B722 2.3/2.4): answer a notification button. POST /api/v1/coordination/notifications/answer, gateway authorizer escalation-decision-authorizer (as on the approve/deny routes) plus the same in-function human and approver checks. Body {notification_id (max 512), action_id, text? (max 1000)}, header Idempotency-Key. The notification_id prefix selects a handler. The escalation handler reads the card fresh, refuses a changed etag, a status other than requested and a card with candidates, refuses an approve above the risk limit, then decides through the existing decide function with the etag, the server-read callHash and the target version carried in the notification_id. Without an Idempotency-Key header the key is hex SHA-256 of notification_id, a line feed and action_id. Answers are HTTP 200 {ok, line, state?} except 400 (malformed body) and 401/403 (auth). A repeated key returns the first result and writes nothing.",
       "fields": {
         "action_id": {
           "type": "string",
@@ -11541,12 +11541,22 @@
             "error"
           ],
           "definition": "Machine word beside the shown line."
+        },
+        "NOTIFY_ANSWER_MAX_APPROVE_RISK": {
+          "type": "setting",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ],
+          "definition": "Highest card risk a notification button may approve (02-compute.yaml, per plane; default high). A card above it, or with a missing or unknown risk, answers state open_app with no decision. Deny and deny_with_note are not limited."
         }
       },
       "apigw_routes": "03-api.yaml: RouteNotificationsAnswer -> CoordinationApiIntegration, AuthorizationType CUSTOM, EscalationDecisionAuthorizer."
     }
   },
-  "change_summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints.",
+  "change_summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13015,6 +13025,11 @@
       "version": "2026-12-23.44",
       "date": "2026-12-23",
       "summary": "ENC-TSK-U10-0B review: notification_id also carries the target record's version at send time; the native push IAM policy is unconditional and scoped to the enceladus-notify<suffix> applications and endpoints."
+    },
+    {
+      "version": "2026-12-23.45",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-U10-0C review: approve checks the target version the push carried; default idempotency key uses a line feed; approve from a notification is limited by NOTIFY_ANSWER_MAX_APPROVE_RISK (default high)."
     }
   ]
 }
