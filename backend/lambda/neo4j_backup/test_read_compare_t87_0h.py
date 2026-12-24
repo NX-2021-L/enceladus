@@ -489,6 +489,24 @@ def test_each_firing_has_its_own_document_and_latest_json_is_written_last_and_na
     assert latest["run_id"] == other["run_id"] and latest["key"] == other["key"] and latest["sha256"] == other["sha256"]
 
 
+def test_the_job_reads_exactly_the_keys_the_function_wrote_with_the_scripts_own_default_prefix():
+    # not two tests that each assume their own path: the function writes through its real _config(), and the job reads with the --prefix and
+    # --bucket defaults it declares for read-compare (taken from the script's source, not repeated here)
+    import re
+    src = Path(ops.__file__).read_text()
+    prefix = re.search(r'choices\["read-compare"\]\.add_argument\("--prefix", default="([^"]+)"\)', src).group(1)
+    bucket = re.search(r'choices\["read-compare"\]\.add_argument\("--bucket", default="([^"]+)"\)', src).group(1)
+    s3 = FakeS3()
+    reply = write_neo4j_side(FakeNeo4j(), s3)
+    s3.objects = {(bucket, k): v for (_b, k), v in s3.objects.items()}                # the bucket the job names, the keys the function wrote
+    written = {k for (_b, k) in s3.objects}
+    assert written == {"%sread-compare/%s/neo4j.json" % (prefix, RID), prefix + "read-compare/latest.json"}, written
+    assert reply["key"] == "%sread-compare/%s/neo4j.json" % (prefix, RID)
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=FakeFunction(None, None, None, None))
+    ev = ops.read_compare(fn, s3, bucket, prefix, "c" * 32, now=NOW)
+    assert ev["neo4j"]["key"] == reply["key"] and ev["passed"] is True
+
+
 def test_the_ops_job_holds_no_way_to_invoke_the_backup_function():
     text = Path(ops.__file__).read_text()
     assert "backup_lambda_client" not in text and "READ_COMPARE_BACKUP_FUNCTION" not in text
