@@ -47,15 +47,13 @@ class GraphSyncWriteAuditTests(unittest.TestCase):
         self.assertEqual((line["attempt"], line["lag_basis"], line["success"]), (3, "updated_at", True))
         self.assertEqual(line["governed_lag_ms"], line["t_projection_done"] - line["t_ack"])
         self.assertGreater(line["governed_lag_ms"], 0)
-        self.assertEqual(len(emf), 1)
-        m = emf[0]["_aws"]["CloudWatchMetrics"][0]
-        self.assertEqual((m["Namespace"], m["Dimensions"], [x["Name"] for x in m["Metrics"]]),
-                         ("Enceladus/WritePath", [["tool"]], ["governed_lag_ms"]))
-        self.assertEqual(emf[0]["tool"], "unknown")
+        # ENC-TSK-T75-0B: the value lives only in the log line; no EMF envelope is emitted.
+        self.assertEqual(emf, [])
+        self.assertEqual(line["tool"], "unknown")
         rec2 = {"messageId": "m2", "body": json.dumps({"eventName": "MODIFY", "dynamodb": {"NewImage": _image(
             correlation_id="corr-g", write_tool="documents.patch")}})}
         lines2, emf2 = self._run([rec2])
-        self.assertEqual((lines2[0]["tool"], emf2[0]["tool"]), ("documents.patch", "documents.patch"))
+        self.assertEqual((lines2[0]["tool"], emf2), ("documents.patch", []))
 
     def test_t_ack_attribute_preferred_and_non_governed_skipped(self):
         gov = {"eventName": "INSERT", "dynamodb": {"NewImage": {**_image(), "t_ack": {"N": "1000"}}}}
