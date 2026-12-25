@@ -74,6 +74,20 @@ REINFORCEMENT_STAMPED_CYPHER = (
 )
 
 
+# ENC-TSK-T85-1A (ENC-ISS-A34): a Project node has project_id and no record_id, so a BELONGS_TO row's dst is a project_id and
+# BELONGS_TO rows have their own statement. The relationship type alone decides which statement a row goes to. The source end is
+# matched like the statement above (no label: not every id names one).
+BELONGS_TO_STAMPED_CYPHER = (
+    "UNWIND $rows AS row "
+    "MATCH (a {record_id: row.src})-[r:BELONGS_TO]->(p:Project {project_id: row.dst}) "
+    "WHERE coalesce(r.flow_cycle, '') <> $cycle "
+    "WITH DISTINCT r, row "
+    "SET r.flow_weight = coalesce(r.flow_weight, $default) "
+    "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
+    "r.flow_cycle = $cycle"
+)
+
+
 def decay_stamped_cypher(edge_type: str) -> str:
     """Decay every edge of ONE type not stamped with this cycle (the reinforced ones are stamped, so no touched list)."""
     return (
@@ -92,7 +106,8 @@ PENDING_CYCLE_READ = "RETURN m.pending_cycle_epoch_ms AS pending"
 # Neo4j only (dual-write): the telemetry edge id of a Neo4j-engine reader is an elementId; resolve it to the triple before the write.
 ELEMENT_ID_TO_TRIPLE_CYPHER = (
     "MATCH (a)-[r]->(b) WHERE elementId(r) IN $ids "
-    "RETURN elementId(r) AS id, a.record_id AS src, type(r) AS rtype, b.record_id AS dst"
+    "RETURN elementId(r) AS id, coalesce(a.record_id, a.project_id) AS src, type(r) AS rtype, "
+    "coalesce(b.record_id, b.project_id) AS dst"
 )
 
 

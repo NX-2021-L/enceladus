@@ -2927,6 +2927,26 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                     anchor_record_id)
         return [], [], [anchor_record_id]
 
+    walked: Dict[str, Any] = {}  # rows and extra key ends, kept so a late key read never costs the walked edges
+
+    def _end_keys(_repo, rows):
+        """ENC-TSK-T85-1A: an end with no record_id (a Project) is keyed by its project_id. Read by elementId, only in the
+        stamped refresh form (plain Neo4j runs nothing new); the walk statement is untouched."""
+        ids = [row[0] for row in rows if row[2] is None or row[3] is None]
+        if not ids:
+            return
+        import falkordb_forms as _fforms
+        import flow_weight_refresh as _fwr
+        if not _fwr._stamped(driver):
+            return
+        try:
+            walked["keys"] = {
+                r["id"]: (r["src"], r["dst"])
+                for r in _repo.query(_fforms.ELEMENT_ID_TO_TRIPLE_CYPHER, ids=ids)
+            }
+        except Exception:
+            logger.warning("[WARNING] pathway edge key read failed for %d edge(s)", len(ids), exc_info=True)
+
     def _walk():
         _repo = _graph_repo.as_repository(driver)
         if getattr(_repo, "engine_name", "neo4j") == "neo4j":
@@ -2944,6 +2964,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             rows = []
             for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
                 rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+            walked["rows"] = rows
+            _end_keys(_repo, rows)
             return rows
         # Other engines: shortestPath bound in a WITH clause; the edge id is the stable triple.
         cypher = (
@@ -2954,24 +2976,33 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             f"shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) AS path "
             "UNWIND relationships(path) AS rel "
             "WITH DISTINCT type(rel) AS etype, "
-            "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
-            "RETURN etype, s, e"
+            "     startNode(rel).record_id AS s, endNode(rel).record_id AS e, "
+            "     coalesce(startNode(rel).record_id, startNode(rel).project_id) AS sk, "
+            "     coalesce(endNode(rel).record_id, endNode(rel).project_id) AS ek "
+            "RETURN etype, s, e, sk, ek"
         )
-        rows = []
+        rows, keys = [], {}
         for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
-            rows.append((_edge_key(r["s"], r["etype"], r["e"]), r["etype"], r["s"], r["e"]))
+            ends = (r.get("sk") or r["s"], r.get("ek") or r["e"])
+            edge_id = _edge_key(ends[0], r["etype"], ends[1])
+            rows.append((edge_id, r["etype"], r["s"], r["e"]))
+            keys[edge_id] = ends
+        walked["keys"] = keys
         return rows
 
     _pex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         rows = _pex.submit(_walk).result(timeout=_PATHWAY_EDGE_DEADLINE_S)
     except concurrent.futures.TimeoutError:
-        logger.warning(
-            "[WARNING] pathway edge reconstruction exceeded %.1fs for anchor=%s — "
-            "emitting empty edge telemetry", _PATHWAY_EDGE_DEADLINE_S, anchor_record_id,
-        )
-        _hybrid_telemetry_set(pathway_status="timeout")
-        return [], [], [anchor_record_id]
+        rows = walked.get("rows")
+        if rows is None:
+            logger.warning(
+                "[WARNING] pathway edge reconstruction exceeded %.1fs for anchor=%s — "
+                "emitting empty edge telemetry", _PATHWAY_EDGE_DEADLINE_S, anchor_record_id,
+            )
+            _hybrid_telemetry_set(pathway_status="timeout")
+            return [], [], [anchor_record_id]
+        logger.warning("[WARNING] pathway edge key read exceeded the walk deadline for anchor=%s", anchor_record_id)
     except Exception:
         logger.warning("[WARNING] pathway edge reconstruction failed", exc_info=True)
         _hybrid_telemetry_set(pathway_status="failed")
@@ -2984,6 +3015,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
     participation: Dict[str, Dict[str, Any]] = {}
     node_sequence: List[str] = [anchor_record_id]
     seen_nodes = {anchor_record_id}
+    end_keys = walked.get("keys") or {}
+    unkeyed = 0
     for edge_id, etype, s, e in rows:
         edges_traversed.append({"edge_id": edge_id, "type": etype, "start": s, "end": e})
         outcome = "hit" if (s in result_set or e in result_set) else "traversed"
@@ -2994,9 +3027,12 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 "traversal_count": 1,
                 "retrieval_outcome": outcome,
             }
-            edge_key = _telemetry_edge_key(s, etype, e)
+            key_src, key_dst = end_keys.get(edge_id, (s, e))
+            edge_key = _telemetry_edge_key(key_src, etype, key_dst)
             if edge_key:
                 participation[edge_id]["edge_key"] = edge_key
+            else:
+                unkeyed += 1
         else:
             agg["traversal_count"] += 1
             if outcome == "hit":
@@ -3006,6 +3042,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 seen_nodes.add(rid)
                 node_sequence.append(rid)
 
+    if unkeyed:
+        logger.info("[INFO] pathway edges without edge_key: %d of %d", unkeyed, len(participation))
     return edges_traversed, list(participation.values()), node_sequence
 
 
