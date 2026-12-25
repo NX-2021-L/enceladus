@@ -2712,6 +2712,23 @@ COMPARE_LEFT_OUT_PROPERTIES = {
 
 
 FLOW_MODES = ("strict", "info")
+FLOW_EVIDENCE_MAX = 20     # differing flow weights and repeated edges listed in the evidence (values and types only, no record ids or titles)
+
+
+class FlowCounter(collections.Counter):
+    """The flow-property entries of one side, plus the RAW value (repr, 17 digits) of every flow_weight entry: the counter key holds the value
+    canonicalised to 12 digits, which hides what the engine actually returned."""
+
+    def __init__(self, *a: Any, **k: Any) -> None:
+        super().__init__(*a, **k)
+        self.raw: Dict[Tuple[str, str, str], List[str]] = collections.defaultdict(list)
+
+
+def _rel_diff(old: Optional[float], new: Optional[float]) -> Optional[float]:
+    """|old - new| / |new| (relative to the export's value), None when it cannot be told."""
+    if old is None or new is None or new == 0:
+        return None
+    return abs(old - new) / abs(new)
 
 
 def _flow_entries(entity: str, props: Optional[Dict[str, Any]], into: "collections.Counter") -> None:
@@ -2719,7 +2736,10 @@ def _flow_entries(entity: str, props: Optional[Dict[str, Any]], into: "collectio
     for k in COMPARE_LEFT_OUT_PROPERTIES:
         v = (props or {}).get(k)
         if v is not None:
-            into[(entity, k, json.dumps(canonical_value(v), sort_keys=True, default=str))] += 1
+            key = (entity, k, json.dumps(canonical_value(v), sort_keys=True, default=str))
+            into[key] += 1
+            if k == "flow_weight" and isinstance(into, FlowCounter):
+                into.raw[key].append(repr(v))
 
 
 def _flow_summary(ex: "collections.Counter", fk: "collections.Counter", mode: str) -> Dict[str, Any]:
@@ -2764,11 +2784,23 @@ def _flow_values_by_entity(counter: "collections.Counter") -> Dict[str, List[Tup
     return {k: sorted(v, key=lambda t: (t[1] is None, t[1] if t[1] is not None else 0.0, t[0])) for k, v in out.items()}
 
 
+def _raw_of(counter: "collections.Counter", entity: str, value: Tuple[str, Any]) -> str:
+    """The raw repr of one flow_weight value (the canonical json is the key); the canonical json itself when the counter keeps no raw values."""
+    raw = getattr(counter, "raw", None)
+    if raw:
+        lst = raw.get((entity, "flow_weight", value[0]))
+        if lst:
+            return lst.pop(0) if len(lst) > 1 else lst[0]
+    return value[0]
+
+
 def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> Dict[str, Any]:
     """Per edge type: edges with flow_weight on each side, edges with it on both, equal, differing (with the ratio FalkorDB/export in bins),
     and edges that carry it on one side only. A repeated edge (same type and ends) is paired in sorted value order."""
     e_by, f_by = _flow_values_by_entity(ex), _flow_values_by_entity(fk)
     per_type: Dict[str, Dict[str, Any]] = {}
+    differing: List[Dict[str, Any]] = []     # the differing pairs (values at 17 digits, as the engines returned them), the first FLOW_EVIDENCE_MAX are printed
+    repeated: List[Dict[str, Any]] = []      # edges repeated between the same two nodes, with every value of both sides
 
     def row(t: str) -> Dict[str, Any]:
         return per_type.setdefault(t, {"export_with_property": 0, "falkordb_with_property": 0, "both": 0, "equal": 0, "differing": 0,
@@ -2783,12 +2815,16 @@ def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> D
         pairs = min(len(ev), len(fv))
         r["export_only"] += len(ev) - pairs
         r["falkordb_only"] += len(fv) - pairs
+        if len(ev) > 1 or len(fv) > 1:
+            repeated.append({"edge_type": t, "export_values": [_raw_of(ex, entity, v) for v in ev], "falkordb_values": [_raw_of(fk, entity, v) for v in fv]})
         for (ej, en), (fj, fn_) in zip(ev, fv):
             r["both"] += 1
             if ej == fj:
                 r["equal"] += 1
                 continue
             r["differing"] += 1
+            differing.append({"edge_type": t, "export_value": _raw_of(ex, entity, (ej, en)), "falkordb_value": _raw_of(fk, entity, (fj, fn_)),
+                              "relative_difference": _rel_diff(fn_, en)})
             if en is None or fn_ is None or en <= 0:
                 r["ratio_unavailable"] += 1
             else:
@@ -2797,7 +2833,10 @@ def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> D
                              ("export_with_property", "falkordb_with_property", "both", "equal", "differing", "export_only", "falkordb_only", "ratio_unavailable")}
     total["ratio_bins"] = {name: sum(v["ratio_bins"][name] for v in per_type.values()) for _u, name in FLOW_RATIO_BINS}
     return {"information_only": True, "ratio": "FalkorDB value / export value, of the edges that carry flow_weight on both sides and differ",
-            "bins": [name for _u, name in FLOW_RATIO_BINS], "per_edge_type": {k: per_type[k] for k in sorted(per_type)}, "all_edge_types": total}
+            "bins": [name for _u, name in FLOW_RATIO_BINS], "per_edge_type": {k: per_type[k] for k in sorted(per_type)}, "all_edge_types": total,
+            "differing_listed": differing[:FLOW_EVIDENCE_MAX], "differing_total": len(differing),
+            "repeated_edges_listed": repeated[:FLOW_EVIDENCE_MAX], "repeated_edges_total": len(repeated),
+            "listed_note": "values as repr (17 digits) of what each engine returned; edge type and values only, no record ids"}
 
 
 def property_digest(props: Optional[Dict[str, Any]]) -> str:
@@ -2869,8 +2908,8 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
     if flow_weight_mode not in FLOW_MODES:
         raise ValueError(f"flow_weight_mode must be one of {FLOW_MODES}")
     block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma", run_ts)
-    ex_flow: "collections.Counter" = collections.Counter()
-    fk_flow: "collections.Counter" = collections.Counter()
+    ex_flow: "collections.Counter" = FlowCounter()
+    fk_flow: "collections.Counter" = FlowCounter()
     ex_keys: Dict[str, List[str]] = collections.defaultdict(list)
     ex_no_key: Dict[str, int] = collections.defaultdict(int)
     eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
@@ -3873,6 +3912,7 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
     counts: Dict[str, int] = collections.defaultdict(int)
     per_type: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
     updates: List[Dict[str, Any]] = []
+    repeated: List[Dict[str, Any]] = []
     for rk in sorted(set(ex_w) | set(fk_w)):
         e, f = ex_w.get(rk), fk_w.get(rk)
         t = per_type[rk[0]]
@@ -3887,6 +3927,7 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
         if len(e) != 1 or len(f) != 1:
             counts["repeated_edge_not_written"] += 1
             t["repeated_edge_not_written"] += 1
+            repeated.append({"edge_type": rk[0], "export_values": [repr(x) for x in e], "falkordb_values": [repr(x) for x in f]})
             continue
         new, old = e[0], f[0]
         if new is None:
@@ -3903,7 +3944,18 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
         updates.append({"rk": rk, "skp": kp_of.get((rk[1], rk[2]), "record_id"), "ekp": kp_of.get((rk[3], rk[4]), "record_id"), "old": old, "new": new})
     meta_rows = fn.query(FLOW_META_READ)
     return {"start": start, "block": block, "ex_meta": ex_meta, "fk_meta": (meta_rows[0] if meta_rows else None), "meta_rows": len(meta_rows),
-            "counts": dict(counts), "per_type": {k: dict(sorted(v.items())) for k, v in sorted(per_type.items())}, "updates": updates, "timing": timing}
+            "counts": dict(counts), "per_type": {k: dict(sorted(v.items())) for k, v in sorted(per_type.items())}, "updates": updates, "timing": timing,
+            "repeated": repeated}
+
+
+def _flow_evidence(plan: Dict[str, Any]) -> Dict[str, Any]:
+    """The differing flow weights of a plan (up to FLOW_EVIDENCE_MAX), both values as repr (17 digits) and their relative difference, and the repeated
+    edges that are not written with every value of both sides. Values and edge types only: no record ids, no titles."""
+    listed = [{"edge_type": u["rk"][0], "falkordb_value": repr(u["old"]), "export_value": repr(u["new"]), "relative_difference": _rel_diff(u["old"], u["new"])}
+              for u in plan["updates"][:FLOW_EVIDENCE_MAX]]
+    return {"differing_listed": listed, "differing_total": len(plan["updates"]),
+            "repeated_edges_listed": plan["repeated"][:FLOW_EVIDENCE_MAX], "repeated_edges_total": len(plan["repeated"]),
+            "listed_note": "values as repr (17 digits) of what each engine returned; edge type and values only, no record ids"}
 
 
 def _flow_refusal(plan: Dict[str, Any]) -> Optional[str]:
@@ -3949,6 +4001,7 @@ def repair_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
                           "ratio_falkordb_over_export_of_the_planned": {"bins": bins, "note": "information only; the expected ratio is about 1.25 (mu 0.2), unproven"},
                           "watermark": {"export": ewm, "graph": _epoch_ms(fm.get("wm")), "would_set_last_watermark_epoch_ms": ewm,
                                         "would_set_last_refresh": elr},
+                          "evidence": _flow_evidence(plan),
                           "refused": refusal, "deletes": 0, "creates": 0, "other_properties_touched": 0, "timing": plan["timing"],
                           "tolerance": {"kind": "relative", "value": FLOW_TOLERANCE, "level": "12 significant digits, the level canonical_value trusts; "
                                                                                           "|graph value - value read by the plan| <= value * tolerance"},
@@ -3987,7 +4040,8 @@ def repair_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
     ev["held_back_changed_since_the_plan"] = held
     ev["refresh_ran_during_the_run"] = bool(meta_written == 0)
     after = _plan_flow_weights(fn, s3, bucket, prefix, page, node_page)
-    ev["after"] = {"counts": after["counts"], "would_set": len(after["updates"]), "graph_watermark": _epoch_ms((after["fk_meta"] or {}).get("wm"))}
+    ev["after"] = {"counts": after["counts"], "would_set": len(after["updates"]), "graph_watermark": _epoch_ms((after["fk_meta"] or {}).get("wm")),
+                   "evidence": _flow_evidence(after)}
     ev["passed"] = bool(not after["updates"] and meta_written == 1 and held == 0)
     return ev
 
