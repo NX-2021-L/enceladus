@@ -1611,6 +1611,13 @@ def vector_digest(vec: List[float]) -> str:
 # they differ on nearly every weighted edge and the refresh meta node, and would hide real differences in the main digest. They are not
 # ignored: compare_graphs counts them apart, and in strict mode (the default) any difference is red, which is the check of a fresh load
 # against the export it was loaded from; the nightly comparison during dual-write passes info explicitly (counted, not deciding).
+# Nodes that exist on Neo4j only, by design (ENC-TSK-T87-0H, the hub's word): refresh_projection (graph_query_api/lambda_function.py) writes the
+# GdsProjectionMeta marker to Neo4j and never replays it. They are counted apart, with this reason, and never make a comparison differ. The
+# flow-weight meta node (FlowWeightMeta) is NOT here: it stays compared, only its refresh properties are left out below.
+COMPARE_NEO4J_ONLY_LABELS = {
+    "GdsProjectionMeta": "written by refresh_projection on Neo4j only (the GDS projection marker), never replayed to FalkorDB",
+}
+
 COMPARE_LEFT_OUT_PROPERTIES = {
     "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
     "last_watermark_epoch_ms": "the refresh watermark of the FlowWeightMeta node, same cause",
@@ -1668,6 +1675,8 @@ def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: D
                      "missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
                      "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+        if name in COMPARE_NEO4J_ONLY_LABELS:
+            out[name]["expected_difference"] = {"reason": COMPARE_NEO4J_ONLY_LABELS[name], "export": out[name]["export"], "falkordb": out[name]["falkordb"]}
     return out
 
 
@@ -1683,7 +1692,7 @@ def _values_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]]) -> Dict[
 
 def _side_ok(summary: Dict[str, Any]) -> bool:
     return all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
-               and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in summary.values())
+               and v["without_key"]["export"] == v["without_key"]["falkordb"] for k, v in summary.items() if k not in COMPARE_NEO4J_ONLY_LABELS)
 
 
 def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], what: str) -> Iterable[Dict[str, Any]]:

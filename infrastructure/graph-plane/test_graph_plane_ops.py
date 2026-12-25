@@ -1631,6 +1631,25 @@ class CompareGraphsTests(unittest.TestCase):
                        self.NODES[a][0], self.NODES[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
         return _export(node_rows=rows, rel_rows=rrows)
 
+    def test_the_gds_projection_marker_on_neo4j_only_is_an_expected_difference_counted_apart_and_other_keyless_nodes_still_count(self):
+        marker = (["GdsProjectionMeta"], {"name": "projection"})
+        nodes = self.NODES + [marker, marker]                                   # two on Neo4j (the export), none replayed
+        rows = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes)]
+        rrows = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", {}, nodes[a][0], nodes[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
+        ev = self._run(self._Fake(self.NODES, self.RELS), _export(node_rows=rows, rel_rows=rrows))
+        gds = ev["per_label"]["GdsProjectionMeta"]
+        self.assertEqual((gds["export"], gds["falkordb"], gds["without_key"]), (2, 0, {"export": 2, "falkordb": 0}))
+        self.assertEqual(gds["expected_difference"]["export"], 2)
+        self.assertIn("Neo4j only", gds["expected_difference"]["reason"])
+        self.assertTrue(ev["nodes_agree"] and ev["passed"], ev)
+        # any other keyless node that differs still fails the comparison
+        other = (["Mystery"], {"name": "x"})
+        nodes2 = self.NODES + [other]
+        rows2 = [_nrow(f"4:abc:{i}", labels, props) for i, (labels, props) in enumerate(nodes2)]
+        rrows2 = [_rrow(f"5:abc:{n}", t, f"4:abc:{a}", f"4:abc:{b}", {}, nodes2[a][0], nodes2[b][0]) for n, (t, a, b) in enumerate(self.RELS)]
+        bad = self._run(self._Fake(self.NODES, self.RELS), _export(node_rows=rows2, rel_rows=rrows2))
+        self.assertFalse(bad["passed"])
+
     def test_the_flow_properties_are_counted_apart_strict_decides_info_does_not(self):
         fn = self._Fake(self.NODES, self.RELS, rel_props={("RELATED_TO", 0, 1): {"flow_weight": 0.9}})
         strict = ops.compare_graphs(fn, self._s3_flow(0.5), "b", "neo4j-backups/gamma/", "r")           # default is strict
