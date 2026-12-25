@@ -162,7 +162,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect([...row.children].map((c) => c.className)).toEqual(['pl-lab', 'pl-track', 'pl-dur'])
     const lab = q('.pl-lab', row)
     // ENC-TSK-T53 (P-5): no pill inside a row; the tally is mono text, shown in the label until the 880 px column shows it.
-    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'pl-tally pl-tally--lab', 'enc-record-link-copyable', 'pl-ttl'])
+    expect([...lab.children].map((c) => c.getAttribute('class'))).toEqual(['pl-toggle', 'pl-pie', 'pl-tally pl-tally--lab', 'enc-record-link-copyable', 'pl-ttl'])
     expect(row.querySelector('.enc-pill')).toBeNull()
     const button = q<HTMLButtonElement>('button.pl-toggle', lab)
     expect(button.type).toBe('button')
@@ -171,11 +171,59 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect([...button.children].map((c) => c.tagName.toLowerCase() + '.' + c.getAttribute('class'))).toEqual(['svg.pl-chev', 'span.pl-wtag'])
     expect(q('svg.pl-chev', button).getAttribute('aria-hidden')).toBe('true')
     expect(q('a.enc-id', lab).getAttribute('href')).toBe('#ENC-TSK-S59')
+    expect(row.dataset.tagId).toBeUndefined()
     expect(q('.pl-ttl', lab).textContent).toBe('DS v1.1 W0 -- Baseline and decisions')
     expect([q('.pl-tally--lab', lab).textContent, q('.pl-tally--lab', lab).dataset.complete]).toEqual(['1/1', 'true'])
     expect(q('.pl-track .pl-band', row).dataset.open).toBeUndefined()
     expect(qa('.pl-dur span', row).map((s) => s.textContent)).toEqual(['1/1', '23m'])
     expect(q('.pl-dur .pl-tally', row).dataset.complete).toBe('true')
+  })
+
+  it('draws the share of closed tasks as a pie on every wave row: nothing at 0, full and marked only when all are closed (ENC-TSK-V12)', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null))
+    const rows = qa('.pl-wave')
+    const seen = new Set<string>()
+    for (const row of rows) {
+      const [closed, total] = (q('.pl-tally--lab', row).textContent as string).split('/').map(Number) as [number, number]
+      const pie = q('.pl-lab > svg.pl-pie', row)
+      expect(pie.getAttribute('aria-hidden')).toBe('true')
+      const wedge = pie.querySelector('.pl-pie__wedge')
+      const full = total > 0 && closed === total
+      expect(pie.getAttribute('data-complete')).toBe(full ? 'true' : null)
+      if (closed === 0) expect(wedge).toBeNull()
+      else if (full) expect(wedge?.hasAttribute('stroke-dasharray')).toBe(false)
+      else {
+        expect(wedge?.getAttribute('pathLength')).toBe('100')
+        const [dash, rest] = (wedge?.getAttribute('stroke-dasharray') as string).split(' ').map(Number) as [number, number]
+        expect(dash).toBeCloseTo((closed / total) * 100, 6)
+        expect(rest).toBe(100)
+      }
+      seen.add(closed === 0 ? 'empty' : full ? 'full' : 'part')
+    }
+    expect([...seen].sort()).toEqual(['empty', 'full', 'part'])
+  })
+
+  it('gives a tag that is the ID of the wave\'s own task a copy button and does not write the ID twice (ENC-TSK-V15, ENC-FTR-151)', async () => {
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }))
+    // Without wave tokens in the titles, a wave has only its own task's ID to go by.
+    const corpus = buildDemoCorpus().map((r) => ({ ...r, title: `Row ${r.record_id}`, ...('wave' in r ? { wave: null } : {}) })) as PlansRow[]
+    show(corpus, createWaveOverrideStore(() => null))
+    const rows = qa('.pl-wave').filter((r) => /-TSK-/.test(q('.pl-wtag', r).textContent as string))
+    expect(rows.length).toBeGreaterThan(0)
+    for (const row of rows) {
+      const id = q('.pl-wtag', row).textContent as string
+      expect(row.dataset.tagId).toBe('true')
+      expect([...q('.pl-lab', row).children].map((c) => c.getAttribute('class'))).toEqual(['pl-toggle', 'pl-pie', 'pl-tally pl-tally--lab', 'ev2-copy', 'pl-ttl'])
+      expect(row.querySelector('.enc-id')).toBeNull()
+      expect(q('.ev2-copy', row).dataset.copyId).toBe(id)
+    }
+    const row = rows[0] as HTMLElement
+    const open = q('.pl-toggle', row).getAttribute('aria-expanded')
+    await act(async () => q('.ev2-copy', row).click())
+    expect(writeText).toHaveBeenCalledWith(q('.pl-wtag', row).textContent)
+    expect(q('.pl-toggle', row).getAttribute('aria-expanded')).toBe(open)
+    vi.unstubAllGlobals()
   })
 
   it('draws a task lane: wait line, work bar by status role, creation ring, close dot, durations', () => {
