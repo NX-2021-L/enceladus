@@ -177,14 +177,19 @@ class Report:
 # to reach a verdict from the repo alone for every layer the closure declares.
 # ---------------------------------------------------------------------------
 def load_closure_declarations(path: Path = CLOSURE_PATH) -> Dict[str, str]:
-    """layer_arn -> declared_architecture, for every external_layer in the closure."""
+    """layer_arn -> declared_architecture, for every layer the closure declares one for.
+
+    ENC-TSK-T77-0F: that includes our own lambda_layer entries. Once no function
+    on the prod plane attaches an external layer, enceladus-shared is what keeps
+    the declared-scope run from checking nothing.
+    """
     if not path.is_file():
         return {}
     out: Dict[str, str] = {}
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
-            if node.get("kind") == "external_layer":
+            if node.get("kind") in ("external_layer", "lambda_layer"):
                 arn = node.get("layer_arn")
                 arch = node.get("declared_architecture")
                 if arn and arch:

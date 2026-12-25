@@ -1,0 +1,32 @@
+{
+  "_read": "2026-12-24, AWS AppConfig hosted configuration versions; both were the latest and the deployed version",
+  "production": {
+    "application": "5t3sqte",
+    "version": 2,
+    "flags": {
+      "enable_claude_headless": true,
+      "enable_component_proposal": true,
+      "enable_context_nodes": true,
+      "enable_handoff_primitive": true,
+      "enable_lesson_primitive": true,
+      "enable_typed_relationships": true,
+      "enable_mcp_governance_prompt": true
+    }
+  },
+  "gamma": {
+    "application": "fhhcl7m",
+    "version": 6,
+    "flags": {
+      "enable_claude_headless": true,
+      "enable_component_proposal": true,
+      "enable_context_nodes": true,
+      "enable_handoff_primitive": true,
+      "enable_lesson_primitive": true,
+      "enable_typed_relationships": true,
+      "enable_mcp_governance_prompt": true,
+      "enable_lifecycle_service_extraction": true,
+      "enable_scoring_service_extraction": true,
+      "enable_id_service_extraction": true
+    }
+  }
+}
