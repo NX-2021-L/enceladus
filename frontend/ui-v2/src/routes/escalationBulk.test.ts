@@ -16,6 +16,26 @@ const call = (over: Record<string, unknown> = {}) => ({
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }, ifMatch: 'v3', callHash: 'abc', ...over,
 })
 
+describe('title (ENC-TSK-U96)', () => {
+  const title = (mutation_type: string, payload: Record<string, unknown> = {}, own?: string) => row({ mutation_type, payload, title: own }).title
+  it('says what is asked, from the mutation type and the target', () => {
+    expect(title('delivery_lease', { repo: 'a/b' })).toBe('Delivery lease for ENC-TSK-1')
+    expect(title('direct_state_override', { target_status: 'merged-main' })).toBe('Set ENC-TSK-1 to merged main')
+    expect(title('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toBe('Change how ENC-TSK-1 is closed')
+    expect(title('repo_add', { repo: 'a/b' })).toBe('Add the repository a/b')
+  })
+  it('gives a type it does not know its own name in words, never the bare id', () => {
+    expect(title('lane_hand_over')).toBe('Lane hand over for ENC-TSK-1')
+    expect(title('repo_add')).toBe('Repo add for ENC-TSK-1')
+  })
+  it('replaces the titles the hub fills in and keeps one that somebody wrote', () => {
+    expect(title('delivery_lease', {}, 'ENC-ESC-1')).toBe('Delivery lease for ENC-TSK-1')
+    expect(title('delivery_lease', {}, 'delivery_lease on ENC-TSK-1')).toBe('Delivery lease for ENC-TSK-1')
+    expect(title('delivery_lease', {}, 'Lease for the rehearsals')).toBe('Lease for the rehearsals')
+    expect(row({ proposedCalls: [call()] as never }).title).toBe('tracker.set_status')
+  })
+})
+
 describe('bulkEligible', () => {
   it('admits a pending, decidable decision card, at high and critical risk too (D-01)', () => {
     expect(bulkEligible(row(), true)).toBe(true)
