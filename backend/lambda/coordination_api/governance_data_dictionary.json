@@ -1,6 +1,6 @@
 {
   "version": "2026-12-24.48",
-  "updated_at": "2026-12-24T22:30:00Z",
+  "updated_at": "2026-12-25T00:51:00Z",
   "last_change_summary": "ENC-TSK-T87-0H (ENC-PLN-111 W2.5): neo4j_backup gains a read_compare mode (event keys mode, event_time and optional statements; gamma only, refused before any connection elsewhere, always reads Neo4j in read transactions, statements by id from the shipped list, never text from the event): it writes a digest document, never rows, under <backup prefix>read-compare/<run id>/neo4j.json (run id = first 32 hex of the sha256 of event_time) and then read-compare/latest.json. A second target on the existing gamma rule Neo4jBackupSecondSchedule starts it with the rule's firing time (input transformer; no new permission). graph_plane_ops gains the command read-compare: it reads those two objects from S3 (size and sha256 checked, refused when older than 30 hours), runs the same statements on FalkorDB through the graph function, read only, and compares by one canonical form; the evidence names only record keys and field names.",
   "owners": [
     "enceladus-platform"
