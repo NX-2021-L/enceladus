@@ -12,12 +12,13 @@ Run: python3 -m pytest test_merge_commit_rule_t66_0w.py -q
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import json
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "shared_layer", "python"))
@@ -31,6 +32,9 @@ checkout_service = importlib.util.module_from_spec(_SPEC)
 assert _SPEC and _SPEC.loader
 sys.modules[_SPEC.name] = checkout_service
 _SPEC.loader.exec_module(checkout_service)
+# ENC-TSK-U27: the scope check runs in these tests too. It reads an empty registry here, never AWS.
+checkout_service._scope_ddb = Mock(**{"get_item.return_value": {}, "scan.return_value": {}})
+checkout_service._resolve_github_repo = lambda project_id: ("NX-2021-L", "enceladus")
 
 
 def sha(n: int) -> str:
@@ -209,6 +213,7 @@ _COMPONENT_PATCHES = (
 )
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class MergedMainGateTests(unittest.TestCase):
     EVIDENCE = {"owner": "o", "repo": "r", "pr_id": 7, "merged_at": "2026-12-23T00:00:00Z"}
 

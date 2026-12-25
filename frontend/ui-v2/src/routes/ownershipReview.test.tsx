@@ -194,6 +194,58 @@ describe('queue', () => {
   })
 })
 
+describe('required checks (ENC-TSK-U84)', () => {
+  const CHECK = `${REPO}:.github/workflows/ci.yml`
+  const single = (r: object) => ({ ...BASE, display_name: 'Widget', ownership_claims: [`${REPO}:a/**`], requested_minimum_transition_type: 'code_only', ...r })
+  async function show(proposal: object) {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal })))
+    await review()
+  }
+  const listed = () => [...host!.querySelectorAll('ul[aria-label="Required checks"] li')].map((l) => l.textContent)
+
+  it('lists the checks a proposal names', async () => {
+    await show(single({ required_checks: [CHECK] }))
+    expect(listed()).toEqual([CHECK])
+  })
+  it('says when a proposal names none', async () => {
+    await show(single({}))
+    expect(listed()).toEqual([])
+    expect(host!.textContent).toContain('No required checks.')
+  })
+  it('shows them on a component a manifest creates', async () => {
+    await show({ ...MANIFEST, changes: [{ ...MANIFEST.changes[0], required_checks: [CHECK] }] })
+    const item = host!.querySelector('details')!
+    await act(async () => { item.open = true; item.dispatchEvent(new Event('toggle')) })
+    expect(listed()).toEqual([CHECK])
+  })
+  it('shows them in the queue row', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ required_checks: [CHECK] })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    const group = (l: string) => [...host!.querySelectorAll(`[role="group"][aria-label="${l}"] .ev2-queue__path`)].map((e) => e.textContent)
+    expect(group('Claims')).toEqual([`${REPO}:a/**`])
+    expect(group('Required checks')).toEqual([CHECK])
+  })
+  it('puts each workflow on its own line, with no comma, breakable only after / or :', async () => {
+    const second = `${REPO}:.github/workflows/secrets-guardrail.yml`
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ required_checks: [CHECK, second] })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    const lines = [...host!.querySelectorAll('[aria-label="Required checks"] .ev2-queue__path')]
+    expect(lines.map((e) => e.textContent)).toEqual([CHECK, second])
+    const parts = [...lines[1]!.querySelectorAll('span')].map((e) => e.textContent!)
+    expect(parts.at(-1)).toBe('secrets-guardrail.yml')
+    expect(parts.slice(0, -1).every((x) => /[/:]$/.test(x))).toBe(true)
+  })
+  it('renders no pill for an empty category', async () => {
+    await show(single({ category: '' }))
+    expect([...host!.querySelectorAll('.enc-tag')].filter((e) => !e.textContent)).toEqual([])
+  })
+  it('renders no pill for an empty category in the queue row', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ category: '' })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    expect([...host!.querySelectorAll('.enc-tag')].filter((e) => !e.textContent)).toEqual([])
+  })
+})
+
 describe('rules', () => {
   it('reads claims, the class rule and the unchecked state', () => {
     expect(claimLines(' a/b:x y \n\n a/b:z ')).toEqual(['a/b:x y', 'a/b:z'])

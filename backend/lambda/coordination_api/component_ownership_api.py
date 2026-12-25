@@ -213,6 +213,49 @@ def _files_of(host: Any, registry: Mapping[str, Any], repo: str, commit: Optiona
 
 
 # ---------------------------------------------------------------------------
+# required_checks (ENC-TSK-U76): workflow files that must have passed on a pull
+# request's head commit before a task of the component moves to merged-main
+# ---------------------------------------------------------------------------
+
+REQUIRED_CHECKS_MAX = 10
+_WORKFLOW_PATH_RE = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
+
+
+def required_checks(host: Any, value: Any) -> List[str]:
+    """The list to store: exact workflow files that exist, in the form claims use. An empty list clears."""
+    name = "required_checks"
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        raise refuse("CLAIM_SYNTAX", "required_checks must be a list of 'owner/repo:path' strings", name)
+    if not value:
+        return []
+    if len(value) > REQUIRED_CHECKS_MAX:
+        raise refuse("CLAIM_SYNTAX", f"at most {REQUIRED_CHECKS_MAX} required checks", name)
+    registry = known_repos(host)
+    listings: Dict[str, Any] = {}
+    out = set()
+    for raw in value:
+        try:
+            claim = rules.parse_claim(canonical([raw], registry)[0])
+        except rules.ClaimError as exc:
+            raise refuse("CLAIM_SYNTAX", str(exc), name) from exc
+        if claim.form != "file" or not _WORKFLOW_PATH_RE.fullmatch(claim.path):
+            raise refuse("CLAIM_SYNTAX",
+                         f"{raw!r} is not one workflow file under .github/workflows/", name)
+        entry = _entry(registry, claim.repo)
+        if not entry or entry.get("read_class") == "excluded":
+            raise refuse("CLAIM_REPO_UNKNOWN", f"{claim.repo} is not a readable repository of the code registry", name)
+        if claim.repo.lower() not in listings:
+            try:
+                listings[claim.repo.lower()] = _files_of(host, registry, claim.repo)
+            except store.TreeUnavailable as exc:
+                raise refuse("OWNERSHIP_TREE_UNAVAILABLE", str(exc), name, repo=claim.repo) from exc
+        if claim.path not in listings[claim.repo.lower()]["files"]:
+            raise refuse("CLAIM_PATH_NOT_FOUND", f"{claim.path} is not a file of {claim.repo}", name)
+        out.add(str(claim))
+    return sorted(out)
+
+
+# ---------------------------------------------------------------------------
 # Judging a write
 # ---------------------------------------------------------------------------
 
@@ -775,6 +818,9 @@ def _manifest_change(host: Any, raw: Any, index: int, project_id: str) -> Dict[s
     if action == "set_claims":
         if "ownership_claims" not in raw:
             raise Refused(400, f"{where}.ownership_claims is required", field=f"{where}.ownership_claims")
+        if raw.get("required_checks") is not None:  # ENC-TSK-U84: refused, never dropped
+            raise Refused(400, f"{where}.required_checks is not accepted on set_claims, which changes claims only",
+                          field=f"{where}.required_checks")
         return {"action": action, "component_id": cid, "ownership_claims": claims}
 
     change: Dict[str, Any] = {"action": action, "component_id": cid, "ownership_claims": claims}
@@ -800,6 +846,8 @@ def _manifest_change(host: Any, raw: Any, index: int, project_id: str) -> Dict[s
         if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
             raise Refused(400, f"{where}.{name} must be a list of strings", field=f"{where}.{name}")
         change[name] = value
+    if raw.get("required_checks") is not None:  # ENC-TSK-U84
+        change["required_checks"] = required_checks(host, raw["required_checks"])
     return change
 
 
@@ -865,7 +913,7 @@ def _manifest_rows(
             "source_paths": change.get("source_paths") or [],
             "ownership_claims": claims,
         }
-        for name in (*_MANIFEST_CREATE_FIELDS, *host._COMPONENT_CAPABILITY_FIELDS):
+        for name in (*_MANIFEST_CREATE_FIELDS, *host._COMPONENT_CAPABILITY_FIELDS, "required_checks"):
             if change.get(name):
                 row[name] = change[name]
         creates.append((change, row))
@@ -1248,6 +1296,33 @@ def ownership_read(host: Any, params: Mapping[str, Any]) -> Dict[str, Any]:
     except Exception as exc:
         logger.exception("ownership read failed")
         return host._error(500, f"Failed to read ownership: {exc}")
+
+
+def scope_settings_read(host: Any) -> Dict[str, Any]:
+    """GET /components?kind=scope (ENC-TSK-U28-0G): what io's switch card shows. The row for
+    checks without a repository, then every repository of the code registry, and any stored
+    row whose repository has left it, each with the versions a write has to name."""
+    try:
+        registry = known_repos(host)
+        stored = store.load_scope_settings(host._get_ddb(), host.COMPONENTS_TABLE)
+        names = {key: held["repo"] for key, held in stored.items()}
+        names.update({key: (found.get("entry") or {}).get("repo") or key for key, found in registry.items()})
+        names.pop(store.SCOPE_MODE_ALL, None)
+        repos = []
+        for key in [store.SCOPE_MODE_ALL, *sorted(names)]:
+            held = {**store.scope_mode_of(None), **stored.get(key, {})}
+            repos.append({
+                "repo": names.get(key, key), "mode": held["mode"], "stage": held["stage"],
+                "version": held["version"], "updated_at": held.get("updated_at"),
+                "companions": [{"path": e.get("path"), "rule": e.get("rule")} for e in held.get("companions", [])],
+                "companions_version": held.get("companions_version", 0),
+            })
+        return host._response(200, {"success": True, "repos": repos, "count": len(repos)})
+    except Refused as refused:
+        return refused.response(host)
+    except Exception as exc:
+        logger.exception("scope settings read failed")
+        return host._error(500, f"Failed to read the scope settings: {exc}")
 
 
 def write_companion_list(host: Any, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:

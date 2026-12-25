@@ -69,9 +69,9 @@ export function LessonPrimitive({ record }: { record: Lesson }) {
             ]}
             height={220}
           />
-          <MetaRow label="Provenance">{record.provenance}</MetaRow>
         </>
       }
+      details={<MetaRow label="Provenance">{record.provenance}</MetaRow>}
       neighbors={
         <NeighborsTab
           projectId={record.project_id}

@@ -19,6 +19,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -81,6 +82,7 @@ class ListByProjectFilterTests(unittest.TestCase):
         self.assertEqual([d["document_id"] for d in body["documents"]], ["DOC-OLD", "DOC-NEW"])
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class LessonCandidatePatchGateTests(unittest.TestCase):
     @patch.object(document_api, "_authenticate", return_value=(INTERNAL_CLAIMS, None))
     @patch.object(document_api, "_get_ddb")

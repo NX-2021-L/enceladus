@@ -8,6 +8,7 @@ Run: PYTHONPATH=backend/lambda/shared_layer/python python3 -m pytest backend/lam
 """
 from __future__ import annotations
 
+import pytest
 import contextlib
 import importlib.util
 import io
@@ -24,6 +25,9 @@ _SPEC = importlib.util.spec_from_file_location(
 co = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = co
 _SPEC.loader.exec_module(co)
+# ENC-TSK-U27: the scope check runs in these tests too. It reads an empty registry here, never AWS.
+co._scope_ddb = mock.Mock(**{"get_item.return_value": {}, "scan.return_value": {}})
+co._resolve_github_repo = lambda project_id: ("NX-2021-L", "enceladus")
 
 PROVIDER = "claude-code-s39-0b-test"
 SHA = "a" * 40
@@ -135,6 +139,7 @@ def measure_arc(mod, arc: str) -> dict:
     return counts
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class RoundTripsPerArcTests(unittest.TestCase):
     def test_requests_per_step_pinned_per_arc(self):
         for arc, expected in EXPECTED.items():

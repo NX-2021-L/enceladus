@@ -88,9 +88,10 @@
     "cloudformation-github-roles-stack-deploy.yml": {
       "class": "prod-mutating",
       "gated_jobs": [
+        "plan",
         "apply"
       ],
-      "notes": "ENC-TSK-L51 / DOC-B716E8FB10B6 Channel C: dispatch-only enceladus-github-roles stack deploy; apply job environment: prod"
+      "notes": "ENC-TSK-L51 / DOC-B716E8FB10B6 Channel C: dispatch-only enceladus-github-roles stack deploy; apply job environment: prod; ENC-TSK-U07-0K: the plan job waits at environment prod too (G5)."
     },
     "cloudformation-monitoring-stack-deploy.yml": {
       "class": "conditional",
@@ -166,7 +167,7 @@
       "gated_jobs": [
         "apply"
       ],
-      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets."
+      "notes": "ENC-TSK-T84-0M / ENC-PLN-111: dispatch-only graph plane stack deploy and engine-image copy. apply job environment is gamma for plane gamma and prod otherwise (reviewer-gated). prepare and plan only read AWS and create unexecuted change sets. Part ops (ENC-TSK-U35, replaces the former graph-plane-ops.yml): job ops runs only for part ops on plane gamma from v4/main, Environment gamma, deploy role; it runs the graph plane ops script (probe, statement-run, export-load, ensure-vector-indexes), which invokes the gamma graph function and reads the export; refused on plane prod and on any other ref in the first step of prepare; plan, apply and health_gate skip ops; no stack, no change set, nothing billed is created."
     },
     "iam-agent-cli-s3-boundary-fix.yml": {
       "class": "prod-mutating",
@@ -295,8 +296,11 @@
       "notes": "ENC-TSK-J64: environment: prod"
     },
     "iam-coordination-api-gamma-govversion-grant.yml": {
-      "class": "gamma-only",
-      "notes": "v4/main-only file; mutates devops-coordination-api-lambda-role-GAMMA policy only"
+      "class": "already-gated",
+      "gated_jobs": [
+        "grant"
+      ],
+      "notes": "v4/main-only file; mutates devops-coordination-api-lambda-role-GAMMA policy only; ENC-TSK-U07-0K: the grant job's Environment is gamma on a v4/** ref and prod on main (G5), so it waits for the gamma or prod reviewers."
     },
     "iam-v4gamma-deploy-role-lambda-lifecycle-patch.yml": {
       "class": "prod-mutating",
@@ -329,8 +333,11 @@
       "notes": "read-only probe; environment: from input (prod dispatches pause like any other)"
     },
     "opensearch-failover-drill.yml": {
-      "class": "gamma-only",
-      "notes": "ENC-TSK-M13 (L46 AC-2 carrier): workflow_dispatch OpenSearch failover drill. guard-gamma-only refuses non-v4/** refs; SSM systemctl stop/start of the gamma-only opensearch-node instance via BackendDeployRole (no prod resources exist; node is gamma-only, DOC-499FA089EC30)"
+      "class": "already-gated",
+      "gated_jobs": [
+        "drill"
+      ],
+      "notes": "ENC-TSK-M13 (L46 AC-2 carrier): workflow_dispatch OpenSearch failover drill. guard-gamma-only refuses non-v4/** refs; SSM systemctl stop/start of the gamma-only opensearch-node instance via BackendDeployRole (no prod resources exist; node is gamma-only, DOC-499FA089EC30) ENC-TSK-U07-0K: the drill job's Environment is gamma on a v4/** ref (its only legal ref) and prod on main (G5, DOC-0084FDA399CA)."
     },
     "parity-report.yml": {
       "class": "inert",
@@ -348,12 +355,9 @@
       "class": "inert",
       "notes": "ENC-TSK-Q21 FR-8: relay -- fires on merge of an auto/promote-v4main-to-main-* PR to main and dispatches _deploy.yml (target_environment=prod) whose prod lane is environment-gated; also deletes the merged promote branch (a contents write, not a runtime mutation). Performs no AWS mutation itself."
     },
-    "s3-lifecycle-apply.yml": {
-      "class": "prod-mutating",
-      "gated_jobs": [
-        "apply"
-      ],
-      "notes": "ENC-TSK-R18/R19/R20 (ENC-PLN-100, ruling P100-R16): environment: prod on the apply job; applies repo-declared, merge-preserving lifecycle specs (infrastructure/s3-lifecycle/*.json) to unmanaged prod buckets via the shared CFN deploy role. The plan job is read-only."
+    "requirements-pin-guard.yml": {
+      "class": "inert",
+      "notes": "guard (ENC-TSK-Q42): fails PRs with bare requirement lines or an unpinned mcp"
     },
     "s3-governance-notification-wire.yml": {
       "class": "conditional",
@@ -362,9 +366,12 @@
       ],
       "notes": "ENC-TSK-J65: environment chosen from environment_suffix input (-gamma -> gamma, '' -> prod). Caught by the guard's own first fail-closed run."
     },
-    "requirements-pin-guard.yml": {
-      "class": "inert",
-      "notes": "guard (ENC-TSK-Q42): fails PRs with bare requirement lines or an unpinned mcp"
+    "s3-lifecycle-apply.yml": {
+      "class": "prod-mutating",
+      "gated_jobs": [
+        "apply"
+      ],
+      "notes": "ENC-TSK-R18/R19/R20 (ENC-PLN-100, ruling P100-R16): environment: prod on the apply job; applies repo-declared, merge-preserving lifecycle specs (infrastructure/s3-lifecycle/*.json) to unmanaged prod buckets via the shared CFN deploy role. The plan job is read-only."
     },
     "secrets-guardrail.yml": {
       "class": "inert",

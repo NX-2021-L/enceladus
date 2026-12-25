@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  ci:
-    name: CI
+  ci-static:
+    name: "CI part: lint, architecture and deploy tools"
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -155,6 +155,12 @@ jobs:
       # (backend/ must be EXACT origin/v4/main content; deployable main-only
       # changes are out of scope for this forward-port, io reviews separately).
 
+      # ENC-ISS-973: a gamma deploy is narrowed to the changed functions. These prove none can be skipped.
+      - name: Narrowed gamma deploy completeness (ENC-ISS-973)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_gamma_affected_deploy -v
+
       # DVP-TSK-703: the platform health monitor and the ad-hoc promotion
       # transform tests used to run here. Both lambdas moved to
       # NX-2021-L/devops (services/lambda/platform_health,
@@ -165,6 +171,10 @@ jobs:
 
       # ENC-TSK-M98 / ENC-ISS-538: gamma tracker mirror guardrails — diff
       # computation, direction-lock refusal, counter-reset step (stdlib-only).
+      # ENC-ISS-964: the Record-deploy pull-request pick (used by _deploy.yml and _ui_deploy.yml).
+      - name: Record-deploy pull-request picker tests (ENC-ISS-964)
+        run: python3 tools/test_pick_merged_pr.py
+
       - name: Gamma tracker mirror tests (ENC-TSK-M98)
         run: |
           set -euo pipefail
@@ -314,6 +324,53 @@ jobs:
           # The graph plane deploy lane's helper and the static assertions on its job conditions.
           python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py
 
+      - name: CI parts and the required check (ENC-TSK-U07-0V)
+        run: python3 -m unittest tools.test_ci_split
+
+  ci-graph:
+    name: "CI part: graph, pipeline guards and MCP tools"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml
+
+      # ENC-ISS-958 (b): the unit suites of the six graph callers (graph_sync, graph_query_api,
+      # neo4j_backup, prod_health_monitor, graph_health_metrics, titan_embedding_backfill) ran in no CI
+      # job, so a stale test (ENC-TSK-T83-0J) and the seam's behaviour went unchecked. graph_sync is on
+      # the path because every caller imports graph_repo from it (it ships through .build_extras);
+      # shared_layer/python carries enceladus_shared, which the rhythm-stanza tests import.
+      - name: Graph caller unit suites (ENC-ISS-958)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 numpy scipy pytest pyjwt "cryptography>=41,<44"
+          export AWS_DEFAULT_REGION=us-west-2
+          export PYTHONPATH="$PWD/backend/lambda/shared_layer/python:$PWD/backend/lambda/graph_sync"
+          for d in graph_sync graph_query_api neo4j_backup prod_health_monitor graph_health_metrics titan_embedding_backfill; do
+            echo "== $d"
+            (cd "backend/lambda/$d" && python3 -m pytest -q -p no:cacheprovider)
+          done
+          # ENC-TSK-T85-0L: the plane scripts' own tests (statement-run, export-load, the FalkorDB form checks) ran in no job.
+          echo "== infrastructure/graph-plane (plane scripts)"
+          python3 -m pytest -q -p no:cacheprovider infrastructure/graph-plane/test_graph_plane_ops.py
+
       - name: Production freeze decision tool (DOC-40D13241DF46 section 6)
         run: |
           set -euo pipefail
@@ -332,6 +389,11 @@ jobs:
           python3 -m pip install --quiet pyyaml
           python3 -m unittest tools.test_surgical_fix tools.test_surgical_workflows -v
 
+      - name: ui-v2 pull request build matches the deploy build (ENC-ISS-A20)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_ui_pr_build -v
+
       - name: Prod-gate coverage guard (ENC-TSK-J65)
         run: |
           set -euo pipefail
@@ -345,6 +407,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest tools.test_promote_preflight -v
+
+      - name: Relay freeze step self-tests (ENC-TSK-U03)
+        run: |
+          set -euo pipefail
+          python3 -m unittest tools.test_relay_freeze_step -v
 
       - name: v4/main drift guard and sync PR self-tests (ENC-ISS-927)
         run: |
@@ -393,6 +460,31 @@ jobs:
                 f\"overall={fn['overall']!r} (never a fabricated pass)\")
           "
 
+  ci-services-a:
+    name: "CI part: service suites A"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml boto3 numpy scipy pytest certifi
+
       # DVP-TSK-843 (DVP-PLN-008 E0 / S6): unwrapped action registry. Nothing in
       # CI or _build.yml ran the enceladus-mcp-server tests before this step
       # (git grep pytest .github/workflows -> only the tool installs above), so
@@ -423,8 +515,10 @@ jobs:
       - name: Shared-layer GitHub App mint tests and scope call-site guard (ENC-TSK-T63-0B)
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet boto3 pyjwt cryptography
-          python3 -m unittest backend/lambda/shared_layer/test_github_app_auth.py -v
+          python3 -m pip install --quiet boto3 pyjwt cryptography pytest
+          # ENC-TSK-U51 (ENC-ISS-991): under pytest, not unittest: the live-request guard
+          # (backend/lambda/conftest.py behind pytest.ini) loads only there.
+          python3 -m pytest backend/lambda/shared_layer/test_github_app_auth.py -v -p no:cacheprovider
 
       # ENC-TSK-T63-0C (BRD DOC-DAA271DB76AF 5.1 / D-09): one mint. The step above also runs
       # SingleMintTests, which fails the build when any code file other than the shared mint names
@@ -439,6 +533,25 @@ jobs:
           cd backend/lambda/coordination_api
           PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_one_mint_t63_0c.py -q -p no:cacheprovider
 
+      # ENC-ISS-972: no step named coordination_api/test_sci_never_leaves_t66_0z.py, so a change to
+      # session retirement (ENC-TSK-T76-0E) broke 3 of its tests on v4/main with CI green. These tests
+      # hold that a session token never leaves the coordination API (answers, logs, errors).
+      - name: Session tokens never leave the coordination API (ENC-ISS-972)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 moto pyjwt cryptography pytest
+          cd backend/lambda/coordination_api
+          PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_sci_never_leaves_t66_0z.py test_agent_id_alloc.py -q -p no:cacheprovider
+
+      # ENC-TSK-T75-0O: the template-render tests of the gamma cost work ran nowhere in CI (like ENC-ISS-972 for the sci
+      # tests): the search-network switch (T73-0J), the 02-compute bundle (T75-0N), the monitoring notification
+      # (T75-0O/0Q: every production alarm notifies coordination-dead-letter). Render-only: no AWS, no network.
+      - name: Template render tests of the cost work (ENC-TSK-T73-0J, T75-0N, T75-0O)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml pytest
+          python3 -m pytest tests/infrastructure/test_search_network_switch_t73_0j.py tests/infrastructure/test_compute_bundle_t75_0n.py tests/infrastructure/test_monitoring_notify_t75_0o.py -q -p no:cacheprovider
+
       # ENC-TSK-T66-0A (BRD DOC-DAA271DB76AF 5.5, D-24, A-14): the delivery lease. The module, the
       # delivery_lease card in the ENC-FTR-121 queue (request writes a card, only io's approved card
       # writes a lease), and coordination_api's read, check and io-only revoke. No AWS, no network.
@@ -450,6 +563,42 @@ jobs:
           (cd backend/lambda/tracker_mutation && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
           (cd backend/lambda/coordination_api && python3 -m pytest test_delivery_lease_t66_0a.py -q -p no:cacheprovider)
           python3 -m pytest tests/infrastructure/test_delivery_lease_stream_readers_t66_0a.py -q -p no:cacheprovider
+
+  ci-services-b:
+    name: "CI part: service suites B"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # ENC-TSK-O84: full history is needed to resolve the base ref for the
+      # architecture_exceptions ratchet below (git show <base>:<manifest>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ENC-TSK-U07-0V: what the steps below found installed when CI was one job.
+      # ENC-TSK-H22 (ENC-PLN-048 Obj 4.1): prove the env-parity gate catches a
+      # template strip. Needs PyYAML (the gate's resolver parses CFN); no current
+      # CI step imports yaml, so provision Python+PyYAML scoped to this step only.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install what earlier CI steps installed
+        run: pip install --quiet pyyaml boto3 numpy scipy pytest certifi mcp==1.26.0 jsonschema pyjwt cryptography moto
+
+      # ENC-TSK-U25 and ENC-TSK-U27 (ENC-PLN-116, BRD DOC-1CF837073748): file ownership in the component
+      # registry, the ownership mode only io may write, and the component scope check of the tracker.
+      # Fakes only; no AWS, no network.
+      - name: Component ownership and scope (ENC-PLN-116)
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet boto3 moto pyjwt cryptography pytest
+          (cd backend/lambda/tracker_mutation && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_component_scope_u27.py -q -p no:cacheprovider)
+          (cd backend/lambda/coordination_api && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_component_ownership.py test_component_ownership_api.py test_component_ownership_guard.py test_component_ownership_store.py test_component_scope_mode_u27.py -q -p no:cacheprovider)
+          (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_scope_*_u27.py -q -p no:cacheprovider)
 
       # ENC-TSK-T64-0B (BRD DOC-DAA271DB76AF 5.2, D-17): deploy_decide stops reading ALLOWED_REPOS;
       # the gate serves one repo. github_integration's registry tests run in the step above.
@@ -477,6 +626,7 @@ jobs:
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           cd backend/lambda/checkout_service
           AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_*_t66_*.py test_single_repo_field_unchanged_t64_0a.py -q -p no:cacheprovider
+
       # ENC-TSK-T66-0R: the Actions run desk (rerun, start, dispatch) and the run reads. Fakes only; no AWS or GitHub call.
       - name: Actions run desk (ENC-TSK-T66-0R)
         run: |
@@ -485,12 +635,34 @@ jobs:
           (cd backend/lambda/checkout_service && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
           (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_runs_t66_0r.py -q -p no:cacheprovider)
           (cd tools/enceladus-mcp-server && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../../backend/lambda/shared_layer/python" python3 -m pytest test_desk_runs_t66_0r.py -q -p no:cacheprovider)
+
       # ENC-TSK-T66-0X: github.pr.status merged fields (github_integration); the preflight table test runs with the MCP parity step above.
       - name: pull request merged fields (ENC-TSK-T66-0X)
         run: |
           set -euo pipefail
           python3 -m pip install --quiet boto3 pyjwt cryptography pytest
           (cd backend/lambda/github_integration && AWS_DEFAULT_REGION=us-west-2 PYTHONPATH="$PWD/../shared_layer/python" python3 -m pytest test_desk_reads_merged_t66_0x.py -q -p no:cacheprovider)
+
+  # The required check. It runs even when a part fails or is skipped, because GitHub counts a skipped required check as passed.
+  ci:
+    name: CI
+    needs: [ci-static, ci-graph, ci-services-a, ci-services-b]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Every CI part succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          parts = json.loads(os.environ["NEEDS"])
+          for name, part in sorted(parts.items()):
+              print(f"{name}: {part['result']}")
+          sys.exit(0 if parts and all(p["result"] == "success" for p in parts.values()) else 1)
+          PY
 
   frontend-ui-tests:
     name: Frontend UI Tests
@@ -567,3 +739,41 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      # ENC-ISS-A20: the start file's size limit is part of `npm run build`, which used to run first in
+      # _ui_deploy.yml, after the merge. Build here with the settings of the plane the change is headed for
+      # (into main: production; anything else: gamma), because those values are baked into the bundle and
+      # count towards its size. Nothing is published. Keep in step with _ui_deploy.yml's build job;
+      # tools/test_ui_pr_build.py fails when they differ.
+      - name: Build with the target plane's settings and size limit
+        env:
+          BASE_REF: ${{ github.base_ref || github.ref_name }}
+          VITE_API_BASE: /api/v1
+          VITE_FEED_BASE_URL: /api/v1/feed
+          VITE_APPSYNC_REGION: us-west-2
+          GAMMA_HTTP_HOST: ${{ vars.VITE_APPSYNC_HTTP_HOST }}
+          GAMMA_REALTIME_HOST: ${{ vars.VITE_APPSYNC_REALTIME_HOST }}
+          GAMMA_API_KEY: ${{ vars.VITE_APPSYNC_API_KEY }}
+          GAMMA_AUTHED_NAMESPACE: ${{ vars.VITE_APPSYNC_AUTHED_NAMESPACE }}
+          PROD_HTTP_HOST: ${{ vars.VITE_APPSYNC_HTTP_HOST_PROD }}
+          PROD_REALTIME_HOST: ${{ vars.VITE_APPSYNC_REALTIME_HOST_PROD }}
+          PROD_AUTHED_NAMESPACE: ${{ vars.VITE_APPSYNC_AUTHED_NAMESPACE_PROD }}
+        run: |
+          set -euo pipefail
+          if [ "${BASE_REF}" = "main" ]; then
+            plane=production
+            export VITE_APPSYNC_HTTP_HOST="${PROD_HTTP_HOST}"
+            export VITE_APPSYNC_REALTIME_HOST="${PROD_REALTIME_HOST}"
+            export VITE_APPSYNC_API_KEY=""
+            export VITE_APPSYNC_AUTHED_NAMESPACE="${PROD_AUTHED_NAMESPACE}"
+            export VITE_OAUTH_REDIRECT_URI="https://enceladus.jreese.net/api/v1/auth/callback"
+          else
+            plane=gamma
+            export VITE_APPSYNC_HTTP_HOST="${GAMMA_HTTP_HOST}"
+            export VITE_APPSYNC_REALTIME_HOST="${GAMMA_REALTIME_HOST}"
+            export VITE_APPSYNC_API_KEY="${GAMMA_API_KEY}"
+            export VITE_APPSYNC_AUTHED_NAMESPACE="${GAMMA_AUTHED_NAMESPACE}"
+            export VITE_OAUTH_REDIRECT_URI=""
+          fi
+          echo "Building with the ${plane} settings"
+          npm run build

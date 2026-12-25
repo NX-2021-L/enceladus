@@ -338,8 +338,68 @@ class NonProdLatentGateTests(unittest.TestCase):
         failures, allowed, warns = self._scan(g.NONPROD_ROOT, allow)
         self.assertEqual(failures, [], failures)
         self.assertEqual([w for w in warns if "stale" in w], [])
-        self.assertEqual({a[0][1] for a in allowed},
-                         {"OpenSearchIndexerNatGateway", "OpenSearchIndexerNatGatewayEip", "OpenSearchNodeInstance"})
+        # ENC-TSK-T73-0B: the search node is behind EnableSearchNode (default false) and no longer allow-listed.
+        # ENC-TSK-T73-0J (Part B step 3): the shared NAT and its address are behind EnableSearchNetworkV2
+        # (default false) too, so nothing is allow-listed any more.
+        self.assertEqual({a[0][1] for a in allowed}, set())
+
+
+class MetricDimensionScanTests(unittest.TestCase):
+    """ENC-TSK-T75-0E (T-E5): a PR adding a metric dimension outside the allow-list fails the scan."""
+
+    FIX = ROOT / "tools" / "cost_resource_guard_fixtures" / "metrics"
+
+    def _dims(self, path):
+        return {d for _f, _l, d in g.metric_dimensions_in_source(path.read_text(), str(path))}
+
+    def test_red_fixture_dimensions_found_on_both_shapes(self):
+        self.assertEqual(self._dims(self.FIX / "red" / "emit_RED.py"), {"RecordId", "UserEmail"})
+
+    def test_green_fixture_dimensions_found(self):
+        self.assertEqual(self._dims(self.FIX / "green" / "emit_GREEN.py"), {"tool", "ProjectId"})
+
+    def test_outside_allowlist_fails_and_inside_passes(self):
+        allow = {"allowed_dimensions": ["tool", "ProjectId"], "exceptions": []}
+        red = g.metric_dimensions_in_source((self.FIX / "red" / "emit_RED.py").read_text(), "red.py")
+        green = g.metric_dimensions_in_source((self.FIX / "green" / "emit_GREEN.py").read_text(), "green.py")
+        v_red, _ = g.check_metric_dimensions(red, allow)
+        v_green, _ = g.check_metric_dimensions(green, allow)
+        self.assertEqual({d for _f, _l, d in v_red}, {"RecordId", "UserEmail"})
+        self.assertEqual(v_green, [])
+        self.assertEqual(g.run_metrics_scan(v_red, [], out=io.StringIO()), 1)
+        self.assertEqual(g.run_metrics_scan(v_green, [], out=io.StringIO()), 0)
+
+    def test_exception_is_per_file_and_stale_one_warns(self):
+        allow = {"allowed_dimensions": [], "exceptions": [
+            {"file": "a.py", "dimension": "DocumentId", "added": "2026-12-23", "reason": "t"},
+            {"file": "gone.py", "dimension": "X", "added": "2026-12-23", "reason": "t"}]}
+        found = [("a.py", 3, "DocumentId"), ("b.py", 4, "DocumentId")]
+        violations, warns = g.check_metric_dimensions(found, allow)
+        self.assertEqual(violations, [("b.py", 4, "DocumentId")])
+        self.assertTrue(any("gone.py:X" in w for w in warns))
+
+    def test_non_metric_files_and_non_dimension_dicts_ignored(self):
+        self.assertEqual(g.metric_dimensions_in_source('x = {"Name": "a", "Value": 1}', "f.py"), [])
+        self.assertEqual(g.metric_dimensions_in_source("def f(:\n put_metric_data", "f.py"), [])
+
+    def test_metric_filter_template_dimension_found(self):
+        tpl = {"Resources": {"F": {"Type": "AWS::Logs::MetricFilter", "Properties": {"MetricTransformations": [
+            {"MetricName": "m", "Dimensions": [{"Key": "Who", "Value": "$.who"}]}]}}}}
+        self.assertEqual([d for _f, _l, d in g.metric_dimensions_in_template(tpl, "t.yaml")], ["Who"])
+
+    def test_real_repo_passes_with_allowlist(self):
+        allow = g.load_metrics_allowlist(str(ROOT / g.METRICS_ALLOWLIST))
+        found = g.collect_metric_dimensions(str(ROOT))
+        self.assertGreater(len(found), 10)  # the scan really sees the code
+        violations, warns = g.check_metric_dimensions(found, allow)
+        self.assertEqual(violations, [], violations)
+        self.assertEqual([w for w in warns if "stale" in w], [])
+
+    def test_cli_exit_codes(self):
+        argv = ["--scan-metrics", "--repo-root", str(ROOT)]
+        with unittest.mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(g.main(argv), 0)
+            self.assertEqual(g.main(argv + ["--metrics-allowlist", "tools/cost_resource_guard_fixtures/missing.json"]), 2)
 
 
 if __name__ == "__main__":

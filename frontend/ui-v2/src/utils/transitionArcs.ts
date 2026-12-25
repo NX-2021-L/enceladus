@@ -93,6 +93,12 @@ export function labelForStatus(status: string): string {
   return STATUS_LABELS[status] ?? status
 }
 
+/** ENC-TSK-U98: an action's name on the phone bubble, as the board writes it: no arrow, which costs the room the
+ *  search button needs on a narrow phone. The wide screen's buttons keep their own spelling. */
+export function bubbleLabel(action: Pick<TransitionAction, 'kind' | 'label'>): string {
+  return action.kind === 'check-in' ? 'Check in' : action.label.replace(/\s*→$/, '')
+}
+
 /** Returns the record's lifecycle arc: the ordered list of statuses it
  *  legitimately walks through. Unknown task transition_types fall back to
  *  github_pr_deploy (the strictest arc) rather than silently allowing

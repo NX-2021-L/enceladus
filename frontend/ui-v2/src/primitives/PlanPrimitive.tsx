@@ -1,12 +1,17 @@
-import type { ReactNode } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { Map as MapIcon } from 'lucide-react'
 import type { Plan } from '../types/records'
 import { ContextNodeBadges } from '../components/ContextNodeBadges'
 import { ActiveSessionChip, CategoryChip, CheckoutChip, ComponentChips, PriorityChip } from '../components/ChipRow'
 import { PlanGraphExplorer } from '../components/PlanGraphExplorer'
-import { MetaRow, Metric, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, Metric, Prose, SectionHeading, DescriptionSection } from '../components/PrimitiveCard'
 import { CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab, useRecordHubTabJump } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
+import { loadOrFallback } from '../shell/phoneShell'
+import type { PlanTimeline as TimelineType } from '../plans/PlanTimeline'
+
+// Only a phone draws it, so nothing else downloads it.
+const PlanTimeline = lazy(() => loadOrFallback<typeof TimelineType>(() => import('../plans/PlanTimeline').then((m) => m.PlanTimeline), () => null))
 
 export function PlanPrimitive({ record }: { record: Plan }) {
   const checkedOut = isCheckedOut(record)
@@ -32,16 +37,16 @@ export function PlanPrimitive({ record }: { record: Plan }) {
       chips={
         <>
           <PriorityChip priority={record.priority} />
-          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} />
+          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} checkedOut={checkedOut} />
           <CheckoutChip
             checkedOut={checkedOut}
             checkedOutBy={record.checked_out_by}
             checkedInBy={record.checked_in_by}
           />
           <CategoryChip category={record.category} />
-          <ComponentChips components={record.components} />
         </>
       }
+      tags={<ComponentChips components={record.components} />}
       mutation={{
         projectId: record.project_id,
         recordType: 'plan',
@@ -54,14 +59,18 @@ export function PlanPrimitive({ record }: { record: Plan }) {
       actions={record.github_issue_url ? [{ label: 'GitHub ↗', href: record.github_issue_url }] : []}
       overview={
         <>
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={description} />
           {record.intent && record.description?.trim() ? (
             <>
               <SectionHeading>Intent</SectionHeading>
               <Prose projectId={record.project_id}>{record.intent}</Prose>
             </>
           ) : null}
+        </>
+      }
+      timeline={<Suspense fallback={null}><PlanTimeline planId={record.plan_id} /></Suspense>}
+      details={
+        <>
           <MetaRow label="Objectives">
             <TabJumpCounter tabId="neighbors" label="objectives — open Neighbors tab">
               <MapIcon size={14} strokeWidth={1.5} color="var(--accent)" />

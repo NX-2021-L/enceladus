@@ -17,6 +17,7 @@ import './componentRegistry.css'
 import { OwnershipNotices, OwnershipSummary } from './OwnershipReview'
 import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
 import { RecordId } from '../components/RecordId'
+import { CopyIdButton } from '../components/CopyIdButton'
 import { TextWithIds } from '../components/TextWithIds'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
@@ -68,7 +69,7 @@ export function ProposalReviewRoute() {
 
   return (
     <div className="ev2-page">
-      <PageHeader title={p?.component_name ?? 'Proposal review'} description={ref} />
+      <PageHeader title={p?.component_name ?? 'Proposal review'} description={<>{ref} <CopyIdButton id={ref} /></>} />
       {q.loadError && <Alert type="error" header="Could not load the proposal">{q.loadError}</Alert>}
       {last && last.state === 'ok' && (
         <Alert type="success" header={<TextWithIds text={last.verdict !== 'approve' ? 'Rejected. No component was created.'
@@ -101,7 +102,7 @@ export function ProposalReviewRoute() {
       {p && (
         <section className="ev2-reg__section">
           {!manifest && <p>Suggested ID: <code><TextWithIds text={p.suggested_component_id ?? 'none'} /></code> (suggestion, not yet minted)</p>}
-          <p><Tag code>{p.project_id}</Tag>{manifest ? <> <Tag>repository manifest</Tag></> : <> <Tag>{p.category}</Tag> <Tag>{floorClass(p.requested_minimum_transition_type ?? '') || 'no floor'}</Tag></>}</p>
+          <p><Tag code>{p.project_id}</Tag>{manifest ? <> <Tag>repository manifest</Tag></> : <>{p.category ? <> <Tag>{p.category}</Tag></> : null} <Tag>{floorClass(p.requested_minimum_transition_type ?? '') || 'no floor'}</Tag></>}</p>
           {!manifest && <p className="ev2-queue__paths">Source paths: {Object.values(p.source_paths ?? {}).join(', ') || 'none'}</p>}
           <p>Proposed by <TextWithIds text={p.proposing_agent_session_id ?? 'unknown'} /> at {(p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'unknown'}</p>
         </section>

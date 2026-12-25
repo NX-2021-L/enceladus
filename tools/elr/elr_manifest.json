@@ -87,8 +87,8 @@
     },
     {
       "path": "tools/elr/elr_lib/profiles.py",
-      "sha256": "cbed28ede110b20ffe1dfaef03622034603d8a2f40bfb925eb563146992f3a53",
-      "size_bytes": 7186
+      "sha256": "3f016d12aad8acebc031ecca8449023dbc6dc174cfb0ec7472062ef61b1a6a06",
+      "size_bytes": 7709
     },
     {
       "path": "tools/elr/elr_lib/sections.py",
@@ -151,7 +151,7 @@
       "size_bytes": 38576
     }
   ],
-  "generated_at": "2026-12-23T13:08:35-08:00",
+  "generated_at": "2026-12-24T13:56:51-08:00",
   "manifest_version": 1,
-  "source_ref": "f252ec4b025fa131dd8fbc2b7b26b6226560fc5b"
+  "source_ref": "cc15f0bc1b07368f616acc2b297a023e4a10678c"
 }

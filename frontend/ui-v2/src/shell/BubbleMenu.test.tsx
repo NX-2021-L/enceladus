@@ -28,6 +28,7 @@ const base: BubbleMenuProps = {
   ...spies,
   suggest: (text) => [{ id: 'a', title: `Found ${text}`, recordId: 'ENC-TSK-1', kind: 'task', href: '/enceladus/task/ENC-TSK-1' }],
   recents: () => [],
+  onSearched: vi.fn(),
   searchHref: (text) => `/feed?q=${encodeURIComponent(text)}`,
 }
 const show = (props: Partial<BubbleMenuProps> = {}) => act(() => root.render(<BubbleMenu {...base} {...props} />))
@@ -90,6 +91,23 @@ describe('search', () => {
     expect(spies.onNavigate).toHaveBeenCalledWith('/feed?q=glass%20%26%20bubbles')
     expect(host.querySelector('input')).toBeNull()
   })
+  it('shows the last searches before anything is typed, and runs the one that is pressed', () => {
+    const onSearched = vi.fn()
+    show({ recents: () => ['tide table', 'ENC-TSK-1'], onSearched })
+    click(button('Search'))
+    const rows = [...host.querySelectorAll<HTMLButtonElement>('.ev2-dock__recent')]
+    expect(rows.map((row) => row.querySelector('.ev2-dock__recenttext')!.textContent)).toEqual(['tide table', 'ENC-TSK-1'])
+    expect(rows[1]!.querySelector('.ev2-copy')).not.toBeNull()
+    click(rows[0]!)
+    expect(spies.onNavigate).toHaveBeenCalledWith('/feed?q=tide%20table')
+    expect(onSearched).toHaveBeenCalledWith('tide table')
+  })
+  it('closes when the dimmed page behind the last searches is pressed', () => {
+    show({ recents: () => ['tide table'] })
+    click(button('Search'))
+    click(host.querySelector('.ev2-dock__scrim')!)
+    expect(host.querySelector('input')).toBeNull()
+  })
   it("uses the page's own field where there is one, and steps aside while it is open", () => {
     const open = vi.fn()
     usePhoneShellStore.setState({ pageSearch: { open, isOpen: false }, activeFilters: 2 })
@@ -131,11 +149,11 @@ describe('filters and sort on a search page', () => {
   ]
   const onQueryChange = vi.fn()
   const onSortChange = vi.fn()
-  const bar = (query: Query) =>
+  const bar = (query: Query, isOpen = true) =>
     act(() =>
       root.render(
         <PhoneSearchBar
-          search={{ close: vi.fn(), rows, sortOptions: [{ id: 'updated', label: 'Updated' }, { id: 'title', label: 'Title' }], sortId: 'updated', onSortChange }}
+          search={{ isOpen, close: vi.fn(), rows, sortOptions: [{ id: 'updated', label: 'Updated' }, { id: 'title', label: 'Title' }], sortId: 'updated', onSortChange }}
           field={<input />}
           filter={{ properties, query, onQueryChange }}
         />,
@@ -172,10 +190,21 @@ describe('filters and sort on a search page', () => {
     })
     expect(onSortChange).toHaveBeenCalledWith('title')
   })
+  it('shows the last searches only while the field shows and is empty', () => {
+    localStorage.setItem('enceladus-ui-v2:recent-searches', '["tide table"]')
+    const recents = () => document.querySelectorAll('.ev2-dock__recent')
+    bar(none, false)
+    expect(recents()).toHaveLength(0)
+    bar(none)
+    expect(recents()).toHaveLength(1)
+    bar(withChosen(none, 'priority', ['P1']))
+    expect(recents()).toHaveLength(0)
+    localStorage.clear()
+  })
   it('says how many filters are on and how many records are left', () => {
     usePhoneShellStore.setState({ resultCount: 24 })
     bar(withChosen(withChosen(none, 'record_type', ['task', 'issue']), 'priority', ['P1']))
-    expect(host.textContent).toContain('2 filters on')
+    expect(host.textContent).toContain('3 filters on')
     expect(host.textContent).toContain('24 results')
     bar({ operation: 'and', tokens: [{ operator: ':', value: 'tide table' }] })
     expect(host.textContent).toContain('“tide table”')
