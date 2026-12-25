@@ -1164,15 +1164,20 @@ def paged_rows(engine: Any, query: str, params: Dict[str, Any], *, cursor_param:
             cursor = advance(cursor)
 
 
+# ENC-ISS-A36: the ORDER of cut and filter is the one of the Neo4j statement (Neo4jRepository.vector_neighbors): the index results are ordered by
+# distance and cut at the nearest k FIRST, the node itself, nodes of other projects and superseded nodes taking their places, and only then do the
+# project, superseded and self filters and the threshold apply. $fetch candidates (more than k) are asked of the index for recall (an approximate
+# index returns fewer than it is asked for); the cut at $k is what makes the lists the same length as Neo4j's (a node's own entry takes one place:
+# at most k - 1 neighbours).
 NEIGHBORS_PAGE_QUERY = (
     "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL AND n.superseded_by IS NULL AND n.record_id > $after AND n.record_id <= $last "
     "WITH n "
     "CALL db.idx.vector.queryNodes('{label}', '{prop}', $fetch, n.{prop}) YIELD node AS m, score "
-    "WITH n, m, score WHERE m.project_id = $pid AND m.superseded_by IS NULL AND m.record_id <> n.record_id "
-    "AND (1.0 - score / 2.0) >= $thr "
     "WITH n, m, score ORDER BY n.record_id, score ASC "
-    "WITH n, collect({{b: m.record_id, s: 1.0 - score / 2.0, bts: m.created_at}})[0..$k] AS hits "
-    "UNWIND hits AS h RETURN n.record_id AS a, h.b AS b, h.s AS score, n.created_at AS a_ts, h.bts AS b_ts "
+    "WITH n, collect({{b: m.record_id, s: 1.0 - score / 2.0, bts: m.created_at, p: m.project_id, u: m.superseded_by}})[0..$k] AS near "
+    "UNWIND near AS h "
+    "WITH n, h WHERE h.p = $pid AND h.u IS NULL AND h.b <> n.record_id AND h.s >= $thr "
+    "RETURN n.record_id AS a, h.b AS b, h.s AS score, n.created_at AS a_ts, h.bts AS b_ts "
     "ORDER BY a, score DESC"
 )
 # one page of nodes per statement; the page's anchor ids come back through a_ts-free count query below
@@ -1315,13 +1320,53 @@ class _FunctionRepositoryMixin:
             raise UnsupportedOnEngine(f"vector queries need the FalkorDB graph module 6.0 or later; "
                                       f"this engine reports {v if v is not None else 'no readable version'}")
 
+    def vector_search(self, label: str, prop: str, embedding: Any, k: int, *, project_id: Optional[str] = None,
+                      exclude_superseded: bool = True) -> List[Any]:
+        """The k nearest nodes of ``label`` by the cosine vector index: rows ``rid``, ``score`` (Neo4j scale, (1 + cos) / 2, best
+        first) and ``labels``. ENC-ISS-A36: the ORDER of cut and filter is the Neo4j statement's (Neo4jRepository.vector_search): the
+        index results are cut at the nearest k FIRST and the project and superseded filters apply after, so a list can hold fewer than
+        k rows. io-kit's own method filtered k * 5 + 20 candidates first and cut after, which returned k rows where Neo4j returns fewer.
+        More than k candidates are still asked of the index (for recall); the cut is what makes the lists the same."""
+        self.require_vector_engine()
+        label_i, prop_i, k = _ident(label), _ident(prop), int(k)
+        self._require_vector_index(label_i, prop_i)
+        if k < 1:
+            return []
+        filtered = project_id is not None or exclude_superseded
+        fetch = k if not filtered else min(k * 5 + 20, 1000)
+        where = []
+        params: Dict[str, Any] = {"k": k, "fetch": fetch, "vec": [float(x) for x in embedding]}
+        if project_id is not None:
+            where.append("node.project_id = $pid")
+            params["pid"] = project_id
+        if exclude_superseded:
+            where.append("node.superseded_by IS NULL")
+        flt = f" WHERE {' AND '.join(where)}" if where else ""
+        statement = (f"CALL db.idx.vector.queryNodes('{label_i}', '{prop_i}', $fetch, vecf32($vec)) YIELD node, score "
+                     f"WITH node, score ORDER BY score ASC LIMIT $k "
+                     f"WITH node, score{flt} RETURN node.{self.key_prop} AS rid, score AS dist, labels(node) AS labels")
+        if hasattr(self, "flush"):
+            self.flush()
+        try:
+            rows = self.engine.query(statement, params, read_only=True)
+        except Exception as exc:  # noqa: BLE001
+            if "index" in str(exc).lower():
+                raise ValueError(f"no vector index on {label_i}.{prop_i}: {exc}") from exc
+            raise
+        hits = sorted(({"rid": r["rid"], "score": 1.0 - float(r["dist"]) / 2.0, "labels": r["labels"]} for r in rows),
+                      key=lambda h: -h["score"])
+        _, wrap_rows = _kit_seam()
+        return wrap_rows(hits)
+
     def vector_neighbors(self, label: str, prop: str, k: int, threshold: float, *, project_id: str,
                          deadline: Optional[float] = None, page_size: Optional[int] = None) -> List[Any]:
         """For every live node of ``label`` in ``project_id`` with a ``prop`` vector: its k nearest other live nodes of the
         same project with score >= threshold (score = 1 - cosine distance / 2, the Neo4j scale). Rows a, b, score, a_ts,
         b_ts. ONE statement per page of nodes: the vector index runs inside the engine per node, no embedding leaves it
         (io-kit 0.4.0 reads every embedding and runs one function call per node; that cannot work through the function).
-        The index returns k * 5 + 20 (at most 1000) candidates per node before the project and superseded filters."""
+        The index returns k * 5 + 20 (at most 1000) candidates per node for recall; they are ordered by distance and CUT at the nearest k
+        first (the node itself, other projects and superseded nodes included), and only then filtered, as the Neo4j statement does
+        (ENC-ISS-A36): a node's own entry takes one place, so a list holds at most k - 1 neighbours."""
         self._function_vector_check()
         label_i, prop_i, k = _ident(label), _ident(prop), int(k)
         if k < 1:
