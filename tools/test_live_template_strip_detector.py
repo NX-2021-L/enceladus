@@ -90,7 +90,7 @@ def test_end_to_end_appconfig_not_false_flagged():
     template = resolver.load_template(TEMPLATE)
     ctx = resolver.ResolveContext(resolver.build_params(template, {}))
     template_envs = resolver.resolve_function_envs(template, ctx)
-    fn = "devops-coordination-api"
+    fn = "enceladus-rhythm-cycle"
     resolved = template_envs[fn]["resolved_env"]
     assert "APPCONFIG_APPLICATION" in resolved  # H17 resolved the !If branch
 
