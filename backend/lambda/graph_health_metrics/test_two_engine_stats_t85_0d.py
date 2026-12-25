@@ -39,6 +39,15 @@ class TwoEngineTests(unittest.TestCase):
     def tearDown(self):
         lf._last_fiedler_comparison = None
 
+    def test_no_comparison_when_this_function_already_reads_falkordb(self):
+        for extra in ({}, {"GRAPH_STATS_COMPARE": "on"}):
+            with patch.dict(os.environ, dict({"GRAPH_ENGINE": "falkordb"}, **extra)), \
+                    patch.object(graph_repo, "function_read_repository_from_env", return_value=_Repo(5, 6, 0)) as opened:
+                with self.assertLogs(level="INFO") as cm:
+                    self.assertIsNone(lf._two_engine_statistics(_Repo(5, 6, 0)))   # no result at all: never agreement
+                opened.assert_not_called()
+                self.assertTrue(any("FalkorDB with itself" in m for m in cm.output))
+
     def test_fiedler_is_part_of_the_comparison(self):
         env = {"GRAPH_STATS_COMPARE": "on"}
         with patch.dict(os.environ, env), patch.object(graph_repo, "function_read_repository_from_env",

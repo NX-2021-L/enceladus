@@ -132,6 +132,18 @@ class FiedlerComparisonTests(unittest.TestCase):
             repo = lf._fiedler_secondary_repository()
             self.assertEqual(repo._budget_s, lf.FIEDLER_COMPARE_BUDGET_DEFAULT_S)
 
+    def test_no_comparison_when_this_function_already_reads_falkordb(self):
+        import lambda_function as lf
+        from unittest.mock import patch
+        env = {"GRAPH_ENGINE": "falkordb", "GRAPH_STATS_COMPARE": "on", "FALKORDB_FUNCTION_NAME": "fn", "GRAPH_DUAL_WRITE_GRAPH": "g"}
+        with patch.dict(os.environ, env), self.assertLogs(level="INFO") as cm:
+            self.assertIsNone(lf._fiedler_secondary_repository())
+        self.assertTrue(any("already reads FalkorDB" in m for m in cm.output))
+        # and without a second engine nothing is attached, so nothing can read as agreement
+        out = ghm.run_publish_graph_health(_Engine(RING), type("CW", (), {"put_metric_data": lambda *a, **k: None})(),
+                                           query_laplacian_fn=_lap(), get_secondary_fn=lf._fiedler_secondary_repository)
+        self.assertNotIn("comparison", out["results"][0])
+
     def test_the_numbers_hold_together_with_the_caller(self):
         """graph_health_metrics invokes once (no retry) with a read timeout and has its own limit. The first computation is allowed 20 s
         (gamma's reading runs a few seconds), the comparison is its budget plus ONE read (8 s) plus connect (2 s), and both must end before the

@@ -2299,6 +2299,11 @@ def _fiedler_secondary_repository():
     graph breadth first (many reads), so it has its own budget, FIEDLER_COMPARE_BUDGET_S (default
     FIEDLER_COMPARE_BUDGET_DEFAULT_S = 25 s); the caller, graph_health_metrics, invokes this function once with a read timeout of
     75 s inside its own 120 s limit, and a test holds the numbers together. Each read still times out after 8 s, never retried."""
+    if (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "falkordb":
+        # This function's own engine is FalkorDB (the stage, or a reader flip): a "second engine" would be the same graph, so no comparison is
+        # made and none can read as agreement, even with GRAPH_STATS_COMPARE=on.
+        logger.info("[INFO] Fiedler comparison not made: this function already reads FalkorDB (GRAPH_ENGINE=falkordb)")
+        return None
     stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"
     if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
         return None
