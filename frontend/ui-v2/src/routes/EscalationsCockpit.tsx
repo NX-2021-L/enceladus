@@ -207,17 +207,25 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       ),
     },
     { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.title}</span> },
-    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono" style={ONE_LINE}><TextWithIds text={row.requestedBy} /></span> },
+    { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names"><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
   ]
 
-  const table = (items: EscalationRow[], emptyText: string) => (
+  // An empty table is only a fact when its read worked: after a failed one the page must not claim that nothing waits.
+  const recentMissing = Boolean(feedQuery.data?.terminalError)
+  const emptyText = feedQuery.isPending ? 'Loading escalations…'
+    : feedQuery.isError ? 'The escalations did not load.'
+    : compact || bucket === 'pending' ? 'Nothing awaiting your decision.'
+    : recentMissing ? 'The recent decisions did not load.'
+    : 'No escalations in this bucket.'
+
+  const table = (items: EscalationRow[]) => (
     <Table
       columnDefinitions={columnDefinitions}
       items={feedQuery.isPending ? [] : items}
       trackBy="key"
-      empty={feedQuery.isPending ? 'Loading escalations…' : emptyText}
+      empty={emptyText}
       {...(bulkOn ? {
         selectionType: 'multi' as const,
         selectedItems: selectedRows,
@@ -256,7 +264,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
     content: (
       <>
         {tab.id === 'pending' && bulkBar}
-        {table(visibleRows, bucket === 'pending' ? 'Nothing awaiting your decision.' : 'No escalations in this bucket.')}
+        {table(visibleRows)}
       </>
     ),
   }))
@@ -283,7 +291,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
   return (
     <>
       {!compact && <EscalationPushNudge api={notifyApi} className="ev2-esc__notice" />}
-      {focusId && !feedQuery.isPending && !focusRow && (
+      {focusId && !feedQuery.isPending && !feedQuery.isError && !recentMissing && !focusRow && (
         <div className="ev2-esc__notice">
           <Alert type="warning" header={<TextWithIds text={`${focusId} was not found`} />}>It is not in the pending queue or the recent decisions; it may have expired or belong to a project you cannot see.</Alert>
         </div>
@@ -362,7 +370,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
       )}
 
       {compact ? (
-        table(visibleRows, 'Nothing awaiting your decision.')
+        table(visibleRows)
       ) : (
         <Tabs
           tabs={tabs}

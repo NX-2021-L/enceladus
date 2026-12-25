@@ -140,6 +140,45 @@ describe('restored cockpit layout on the hub data', () => {
     expect(container.querySelector('h1')?.textContent).not.toMatch(/\d/)
   })
 
+  it('never says that nothing waits, or that an escalation does not exist, when the read failed', async () => {
+    authFetch.mockImplementation(async () => { throw new TypeError('Failed to fetch') })
+    await mount(<EscalationsRoute />)
+    expect(container.textContent).toContain('Could not load the escalation queue')
+    expect(container.querySelector('tbody')?.textContent).toContain('The escalations did not load.')
+    expect(container.textContent).not.toContain('Nothing awaiting your decision')
+    await click(byText('button', 'Approved') ?? byText('[role="tab"]', 'Approved'))
+    expect(container.textContent).not.toContain('No escalations in this bucket')
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    await mount(<EscalationsCockpit compact />)
+    expect(container.querySelector('tbody')?.textContent).toContain('The escalations did not load.')
+    expect(container.textContent).not.toContain('Nothing awaiting your decision')
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    await mount(<EscalationsCockpit focusId="DVP-ESC-100" />)
+    expect(container.textContent).toContain('Could not load the escalation queue')
+    expect(container.textContent).not.toContain('was not found')
+  })
+
+  it('says which part is missing when only the recent decisions failed: pending is still known to be empty', async () => {
+    authFetch.mockImplementation(async (url: unknown) => {
+      if (String(url).includes('pending')) return json(listBody([]))
+      throw new TypeError('Failed to fetch')
+    })
+    await mount(<EscalationsRoute />)
+    expect(container.textContent).toContain('Recent decisions did not load')
+    expect(container.querySelector('tbody')?.textContent).toContain('Nothing awaiting your decision.')
+    await click(byText('button', 'Approved') ?? byText('[role="tab"]', 'Approved'))
+    expect(container.querySelector('tbody')?.textContent).toContain('The recent decisions did not load.')
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    await mount(<EscalationsCockpit focusId="DVP-ESC-001" />)
+    expect(container.textContent).not.toContain('was not found')
+  })
+
   it('?escalations=legacy is inert: the pre-kit renderer is gone and the current cockpit renders (DVP-TSK-B34)', async () => {
     window.history.replaceState(null, '', '/escalations?escalations=legacy')
     expect(window.location.search).toBe('?escalations=legacy')
@@ -151,6 +190,13 @@ describe('restored cockpit layout on the hub data', () => {
     expect(container.textContent).toContain('DVP-ESC-100')
     expect(container.textContent).toContain('TC-200')
     expect(container.querySelector('button.ev2-esc__idlink')).toBeTruthy()
+    // the copy button must not make an id break at its hyphens: each id cell stays on one line
+    expect(container.querySelector<HTMLElement>('button.ev2-esc__idlink')!.parentElement!.style.whiteSpace).toBe('nowrap')
+    for (const id of ['DVP-ESC-100', 'TC-200']) expect(container.querySelector(`td [data-copy-id="${id}"]`)?.closest('[style*="nowrap"]')).toBeTruthy()
+    // "Requested by" can be a long name: it may wrap, or a phone cuts it off at the edge of the card
+    const requester = container.querySelector('td [data-copy-id="ENC-SES-02F"]')
+    expect(requester).toBeTruthy()
+    expect(requester!.closest('[style*="nowrap"]')).toBeNull()
     expect(container.querySelector('[data-testid="gate-inbox-panel"]')).toBeNull()
     // no pre-kit per-project fan-out or ESC-only reader: only the two all-projects hub list calls
     expect(authFetch.mock.calls.length).toBe(2)
@@ -172,6 +218,8 @@ describe('decide through the kit path', () => {
   it('approve sends If-Match, Idempotency-Key and shows the receipt inline', async () => {
     await mount(<EscalationsRoute />)
     await openRow('DVP-ESC-100')
+    // the evidence list names records too: each has its copy button
+    expect(document.body.querySelector('li code [data-copy-id="DVP-TSK-1"]')).toBeTruthy()
     await click(byText('button', 'Approve & apply'))
     const p = posts()
     expect(p.length).toBe(1)
