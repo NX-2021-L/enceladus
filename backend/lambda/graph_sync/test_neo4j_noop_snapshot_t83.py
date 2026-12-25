@@ -40,6 +40,13 @@ INTENTIONAL_CHANGES = {
     ("gs._delete_relationship_edge", 0): (
         "MATCH (s {record_id: $source_id})-[r:",
         "MATCH (s:Task {record_id: $source_id})-[r:"),
+    # ENC-TSK-T85-0D: the lambda2 seed query takes only a node that has a record_id.
+    ("gqa._laplacian_giant_component_sample", 0): (
+        "coalesce(m.is_placeholder, false) = false RETURN n.record_id AS seed",
+        "coalesce(m.is_placeholder, false) = false AND n.record_id IS NOT NULL RETURN n.record_id AS seed"),
+    ("gqa._query_laplacian", 0): (
+        "coalesce(m.is_placeholder, false) = false RETURN n.record_id AS seed",
+        "coalesce(m.is_placeholder, false) = false AND n.record_id IS NOT NULL RETURN n.record_id AS seed"),
 }
 
 
@@ -89,9 +96,9 @@ def test_negative_control_the_comparison_notices_a_changed_statement():
     assert _first_diff(golden, tampered) == "fwr._apply_decay"
 
 
-def test_exactly_two_statements_differ_from_the_untouched_golden_file():
+def test_only_the_listed_calls_differ_from_the_untouched_golden_file():
     golden = json.load(open(GOLDEN))
     got = _snapshot()
     assert len(golden) == len(got)
     changed = sorted(g["call"] for g, n in zip(golden, got) if g != n)
-    assert changed == ["gs._delete_relationship_edge", "gs._upsert_relationship_edge"], changed
+    assert changed == sorted(call for call, _ in INTENTIONAL_CHANGES), changed

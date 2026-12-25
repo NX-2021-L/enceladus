@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.51",
+  "version": "2026-12-24.52",
   "updated_at": "2026-12-25T03:52:00Z",
-  "last_change_summary": "ENC-TSK-T87-0H: the gap report's collection inside the neo4j_backup export can no longer fail or stop the export. The first error switches collecting off for the run; gap-report.json and the [GAP-REPORT] line say status=failed with the error type only.",
+  "last_change_summary": "ENC-TSK-T85-0D: the lambda2 sample's seed query takes only a node that has a record_id (same statement on both engines).",
   "owners": [
     "enceladus-platform"
   ],
@@ -13475,6 +13475,11 @@
       "version": "2026-12-24.51",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T87-0H: the gap report's collection inside the neo4j_backup export can no longer fail or stop the export. The first error switches collecting off for the run; gap-report.json and the [GAP-REPORT] line say status=failed with the error type only."
+    },
+    {
+      "version": "2026-12-24.52",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D: the lambda2 sample's seed query takes only a node that has a record_id (same statement on both engines)."
     }
   ]
 }
