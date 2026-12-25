@@ -251,3 +251,40 @@ def test_the_second_side_keeps_no_full_record(wired):
     c = gr.Collector()
     c.add_node(N("A", t="x" * 1000))
     assert "xxxx" not in repr(dict(c.nodes))       # id, digest, time property and label set only
+
+
+def _export_files(s3):
+    return {k[1].rsplit("/", 1)[1]: v for k, v in s3.objects.items() if k[1].endswith((".ndjson.gz", "schema.json"))}
+
+
+@pytest.mark.parametrize("method", ["add_node", "add_rel"])
+def test_an_error_while_collecting_never_touches_the_export(wired, monkeypatch, caplog, method):
+    graph, use = wired
+    s3 = use(GapReader(graph, boom=AssertionError("FalkorDB must not be read after a failed collection")))
+    monkeypatch.setattr(lf, "_gap_report_wanted", lambda fk, cfg: False)
+    assert lf.lambda_handler({}, None)["ok"]
+    plain = _export_files(s3)
+    s3.objects.clear()
+    monkeypatch.setattr(lf, "_gap_report_wanted", lambda fk, cfg: not fk)
+
+    real = getattr(lf.gap_report.Collector, method)
+    calls = []
+
+    def failing(self, rec):
+        calls.append(1)
+        if len(calls) == 3:  # a middle record
+            raise TypeError("secret record content")
+        real(self, rec)
+    monkeypatch.setattr(lf.gap_report.Collector, method, failing)
+
+    with caplog.at_level(logging.INFO):
+        out = lf.lambda_handler({}, None)
+
+    assert out["ok"] and out["gap_report"]["status"] == "failed"
+    assert len(calls) == 3  # collecting stopped at the first error
+    assert len(plain) >= 2 and _export_files(s3) == plain
+    d = _doc(s3)
+    assert d["status"] == "failed" and d["error"] == "TypeError" and "secret record content" not in json.dumps(d)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[GAP-REPORT]")]
+    assert len(lines) == 1 and "status=failed" in lines[0] and "secret" not in lines[0]
+    assert ("bk", "neo4j-backups/gamma/latest.json") in s3.objects
