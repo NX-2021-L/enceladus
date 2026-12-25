@@ -247,6 +247,26 @@ def count_new_pairs(
 
 # All embedded, non-superseded records of one label in a project. Defines the
 # percolation node set (so isolated records are size-1 components).
+# ENC-TSK-T87-0O: the node set of a label on the function-backed engine, a page of distinct record ids at a time (keyset on the id:
+# the DISTINCT values are unique, and the caller keeps a set, so two nodes with one id change nothing).
+_NODES_PAGE_CYPHER = (
+    "MATCH (n:`{label}`) "
+    "WHERE n.project_id = $project_id "
+    "AND n.superseded_by IS NULL "
+    "AND n.embedding IS NOT NULL AND n.record_id > $after "
+    "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $page"
+)
+NODES_PAGE_ROWS = 2000
+
+
+def _node_rows_paged(engine: Any, label: str, project_id: str) -> Iterable[Dict[str, Any]]:
+    cap = engine.result_cap()
+    page = min(NODES_PAGE_ROWS, cap - 1) if cap else NODES_PAGE_ROWS
+    for batch in _graph_repo.paged_rows(engine, _NODES_PAGE_CYPHER.format(label=label), {"project_id": project_id, "page": page},
+                                        cursor_param="after", cursor_column="rid", page_size=page, start=""):
+        yield from batch
+
+
 _NODES_CYPHER = (
     "MATCH (n:`{label}`) "
     "WHERE n.project_id = $project_id "
@@ -314,13 +334,24 @@ def compute_graph_signals(
         # Node set for this label.
         node_cypher = _NODES_CYPHER.format(label=label)
         label_nodes: Set[str] = set()
-        with _graph_repo.as_repository(driver).session() as session:
-            for row in session.run(node_cypher, project_id=project_id):
-                rid = row.get("rid") if hasattr(row, "get") else row["rid"]
+        _repo = _graph_repo.as_repository(driver)
+        _fe = _graph_repo.function_engine_of(_repo)
+        if _fe is not None:  # ENC-TSK-T87-0O: pages of distinct ids, below the engine's row limit; Neo4j keeps the statement above
+            node_rows: Any = _node_rows_paged(_fe, label, project_id)
+            for row in node_rows:
+                rid = row.get("rid")
                 if rid:
                     rid_u = str(rid).strip().upper()
                     label_nodes.add(rid_u)
                     all_nodes.add(rid_u)
+        else:
+            with _repo.session() as session:
+                for row in session.run(node_cypher, project_id=project_id):
+                    rid = row.get("rid") if hasattr(row, "get") else row["rid"]
+                    if rid:
+                        rid_u = str(rid).strip().upper()
+                        label_nodes.add(rid_u)
+                        all_nodes.add(rid_u)
         nodes_by_type[label] = len(label_nodes)
         if not label_nodes:
             continue

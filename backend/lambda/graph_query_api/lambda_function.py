@@ -912,17 +912,35 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
             "RETURN DISTINCT n"
         )
 
+    # ENC-TSK-T87-0O: on the function-backed engine the walk has an explicit limit one row below the engine's (a result at the limit
+    # raises there, and the engine would cut it silently), and the reply says when the limit was reached. Neo4j: statement unchanged.
+    _trav_limit: Optional[int] = None
+    _trav_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    if _trav_fe is not None:
+        _trav_cap = _trav_fe.result_cap()
+        if _trav_cap:
+            _trav_limit = _trav_cap - 1
+            cypher += " LIMIT $limit"
+    _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
+    if _trav_limit is not None:
+        _trav_params["limit"] = _trav_limit
+
     with _graph_repo.as_repository(driver).session() as session:
-        result = session.run(cypher, record_id=record_id, project_id=project_id)
+        result = session.run(cypher, **_trav_params)
         nodes = [_node_to_dict(rec["n"]) for rec in result]
 
-    return {
+    out = {
         "nodes": nodes,
         "edges": [],
         "paths": [],
         "summary": f"Traversal ({direction}, {edge_type}) from {record_id}, depth {depth}: {len(nodes)} nodes",
         "query_cypher": cypher,
     }
+    if _trav_limit is not None and len(nodes) >= _trav_limit:
+        out["truncated"] = True
+        out["limit"] = _trav_limit
+        out["summary"] += f" (truncated at {_trav_limit})"
+    return out
 
 
 def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
@@ -1234,6 +1252,7 @@ def _b64_array(arr, np_dtype: str) -> str:
 
 LAPLACIAN_BFS_MAX_HOPS = 64
 LAPLACIAN_BFS_MAX_VISITED = 50000
+LAPLACIAN_HOP_PAGE = 2000   # ENC-TSK-T87-0O: distinct neighbour ids per statement on the function engine
 
 
 def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Optional[Dict]:
@@ -1267,6 +1286,20 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "AND coalesce(b.is_placeholder, false) = false "
         "RETURN DISTINCT b.record_id AS nbr"
     )
+    # ENC-TSK-T87-0O: on the function-backed engine one hop is read a page of distinct neighbour ids at a time (keyset on the id: the
+    # DISTINCT values are unique), so a hop never reaches the engine's row limit. Neo4j: the statement above, unchanged.
+    _hop_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    _hop_page = 0
+    if _hop_fe is not None:
+        _hop_cap = _hop_fe.result_cap()
+        _hop_page = min(LAPLACIAN_HOP_PAGE, _hop_cap - 1) if _hop_cap else LAPLACIAN_HOP_PAGE
+        hop_page_cypher = (
+            "MATCH (a)-[]-(b) "
+            "WHERE a.project_id = $project_id AND b.project_id = $project_id "
+            "AND a.record_id IN $frontier "
+            "AND coalesce(b.is_placeholder, false) = false AND b.record_id > $after "
+            "RETURN DISTINCT b.record_id AS nbr ORDER BY nbr LIMIT $page"
+        )
     with _graph_repo.as_repository(driver).session() as session:
         seed = None
         for rec in session.run(seed_cypher, project_id=project_id):
@@ -1281,7 +1314,13 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
             if not frontier or len(seen) >= LAPLACIAN_BFS_MAX_VISITED:
                 break
             found = set()
-            for rec in session.run(hop_cypher, project_id=project_id, frontier=frontier):
+            if _hop_fe is not None:
+                hop_rows: Any = (r for batch in _graph_repo.paged_rows(
+                    _hop_fe, hop_page_cypher, {"project_id": project_id, "frontier": frontier, "page": _hop_page},
+                    cursor_param="after", cursor_column="nbr", page_size=_hop_page, start="") for r in batch)
+            else:
+                hop_rows = session.run(hop_cypher, project_id=project_id, frontier=frontier)
+            for rec in hop_rows:
                 nbr = rec.get("nbr")
                 if nbr and nbr not in seen:
                     found.add(nbr)
@@ -2424,6 +2463,45 @@ _KW_LOAD_CYPHER = (
     "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at"
 )
 
+# ENC-TSK-T87-0O: on the function-backed engine the cold load is read a page of nodes at a time by engine node id (unique; the
+# record id is not: a few ids sit on two nodes). Page size: the projected text of one row is at most 1,000 (intent) + 2,000
+# (description) characters plus a title, so 500 rows are about 1.7 MB at worst, below half of the 6 MB invoke reply; a page whose
+# reply passes 2 MB halves the next page. Neo4j keeps the statement above, byte for byte.
+_KW_LOAD_PAGE_CYPHER = (
+    "MATCH (n) WHERE n.record_id IS NOT NULL AND ("
+    + " OR ".join(f"n:{lb}" for lb in _keyword_scorer.INDEXED_LABELS) + ") "
+    "{since}AND id(n) >= $after "
+    "RETURN id(n) AS eid, n.record_id AS rid, n.project_id AS project_id, labels(n) AS labels, "
+    "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at "
+    "ORDER BY eid LIMIT $page"
+)
+_KW_LOAD_PAGE_ROWS = 500
+_KW_LOAD_PAGE_BYTES = 2 * 1024 * 1024
+
+
+def _kw_load_rows(repo, since: Any = None) -> List[Any]:
+    """The rows of the keyword index load: one statement on Neo4j, pages by node id on the function engine."""
+    fe = _graph_repo.function_engine_of(repo)
+    if fe is None:
+        if since:
+            return repo.query(_KW_LOAD_CYPHER.format(since="AND n.updated_at > $since "), since=since)
+        return repo.query(_KW_LOAD_CYPHER.format(since=""))
+    cap = fe.result_cap()
+    page = min(_KW_LOAD_PAGE_ROWS, cap - 1) if cap else _KW_LOAD_PAGE_ROWS
+    text = _KW_LOAD_PAGE_CYPHER.format(since="AND n.updated_at > $since " if since else "")
+    params: Dict[str, Any] = {"since": since} if since else {}
+    rows: List[Any] = []
+    after = 0
+    while True:
+        used = page
+        batch = fe.query(text, dict(params, after=after, page=used), read_only=True)
+        rows.extend(batch)
+        if len(batch) < used:
+            return rows
+        after = int(batch[-1]["eid"]) + 1   # ">=" and a start of 0: "id(x) > negative" wraps on FalkorDB
+        if fe.last_response_bytes > _KW_LOAD_PAGE_BYTES:
+            page = max(50, page // 2)
+
 
 def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
     """The in-memory keyword term index (ENC-TSK-T83-0I): built at cold start from the records the
@@ -2439,11 +2517,11 @@ def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
         if idx is not None and (time.time() - _KW_STATE["checked_at"]) < _KW_REFRESH_S:
             return idx
         if idx is None:
-            rows = repo.query(_KW_LOAD_CYPHER.format(since=""))
+            rows = _kw_load_rows(repo)
             base: Dict[str, Any] = {}
         else:
             since = idx.max_updated_at
-            rows = repo.query(_KW_LOAD_CYPHER.format(since="AND n.updated_at > $since "), since=since) if since else []
+            rows = _kw_load_rows(repo, since) if since else []
             base = dict(idx.rows)
         changed = 0
         for r in rows:
