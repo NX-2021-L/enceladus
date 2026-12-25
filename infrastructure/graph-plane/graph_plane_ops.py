@@ -4007,6 +4007,12 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
                     counts["equal"] += 1
                     t["equal"] += 1
                     continue
+                if old_v is not None and _within_tolerance(old_v, new_v):
+                    # the same tolerance as the single edges and as the comparison: equal, and counted as equal only by it
+                    for c in (counts, t):
+                        c["equal"] += 1
+                        c["equal_by_tolerance_only"] += 1
+                    continue
                 key2 = "to_set_where_falkordb_has_none" if old_v is None else "to_change"
                 counts[key2] += 1
                 t[key2] += 1

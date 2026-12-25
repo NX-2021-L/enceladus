@@ -116,3 +116,37 @@ class RepeatedEdges(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToleranceOnRepeatedEdges(unittest.TestCase):
+    """Repair and comparison agree: the repeated-edge path decides 'equal' by the same relative tolerance as the single edges and counts it."""
+
+    def test_the_related_to_pair_of_the_dry_run_is_equal_by_tolerance(self):
+        # export 0.9127569488085, engine 0.9127569488084998 (relative difference 2.4e-16, on the 12-digit boundary)
+        export, graph = 0.9127569488085, 0.9127569488084998
+        eng = _IdEngine([("RELATED_TO", "T1", "T2", graph)], {"wm": 500, "lr": 500})
+        ev = _run(eng, _export([("RELATED_TO", "T1", "T2", export)], META), apply=True)
+        self.assertEqual(ev["counts"].get("to_change", 0), 0)
+        self.assertEqual(ev["counts"]["equal"], 1)
+        self.assertTrue(ev["passed"])
+
+    def test_a_repeated_pair_that_differs_only_in_rounding_is_equal_and_counted_and_not_written(self):
+        border_export, border_graph = 1.000000000005, 1.0000000000049998           # canonical 1.00000000001 against 1.0, relative difference 2e-16
+        export = [("RELATED_TO", "T1", "T2", border_export), ("RELATED_TO", "T1", "T2", border_export)]
+        eng = _IdEngine([("RELATED_TO", "T1", "T2", border_graph), ("RELATED_TO", "T1", "T2", border_graph)], {"wm": 500, "lr": 500})
+        ev = _run(eng, _export(export, META), apply=True)
+        self.assertEqual(ev["counts"]["equal"], 2)
+        self.assertEqual(ev["counts"]["equal_by_tolerance_only"], 2)
+        self.assertEqual(ev["counts"]["repeated_edges_paired"], 1)
+        self.assertEqual([w for w in eng.writes if w[0] == "weights"], [])         # nothing to write
+        self.assertTrue(ev["passed"])
+
+    def test_the_belongs_to_pair_at_ratio_1_25_is_still_written(self):
+        export = [("BELONGS_TO", "T1", "P1", 0.022517998136852502), ("BELONGS_TO", "T1", "P1", 0.022517998136852502)]
+        old = 0.0281474976710656
+        eng = _IdEngine([("BELONGS_TO", "T1", "P1", old), ("BELONGS_TO", "T1", "P1", old)], {"wm": 500, "lr": 500})
+        ev = _run(eng, _export(export, META), apply=True)
+        self.assertEqual(ev["written"]["flow_weight"], 2)
+        self.assertEqual({w for _t, _a, _b, w in eng.rels}, {0.022517998136852502})
+        self.assertNotIn("equal_by_tolerance_only", ev["counts"])
+        self.assertTrue(ev["passed"])
