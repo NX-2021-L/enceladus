@@ -657,7 +657,7 @@ def _verify_cognito_token(token: str) -> Dict[str, Any]:
     except ValueError as id_token_error:
         # an access token carries no audience: same keys, same signature and expiry checks, then the client must be ours
         try:
-            import jwt as _jwt  # the shared layer's PyJWT; _verify_token above already refused if it is missing
+            import jwt as _jwt  # PyJWT from this function's requirements; _verify_token above already refused if it is missing
 
             header = _jwt.get_unverified_header(token)
             if header.get("alg") != "RS256":
