@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -844,6 +845,84 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
     }
 
 
+# ---------------------------------------------------------------------------
+# Read comparison mode (ENC-TSK-T87-0H). A separate mode of this function: an event {"mode": "read_compare", "event_time": <UTC time of the
+# schedule firing>, "statements": [ids]} runs listed read statements, by id, on Neo4j in read transactions and writes the digest document under
+# the backup prefix, plus read-compare/latest.json that names it. The run id is derived from the event time, so each firing has its own
+# document and a repeated firing of the same time writes the same one. The scheduled event is the only way in: the graph-plane ops job reads
+# the document and latest.json from S3 and holds no right to invoke this function. The statement text comes only from the shipped list
+# read_statements.json, never from the event. Gamma only: it refuses on any other environment before it
+# opens a connection. An event without "mode" never reaches this code, so the nightly export is as before.
+# ---------------------------------------------------------------------------
+
+READ_COMPARE_MODE = "read_compare"
+
+
+class ReadCompareRefused(RuntimeError):
+    """The read comparison mode refuses: not gamma, or an event that is not exactly what the mode accepts."""
+
+
+def _read_compare_check(event, cfg):
+    if cfg["env"] != "gamma":
+        raise ReadCompareRefused("read_compare runs on gamma only (this function is %s)" % cfg["env"])
+    if event.get("source_engine"):
+        raise ReadCompareRefused("read_compare reads Neo4j only; source_engine must not be set")
+    extra = set(event) - {"mode", "event_time", "statements"}
+    if extra:
+        raise ReadCompareRefused("unknown event keys: %s" % ", ".join(sorted(extra)))
+    event_time = str(event.get("event_time", ""))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", event_time):
+        raise ReadCompareRefused("event_time must be the UTC time of the schedule firing, like 2026-12-25T04:20:00Z")
+    return hashlib.sha256(event_time.encode()).hexdigest()[:32]
+
+
+def _load_read_statements():
+    import read_compare_canon as canon  # shipped beside this file; one canonical form for both engines
+
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "read_statements.json")) as fh:
+        listed = {s["id"]: s for s in json.load(fh)["statements"]}
+    return canon, listed
+
+
+def _read_compare(driver, database, cfg, event, run_id, s3=None):
+    canon, listed = _load_read_statements()
+    wanted = event.get("statements")
+    if wanted is None:
+        wanted = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT", "HELPER"))
+    if not isinstance(wanted, list) or not wanted or any(i not in listed or listed[i]["class"] not in ("RUN", "DIALECT", "HELPER") for i in wanted):
+        raise ReadCompareRefused("statements must name ids of RUN, DIALECT or HELPER statements of the shipped list")
+    session_kwargs = {"database": database} if database else {}
+    started = time.time()
+    docs = {}
+    with driver.session(**session_kwargs) as session:
+        def execute(text, params):
+            def _tx(tx):
+                result = tx.run(text, **params)
+                return list(result.keys()), [dict(rec) for rec in result]
+            return session.execute_read(_tx)
+
+        titles = {}
+        if any(set(listed[i]["params"]) & {"search_query", "tokens"} for i in wanted):
+            for anchor in canon.ANCHORS:
+                cols, rows = execute(listed[canon.TITLE_STATEMENT]["statement"], {"project_id": canon.PROJECT_ID, "rid": anchor})
+                if rows:
+                    titles[anchor] = rows[0].get("title")
+        for i in wanted:
+            t0 = time.time()
+            docs[i] = canon.run_statement(listed[i], execute, titles, paging=canon.paging_for("neo4j", canon.rule_of(listed[i])))
+            docs[i]["ms"] = int((time.time() - t0) * 1000)
+    document = {"mode": READ_COMPARE_MODE, "engine": "neo4j", "run_id": run_id, "event_time": event["event_time"], "env": cfg["env"], "statements": docs}
+    key = "%s%s/read-compare/%s/neo4j.json" % (cfg["prefix"], cfg["env"], run_id)
+    s3 = s3 or _get_s3()
+    written = _put_json(s3, cfg["bucket"], key, document)
+    # the pointer is written last: a reader that finds it finds a complete document
+    _put_json(s3, cfg["bucket"], "%s%s/read-compare/latest.json" % (cfg["prefix"], cfg["env"]),
+              {"run_id": run_id, "event_time": event["event_time"], "key": key, "bytes": written["bytes"], "sha256": written["sha256"], "env": cfg["env"]})
+    return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"],
+            "sha256": written["sha256"], "ms": int((time.time() - started) * 1000),
+            "statements": [dict(canon.summary(docs[i]), ms=docs[i]["ms"]) for i in wanted]}
+
+
 def lambda_handler(event, context):
     """Export the Neo4j graph to S3 (or, with ``{"dry_run": true}``, probe it)."""
     event = event if isinstance(event, dict) else {}
@@ -855,8 +934,10 @@ def lambda_handler(event, context):
     try:
         stage.set("config")
         cfg = _config()
+        read_compare_run = _read_compare_check(event, cfg) if event.get("mode") == READ_COMPARE_MODE else None
 
-        engine = _source_engine(event)
+        # the read comparison reads Neo4j and nothing else: at stage falkordb (no source_engine in the event) the stage default would be the FalkorDB reader
+        engine = "neo4j" if read_compare_run else _source_engine(event)
         if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
             creds, database = {}, None
             stage.set("connect")
@@ -873,6 +954,9 @@ def lambda_handler(event, context):
             driver.verify_connectivity()
             logger.info("[INFO] Neo4j connection verified")
 
+        if read_compare_run:
+            stage.set("read_compare")
+            return _read_compare(driver, database, cfg, event, read_compare_run)
         if dry_run:
             return _dry_run(driver, database, stage)
         left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if hasattr(context, "get_remaining_time_in_millis") else None
