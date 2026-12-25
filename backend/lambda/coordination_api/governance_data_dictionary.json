@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.55",
+  "version": "2026-12-24.56",
   "updated_at": "2026-12-25T05:10:00Z",
-  "last_change_summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check.",
+  "last_change_summary": "ENC-TSK-T85-0Z: pathway telemetry edge_participation entries carry edge_key source|TYPE|target beside edge_id; the flow-weight refresh matches by it where it matches by triple and reports submitted, matched and skipped.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13490,6 +13490,11 @@
       "version": "2026-12-24.55",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check."
+    },
+    {
+      "version": "2026-12-24.56",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0Z: pathway telemetry edge_participation entries carry edge_key source|TYPE|target beside edge_id; the flow-weight refresh matches by it where it matches by triple and reports submitted, matched and skipped."
     }
   ]
 }
