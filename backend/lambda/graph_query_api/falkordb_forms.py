@@ -166,3 +166,8 @@ def keyword_ids_cypher(cypher: str) -> str:
     if _KEYWORD_TAIL not in cypher:
         raise ValueError("not a keyword statement")
     return cypher.replace(_KEYWORD_TAIL, "RETURN DISTINCT id(n) AS nid, collect(DISTINCT id(neighbor)) AS nbrs ")
+
+# Tried, not used by the reader: the same nodes with the vector left out by a map projection. FalkorDB's documentation shows the syntax
+# only in passing (toJSON(node {.prop})), so the plane's statement run measures it as an INFORMATIVE check.
+NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER = ("MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, labels(n) AS labels, "
+                                        "n {.*, embedding: null} AS p")

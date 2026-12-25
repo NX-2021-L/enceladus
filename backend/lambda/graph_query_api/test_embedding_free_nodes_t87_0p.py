@@ -219,3 +219,26 @@ def test_the_plane_checks_use_the_reader_statements_with_only_the_label_changed(
     assert seen[0].replace("(n:Task)", "(n:IdT)") == ops.ID_READ_KEYWORD
     _, tseen = _run(lf._query_traversal, object(), [], {"record_id": "A", "depth": 2, "edge_type": "RELATED_TO", "direction": "down"})
     assert tseen[0].replace("RELATED_TO", "RELATES_TO") == ops.ID_READ_TRAVERSAL
+
+
+def test_a_node_deleted_since_the_walk_does_not_make_the_reader_read_every_chunk_or_say_time(monkeypatch):
+    monkeypatch.setattr(lf, "_NODE_FETCH_CHUNK", 2)
+    del_graph = {k: v for k, v in GRAPH.items() if k != 1}
+    monkeypatch.setattr(sys.modules[__name__], "GRAPH", del_graph)
+    eng = _Engine([{"nid": i} for i in (1, 2, 3, 4, 5)])
+    res, _ = _run(lf._query_traversal, eng, None, {"record_id": "A"})
+    assert "truncated" not in res and [n["record_id"] for n in res["nodes"]] == ["B", "C", "D", "E"]
+    assert len(_fetch_calls(eng)) == 3                                      # each chunk once, none early
+    kw = _Engine([{"nid": 1, "nbrs": [2, 3, 4, 5]}])
+    res, _ = _run(lf._query_keyword, kw, None, {"query": "x"})
+    assert "truncated" not in res and [n["record_id"] for n in res["nodes"]] == ["B", "C", "D", "E"] and len(_fetch_calls(kw)) == 3
+
+
+def test_a_missing_node_costs_no_further_chunk_at_that_spot(monkeypatch):
+    monkeypatch.setattr(lf, "_NODE_FETCH_CHUNK", 2)
+    monkeypatch.setattr(sys.modules[__name__], "GRAPH", {k: v for k, v in GRAPH.items() if k != 1})
+    eng = _Engine([])
+    lazy = lf._LazyNodes(eng, [1, 2, 3, 4, 5])
+    assert lazy.get(1) is None and lazy.chunks == 1 and not lazy.timed_out      # the chunk (1, 2) was read; nothing more
+    assert lazy.get(2)["record_id"] == "B" and lazy.chunks == 1
+    assert lazy.get(5)["record_id"] == "E" and lazy.chunks == 3

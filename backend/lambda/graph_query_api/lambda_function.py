@@ -905,6 +905,8 @@ class _LazyNodes:
             self.chunks += 1
             for r in self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True):
                 self._cache[r["nid"]] = r["n"]
+            for i in chunk:                                     # an id of a chunk that was read is read, also when its node is gone
+                self._cache.setdefault(i, None)
         return self._cache.get(ident)
 
 

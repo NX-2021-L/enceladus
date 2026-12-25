@@ -442,6 +442,9 @@ class StatementRunTests(unittest.TestCase):
         p4 = mock.patch.object(ops, "node_id_read_checks", lambda fn, forms: [])  # ENC-TSK-T87-0P: test_node_id_read_checks_t87_0p.py runs them
         p4.start()
         self.addCleanup(p4.stop)
+        p5 = mock.patch.object(ops, "node_vector_projection_check", lambda fn, forms: {"name": "x", "ok": True, "required": False})  # its own test file
+        p5.start()
+        self.addCleanup(p5.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly

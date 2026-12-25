@@ -71,3 +71,50 @@ class NodeIdReadChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _WideFn:
+    """50 IdW nodes; the projection either works (vector left out, fewer bytes) or the engine rejects it."""
+
+    def __init__(self, reject=False, keep_vector=False):
+        self.reject, self.keep = reject, keep_vector
+        self.nodes = {i: _node(i, record_id="W%d" % i, project_id="x", title="wide", embedding=[0.01 * k for k in range(256)]) for i in range(1, 51)}
+
+    def query(self, cypher, params=None, **kw):
+        if "DETACH DELETE" in cypher or "UNWIND range(1, 50)" in cypher:
+            return []
+        if cypher.startswith("MATCH (n:IdW) RETURN id(n)"):
+            return [{"nid": i} for i in self.nodes]
+        if cypher == "MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, n":
+            return [{"nid": i, "n": self.nodes[i]} for i in params["ids"]]
+        if "n {.*, embedding: null} AS p" in cypher:
+            if self.reject:
+                raise RuntimeError("errMsg: Invalid input '{': expected ...")
+            return [{"nid": i, "labels": ["IdW"], "p": dict(self.nodes[i]["properties"], embedding=(self.nodes[i]["properties"]["embedding"] if self.keep else None))}
+                    for i in params["ids"]]
+        raise AssertionError(cypher)
+
+
+class VectorProjectionCheck(unittest.TestCase):
+    def setUp(self):
+        self.forms = ops._falkordb_forms()
+
+    def test_a_working_projection_is_reported_with_bytes_and_time_of_both_forms_and_is_not_required(self):
+        c = ops.node_vector_projection_check(_WideFn(), self.forms)
+        self.assertTrue(c["ok"]) and self.assertFalse(c["required"])
+        r = c["rows"][0]
+        self.assertTrue(r["vector_left_out"] and r["other_properties_equal"] and r["rows_equal"])
+        self.assertLess(r["projection_bytes"], r["whole_bytes"] / 5)
+        self.assertEqual(r["nodes"], 50) and self.assertIn("whole_ms", r) and self.assertIn("projection_ms", r)
+
+    def test_a_rejected_projection_is_an_answer_not_a_failure_of_the_run(self):
+        c = ops.node_vector_projection_check(_WideFn(reject=True), self.forms)
+        self.assertFalse(c["ok"]) and self.assertFalse(c["required"])
+        self.assertIn("Invalid input", c["rows"][0]["projection_error"])
+        self.assertIn("whole_bytes", c["rows"][0])
+
+    def test_a_projection_that_keeps_the_vector_is_not_ok(self):
+        self.assertFalse(ops.node_vector_projection_check(_WideFn(keep_vector=True), self.forms)["ok"])
+
+    def test_it_is_part_of_the_statement_run_and_not_gating(self):
+        self.assertIn("checks.append(node_vector_projection_check(fn, forms))", open(ops.__file__).read())

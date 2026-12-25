@@ -612,6 +612,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
                                       "neighbors_falkordb_outgoing_typed"))
         checks.append(watermark_check(fn, forms))
         checks.extend(node_id_read_checks(fn, forms))  # ENC-TSK-T87-0P: the reader's ids-then-nodes form
+        checks.append(node_vector_projection_check(fn, forms))  # ENC-TSK-T87-0P: informative, the same read without the vector
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
         checks.append(_check(
@@ -1097,6 +1098,44 @@ def node_id_read_checks(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
         _check("node_ids_keyword_then_nodes", kw_stmt, keyword,
                lambda rows: len(rows) == 1 and rows[0]["plain"] == rows[0]["form"] == [("IA", ["IB"])]),
     ]
+
+
+
+ID_READ_WIDE_SEED = ("UNWIND range(1, 50) AS i CREATE (:IdW {record_id: 'W' + toString(i), project_id: 'x', title: 'wide', "
+                     "embedding: [x IN range(0, 255) | x * 0.0123456]})")
+
+
+def node_vector_projection_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    """INFORMATIVE (not required): does a map projection leave the vector out of a by-id node read, and how many reply bytes and how much time
+    do the two forms take on 50 nodes with a 256-number vector? The reader does not use it; if it works the chunk can grow."""
+    import json as _json
+
+    def timed(cypher: str, ids: List[Any]) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        rows = fn.query(cypher, {"ids": ids})
+        return {"rows": rows, "ms": round((time.perf_counter() - t0) * 1000.0, 1), "bytes": len(_json.dumps(rows, default=str))}
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query("MATCH (n:IdW) DETACH DELETE n")
+        fn.query(ID_READ_WIDE_SEED)
+        ids = [r["nid"] for r in fn.query("MATCH (n:IdW) RETURN id(n) AS nid ORDER BY nid")]
+        whole = timed(forms.NODES_BY_ENGINE_IDS_CYPHER, ids)
+        out: Dict[str, Any] = {"nodes": len(ids), "whole_bytes": whole["bytes"], "whole_ms": whole["ms"]}
+        try:
+            proj = timed(forms.NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER, ids)
+        except Exception as exc:  # noqa: BLE001 - the form being refused is the answer
+            out["projection_error"] = str(exc)[:300]
+            return [out]
+        by_whole = {r["nid"]: _node_props(r["n"]) for r in whole["rows"]}
+        same_other = all({k: v for k, v in by_whole.get(r["nid"], {}).items() if k != "embedding"}
+                         == {k: v for k, v in (r.get("p") or {}).items() if k != "embedding"} for r in proj["rows"])
+        out.update(projection_bytes=proj["bytes"], projection_ms=proj["ms"], rows_equal=len(proj["rows"]) == len(whole["rows"]),
+                   vector_left_out=all(not (r.get("p") or {}).get("embedding") for r in proj["rows"]), other_properties_equal=same_other)
+        return [out]
+
+    return _check("node_read_without_vector_projection", forms.NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER, run,
+                  lambda rows: len(rows) == 1 and "projection_error" not in rows[0] and rows[0]["rows_equal"] and rows[0]["vector_left_out"]
+                  and rows[0]["other_properties_equal"] and rows[0]["projection_bytes"] < rows[0]["whole_bytes"], required=False)
 
 
 
