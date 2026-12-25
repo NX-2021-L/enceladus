@@ -613,6 +613,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(watermark_check(fn, forms))
         checks.extend(node_id_read_checks(fn, forms))  # ENC-TSK-T87-0P: the reader's ids-then-nodes form
         checks.append(node_vector_projection_check(fn, forms))  # ENC-TSK-T87-0P: informative, the same read without the vector
+        checks.extend(neighbour_cut_checks(fn))  # ENC-ISS-A36: the reader's neighbour and vector_search statements, run once for real
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
         checks.append(_check(
@@ -1319,6 +1320,61 @@ def export_vectors_for(s3: Any, bucket: str, prefix: str, label: str, project_id
                 and props.get("record_id") and _is_vector(props.get("embedding")):
             out[str(props["record_id"])] = props["embedding"]
     return out
+
+
+
+# ENC-ISS-A36: the reader's two vector statements, executed once for real on the scratch graph (the map with a null value inside collect, the UNWIND form,
+# the cut at k before the filters). Six nodes of one label at growing angles from the query node; a node of another project and a superseded node sit
+# INSIDE the nearest k, so a statement that filters before it cuts returns one neighbour more than a statement that cuts first.
+NB_LABEL = "NbT"
+NB_ANGLES = (("N", "x", None, 0.00), ("A", "x", None, 0.02), ("X", "y", None, 0.03), ("B", "x", None, 0.04), ("S", "x", "N", 0.05), ("C", "x", None, 0.06))
+NB_K = 4
+
+
+def _nb_vec(angle: float) -> List[float]:
+    import math
+    return [math.cos(angle), math.sin(angle), 0.0, 0.0]
+
+
+def neighbour_cut_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
+    """Run graph_repo.NEIGHBORS_PAGE_QUERY and graph_repo.vector_search_statement as the reader sends them. Cut at k = 4 first: the nearest four of N are N, A,
+    X (other project), B; the filters leave A and B (neighbours) or N, A, B (vector_search). A filter-first statement would also return C."""
+    graph_repo = _seam_modules()[0]
+
+    def seed() -> None:
+        fn.query(f"MATCH (n:{NB_LABEL}) DETACH DELETE n")
+        for rid, proj, sup, ang in NB_ANGLES:
+            props = "record_id: $rid, project_id: $pid, embedding: vecf32($v)" + (", superseded_by: $sup" if sup else "")
+            params = {"rid": rid, "pid": proj, "v": _nb_vec(ang)}
+            if sup:
+                params["sup"] = sup
+            fn.query(f"CREATE (:{NB_LABEL} {{{props}}})", params)
+        try:
+            fn.query(f"CREATE VECTOR INDEX FOR (n:{NB_LABEL}) ON (n.embedding) OPTIONS {{dimension: 4, similarityFunction: 'cosine'}}")
+        except Exception as exc:  # noqa: BLE001
+            if "already" not in str(exc).lower():
+                raise
+
+    neighbours_q = graph_repo.NEIGHBORS_PAGE_QUERY.format(label=NB_LABEL, prop="embedding").replace(
+        "n.record_id > $after AND n.record_id <= $last", "n.record_id = $rid")
+    vs_q, vs_fetch = graph_repo.vector_search_statement(NB_LABEL, "embedding", True, True, "record_id")
+
+    def neighbours() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(neighbours_q, {"pid": "x", "rid": "N", "fetch": 40, "k": NB_K, "thr": 0.95})
+        return [{"b": [r["b"] for r in rows], "scores": [round(float(r["score"]), 4) for r in rows]}]
+
+    def search() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(vs_q, {"k": NB_K, "fetch": vs_fetch(NB_K), "vec": _nb_vec(0.0), "pid": "x"})
+        return [{"rid": [r["rid"] for r in rows], "dist": [round(float(r["dist"]), 6) for r in rows]}]
+
+    return [
+        _check("neighbours_cut_at_k_before_the_filters", neighbours_q, neighbours,
+               lambda rows: len(rows) == 1 and rows[0]["b"] == ["A", "B"] and rows[0]["scores"] == sorted(rows[0]["scores"], reverse=True)),
+        _check("vector_search_cut_at_k_before_the_filters", vs_q, search,
+               lambda rows: len(rows) == 1 and rows[0]["rid"] == ["N", "A", "B"] and rows[0]["dist"] == sorted(rows[0]["dist"])),
+    ]
 
 
 

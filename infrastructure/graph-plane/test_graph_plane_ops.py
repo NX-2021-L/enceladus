@@ -445,6 +445,9 @@ class StatementRunTests(unittest.TestCase):
         p5 = mock.patch.object(ops, "node_vector_projection_check", lambda fn, forms: {"name": "x", "ok": True, "required": False})  # its own test file
         p5.start()
         self.addCleanup(p5.stop)
+        p6 = mock.patch.object(ops, "neighbour_cut_checks", lambda fn: [])  # ENC-ISS-A36: test_neighbour_cut_checks_a36.py runs them
+        p6.start()
+        self.addCleanup(p6.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
