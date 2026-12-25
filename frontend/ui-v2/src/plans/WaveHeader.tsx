@@ -14,6 +14,7 @@
  * toggle's name already says "5 of 11 closed". It is outside the button, but the button's overlay covers it, so it toggles.
  */
 import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent } from 'react'
+import { CopyIdButton } from '../components/CopyIdButton'
 import { RecordLink } from '../components/RecordLink'
 import { usePlanTip } from './PlanTip'
 import { pct } from './TimeAxis'
@@ -35,6 +36,8 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
   const tip = usePlanTip()
   const key = `wave:${wave.key}`
   const content = { kind: 'wave' as const, wave }
+  // An unlabelled wave carries its own task's ID as the tag: that ID gets its copy button and is not written a second time.
+  const tagIsId = wave.tag === wave.parentId
   const complete = wave.total > 0 && wave.closed === wave.total ? 'true' : undefined
   const onEnter = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== 'touch') tip.show(key, content, e.currentTarget, 'hover', e.clientX || null)
@@ -50,6 +53,7 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
     <div
       className="pl-row pl-wave"
       data-state={wave.state}
+      data-tag-id={tagIsId ? 'true' : undefined}
       aria-describedby={tip.openKey === key ? tip.tipId : undefined}
       onPointerEnter={onEnter}
       onPointerLeave={onLeave}
@@ -67,7 +71,7 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
         <span className="pl-tally pl-tally--lab" data-complete={complete}>
           {wave.tallyShort}
         </span>
-        {wave.parentId ? <RecordLink id={wave.parentId} recordType="task" className="enc-id" /> : null}
+        {tagIsId ? <CopyIdButton id={wave.tag} /> : wave.parentId ? <RecordLink id={wave.parentId} recordType="task" className="enc-id" /> : null}
         <span className="pl-ttl">{wave.title}</span>
       </div>
       <div className="pl-track">
