@@ -101,12 +101,19 @@ def _dedup_int(name: str, default: int) -> int:
 _neo4j_driver = None
 _creds_cache = None
 _lambda_client = None
+# ENC-TSK-T85-0D: the Fiedler invoke is made ONCE (no retry: a retry would run the whole computation and comparison again) and gives up after
+# FIEDLER_INVOKE_READ_TIMEOUT_S, inside this function's own limit of 120 s, so a slow comparison costs the Fiedler metric of this run, never the run.
+FIEDLER_INVOKE_READ_TIMEOUT_S = 75
+FUNCTION_LIMIT_S = 120
 
 
 def _get_lambda_client():
     global _lambda_client
     if _lambda_client is None:
-        _lambda_client = boto3.client("lambda")
+        from botocore.config import Config
+
+        _lambda_client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1},
+                                                              read_timeout=FIEDLER_INVOKE_READ_TIMEOUT_S, connect_timeout=5))
     return _lambda_client
 
 

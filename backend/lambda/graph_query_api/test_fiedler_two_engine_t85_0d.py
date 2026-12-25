@@ -2,6 +2,7 @@
 import os
 import sys
 import unittest
+from pathlib import Path
 
 HERE = os.path.dirname(__file__)
 sys.path.insert(0, HERE)
@@ -129,7 +130,22 @@ class FiedlerComparisonTests(unittest.TestCase):
         with patch.dict(os.environ, {"GRAPH_ENGINE": "dual-write", "FALKORDB_FUNCTION_NAME": "fn",
                                      "GRAPH_DUAL_WRITE_GRAPH": "g"}):
             repo = lf._fiedler_secondary_repository()
-            self.assertEqual(repo._budget_s, 90.0)
+            self.assertEqual(repo._budget_s, lf.FIEDLER_COMPARE_BUDGET_DEFAULT_S)
+
+    def test_the_numbers_hold_together_with_the_caller(self):
+        """graph_health_metrics invokes once (no retry) with a read timeout and has its own limit. The first computation is allowed 20 s
+        (gamma's reading runs a few seconds), the comparison is its budget plus ONE read (8 s) plus connect (2 s), and both must end before the
+        caller gives up; the caller's wait must leave room inside its own limit for the rest of its run (45 s)."""
+        import re
+        import lambda_function as lf
+        src = (Path(HERE).parent / "graph_health_metrics" / "lambda_function.py").read_text()
+        wait = int(re.search(r"^FIEDLER_INVOKE_READ_TIMEOUT_S = (\d+)", src, re.M).group(1))
+        limit = int(re.search(r"^FUNCTION_LIMIT_S = (\d+)", src, re.M).group(1))
+        self.assertIn('"total_max_attempts": 1', src)
+        first, comparison = 20.0, lf.FIEDLER_COMPARE_BUDGET_DEFAULT_S + 8.0 + 2.0
+        self.assertLess(first + comparison, 60.0)     # also under boto3's default read timeout, should the config ever be lost
+        self.assertLess(first + comparison, wait)
+        self.assertLessEqual(wait + 45, limit)
 
 
 if __name__ == "__main__":
