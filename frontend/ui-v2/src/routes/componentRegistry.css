@@ -65,6 +65,13 @@
 .ev2-own__paths{list-style:none;margin:0 0 8px;padding:0;font-family:var(--font-mono,monospace);font-size:var(--text-xs);overflow-wrap:anywhere;display:flex;flex-direction:column;gap:4px}
 .ev2-own__files{display:flex;flex-direction:column;gap:6px;align-items:flex-start;margin-bottom:8px}
 .ev2-own__files button{min-height:44px}
+/* ENC-TSK-U84-0A: the Claims heading sits under the decide row's 16px plus the page gap; match it. */
+.ev2-own__checkshead{margin-top:calc(var(--space-5) + 16px)}
+.ev2-queue__pathgroup{display:block}
+.ev2-queue__pathgroup+.ev2-queue__pathgroup{margin-top:8px}
+.ev2-queue__pathgroup>.ev2-queue__sug,.ev2-queue__path{display:block}
+.ev2-queue__path{overflow-wrap:normal;word-break:normal}
+.ev2-queue__path>span{white-space:nowrap}
 .ev2-own__change{border:1px solid var(--border);border-radius:6px;margin-bottom:8px}
 .ev2-own__change>summary{min-height:44px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:6px 12px;cursor:pointer;overflow-wrap:anywhere}
 .ev2-own__change>summary::before{content:'▸';color:var(--text-dim)}

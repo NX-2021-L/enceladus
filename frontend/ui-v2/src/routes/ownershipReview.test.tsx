@@ -221,7 +221,28 @@ describe('required checks (ENC-TSK-U84)', () => {
   it('shows them in the queue row', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ required_checks: [CHECK] })] })))
     await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
-    expect(host!.textContent).toContain(`Required checks: ${CHECK}`)
+    const group = (l: string) => [...host!.querySelectorAll(`[role="group"][aria-label="${l}"] .ev2-queue__path`)].map((e) => e.textContent)
+    expect(group('Claims')).toEqual([`${REPO}:a/**`])
+    expect(group('Required checks')).toEqual([CHECK])
+  })
+  it('puts each workflow on its own line, with no comma, breakable only after / or :', async () => {
+    const second = `${REPO}:.github/workflows/secrets-guardrail.yml`
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ required_checks: [CHECK, second] })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    const lines = [...host!.querySelectorAll('[aria-label="Required checks"] .ev2-queue__path')]
+    expect(lines.map((e) => e.textContent)).toEqual([CHECK, second])
+    const parts = [...lines[1]!.querySelectorAll('span')].map((e) => e.textContent!)
+    expect(parts.at(-1)).toBe('secrets-guardrail.yml')
+    expect(parts.slice(0, -1).every((x) => /[/:]$/.test(x))).toBe(true)
+  })
+  it('renders no pill for an empty category', async () => {
+    await show(single({ category: '' }))
+    expect([...host!.querySelectorAll('.enc-tag')].filter((e) => !e.textContent)).toEqual([])
+  })
+  it('renders no pill for an empty category in the queue row', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposals: [single({ category: '' })] })))
+    await mount(() => <RequiresIoQueue />, '/component-registry', '/component-registry')
+    expect([...host!.querySelectorAll('.enc-tag')].filter((e) => !e.textContent)).toEqual([])
   })
 })
 
