@@ -4,6 +4,7 @@ import io
 import json
 import sys
 import unittest
+from unittest import mock
 from unittest.mock import MagicMock
 
 import re
@@ -1126,7 +1127,8 @@ class DualWriteFormTests(unittest.TestCase):
                     return [{"c": 0}]
                 return []  # every write accepted, every read-back empty: nothing was stored
 
-        ev = ops.statement_run(Amnesiac(), "abcdef123456")
+        with mock.patch.object(ops, "INDEX_WAIT_S", 0.0):    # the neighbour checks wait for an OPERATIONAL index row this engine never gives
+            ev = ops.statement_run(Amnesiac(), "abcdef123456")
         self.assertFalse(ev["readbacks_ok"])
         self.assertFalse(ev["dual_write_writes_ok"])
         self.assertFalse(ev["passed"])
@@ -2727,7 +2729,7 @@ class RepairShapeChecksTests(unittest.TestCase):
         from unittest import mock
         fn = StatementRunTests()._fn([{"hops": 2, "ids": ["A", "B", "C"]}], StatementRunTests.GOOD_WALK)
         red = [{"name": "repair_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
-        with mock.patch.object(ops, "repair_shape_checks", lambda f: red):
+        with mock.patch.object(ops, "repair_shape_checks", lambda f: red), mock.patch.object(ops, "neighbour_cut_checks", lambda f: []):
             ev = ops.statement_run(fn, "abcdef123456")
         self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
         self.assertFalse(ev["passed"])

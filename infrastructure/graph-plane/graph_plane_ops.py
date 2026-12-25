@@ -1372,7 +1372,8 @@ def _nb_vec(angle: float) -> List[float]:
     return [math.cos(angle), math.sin(angle), 0.0, 0.0]
 
 
-def neighbour_cut_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
+def neighbour_cut_checks(fn: GraphFunction, wait_s: Optional[float] = None, sleep: Callable[[float], None] = time.sleep,
+                         clock: Callable[[], float] = time.monotonic) -> List[Dict[str, Any]]:
     """Run graph_repo.NEIGHBORS_PAGE_QUERY and graph_repo.vector_search_statement as the reader sends them. Cut at k = 4 first: the nearest four of N are N, A,
     X (other project), B; the filters leave A and B (neighbours) or N, A, B (vector_search). A filter-first statement would also return C."""
     graph_repo = _seam_modules()[0]
@@ -1391,8 +1392,22 @@ def neighbour_cut_checks(fn: GraphFunction) -> List[Dict[str, Any]]:
             if "already" not in str(exc).lower():
                 raise
 
-    neighbours_q = graph_repo.NEIGHBORS_PAGE_QUERY.format(label=NB_LABEL, prop="embedding").replace(
-        "n.record_id > $after AND n.record_id <= $last", "n.record_id = $rid")
+        # an index under construction answers a search with no hits and no error: wait for the engine's own word OPERATIONAL, and say so when it does not come
+        def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            r = _vector_row(rows, NB_LABEL, "embedding")
+            return [] if r is not None and str(r.get("status", "")).upper() == "OPERATIONAL" else [{"label": NB_LABEL, "status": _status_text(r)}]
+
+        _, pending, waited = wait_until_operational(fn, not_ready, INDEX_WAIT_S if wait_s is None else wait_s, sleep=sleep, clock=clock)
+        if pending:
+            raise RuntimeError(f"index not operational after {waited['waited_s']} s (limit {waited['limit_s']} s, {waited['reads']} reads): {pending}")
+
+    try:
+        neighbours_q = reader_neighbors_statement(NB_LABEL)   # raises when the page border it narrows is gone: never a silent second replace
+    except RuntimeError as exc:
+        def lost() -> List[Dict[str, Any]]:
+            raise exc
+        return [_check("neighbours_cut_at_k_before_the_filters", "", lost, lambda rows: False),
+                _check("vector_search_cut_at_k_before_the_filters", "", lost, lambda rows: False)]
     vs_q, vs_fetch = graph_repo.vector_search_statement(NB_LABEL, "embedding", True, True, "record_id")
 
     def neighbours() -> List[Dict[str, Any]]:

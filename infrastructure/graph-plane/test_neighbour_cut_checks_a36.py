@@ -1,6 +1,7 @@
 """ENC-ISS-A36: the statement run's two checks of the reader's neighbour and vector_search statements, against a fake function that holds the fixture."""
 import math
 import unittest
+from unittest import mock
 
 import graph_plane_ops as ops
 
@@ -9,8 +10,9 @@ class _Fn:
     """Holds the six NbT nodes the check seeds and answers the two statements with the semantics of the cut-first statements; `filter_first`
     makes it answer as the old statements did (filter the candidates, then cut)."""
 
-    def __init__(self, filter_first=False, reject=None):
+    def __init__(self, filter_first=False, reject=None, ready_at_read=1):
         self.nodes, self.filter_first, self.reject, self.calls = {}, filter_first, reject, []
+        self.ready_at_read, self.index_reads = ready_at_read, 0       # the index reads OPERATIONAL from this read of CALL db.indexes() on (None: never)
 
     def query(self, cypher, params=None, **kw):
         params = dict(params or {})
@@ -25,6 +27,11 @@ class _Fn:
             return []
         if cypher.startswith("CREATE VECTOR INDEX"):
             return []
+        if cypher == "CALL db.indexes()":
+            self.index_reads += 1
+            ready = self.ready_at_read is not None and self.index_reads >= self.ready_at_read
+            return [{"label": ["NbT"], "properties": ["embedding"], "types": {"embedding": ["VECTOR"]},
+                     "status": "OPERATIONAL" if ready else "[Indexing] 0/6"}]
         if "RETURN n.record_id AS a, h.b AS b" in cypher:
             q = self.nodes[params["rid"]][2]
             allr = self._near(q, 40)
@@ -43,6 +50,16 @@ class _Fn:
         return sorted(out, key=lambda t: -t[1])[:n]
 
 
+class _Clock:
+    """A clock that moves only when the check sleeps."""
+
+    def __init__(self, slept):
+        self.slept = slept
+
+    def __call__(self):
+        return float(sum(self.slept))
+
+
 class NeighbourCutChecks(unittest.TestCase):
     def test_cut_first_statements_pass_and_the_fixture_puts_other_project_and_superseded_nodes_inside_the_k(self):
         fn = _Fn()
@@ -57,6 +74,37 @@ class NeighbourCutChecks(unittest.TestCase):
         a, b = ops.neighbour_cut_checks(_Fn(filter_first=True))
         self.assertFalse(a["ok"])                                       # it would also return C
         self.assertIn("C", a["rows"][0]["b"])
+
+    def test_the_check_waits_for_the_index_to_read_operational_and_passes_when_it_is_ready_at_the_second_read(self):
+        fn, slept = _Fn(ready_at_read=2), []
+        a, b = ops.neighbour_cut_checks(fn, wait_s=30.0, sleep=slept.append, clock=_Clock(slept))
+        self.assertTrue(a["ok"] and b["ok"], (a, b))
+        self.assertEqual(slept[0], ops.INDEX_WAIT_STEP_S)               # it slept once, after the first read said "[Indexing]"
+        self.assertGreaterEqual(fn.index_reads, 2)
+        # no search ran before the second read: the first statement of the check came after an OPERATIONAL read
+        first_search = next(i for i, c in enumerate(fn.calls) if "queryNodes" in c[0] or "RETURN n.record_id AS a" in c[0])
+        reads_before = [c for c in fn.calls[:first_search] if c[0] == "CALL db.indexes()"]
+        self.assertEqual(len(reads_before), 2)
+
+    def test_an_index_that_never_becomes_operational_fails_with_its_own_reason_not_an_empty_list(self):
+        slept = []
+        a, b = ops.neighbour_cut_checks(_Fn(ready_at_read=None), wait_s=9.0, sleep=slept.append, clock=_Clock(slept))
+        for c in (a, b):
+            self.assertFalse(c["ok"])
+            self.assertTrue(c["required"])
+            self.assertIn("index not operational after", c["error"])
+            self.assertIn("[Indexing]", c["error"])
+            self.assertNotIn("rows", c)
+
+    def test_the_neighbour_text_comes_from_the_readers_statement_and_a_lost_border_stops_the_check(self):
+        graph_repo = ops._seam_modules()[0]
+        a, _ = ops.neighbour_cut_checks(_Fn())
+        self.assertEqual(a["cypher"], ops.reader_neighbors_statement(ops.NB_LABEL))
+        self.assertNotIn("$after", a["cypher"])
+        with mock.patch.object(graph_repo, "NEIGHBORS_PAGE_QUERY", "MATCH (n:{label} {{project_id: $pid}}) WHERE n.{prop} IS NOT NULL RETURN n"):
+            a, _ = ops.neighbour_cut_checks(_Fn())
+        self.assertFalse(a["ok"])
+        self.assertIn("page border", a["error"])
 
     def test_the_checks_run_the_readers_own_statements(self):
         graph_repo = ops._seam_modules()[0]
