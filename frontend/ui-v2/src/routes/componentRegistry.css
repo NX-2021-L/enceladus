@@ -71,7 +71,14 @@
 .ev2-queue__pathgroup+.ev2-queue__pathgroup{margin-top:8px}
 .ev2-queue__pathgroup>.ev2-queue__sug,.ev2-queue__path{display:block}
 .ev2-queue__path{overflow-wrap:normal;word-break:normal}
-.ev2-queue__path>span{white-space:nowrap}
+/* A part moves to the next line whole; only one longer than the line wraps inside itself. */
+.ev2-queue__path>span{display:inline-block;max-width:100%;overflow-wrap:break-word}
+/* Stacked cards (phones): an empty cell takes its label with it, and a part longer than the line may
+   narrow its column. Not on the table, where "anywhere" would let the column squeeze words apart. */
+@media (max-width:42.99rem){
+  .ev2-queue .ev2-table-stack .ev2-table tbody td:empty{display:none}
+  .ev2-queue__path>span{overflow-wrap:anywhere}
+}
 .ev2-own__change{border:1px solid var(--border);border-radius:6px;margin-bottom:8px}
 .ev2-own__change>summary{min-height:44px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:6px 12px;cursor:pointer;overflow-wrap:anywhere}
 .ev2-own__change>summary::before{content:'▸';color:var(--text-dim)}
