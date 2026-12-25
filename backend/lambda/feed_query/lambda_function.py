@@ -1912,6 +1912,10 @@ class _CorpusState:
     def __init__(self) -> None:
         self.entries: Dict[str, Dict[str, Any]] = {}
         self.stale_after: Dict[str, dt.datetime] = {}
+        # The order the records were read from the index (ENC-TSK-V05): /feed/tasks.json caps a project's records by
+        # updated_at and the old path kept the index order among equal dates; the same order is kept here.
+        self.order: Dict[str, int] = {}
+        self.order_next = 0
         self.doc_items: Dict[str, Dict[str, Any]] = {}
         self.projects: set = set()
         self.tracker_mark = 0
@@ -1953,6 +1957,16 @@ def _state_put_tracker(
 ) -> None:
     for entry in feed_corpus.build_tracker_entries_from_records(tasks, issues, features, lessons, plans):
         state.entries[entry["record_key"]] = entry
+    for group in (tasks, issues, features, lessons, plans):
+        for record in group:
+            rid = str(record.get("task_id") or record.get("issue_id") or record.get("feature_id")
+                      or record.get("lesson_id") or record.get("plan_id") or "")
+            if not rid:
+                continue
+            key = feed_corpus.tracker_record_key(str(record.get("project_id") or ""), rid)
+            if key not in state.order:
+                state.order[key] = state.order_next
+                state.order_next += 1
     for key, (_pid, when) in stale.items():
         state.stale_after[key] = when
     state.entries_list = None
@@ -1962,6 +1976,7 @@ def _state_drop_project(state: _CorpusState, pid: str) -> None:
     for key in [k for k, e in state.entries.items() if e.get("source") == "tracker" and e.get("project_id") == pid]:
         state.entries.pop(key, None)
         state.stale_after.pop(key, None)
+        state.order.pop(key, None)
     state.entries_list = None
 
 
@@ -2740,6 +2755,60 @@ def _handle_feed_refresh() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_SNAPSHOT_CAPS = (
+    ("task", MAX_TASKS_FULL_REFRESH),
+    ("issue", MAX_ISSUES_FULL_REFRESH),
+    ("feature", MAX_FEATURES_FULL_REFRESH),
+    ("lesson", MAX_LESSONS_FULL_REFRESH),
+    ("plan", MAX_PLANS_FULL_REFRESH),
+)
+
+
+def _snapshot_rows_from_entries(entries: List[Dict[str, Any]], order: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
+    """The rows of GET /feed/tasks.json from the held corpus entries, as _query_all_records_via_ddb and _handle_snapshot's
+    own _rows built them (ENC-TSK-V05): per project and type the most recently updated records up to the old caps, then
+    every record of a type ordered by its id, types in the order task, issue, feature, lesson, plan; an entry has the
+    id, so a record without an item_id is left out as before; defaults as before (status open, priority null, title
+    falls back to the id). Among records with the same updated_at at a cap, the one read first from the index stays (``order``)."""
+    order = order or {}
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for entry in entries:
+        if entry.get("source") != "tracker":
+            continue
+        attrs = entry.get("attrs") or {}
+        groups.setdefault((str(entry.get("project_id") or ""), str(entry.get("record_type") or "")), []).append(
+            {
+                "id": entry.get("record_id"),
+                "title": entry.get("title"),
+                "status": attrs.get("status"),
+                "priority": attrs.get("priority"),
+                "updated_at": entry.get("updated_at"),
+                "_pos": order.get(str(entry.get("record_key") or ""), 1 << 60),
+            }
+        )
+    for records in groups.values():
+        records.sort(key=lambda r: r["_pos"])
+    rows: List[Dict[str, Any]] = []
+    for record_type, cap in _SNAPSHOT_CAPS:
+        picked: List[Dict[str, Any]] = []
+        for (_pid, rtype), records in groups.items():
+            if rtype == record_type:
+                picked.extend(_cap_by_updated_at(records, cap))
+        for rec in sorted(picked, key=lambda r: str(r.get("id") or "")):
+            rid = rec["id"]
+            rows.append(
+                {
+                    "item_id": rid,
+                    "title": rec.get("title") or rid,
+                    "status": rec.get("status") or "open",
+                    "record_type": record_type,
+                    "updated_at": rec.get("updated_at") or None,
+                    "priority": rec.get("priority") or None,
+                }
+            )
+    return rows
+
+
 def _handle_snapshot() -> Dict[str, Any]:
     """
     ENC-TSK-K98 — authenticated cold-start snapshot (GET /api/v1/feed/tasks.json).
@@ -2753,6 +2822,33 @@ def _handle_snapshot() -> Dict[str, Any]:
     The minimal projection also shrinks the payload from ~7.7MB of full records
     to a few KB and stops leaking descriptions / session / worklog data.
     """
+    if _corpus_incremental_enabled():
+        # ENC-TSK-V05: the held corpus state already carries the six fields of every record; no table read of its own.
+        try:
+            held_entries = _get_corpus_entries()
+        except Exception as exc:  # noqa: BLE001 — the same structured 500 as the old path
+            logger.error("snapshot query failed: %s", exc)
+            return _error(500, "Failed to query snapshot. Please try again.")
+        body = {
+            "generated_at": _now_z(),
+            "tasks": _snapshot_rows_from_entries(held_entries, _corpus_state.order if _corpus_state is not None else None),
+            "feed_source": "corpus_state",
+        }
+        # ENC-ISS-732: never a shorter list without saying so (absent when complete, so the body is as before).
+        incomplete_projects = _corpus_incomplete()
+        if incomplete_projects:
+            body["incomplete"] = True
+            body["incomplete_projects"] = incomplete_projects
+        return {
+            "statusCode": 200,
+            "headers": {
+                **_cors_headers(),
+                "Content-Type": "application/json",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+            "body": json.dumps(body),
+        }
+
     try:
         tasks, issues, features, lessons, plans = _query_all_records()
     except Exception as exc:  # noqa: BLE001 — surface a structured 500, not opaque
@@ -3226,8 +3322,9 @@ def _handle_plan_scope_post(event: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
-    """GET /api/v1/feed/corpus — cursor-paginated multi-table feed corpus (ENC-TSK-L23)."""
+def _corpus_single(qs: Dict[str, Any], entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """GET /api/v1/feed/corpus — cursor-paginated multi-table feed corpus (ENC-TSK-L23). One question, one answer.
+    ``entries`` (ENC-TSK-V05) lets the batch answer all its questions from the one state it already read."""
     query = feed_corpus.parse_corpus_query(qs or {})
     if query["sort"] not in feed_corpus.VALID_SORTS:
         return _error(400, f"Invalid sort '{query['sort']}'")
@@ -3236,7 +3333,8 @@ def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
         return _error(400, "Invalid cursor", code="cursor_invalid")
 
     try:
-        entries = _get_corpus_entries()
+        if entries is None:
+            entries = _get_corpus_entries()
         page = feed_corpus.paginate_corpus(entries, query)
     except Exception as exc:  # noqa: BLE001
         logger.error("feed corpus query failed: %s", exc)
@@ -3262,6 +3360,73 @@ def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
         },
         "body": json.dumps(body),
     }
+
+
+# ENC-TSK-V05: several corpus questions in one request. Home asks nine at once; nine concurrent requests need nine
+# containers and so nine builds. ``queries`` is a JSON list of objects: a unique ``name`` and any of the parameters of
+# a single request. Each is answered by the very same code as a request of its own, from the one state read once.
+_CORPUS_BATCH_MAX = 12
+_CORPUS_BATCH_KEYS = frozenset({"name", "limit", "cursor", "sort", "q", "record_type", "status", "project_id", "priority"})
+
+
+def _handle_corpus_batch(qs: Dict[str, Any]) -> Dict[str, Any]:
+    raw = qs.get("queries")
+    try:
+        specs = json.loads(str(raw)) if raw is not None else None
+    except (TypeError, ValueError):
+        return _error(400, "'queries' must be a JSON list of query objects")
+    if not isinstance(specs, list) or not specs:
+        return _error(400, "'queries' must be a non-empty JSON list of query objects")
+    if len(specs) > _CORPUS_BATCH_MAX:
+        return _error(400, f"At most {_CORPUS_BATCH_MAX} queries in one request")
+    names: List[str] = []
+    prepared: List[Dict[str, Any]] = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            return _error(400, "Every query must be a JSON object")
+        name = spec.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 64:
+            return _error(400, "Every query needs a 'name' of 1 to 64 characters")
+        if name in names:
+            return _error(400, f"Duplicate query name '{name}'")
+        unknown = sorted(set(spec) - _CORPUS_BATCH_KEYS)
+        if unknown:
+            return _error(400, f"Unknown query parameter(s): {', '.join(unknown)}")
+        names.append(name)
+        sub: Dict[str, Any] = {}
+        for key, value in spec.items():
+            if key == "name" or value is None:
+                continue
+            sub[key] = ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
+        prepared.append(sub)
+    try:
+        entries = _get_corpus_entries()
+    except Exception as exc:  # noqa: BLE001
+        logger.error("feed corpus query failed: %s", exc)
+        return _error(500, "Failed to query feed corpus. Please try again.")
+    results: List[Dict[str, Any]] = []
+    for name, sub in zip(names, prepared):
+        response = _corpus_single(sub, entries)
+        results.append({"name": name, "status": response["statusCode"], "body": json.loads(response["body"])})
+    body = {"success": True, "generated_at": _now_z(), "version": "1.0", "results": results}
+    return {
+        "statusCode": 200,
+        "headers": {
+            **_cors_headers(),
+            "Content-Type": "application/json",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+        "body": json.dumps(body),
+    }
+
+
+def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
+    """GET /api/v1/feed/corpus. With the optional ``queries`` parameter: several questions in one request (ENC-TSK-V05);
+    without it the answer is the single-question answer, byte for byte as before."""
+    qs = qs or {}
+    if "queries" in qs:
+        return _handle_corpus_batch(qs)
+    return _corpus_single(qs)
 
 
 def _write_origins() -> set:
