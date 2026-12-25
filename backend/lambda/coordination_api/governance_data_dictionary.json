@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.65",
-  "updated_at": "2026-12-25T12:45:00Z",
-  "last_change_summary": "ENC-TSK-V07: the default of FEED_CORPUS_REQUEST_BUDGET_S (the one time budget of everything a /feed/corpus or /feed/tasks.json request reads) is 20 seconds instead of 15, so that nine cold containers building at once (about 54,000 read units on one project-type-index key at 3,000 a second, 18 seconds) are all answered instead of most of them with HTTP 500.",
+  "version": "2026-12-24.66",
+  "updated_at": "2026-12-25T21:49:14Z",
+  "last_change_summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3109,7 +3109,7 @@
         "validate_endpoint": {
           "type": "string",
           "definition": "Endpoint to validate a CCI token. Used by GitHub Actions PR Commit Gate workflow.",
-          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure."
+          "usage_guidance": "GET {CHECKOUT_SERVICE_API_BASE}/validate/commit-complete/{cci_id}. Returns {valid: true, task_id, project_id} on success or {valid: false, reason} on failure. With the query fields repo, head and base of a pull request, the answer for a valid id also has scope, the scope verdict on that head (checkout_service.component_scope pr_gate)."
         }
       }
     },
@@ -11666,6 +11666,59 @@
           "definition": "Environment variable of the tracker function: the component registry table. Its role may GetItem and BatchGetItem there, nothing else."
         }
       }
+    },
+    "checkout_service.component_scope": {
+      "description": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD): a task changes only files its pinned components own. checkout_service/scope_verdict.py holds the rules, scope_store.py the reads, scope_gate.py the points. The mode is the repository's row (component_registry.ownership scope_mode). In observe, the default, a verdict is logged, stored and added to the answer as scope; nothing is refused and no other part of an answer changes. In enforce a failing verdict refuses. One verdict takes at most 5 seconds in observe.",
+      "fields": {
+        "point": {
+          "type": "enum",
+          "enum": [
+            "checkout.task",
+            "github.commit.create",
+            "github.pr",
+            "committed",
+            "pr-commit-gate",
+            "merged-main",
+            "closed"
+          ],
+          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned. closed checks documentation components under the mode of ownership-mode#*."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "SCOPE_OUTSIDE",
+            "SCOPE_UNOWNED",
+            "SCOPE_COMPONENT_IDLE",
+            "SCOPE_NO_CLAIMS",
+            "SCOPE_NOT_PINNED",
+            "SCOPE_LATCHED",
+            "SCOPE_CLAIM_REQUIRED",
+            "SCOPE_CHANGE_SET_UNAVAILABLE",
+            "DOCUMENTATION_COMPONENT_FOREIGN"
+          ],
+          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
+        },
+        "checkout_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], and in enforce not_stored (scope fields the tracker did not take)."
+        },
+        "advance_answer": {
+          "type": "object",
+          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, and in enforce not_stored."
+        },
+        "pr_gate": {
+          "type": "object",
+          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message. The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
+        },
+        "SCOPE_REGISTRY_TABLE": {
+          "type": "string",
+          "definition": "Environment variable of the checkout function: the component registry table as the scope check reads it. Without it production uses COMPONENTS_TABLE; gamma has no default, and every read is logged as unreadable. Its own setting (ENC-TSK-U27-0N), because on gamma COMPONENTS_TABLE is unset on purpose: the older component gates would refuse checkouts there until 27 incomplete rows are filled (ENC-ISS-947)."
+        },
+        "log_line": {
+          "type": "string",
+          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
@@ -13212,6 +13265,11 @@
       "version": "2026-12-24.65",
       "date": "2026-12-25",
       "summary": "ENC-TSK-V07 (ENC-ISS-A05): FEED_CORPUS_REQUEST_BUDGET_S defaults to 20 seconds (was 15). Reason: a web app that still asks nine corpus questions at once (an open tab on the old build while the function is new) wakes nine cold containers; each build reads about 6,000 units from one key of project-type-index, 54,000 units at 3,000 units a second need 18 seconds, more than 15. An offline run of the real retry code against a table limited to 3,000 units a second finished 2 to 3 of 9 builds at 15 seconds and all 9 at 18, 19, 20, 21, 22 and 24 seconds (the last at 17.6 seconds at 20). The longest request is the budget plus one call that starts at the end (2 s connect plus 4 s read) plus 3 s of CPU for the entries, 29 seconds, inside the gateway's 30 seconds and the function's 60; 22 seconds would break that rule, which a test holds. The variable still overrides the default."
+    },
+    {
+      "version": "2026-12-24.66",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
     }
   ]
 }

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import logging
 import re
 import time
@@ -562,6 +563,27 @@ def _check_task_state(caller: "_dw.Caller", task_id: str) -> None:
         )
 
 
+def _state_after(op: FileOp) -> Optional[Tuple[Optional[str], str]]:
+    """What the path is once ``op`` is committed: None when it is gone, else (mode or None, git blob sha)."""
+    if op.delete:
+        return None
+    data = op.raw if op.raw is not None else (op.text or "").encode("utf-8")
+    return op.mode, hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _check_scope(deps: Any, gh: _Gh, project_id: str, task_id: str, req: Request,
+                 after: Callable[[], Mapping[str, Optional[Tuple[Optional[str], str]]]]) -> None:
+    """Refuse a commit with a path outside the task's component scope (ENC-TSK-U27-0D). Only in enforce."""
+    check = getattr(deps, "scope_commit", None)
+    if check is None:
+        return
+    started = gh.now()
+    refused = check(project_id, task_id, gh.caller.task, gh.caller.entry, req.base_sha, after)
+    gh.deadline += gh.now() - started  # its time is not the caller's: it must never cause a DEADLINE_EXCEEDED
+    if refused:
+        raise _fail(refused["status"], refused["code"], refused["message"], **refused["details"])
+
+
 def commit_create(deps: Any, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
     req = parse_request(body)  # no call yet
     caller = _dw.check_caller(deps, project_id, task_id, body)
@@ -599,9 +621,16 @@ def commit_create(deps: Any, project_id: str, task_id: str, body: Mapping[str, A
 
     base_tree, _ = _commit_tree(gh, req.base_sha, "base_sha")
     gh.check_time()
+    # ENC-TSK-U27-0D (AT-6): the scope check comes before the first write to GitHub. _entries_for_files writes blobs,
+    # so files are checked from the request; _entries_for_revert only reads, and is what names a revert's paths.
     if req.revert_of:
         entries, n_changed = _entries_for_revert(gh, trees, base_tree, req.base_sha, req.revert_of)
+        _check_scope(
+            deps, gh, project_id, task_id, req,
+            lambda: {e["path"]: (e["mode"], e["sha"]) if e["sha"] else None for e in entries},
+        )
     else:
+        _check_scope(deps, gh, project_id, task_id, req, lambda: {op.path: _state_after(op) for op in req.files})
         entries = _entries_for_files(gh, trees, base_tree, req.files)
         n_changed = len(entries)
 

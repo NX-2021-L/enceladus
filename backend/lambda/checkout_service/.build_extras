@@ -9,3 +9,7 @@
 #   <repo-relative path>               copied to the function root, same file name
 backend/lambda/shared_layer/python/enceladus_shared/code_repos.py
 backend/lambda/github_integration/desk_reads.py
+
+# ENC-TSK-U27: the S1 ownership rules (owners_of, manifest_key), vendored from their one source beside
+# coordination_api. Imported by scope_verdict.py and scope_store.py.
+backend/lambda/coordination_api/component_ownership.py
