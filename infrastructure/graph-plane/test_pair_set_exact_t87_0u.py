@@ -243,5 +243,84 @@ class Evidence(unittest.TestCase):
         self.assertIn('nodes_read=read_cache["Task"]', src)
 
 
+class LiveMeansNull(unittest.TestCase):
+    """Every statement of the reader says superseded_by IS NULL: an empty string is NOT live (the exact set must leave such a node out as the statements do)."""
+
+    def nodes(self):
+        base = planted()
+        base.append(node(40, "EMPTY", vec(angle_for(0.9992)), sup=""))      # nearest to H after X and S, carries superseded_by ""
+        return base
+
+    def test_a_node_with_an_empty_string_is_not_live_in_the_exact_set_neither_as_a_query_nor_as_a_result(self):
+        ex = ops.exact_pair_set(self.nodes(), "p", 6, THR, norm)
+        self.assertFalse([k for k in ex["pairs"] if "EMPTY" in k])
+        self.assertNotIn("EMPTY", ex["live"])
+        self.assertNotIn("EMPTY", ex["kth"])
+
+    def test_it_takes_a_place_of_the_cut_as_any_node_does(self):
+        with_empty = ops.exact_pair_set(self.nodes(), "p", 4, THR, norm)
+        without = ops.exact_pair_set(planted(), "p", 4, THR, norm)
+        # H's nearest 4 over all nodes: H, X, S, A without the extra node; with it EMPTY takes the place of A (a node that is not live still takes a place)
+        self.assertIn(("A", "H"), without["pairs"])
+        self.assertNotIn(("A", "H"), with_empty["pairs"])
+
+    def test_read_label_nodes_and_the_reference_use_is_null_only(self):
+        rows = [{"eid": 1, "rid": "H", "pid": "p", "sup": None, "emb": [1.0, 0.0, 0.0, 0.0]},
+                {"eid": 2, "rid": "EMPTY", "pid": "p", "sup": "", "emb": [1.0, 0.1, 0.0, 0.0]}]
+
+        class Fn:
+            def query(self, cypher, params=None, **kw):
+                return rows if params["after"] == 0 else []
+        allnodes, units, pages = ops.read_label_nodes(Fn(), "Task", "p")
+        self.assertEqual(sorted(units), ["H"])
+        self.assertEqual(len(allnodes), 2)
+        near = ops.reference_cut_first(allnodes, allnodes[0][4], 2, "p", None)
+        self.assertEqual([r for r, _ in near], ["H"])                      # EMPTY takes the second place and is not returned
+
+    def test_the_evidence_counts_the_empty_strings_on_both_sides_and_null_or_missing_is_none(self):
+        nodes = self.nodes()
+        units = {n[1]: n[4] for n in nodes if n[2] == "p" and n[3] is None}
+        export = {"Task": nodes + [node(41, "EMPTY2", vec(1.0), sup="")]}
+        ev = ops.pair_set_evidence(None, "p", fn_nodes={"Task": (nodes, units, 1)}, export_nodes=export, reader_rows=lambda lab: [], dedup=Dedup)
+        t = ev["labels"]["Task"]
+        self.assertEqual((t["empty_superseded_by_function"], t["empty_superseded_by_export"]), (1, 2))
+
+    def test_the_export_reader_turns_null_and_a_missing_key_into_none_and_keeps_the_empty_string(self):
+        from unittest import mock
+        rows = [{"id": "1", "labels": ["Task"], "props": {"record_id": "A", "project_id": "p", "embedding": [0.1] * 40, "superseded_by": None}},
+                {"id": "2", "labels": ["Task"], "props": {"record_id": "B", "project_id": "p", "embedding": [0.1] * 40}},
+                {"id": "3", "labels": ["Task"], "props": {"record_id": "C", "project_id": "p", "embedding": [0.1] * 40, "superseded_by": ""}}]
+        with mock.patch.object(ops, "read_export", return_value=({}, b"", b"")), mock.patch.object(ops, "_read_ndjson_gz", return_value=rows), \
+                mock.patch.object(ops, "_node_fields", side_effect=lambda r: (r["id"], r["labels"], r["props"])):
+            out = ops.export_label_nodes(object(), "b", "p/", ["Task"])
+        self.assertEqual([(n[1], n[3]) for n in out["Task"]], [("A", None), ("B", None), ("C", "")])
+
+
+class UnionIsWhole(unittest.TestCase):
+    def test_complete_only_when_every_label_was_computed(self):
+        class Two(Dedup):
+            DEFAULT_LABEL_VECTOR_INDEXES = {"Task": "x", "Issue": "y"}
+        nodes = planted()
+        units = {n[1]: n[4] for n in nodes if n[2] == "p" and n[3] is None}
+        ok = ops.pair_set_evidence(None, "p", fn_nodes={"Task": (nodes, units, 1), "Issue": (nodes, units, 1)}, reader_rows=lambda lab: [], dedup=Two)
+        self.assertEqual((ok["union"]["complete"], ok["union"]["labels_missing"]), (True, []))
+
+        def reader(lab):
+            if lab == "Issue":
+                raise RuntimeError("boom")
+            return []
+        bad = ops.pair_set_evidence(None, "p", fn_nodes={"Task": (nodes, units, 1), "Issue": (nodes, units, 1)}, reader_rows=reader, dedup=Two)
+        self.assertEqual((bad["union"]["complete"], bad["union"]["labels_missing"]), (False, ["Issue"]))
+        t = [0.0]
+
+        def clock():
+            t[0] += 1000.0
+            return t[0]
+        skipped = ops.pair_set_evidence(None, "p", fn_nodes={"Task": (nodes, units, 1), "Issue": (nodes, units, 1)}, reader_rows=lambda lab: [], dedup=Two,
+                                        clock=clock, budget_s=1500.0)
+        self.assertFalse(skipped["union"]["complete"])
+        self.assertEqual(skipped["union"]["labels_missing"], ["Issue"])
+
+
 if __name__ == "__main__":
     unittest.main()

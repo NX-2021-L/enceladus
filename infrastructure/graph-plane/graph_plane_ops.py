@@ -1239,10 +1239,11 @@ def reference_cut_first(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: 
                         drop_rid: Optional[str] = None) -> List[Tuple[str, float]]:
     """The reference list of a statement that cuts first: the exact nearest k over ALL nodes of the label with an embedding (other projects and
     superseded nodes and the node itself included), cut at k, THEN the project, superseded and self filters and the threshold (no threshold with
-    None). ``nodes`` are (engine id, record id, project, superseded_by, unit vector); equal scores are ordered by engine id."""
+    None). ``nodes`` are (engine id, record id, project, superseded_by, unit vector); equal scores are ordered by engine id. A node is live when its
+    superseded_by IS NULL (None only), as in every statement of the reader: an empty string is NOT live."""
     scored = sorted(((((1.0 + sum(a * b for a, b in zip(q, u))) / 2.0), eid, rid, pid, sup) for eid, rid, pid, sup, u in nodes), key=lambda t: (-t[0], t[1]))
     return [(rid, sc) for sc, eid, rid, pid, sup in scored[:k]
-            if pid == project_id and sup in (None, "") and rid != drop_rid and (threshold is None or sc >= threshold)]
+            if pid == project_id and sup is None and rid != drop_rid and (threshold is None or sc >= threshold)]
 
 
 def read_label_nodes(fn: Any, label: str, project_id: str) -> Tuple[List[Tuple[int, str, Any, Any, List[float]]], Dict[str, List[float]], int]:
@@ -1260,7 +1261,7 @@ def read_label_nodes(fn: Any, label: str, project_id: str) -> Tuple[List[Tuple[i
             u = _unit_vector(r.get("emb"))
             if u is not None and r.get("rid"):
                 allnodes.append((int(r["eid"]), str(r["rid"]), r.get("pid"), r.get("sup"), u))
-                if r.get("pid") == project_id and r.get("sup") in (None, "") and str(r["rid"]) not in units:
+                if r.get("pid") == project_id and r.get("sup") is None and str(r["rid"]) not in units:
                     units[str(r["rid"])] = u
         if len(rows) < VECTOR_TOPK_PAGE:
             break
@@ -1688,7 +1689,7 @@ def exact_pair_set(nodes: List[Tuple[Any, str, Any, Any, List[float]]], project_
     kth: Dict[str, Optional[float]] = {}
     live: Dict[str, List[float]] = {}
     for qi, (eid, rid, pid, sup, qu) in enumerate(nodes):
-        if pid != project_id or sup not in (None, ""):
+        if pid != project_id or sup is not None:
             continue
         live.setdefault(normalize(rid, rid)[0], qu)
         scores = [(1.0 + sum(map(mul, qu, v))) / 2.0 for v in vecs]
@@ -1699,7 +1700,7 @@ def exact_pair_set(nodes: List[Tuple[Any, str, Any, Any, List[float]]], project_
         kth[normalize(rid, rid)[0]] = kscore if straddle else None
         for i in top[:k]:
             _, brid, bpid, bsup, _u = nodes[i]
-            if bpid != project_id or bsup not in (None, "") or brid == rid or scores[i] < threshold:
+            if bpid != project_id or bsup is not None or brid == rid or scores[i] < threshold:
                 continue
             key = normalize(rid, brid)
             boundary = straddle and abs(scores[i] - kscore) <= tie
@@ -1844,6 +1845,7 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
             nodes = (fn_nodes or {}).get(label) or read_label_nodes(fn, label, project_id)
             allnodes = nodes[0]
             row["nodes_all_projects"], row["nodes_live"] = len(allnodes), len(nodes[1])
+            row["empty_superseded_by_function"] = sum(1 for n in allnodes if n[3] == "")      # not live: the statements say superseded_by IS NULL
             t1 = clock()
             ex = exact_pair_set(allnodes, project_id, k, thr, normalize)
             row["exact_ms"] = round((clock() - t1) * 1000.0, 1)
@@ -1868,6 +1870,7 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
                 t3 = clock()
                 xe = exact_pair_set(export_nodes.get(label) or [], project_id, k, thr, normalize)
                 row["export_exact_pairs"] = len(xe["pairs"])
+                row["empty_superseded_by_export"] = sum(1 for n in (export_nodes.get(label) or []) if n[3] == "")
                 row["export_exact_ms"] = round((clock() - t3) * 1000.0, 1)
                 fk, xk = set(ex["pairs"]), set(xe["pairs"])
                 row["export_vs_function_exact"] = {"common": len(fk & xk), "only_export": len(xk - fk), "only_function": len(fk - xk),
@@ -1878,7 +1881,8 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
         except Exception as exc:  # noqa: BLE001 - recorded, never decides passed
             row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
     eu, ru = set(exact_union), set(reader_union)
-    out["union"] = {"exact_pairs_function_vectors": len(eu), "reader_pairs": len(ru), "common": len(eu & ru), "missing": len(eu - ru), "extra": len(ru - eu),
+    incomplete = [lab for lab, r in out["labels"].items() if "skipped" in r or "error" in r]
+    out["union"] = {"complete": not incomplete, "labels_missing": incomplete, "exact_pairs_function_vectors": len(eu), "reader_pairs": len(ru), "common": len(eu & ru), "missing": len(eu - ru), "extra": len(ru - eu),
                     "examples_missing": [list(p) for p in sorted(eu - ru)[:PAIR_EXAMPLES]], "examples_extra": [list(p) for p in sorted(ru - eu)[:PAIR_EXAMPLES]]}
     if export_nodes is not None:
         xu = set(export_union)
