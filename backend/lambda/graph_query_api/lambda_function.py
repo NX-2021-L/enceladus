@@ -2286,7 +2286,23 @@ def _handle_publish_graph_health(event: Dict) -> Dict[str, Any]:
         get_driver_fn=lambda: _ensure_live_driver(_get_neo4j_driver()),
         get_cloudwatch_fn=_get_cloudwatch,
         query_laplacian_fn=_query_laplacian,
+        get_secondary_fn=_fiedler_secondary_repository,
     )
+
+
+def _fiedler_secondary_repository():
+    """ENC-TSK-T85-0D: the second engine for the Fiedler comparison, or None. On only at stage dual-write (the
+    template's stage) or with GRAPH_STATS_COMPARE=on, like graph_health_metrics' counts. The comparison walks the
+    graph breadth first (many reads), so it has its own budget, FIEDLER_COMPARE_BUDGET_S (default 90 s, inside
+    this function's 180 s limit); each read still times out after 8 s and is never retried."""
+    stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"
+    if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
+        return None
+    try:
+        return _graph_repo.function_read_repository_from_env("FIEDLER_COMPARE_BUDGET_S", 90.0)
+    except Exception:  # noqa: BLE001
+        logger.exception("[ERROR] Fiedler comparison: second engine unavailable")
+        return None
 
 
 # ENC-TSK-S12 (N5c, ruling P103-R4): the keyword signal queries the sibling fulltext index

@@ -139,7 +139,11 @@ def _fetch_real_fiedler_value() -> Dict[str, Any]:
         results = body.get("results") or []
         for result in results:
             if result.get("ok") and result.get("project_id") == PROJECT_ID:
-                return {"ok": True, "lambda2": float(result["lambda2"])}
+                # ENC-TSK-T85-0D: graph_query_api compares the value on the second engine in the same call.
+                found = {"ok": True, "lambda2": float(result["lambda2"])}
+                if result.get("comparison") is not None:
+                    found["comparison"] = result["comparison"]
+                return found
         return {"ok": False, "error": f"no successful lambda2 result for project_id={PROJECT_ID}: {body}"}
     except Exception as exc:  # pragma: no cover - defensive, mirrors dedup probe isolation
         logger.warning("[WARNING] cross-Lambda publish_graph_health invoke failed: %s", exc)
@@ -179,6 +183,8 @@ def _get_neo4j_driver():
 def _compute_metrics(driver) -> Dict[str, float]:
     """Compute graph health proxy metrics via pure Cypher (no GDS required)."""
     metrics: Dict[str, float] = {}
+    global _last_fiedler_comparison
+    _last_fiedler_comparison = None  # ENC-TSK-T85-0D: never carry a comparison over from an earlier run
 
     with driver.session() as session:
         # Total node count
@@ -223,6 +229,7 @@ def _compute_metrics(driver) -> Dict[str, float]:
         # skip-on-failure behavior graph_query_api's own FiedlerValue metric
         # already has via run_publish_graph_health.
         fiedler = _fetch_real_fiedler_value()
+        _last_fiedler_comparison = fiedler.get("comparison") if fiedler.get("ok") else None
         if fiedler.get("ok"):
             metrics["FiedlerAlgebraicConnectivity"] = fiedler["lambda2"]
         else:
@@ -235,6 +242,8 @@ def _compute_metrics(driver) -> Dict[str, float]:
 
     return metrics
 
+
+_last_fiedler_comparison: Optional[Dict[str, Any]] = None  # ENC-TSK-T85-0D: this run's Fiedler comparison, if any
 
 STRUCTURAL_STATEMENTS = (
     ("nodes", "MATCH (n) RETURN count(n) AS v"),
@@ -279,6 +288,14 @@ def _two_engine_statistics(primary_repo) -> Optional[Dict[str, Any]]:
         if secondary is None:
             return {"agree": False, "error": "secondary function is not configured"}
         result = _compare_structural(_structural_counts(primary_repo), _structural_counts(secondary))
+        # The Fiedler value is a structural statistic too (criterion 1): computed on both engines by graph_query_api
+        # in the call that fetched it, compared exactly. No comparison this run (the value is not fetched, or the
+        # second engine was not asked) is NOT agreement.
+        fied = _last_fiedler_comparison
+        result["fiedler"] = fied if fied is not None else {"agree": False, "reason": "no Fiedler comparison this run"}
+        if not result["fiedler"].get("agree"):
+            result["agree"] = False
+            result["differences"] = dict(result["differences"], fiedler=result["fiedler"])
         logger.info("[INFO] two-engine statistics agree=%s primary=%s secondary=%s differences=%s",
                     result["agree"], result["primary"], result["secondary"], result["differences"])
         return result

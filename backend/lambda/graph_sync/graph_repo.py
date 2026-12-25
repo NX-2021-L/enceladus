@@ -781,7 +781,10 @@ class FunctionReadRepository(GraphRepository):
         self._client = None
 
 
-def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
+def function_read_repository_from_env(budget_var: str = "GRAPH_STATS_COMPARE_BUDGET_S",
+                                      budget_default: float = 20.0) -> Optional[FunctionReadRepository]:
+    """``budget_var`` / ``budget_default`` name the time budget of the whole comparison (ENC-TSK-T85-0D: the
+    Fiedler comparison walks the graph breadth first, many reads, so it has its own budget)."""
     fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
     graph = os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()
     if not (fn and graph):
@@ -794,7 +797,7 @@ def function_read_repository_from_env() -> Optional[FunctionReadRepository]:
             return default
 
     return FunctionReadRepository(fn, graph, read_timeout_s=_f("GRAPH_STATS_COMPARE_READ_TIMEOUT_S", 8.0),
-                                  budget_s=_f("GRAPH_STATS_COMPARE_BUDGET_S", 20.0))
+                                  budget_s=_f(budget_var, budget_default))
 
 
 # ----------------------------------------------------------------------------------------------------------------

@@ -33,6 +33,29 @@ class _Repo:
 
 
 class TwoEngineTests(unittest.TestCase):
+    def setUp(self):
+        lf._last_fiedler_comparison = {"agree": True, "primary": "0.5", "secondary": "0.5"}
+
+    def tearDown(self):
+        lf._last_fiedler_comparison = None
+
+    def test_fiedler_is_part_of_the_comparison(self):
+        env = {"GRAPH_STATS_COMPARE": "on"}
+        with patch.dict(os.environ, env), patch.object(graph_repo, "function_read_repository_from_env",
+                                                       return_value=_Repo(5, 6, 0)):
+            ok = lf._two_engine_statistics(_Repo(5, 6, 0))
+            self.assertTrue(ok["agree"])
+            self.assertEqual(ok["fiedler"]["primary"], "0.5")
+            lf._last_fiedler_comparison = {"agree": False, "primary": "0.5", "secondary": "0.5000000000000001",
+                                           "difference": "1.1102230246251565e-16"}
+            bad = lf._two_engine_statistics(_Repo(5, 6, 0))
+            self.assertFalse(bad["agree"])
+            self.assertIn("fiedler", bad["differences"])
+            lf._last_fiedler_comparison = None  # not fetched or not compared this run: not agreement
+            none = lf._two_engine_statistics(_Repo(5, 6, 0))
+            self.assertFalse(none["agree"])
+            self.assertEqual(none["fiedler"]["reason"], "no Fiedler comparison this run")
+
     def test_equal_statistics_agree(self):
         r = lf._compare_structural(lf._structural_counts(_Repo(10, 20, 1)), lf._structural_counts(_Repo(10, 20, 1)))
         self.assertTrue(r["agree"])
