@@ -66,14 +66,29 @@ def test_the_node_bytes_are_those_of_the_readers_node_to_dict():
     assert ops._node_answer_bytes(cell) == reader
 
 
-def test_the_reader_answers_an_engine_timeout_as_503_unavailable_retryable_as_the_plane_reports():
+def test_the_reader_answers_an_engine_timeout_as_422_not_retryable_as_the_plane_reports():
     import json
     from unittest import mock
     ops = _ops()
 
     def boom(*a):
-        raise lf._graph_repo.GraphFunctionError("graph function error: Query timed out")
+        raise lf._graph_repo.GraphQueryTimeLimit("the engine ended the statement at its time limit: Query timed out")
     with mock.patch.object(lf, "_get_neo4j_driver", return_value=object()), mock.patch.dict(lf.SEARCH_HANDLERS, {"traversal": boom}):
         resp = lf._handle_search({"queryStringParameters": {"search_type": "traversal", "project_id": "enceladus", "record_id": "A", "depth": "5"}})
-    env = json.loads(resp["body"])["error_envelope"]
+    body = json.loads(resp["body"])
+    env = body["error_envelope"]
     assert {"status": resp["statusCode"], "code": env["code"], "retryable": env["retryable"]} == ops.LARGEST_READER_ON_ENGINE_TIMEOUT
+    assert env["details"]["search_type"] == "traversal" and env["details"]["cause"] == "GraphQueryTimeLimit"
+    assert "smaller depth" in env["details"]["hint"] and "narrower filter" in env["details"]["hint"] and "GRAPH_UNAVAILABLE" not in json.dumps(body)
+
+
+def test_any_other_function_failure_is_still_503_unavailable_retryable():
+    import json
+    from unittest import mock
+
+    def boom(*a):
+        raise lf._graph_repo.GraphFunctionError("graph function error: Task timed out after 25.00 seconds")
+    with mock.patch.object(lf, "_get_neo4j_driver", return_value=object()), mock.patch.dict(lf.SEARCH_HANDLERS, {"traversal": boom}):
+        resp = lf._handle_search({"queryStringParameters": {"search_type": "traversal", "project_id": "enceladus", "record_id": "A"}})
+    env = json.loads(resp["body"])["error_envelope"]
+    assert resp["statusCode"] == 503 and env["code"] == "GRAPH_UNAVAILABLE" and env["retryable"] is True
