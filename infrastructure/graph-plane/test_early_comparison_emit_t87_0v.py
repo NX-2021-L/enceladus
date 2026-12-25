@@ -131,6 +131,22 @@ class Wiring(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertFalse([r for r, d in docs.items() if d.get("early_comparison_document")])
 
+class EngineRefusalText(unittest.TestCase):
+    """Found by the local rehearsal of read-compare: GraphFunction puts the function's error payload into the message as the repr of BYTES, which writes
+    each single quote as backslash-quote, so the refusal of elementId (R51, R52) was read as 'not an engine refusal' and the run could not pass."""
+
+    def test_the_refusal_text_as_the_real_invoke_path_writes_it_is_an_engine_refusal(self):
+        raw = b'{"errorMessage": "ResponseError: Unknown function \'elementId\'", "errorType": "ResponseError"}'
+        text = f"RuntimeError: {RuntimeError(f'graph function error: {raw[:300]!r}')}"
+        self.assertIn("\\'elementId\\'", text)                                   # the quotes really are escaped in this text
+        self.assertTrue(ops.is_engine_refusal(text))
+
+    def test_a_timeout_or_a_down_engine_is_still_not_a_refusal(self):
+        raw = b'{"errorMessage": "ResponseError: Unknown function \'elementId\' Query timed out"}'
+        self.assertFalse(ops.is_engine_refusal(f"RuntimeError: graph function error: {raw!r}"))
+        self.assertFalse(ops.is_engine_refusal("RuntimeError: graph function error: b'{\"errorMessage\": \"Connection refused\"}'"))
+
+
 
 if __name__ == "__main__":
     unittest.main()
