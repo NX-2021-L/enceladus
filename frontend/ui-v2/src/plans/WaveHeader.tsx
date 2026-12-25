@@ -19,13 +19,14 @@ import { usePlanTip } from './PlanTip'
 import { pct } from './TimeAxis'
 import type { WaveView } from './planView'
 
-/** Share of closed tasks as a pie. The wedge is a circle stroked to its centre, so one dash of a 100-unit path is one percent. */
+/** Share of closed tasks as a pie. The wedge is a circle stroked to its centre, so one dash of a 100-unit path is one percent. A full
+ * pie has no dash: the dash would leave a hairline where it starts and ends. */
 function WavePie({ closed, total }: { closed: number; total: number }) {
   const share = total > 0 ? (closed / total) * 100 : 0
   return (
     <svg className="pl-pie" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" data-complete={total > 0 && closed === total ? 'true' : undefined}>
       <circle className="pl-pie__ring" cx="8" cy="8" r="7.25" strokeWidth="1.5" />
-      {share > 0 ? <circle className="pl-pie__wedge" cx="8" cy="8" r="3.75" strokeWidth="7.5" pathLength="100" strokeDasharray={`${share} 100`} transform="rotate(-90 8 8)" /> : null}
+      {share > 0 ? <circle className="pl-pie__wedge" cx="8" cy="8" r="3.75" strokeWidth="7.5" pathLength="100" strokeDasharray={share < 100 ? `${share} 100` : undefined} transform="rotate(-90 8 8)" /> : null}
     </svg>
   )
 }
@@ -60,7 +61,7 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
           <svg className="pl-chev" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <path d="m9 18 6-6-6-6" />
           </svg>
-          <span className="pl-wtag">{wave.tag}</span>
+          <span className="pl-wtag"><bdi>{wave.tag}</bdi></span>
         </button>
         <WavePie closed={wave.closed} total={wave.total} />
         <span className="pl-tally pl-tally--lab" data-complete={complete}>

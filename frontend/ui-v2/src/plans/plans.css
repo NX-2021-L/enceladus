@@ -75,6 +75,10 @@
 .pl-dur { display: none; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--text-dim); text-align: right; }
 .pl-track { position: relative; height: 100%; min-width: 0; }
 .pl-track span { position: absolute; top: 50%; }
+/* below 560 px a long tag (a task ID) gives way, from its start so that its end stays readable, and the pie and tally stay whole;
+   these two come before the width blocks: a later rule of equal weight would win over them at every width */
+.pl-wave .pl-toggle { flex: 0 1 auto; min-width: 0; }
+.pl-wave .pl-wtag { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 @container (min-width: 560px) {
   .pl-lanes { --pl-label: 250px; }
   .pl-ttl { display: block; }
@@ -117,9 +121,6 @@
 .pl-pie { flex: none; width: 14px; height: 14px; color: var(--status-active-dot); }
 .pl-pie[data-complete="true"] { color: var(--status-done-dot); }
 .pl-pie:not([data-complete="true"]) .pl-pie__ring { stroke: var(--text-dim); }
-/* below 560 px a long tag (a task ID) gives way, from its start so that its end stays readable, and the pie and tally stay whole */
-.pl-wave .pl-toggle { flex: 0 1 auto; min-width: 0; }
-.pl-wave .pl-wtag { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .pl-tally { flex: none; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--text-dim); }
 .pl-tally[data-complete="true"] { color: var(--status-done-text); }
 
