@@ -99,10 +99,13 @@ function requestTitle(card: GateCard): string | undefined {
   const p = (payload ?? {}) as Record<string, unknown>
   const target = card.subject.record_id
   const words = (v: string) => v.replace(/[_.-]+/g, ' ').trim()
-  if (type === 'delivery_lease') return `Delivery lease for ${target}`
+  // A title may not say less than the card: the merge right and an open repository belong in it.
+  if (type === 'delivery_lease') {
+    return `Delivery lease for ${target}${typeof p.repo === 'string' ? ` on ${p.repo}` : ''}${p.merge_when_green === true ? ', may merge on its own' : ''}`
+  }
   if (type === 'direct_state_override' && typeof p.target_status === 'string') return `Set ${target} to ${words(p.target_status)}`
   if (type === 'deploy_arc_change') return `Change how ${target} is closed`
-  if (type === 'repo_add' && typeof p.repo === 'string') return `Add the repository ${p.repo}`
+  if (type === 'repo_add' && typeof p.repo === 'string') return `Add the ${p.private === false ? 'public' : 'private'} repository ${p.repo}`
   const name = words(type)
   return `${name.charAt(0).toUpperCase()}${name.slice(1)} for ${target}`
 }

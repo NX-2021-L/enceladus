@@ -19,10 +19,12 @@ const call = (over: Record<string, unknown> = {}) => ({
 describe('title (ENC-TSK-U96)', () => {
   const title = (mutation_type: string, payload: Record<string, unknown> = {}, own?: string) => row({ mutation_type, payload, title: own }).title
   it('says what is asked, from the mutation type and the target', () => {
-    expect(title('delivery_lease', { repo: 'a/b' })).toBe('Delivery lease for ENC-TSK-1')
+    expect(title('delivery_lease', { repo: 'a/b' })).toBe('Delivery lease for ENC-TSK-1 on a/b')
+    expect(title('delivery_lease', { repo: 'a/b', merge_when_green: true })).toBe('Delivery lease for ENC-TSK-1 on a/b, may merge on its own')
     expect(title('direct_state_override', { target_status: 'merged-main' })).toBe('Set ENC-TSK-1 to merged main')
     expect(title('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toBe('Change how ENC-TSK-1 is closed')
-    expect(title('repo_add', { repo: 'a/b' })).toBe('Add the repository a/b')
+    expect(title('repo_add', { repo: 'a/b' })).toBe('Add the private repository a/b')
+    expect(title('repo_add', { repo: 'a/b', private: false })).toBe('Add the public repository a/b')
   })
   it('gives a type it does not know its own name in words, never the bare id', () => {
     expect(title('lane_hand_over')).toBe('Lane hand over for ENC-TSK-1')
