@@ -62,6 +62,12 @@ class BaselineTest(unittest.TestCase):
         self.assertTrue(b.is_work_unit(small))
         self.assertEqual(b.orphan_share([small], day(1), day(20))["orphans"], 0)
 
+    def test_a_plan_that_names_its_objectives_or_feature_is_not_an_orphan(self):
+        for field, value in (("objectives_set", ["ENC-TSK-1"]), ("related_feature_id", "ENC-FTR-1"),
+                             ("attached_documents", ["DOC-1"]), ("related_document_ids", ["DOC-1"])):
+            plan = {"record_type": "plan", "created_at": "2026-12-02T00:00:00Z", field: value}
+            self.assertEqual(b.orphan_share([b.reduce_record(plan)], day(1), day(20))["orphans"], 0, field)
+
     def test_fetch_saves_each_part_and_resumes(self):
         client = Pages([{"records": [{"record_type": "task", "record_id": "a"}]}])
         with tempfile.TemporaryDirectory() as d:

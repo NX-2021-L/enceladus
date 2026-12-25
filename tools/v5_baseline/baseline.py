@@ -19,9 +19,12 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+# Every field by which a task, issue, feature or plan names another record (governance data dictionary,
+# tracker.<type>): a plan names its tasks in objectives_set and its feature in related_feature_id.
 LINK_FIELDS = (
     "parent", "related", "related_task_ids", "related_issue_ids",
-    "related_feature_ids", "subtask_ids",
+    "related_feature_ids", "related_feature_id", "subtask_ids", "objectives_set",
+    "related_document_ids", "attached_documents", "primary_task", "superseded_by",
 )
 ORPHAN_TYPES = ("task", "issue", "feature", "plan")
 ABSENCE_SECONDS = 30 * 60  # P3: a longer gap with a non-empty queue is an absence
