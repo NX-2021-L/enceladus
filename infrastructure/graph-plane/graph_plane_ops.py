@@ -1454,7 +1454,7 @@ LARGEST_NODE_FETCH_CHUNK = 200          # lambda_function._NODE_FETCH_CHUNK
 LARGEST_ANSWER_MAX_BYTES = 4_500_000    # lambda_function.NODE_ANSWER_MAX_BYTES
 LARGEST_READ_MAX_SECONDS = 8.0          # lambda_function.NODE_READ_MAX_SECONDS
 LARGEST_DEPTHS = (2, 5)                 # the reader's default depth (params.get("depth", 2)) and its MAX_DEPTH
-LARGEST_TOTAL_SECONDS = 900.0           # the whole check: later reads are skipped (and said so) after this
+LARGEST_TOTAL_SECONDS = 600.0           # the whole check: later reads are skipped (and said) after this; lowered from 900 (ENC-TSK-T87-0V)
 LARGEST_PAUSE_SECONDS = 3.0             # between two walks: the graph is LIVE, a waiting write must get through (the dual-write sink gives up after about 2 s)
 LARGEST_MIN_FREE_SHARE = 0.30           # before a depth-5 walk: below this free share of the function's memory the walk is skipped, with the numbers
 # What the reader answers when the engine ends a statement after its 10 s (TIMEOUT_DEFAULT): the function replies with the engine's "Query timed out",
@@ -1656,7 +1656,7 @@ def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Calla
 # ------------------------------------------------------------------------------------------------
 PAIR_TIE = 1e-6
 PAIR_EXAMPLES = 20
-PAIR_BUDGET_SECONDS = 1500.0            # the whole check; the ops job limit is 45 minutes (graph-plane-deploy.yml line 603)
+PAIR_BUDGET_SECONDS = 1000.0            # the whole check; the ops job limit is 45 minutes (graph-plane-deploy.yml line 603); lowered from 1500 (ENC-TSK-T87-0V)
 
 
 def _dedup_module() -> Any:
@@ -4356,6 +4356,24 @@ def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any)
         return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
 
 
+EARLY_COMPARISON_SUFFIX = "-comparison"
+
+
+def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str], stream: Optional[str], sink: str,
+                          fn: Any, emitter: Optional[Callable[..., None]] = None) -> Dict[str, Any]:
+    """ENC-TSK-T87-0V: the digest comparison is written as its OWN document, right after read_compare returns and before the informative checks (which can
+    run long), under the run id with the suffix -comparison. The full document is still written at the end. A failure of this emit is returned (and recorded in
+    the full document) and never stops the run: a timeout of the job then costs only the informative parts."""
+    rid = run_id + EARLY_COMPARISON_SUFFIX
+    try:
+        doc = dict(evidence)
+        doc["early_comparison_document"] = True
+        (emitter or emit)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
+        return {"ok": True, "run_id": rid}
+    except Exception as exc:  # noqa: BLE001 - recorded, never stops the run
+        return {"ok": False, "run_id": rid, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -4509,6 +4527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             s3c = boto3.client("s3")
             evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            evidence["early_comparison_emit"] = early_comparison_emit(a.cmd, run_id, evidence, a.evidence_log_group or None, a.evidence_stream or None, a.evidence_sink, fn)
             read_cache: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
                 read_cache["Task"] = read_label_nodes(fn, "Task", "enceladus")        # read once, used by vector_top_k and by the pair set below
