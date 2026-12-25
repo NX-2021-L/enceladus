@@ -266,3 +266,12 @@ def test_tasks_json_keeps_the_same_records_at_a_cap_when_dates_are_equal(world):
     assert _strip(new["body"], "generated_at", "feed_source") == _strip(old["body"], "generated_at", "feed_source")
     kept = {r["item_id"] for r in new["body"]["tasks"] if r["item_id"].startswith("ENC-TSK-T")}
     assert len(kept) == 100 - 1 or len(kept) == 100  # ENC-TSK-1 and -2 of the seed share the project's cap of 100
+
+
+def test_request_budget_default_covers_nine_cold_builds():
+    """ENC-TSK-V07: nine cold builds of about 6,000 read units on one key at 3,000 units a second need 18 s of partition
+    time; the budget must cover that with a margin and the worst-case rule (budget + connect + read + 3 s of CPU < 30 s,
+    test_the_worst_case_of_a_request_fits_inside_the_function_and_the_gateway_limit) must still hold."""
+    assert fq._REQUEST_BUDGET_S == 20.0
+    assert fq._REQUEST_BUDGET_S >= 9 * 6000 / 3000.0 + 2
+    assert fq._REQUEST_BUDGET_S + fq._CONNECT_TIMEOUT_S + fq._READ_TIMEOUT_S + 3 < 30.0
