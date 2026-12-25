@@ -812,3 +812,34 @@ def test_the_full_build_log_line_counts_the_throttled_calls(world, monkeypatch, 
         fq._get_corpus_entries()
     line = next(r.getMessage() for r in caplog.records if "feed corpus full build" in r.getMessage())
     assert "throttled=5" in line
+
+
+def test_writers_that_stamp_no_version_number_are_seen_within_one_refresh(world):
+    """The audit of the tracker writers (DOC-E1D72A1D4013): checkout and release, creates of the coordination API, worklogs of
+    deploys change shown fields and set updated_at but stamp no version_seq. They are found through type-updated-index."""
+    f = world.fake
+    _seed(world)
+    fq._get_corpus_entries()
+    world.clock.advance(seconds=40)
+    f.put("enceladus", "task", "ENC-TSK-1", title="first", stamped=False, checkout_state="checked_out")  # checkout
+    f.put("enceladus", "issue", "ENC-ISS-77", stamped=False)  # a create by the coordination API
+    f.put("harrison", "task", "HFY-TSK-1", stamped=False, title="deploy worklog touched it")  # updated_at moves
+    _assert_same(world)
+    f.put("enceladus", "task", "ENC-TSK-1", title="first", stamped=False, checkout_state="checked_in")  # release
+    _assert_same(world)
+    assert next(e for e in fq._get_corpus_entries() if e["record_id"] == "ENC-TSK-1")["attrs"].get("checkout_state") != "checked_out"
+
+
+def test_two_unstamped_writes_in_the_same_second_around_a_refresh_are_both_seen(world):
+    f = world.fake
+    _seed(world)
+    fq._get_corpus_entries()
+    world.clock.advance(seconds=40)
+    f.put("enceladus", "task", "ENC-TSK-1", stamped=False, checkout_state="checked_out")
+    fq._refresh_corpus_state(fq._corpus_state, world.clock.epoch() + 15)  # the refresh lands between the two writes
+    held = next(e for e in fq._corpus_state.entries.values() if e["record_id"] == "ENC-TSK-1")
+    assert held["attrs"].get("checkout_state") == "checked_out"
+    f.put("enceladus", "task", "ENC-TSK-1", stamped=False, checkout_state="checked_in")  # same second, same updated_at
+    got = _incremental(world)
+    assert got == _full_reference(world)
+    assert next(e for e in got if e["record_id"] == "ENC-TSK-1")["attrs"].get("checkout_state") == "checked_in"
