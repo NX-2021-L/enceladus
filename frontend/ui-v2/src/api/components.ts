@@ -41,6 +41,7 @@ export interface RegistryComponent {
   deprecated_reason?: string
   restored_at?: string
   restored_by?: string
+  required_checks?: string[]
   edges?: ComponentEdge[]
 }
 
@@ -309,6 +310,17 @@ export function registerComponent(input: RegisterInput) {
   if (!body.component_id?.trim()) delete body.component_id
   if (!body.description?.trim()) delete body.description
   return postJson(`${API_BASE}/coordination/components`, body)
+}
+
+/** ENC-TSK-U84-0B: the decider-only PATCH, with nothing but the list in it. An empty list clears. */
+export async function saveRequiredChecks(id: string, checks: string[]) {
+  const res = await fetch(`${API_BASE}/coordination/components/${encodeURIComponent(id)}`, {
+    method: 'PATCH', credentials: 'include', cache: 'no-store',
+    headers: { accept: 'application/json', 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' },
+    body: JSON.stringify({ required_checks: checks }),
+  })
+  if (res.status === 401) throw new SessionExpiredError()
+  if (!res.ok) throw new ComponentsFetchError(res.status, refusalText((await res.json().catch(() => ({}))) as Record<string, unknown>, res.status))
 }
 
 /* ---- Scope check settings (ENC-TSK-U28-0G; contract DOC-BAB9E188BDBD section 6) ------------------------------- */

@@ -65,6 +65,20 @@
 .ev2-own__paths{list-style:none;margin:0 0 8px;padding:0;font-family:var(--font-mono,monospace);font-size:var(--text-xs);overflow-wrap:anywhere;display:flex;flex-direction:column;gap:4px}
 .ev2-own__files{display:flex;flex-direction:column;gap:6px;align-items:flex-start;margin-bottom:8px}
 .ev2-own__files button{min-height:44px}
+/* ENC-TSK-U84-0A: the Claims heading sits under the decide row's 16px plus the page gap; match it. */
+.ev2-own__checkshead{margin-top:calc(var(--space-5) + 16px)}
+.ev2-queue__pathgroup{display:block}
+.ev2-queue__pathgroup+.ev2-queue__pathgroup{margin-top:8px}
+.ev2-queue__pathgroup>.ev2-queue__sug,.ev2-queue__path{display:block}
+.ev2-queue__path{overflow-wrap:normal;word-break:normal}
+/* A part moves to the next line whole; only one longer than the line wraps inside itself. */
+.ev2-queue__path>span{display:inline-block;max-width:100%;overflow-wrap:break-word}
+/* Stacked cards (phones): an empty cell takes its label with it, and a part longer than the line may
+   narrow its column. Not on the table, where "anywhere" would let the column squeeze words apart. */
+@media (max-width:42.99rem){
+  .ev2-queue .ev2-table-stack .ev2-table tbody td:empty{display:none}
+  .ev2-queue__path>span{overflow-wrap:anywhere}
+}
 .ev2-own__change{border:1px solid var(--border);border-radius:6px;margin-bottom:8px}
 .ev2-own__change>summary{min-height:44px;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:6px 12px;cursor:pointer;overflow-wrap:anywhere}
 .ev2-own__change>summary::before{content:'▸';color:var(--text-dim)}
@@ -100,3 +114,7 @@
 .ev2-scope__choices+.ev2-alert{margin-bottom:12px}
 .ev2-scope__file{display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:1px solid var(--border)}
 .ev2-scope__file:last-of-type{border-bottom:0}
+/* ENC-TSK-U84-0B: the required checks editor. */
+.ev2-req__edit{display:flex;flex-direction:column;gap:10px}
+/* ENC-TSK-U84-0B: in the table a part is never split, so the column is as wide as the longest one. */
+@media (min-width:43rem){.ev2-queue .ev2-table .ev2-queue__path>span{max-width:none;white-space:nowrap}}

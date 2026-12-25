@@ -173,7 +173,7 @@ export function OwnershipSummary({ p }: { p: ComponentProposal }) {
         <FilesReadNote read={read} />
         {counted && <Counts items={[['Newly owned files', counted.newly_owned_count], ['Released files', counted.released_count]]} />}
         {counted && <FileList proposalRef={p.component_id} count={counted.newly_owned_count ?? 0} />}
-        <h2 className="ev2-reg__h2">Required checks</h2>
+        <h2 className="ev2-reg__h2 ev2-own__checkshead">Required checks</h2>
         <RequiredChecks checks={p.required_checks ?? []} />
       </section>
     )
