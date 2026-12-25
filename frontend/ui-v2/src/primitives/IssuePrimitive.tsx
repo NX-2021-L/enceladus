@@ -9,7 +9,7 @@ import {
   PriorityChip,
   SeverityChip,
 } from '../components/ChipRow'
-import { MetaRow, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, DescriptionSection } from '../components/PrimitiveCard'
 import { IssueEvidenceTab, CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
 
@@ -59,8 +59,7 @@ export function IssuePrimitive({ record }: { record: Issue }) {
       actions={record.github_issue_url ? [{ label: 'GitHub ↗', href: record.github_issue_url }] : []}
       overview={
         <>
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={record.description} />
         </>
       }
       details={

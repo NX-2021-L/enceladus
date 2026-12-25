@@ -729,7 +729,7 @@ function BubbleActions({
             <Ellipsis aria-hidden="true" />
           </button>
           {main ? (
-            <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" disabled={main.disabled} onClick={main.run}>
+            <button type="button" className={`ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main${main.label.length > 12 ? ' ev2-bubble__pill--long' : ''}`} disabled={main.disabled} onClick={main.run}>
               <span className="ev2-bubble__pilltext">{main.label}</span>
             </button>
           ) : null}
@@ -887,11 +887,7 @@ export function WorklogTab({
           {(all ? newest : newest.slice(0, PHONE_WORKLOG)).map((h, i) => (
             <li key={`${h.timestamp}-${i}`}>
               <span className="ev2-pp__logtop">
-                {statusRole(kind, h.status) !== 'unknown' ? (
-                  <StatusPill status={h.status} kind={kind} />
-                ) : (
-                  <span className="ev2-pp__logkind">{h.status}</span>
-                )}
+                {statusRole(kind, h.status) !== 'unknown' ? <StatusPill status={h.status} kind={kind} /> : null}
                 <time dateTime={h.timestamp}>{entryTime(h.timestamp) || h.timestamp}</time>
               </span>
               <MarkdownContent text={h.description} projectId={projectId} />

@@ -41,7 +41,7 @@ const nowIs = (card: Fields, field: string): unknown => (card.diff?.before as Fi
  * What the request itself does, by its kind; `known` are the payload fields these sentences say. A yes is given on them,
  * so they say everything the hub's card does (coordination_api's diff, enceladus_shared/repo_add.py card_text).
  */
-export function requestLines(card: Fields): { lines: string[]; known: string[] } {
+export function requestLines(card: Fields, now: number = Date.now()): { lines: string[]; known: string[] } {
   const p = payloadOf(card)
   const target = card.subject.record_id
   const type = card.mutation_type
@@ -70,11 +70,14 @@ export function requestLines(card: Fields): { lines: string[]; known: string[] }
   }
   if (type === 'delivery_lease' && scalar(p.repo)) {
     const days = typeof p.ttl_days === 'number' ? p.ttl_days : 7
-    const holder = (nowIs(card, 'delivery_lease') as { session_id?: unknown } | null | undefined)?.session_id
+    // The hub names the last holder even after its lease has run out, and does not say whether that session still runs.
+    const last = nowIs(card, 'delivery_lease') as { session_id?: unknown; deadline?: unknown } | null | undefined
+    const holder = last?.session_id
+    const over = Date.parse(String(last?.deadline ?? '')) <= now
     return {
       lines: [
         `${scalar(p.session_id) ? p.session_id : 'The session'} may deliver to ${p.repo} for at most ${days} ${days === 1 ? 'day' : 'days'} from your approval. It ends sooner when the session ends or stands idle.`,
-        ...(scalar(holder) && holder !== p.session_id ? [`${holder} holds this now and loses it.`] : []),
+        ...(scalar(holder) && holder !== p.session_id && !over ? [`${holder} was given this last. A yes ends that.`] : []),
         p.merge_when_green === true
           ? 'It may merge when all checks pass, without asking you each time. Never into production.'
           : 'It may not merge without asking you.',

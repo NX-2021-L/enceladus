@@ -2,7 +2,7 @@ import { Sparkles } from 'lucide-react'
 import type { Feature } from '../types/records'
 import { ContextNodeBadges } from '../components/ContextNodeBadges'
 import { ActiveSessionChip, CategoryChip, CheckoutChip, ComponentChips } from '../components/ChipRow'
-import { MetaRow, Metric, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, Metric, Prose, SectionHeading, DescriptionSection } from '../components/PrimitiveCard'
 import { EvidenceTab, CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
 
@@ -53,8 +53,7 @@ export function FeaturePrimitive({ record }: { record: Feature }) {
               <Prose projectId={record.project_id}>{record.user_story}</Prose>
             </>
           ) : null}
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={record.description} />
         </>
       }
       details={

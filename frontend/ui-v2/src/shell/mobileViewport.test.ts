@@ -408,6 +408,12 @@ describe('PWA UI polish (ENC-TSK-M75)', () => {
   const hubCss = stripCssComments(readSrc('components/recordDetailHub.css'))
   const topNav = readSrc('../../design-system-2/v2/components/TopNavigation/TopNavigation.jsx')
 
+  it('ENC-TSK-U97: on phones the page is as tall as its content, so its last rows clear the bubble', () => {
+    const phones = [...shellCss.matchAll(/@media\s*\(max-width:\s*48rem\)\s*\{/g)].map((m) => extractBlock(shellCss.slice(m.index), /@media\s*\(max-width:\s*48rem\)\s*\{/)).join('\n')
+    expect(phones).toMatch(/\.ev2-shell__content-wrap\s*\{\s*flex:\s*1 0 auto;/)
+    expect(phones).toMatch(/\.ev2-al__content\s*\{[^}]*padding-bottom:\s*var\(--ev2-bubble-clear\)/)
+  })
+
   it('AC-1: the mobile bottom nav bar (Home/Projects/Feed/Docs) is fully removed', () => {
     // No component, no MOBILE_NAV array, no render in AppShell...
     expect(appShell).not.toMatch(/MobileBottomNav/)

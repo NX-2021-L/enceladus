@@ -2,7 +2,7 @@ import { ListChecks } from 'lucide-react'
 import type { Task } from '../types/records'
 import { ContextNodeBadges } from '../components/ContextNodeBadges'
 import { ActiveSessionChip, CheckoutChip, ComponentChips, PriorityChip } from '../components/ChipRow'
-import { MetaRow, Metric, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, Metric, DescriptionSection } from '../components/PrimitiveCard'
 import { EvidenceTab, CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
 
@@ -50,8 +50,7 @@ export function TaskPrimitive({ record }: { record: Task }) {
       actions={record.github_issue_url ? [{ label: 'GitHub ↗', href: record.github_issue_url }] : []}
       overview={
         <>
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={record.description} />
         </>
       }
       details={
