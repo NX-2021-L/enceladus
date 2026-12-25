@@ -961,12 +961,15 @@ class _Counters:
 class _ExecuteResult:
     """What FunctionEngine.execute returns: the rows and the write counters (read through getattr by the repository)."""
 
-    def __init__(self, rows: List[Dict[str, Any]], counters: Optional[Dict[str, Any]]) -> None:
+    def __init__(self, rows: List[Dict[str, Any]], counters: Optional[Dict[str, Any]], header: Optional[List[str]] = None) -> None:
         self.rows = rows
         self.counters = _Counters(counters)
         for k in _COUNTER_KEYS:
             setattr(self, k, getattr(self.counters, k))
-        self.result_set = rows
+        # The shape of falkordb-py's QueryResult, which io-kit's FalkorDBRepository reads (result_rows: header names, then
+        # result_set as lists in header order): ENC-ISS-A35. ``rows`` stays the list of dicts the rest of this module uses.
+        self.header = list(header) if header is not None else (list(rows[0].keys()) if rows else [])
+        self.result_set = [[r.get(h) for h in self.header] for r in rows]
 
 
 def _header_names(header: Any) -> List[str]:
@@ -1039,10 +1042,14 @@ class FunctionEngine:
         # An embedding assignment is stored as vecf32(...) on FalkorDB, as the dual-write replay does (a plain list is an ordinary array that
         # no vector index sees); every other statement is sent unchanged.
         body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only))
-        return _ExecuteResult(_decode_rows(body), body.get("counters"))
+        return _ExecuteResult(_decode_rows(body), body.get("counters"), _header_names(body.get("header")) or None)
 
     def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
-        rows = self.execute(q, params, read_only=read_only).rows
+        return self.check_cap(self.execute(q, params, read_only=read_only).rows)
+
+    def check_cap(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """``rows`` unchanged, or GraphResultCapReached when the count reaches the engine's RESULTSET_SIZE (the result may be cut).
+        Every read path of this engine, and of a repository over it, goes through here."""
         cap = self.result_cap()
         if cap and len(rows) >= cap:
             raise GraphResultCapReached(f"a read returned {len(rows)} rows, the engine's RESULTSET_SIZE ({cap}): it may be cut")
@@ -1175,8 +1182,112 @@ NEIGHBORS_CURSOR_QUERY = (
 )
 
 
+def _kit_seam() -> Tuple[Callable[[str, Dict[str, Any]], Tuple[str, Dict[str, Any]]], Callable[[List[Dict[str, Any]]], List[Any]]]:
+    """io-kit's ``prepare`` (refuses gds., fulltext and raw vector calls) and ``wrap_rows`` (Record values) when its layer is
+    attached, else pass-throughs (tests and tools without the layer)."""
+    try:
+        from iokit_graph.seam import prepare, wrap_rows  # type: ignore[import-not-found]
+        return prepare, wrap_rows
+    except Exception:  # noqa: BLE001 - layer not attached
+        return (lambda q, p: (q, p)), (lambda rows: rows)
+
+
+class _FunctionSummary:
+    """What ``consume()`` returns, as a Neo4j ResultSummary reads for the callers: ``counters.properties_set`` and the other four."""
+
+    def __init__(self, counters: Any) -> None:
+        self.counters = counters
+
+
+class _FunctionResult:
+    """The result of one statement run through a function-backed session: iterate, ``single``, ``data`` as io-kit's FalkorResult,
+    and ``consume()`` with the statement's real write counters (io-kit's returns None)."""
+
+    def __init__(self, rows: List[Any], counters: Any) -> None:
+        self.rows = rows
+        self._counters = counters
+
+    def single(self, *args: Any, **kwargs: Any) -> Optional[Any]:
+        return self.rows[0] if self.rows else None
+
+    def data(self) -> List[Dict[str, Any]]:
+        return [r.data() if hasattr(r, "data") else dict(r) for r in self.rows]
+
+    def consume(self) -> _FunctionSummary:
+        return _FunctionSummary(self._counters)
+
+    def __iter__(self) -> Any:
+        return iter(self.rows)
+
+
+class _FunctionTx:
+    """``run`` executes at once through the engine: the row-limit check applies and the write counters are kept."""
+
+    def __init__(self, engine: "FunctionEngine", read_only: bool = False) -> None:
+        self._engine = engine
+        self._ro = read_only
+
+    def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> _FunctionResult:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        prepare, wrap_rows = _kit_seam()
+        q, params = prepare(str(query), params)
+        res = self._engine.execute(q, params, read_only=self._ro)
+        return _FunctionResult(wrap_rows(self._engine.check_cap(res.rows)), res.counters)
+
+
+class _FunctionSession:
+    def __init__(self, engine: "FunctionEngine") -> None:
+        self._engine = engine
+
+    def execute_write(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return fn(_FunctionTx(self._engine), *args, **kwargs)
+
+    def execute_read(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return fn(_FunctionTx(self._engine, read_only=True), *args, **kwargs)
+
+    def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> _FunctionResult:
+        return _FunctionTx(self._engine).run(query, parameters, **kwargs)
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> "_FunctionSession":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
 class _FunctionRepositoryMixin:
-    """Overrides for io-kit's FalkorDBRepository when its engine is a FunctionEngine."""
+    """Overrides for io-kit's FalkorDBRepository when its engine is a FunctionEngine. io-kit's own ``query``, ``query_one``
+    and ``read`` read the engine's QueryResult by column and never reach the row-limit check, and its ``session().run(...)
+    .consume()`` is None: here every statement goes through ``engine.execute`` + ``engine.check_cap`` (ENC-ISS-A35)."""
+
+    def _run_rows(self, query: str, parameters: Optional[Dict[str, Any]], kwargs: Dict[str, Any], *, read_only: bool) -> List[Any]:
+        params = dict(parameters or {})
+        params.update(kwargs)
+        prepare, wrap_rows = _kit_seam()
+        q, params = prepare(str(query), params)
+        self.flush()  # a read never overtakes the staged writes of this invocation
+        return wrap_rows(self.engine.check_cap(self.engine.execute(q, params, read_only=read_only).rows))
+
+    def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
+        return self._run_rows(query, parameters, kwargs, read_only=False)
+
+    def query_one(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Optional[Any]:
+        rows = self.query(query, parameters, **kwargs)
+        return rows[0] if rows else None
+
+    def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        return [r.data() if hasattr(r, "data") else dict(r)
+                for r in self._run_rows(query, parameters, kwargs, read_only=True)]
+
+    def session(self, **kwargs: Any) -> Any:
+        self.flush()
+        wrap = getattr(self, "_wrap", None)
+        s = _FunctionSession(self.engine)
+        return wrap(s) if callable(wrap) else s
 
     def verify_connectivity(self) -> None:
         self.engine.ping()
@@ -1463,9 +1574,20 @@ def as_repository(handle: Any) -> GraphRepository:
     """``handle`` itself when it already is a repository, else a repository bound to it."""
     if isinstance(handle, GraphRepository):
         return handle
-    import os
-
+    if _is_kit_repository(handle):
+        # io-kit's FalkorDBRepository is not a subclass of GraphRepository: wrapping it again made the repository the engine of a
+        # second repository (ENC-ISS-A35). It is returned as it is, with the function overrides when it runs over a FunctionEngine.
+        return _with_function_overrides(handle) if isinstance(getattr(handle, "engine", None), FunctionEngine) else handle
     return bind_repository(handle)
+
+
+def _is_kit_repository(handle: Any) -> bool:
+    """True for an object that already is a repository (session, flush, query_one, an engine_name) though not a GraphRepository:
+    io-kit's FalkorDBRepository. Read from the class, so a mock or a driver, whose attributes appear on the instance, is not one."""
+    cls = type(handle)
+    return (not isinstance(handle, FunctionEngine)
+            and all(callable(getattr(cls, n, None)) for n in ("session", "flush", "query_one"))
+            and isinstance(getattr(cls, "engine_name", None), str))
 
 def bind_repository(handle: Any, *, engine: Optional[str] = None, **repo_options: Any) -> GraphRepository:
     """Wrap an engine handle (the per-container object ``open_repository(...).driver`` returned)
