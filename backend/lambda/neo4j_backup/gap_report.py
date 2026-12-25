@@ -99,6 +99,12 @@ class Collector:
         self.nodes: Dict[str, List[Tuple[str, Optional[str], str]]] = collections.defaultdict(list)   # id -> [(digest, updated_at, labels)]
         self.rels: Dict[str, List[Tuple[str, Optional[str]]]] = collections.defaultdict(list)          # id -> [(digest, created_at)]
         self.no_key = {"nodes": 0, "relationships": 0}
+        self.failed: Optional[str] = None   # error type of the first collection failure: collecting is off from then on
+
+    def disable(self, error_type: str) -> None:
+        self.failed = error_type
+        self.nodes.clear()
+        self.rels.clear()
 
     def add_node(self, rec: Dict[str, Any]) -> None:
         nid = node_id(rec)

@@ -698,6 +698,17 @@ def _gap_report_wanted(fk, cfg):
             and bool(os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()))
 
 
+def _collect(collector, add, rec):
+    """Runs inside the export's record sink, so it NEVER raises: the first error switches collecting off for the rest of the run and drops
+    what was collected. Only the error's type is kept (its message could carry record content)."""
+    if collector.failed:
+        return
+    try:
+        add(rec)
+    except Exception as exc:  # noqa: BLE001 - the gap report must never fail or stop the export
+        collector.disable(type(exc).__name__)
+
+
 def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
     """Write <run prefix>gap-report.json and one log line. NEVER raises: a failed comparison is a status in the document (when it can be
     written) and in the log, and the export it follows is already committed (manifest and latest.json are written)."""
@@ -706,7 +717,9 @@ def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
            "limits": {"ids_per_class": gap_report.MAX_IDS}}
     try:
         left = time_left_s() if time_left_s else None
-        if left is not None and left < GAP_REPORT_MIN_LEFT_S:
+        if collector.failed:
+            doc.update(error=collector.failed)
+        elif left is not None and left < GAP_REPORT_MIN_LEFT_S:
             doc.update(status="skipped", reason="no time left (%.0f s left, needs %.0f s)" % (left, GAP_REPORT_MIN_LEFT_S))
         else:
             budget = float(os.environ.get("BACKUP_READ_BUDGET_S", "780"))
@@ -755,7 +768,7 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
     try:
         node_sink = nodes_spool.write_record
         if gap is not None:  # ENC-TSK-T87-0H criterion 4: the gap report keeps each record's id and digest while the export streams
-            node_sink = lambda rec: (nodes_spool.write_record(rec), gap.add_node(rec))  # noqa: E731
+            node_sink = lambda rec: (nodes_spool.write_record(rec), _collect(gap, gap.add_node, rec))  # noqa: E731
         node_count, per_label = export_nodes(driver, node_sink, PAGE_SIZE, database, seen=seen_nodes, eid_key=eid_key)
         logger.info("[INFO] streamed %d nodes", node_count)
         stage.set("upload_nodes")
@@ -768,7 +781,7 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
     try:
         rel_sink = rels_spool.write_record
         if gap is not None:
-            rel_sink = lambda rec: (rels_spool.write_record(rec), gap.add_rel(rec))  # noqa: E731
+            rel_sink = lambda rec: (rels_spool.write_record(rec), _collect(gap, gap.add_rel, rec))  # noqa: E731
         rel_count, per_type = export_relationships(
             driver, rel_sink, PAGE_SIZE, database, seen=seen_rels, eid_key=eid_key, rel_check=rel_check
         )
