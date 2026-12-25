@@ -116,3 +116,5 @@
 .ev2-scope__file:last-of-type{border-bottom:0}
 /* ENC-TSK-U84-0B: the required checks editor. */
 .ev2-req__edit{display:flex;flex-direction:column;gap:10px}
+/* ENC-TSK-U84-0B: in the table a part is never split, so the column is as wide as the longest one. */
+@media (min-width:43rem){.ev2-queue .ev2-table .ev2-queue__path>span{max-width:none;white-space:nowrap}}

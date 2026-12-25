@@ -92,7 +92,7 @@ export function RequiredChecksSection({ c }: { c: RegistryComponent }) {
       )}
       <Modal
         visible={confirming}
-        header={`Required checks of ${c.component_id}`}
+        header="Save these required checks?"
         onDismiss={() => setConfirming(false)}
         footer={(
           <div className="ev2-queue__bar">
