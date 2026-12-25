@@ -1779,17 +1779,8 @@ _REFRESH_MAX_ROWS_CALLS = 4  # 4 x 500 rows; more changes than that and the cont
 _REQUEST_BUDGET_S = _env_number("FEED_CORPUS_REQUEST_BUDGET_S", 15.0)
 _CONNECT_TIMEOUT_S = 2
 _READ_TIMEOUT_S = 4
-_MAX_CALL_ATTEMPTS = 4  # one call is tried at most this often, and never past the request's deadline
-_RETRYABLE_CODES = frozenset(
-    {
-        "ProvisionedThroughputExceededException",
-        "ThrottlingException",
-        "RequestLimitExceeded",
-        "InternalServerError",
-        "ServiceUnavailable",
-        "LimitExceededException",
-    }
-)
+_MAX_CALL_ATTEMPTS = 4  # time-outs, network errors and 5xx answers: tried at most this often (throttling: until the deadline)
+_RETRYABLE_CODES = frozenset({"InternalServerError", "ServiceUnavailable"})  # retried like a time-out, at most _MAX_CALL_ATTEMPTS
 _CORPUS_RECORD_TYPES = ("task", "issue", "feature", "lesson", "plan")
 
 # The attributes the corpus entries are built from, and no others. The corpus reads (index queries, batch gets,
@@ -1837,25 +1828,50 @@ def _get_ddb_corpus():
     return _ddb_corpus
 
 
-def _ddb_call(fn: Callable[..., Any], deadline: float, **kwargs: Any) -> Any:
-    """One DynamoDB call with retries bounded by the request's deadline (a time.time() value): no attempt starts after
-    it, no pause runs past it, a call that is not retryable is raised at once."""
-    attempt = 0
+_THROTTLE_CODES = frozenset(
+    {"ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded", "LimitExceededException"}
+)
+
+
+def _ddb_call(fn: Callable[..., Any], deadline: float, stats: Optional[Dict[str, int]] = None, **kwargs: Any) -> Any:
+    """One DynamoDB call, retried inside the request's deadline (a time.time() value).
+
+    A THROTTLING answer is retried until the deadline: all records of one project sit under one key of
+    project-type-index, one partition gives at most 3,000 read units a second, and several cold containers building
+    at once are held back by it for a while, then served. A time-out or a network error is retried at most
+    _MAX_CALL_ATTEMPTS times; any other error is raised at once. No attempt starts after the deadline and no pause
+    runs past it. ``stats`` (optional) counts the throttled answers ("throttled") and the retried errors ("retried")."""
+    attempt = 0  # time-outs and network errors
+    throttles = 0
     while True:
         if time.time() >= deadline:
             raise TimeoutError("corpus read passed the request's time budget")
         try:
             return fn(**kwargs)
         except ClientError as exc:
-            if str((exc.response.get("Error") or {}).get("Code") or "") not in _RETRYABLE_CODES:
+            code = str((exc.response.get("Error") or {}).get("Code") or "")
+            if code in _THROTTLE_CODES:
+                throttles += 1
+                if stats is not None:
+                    stats["throttled"] = stats.get("throttled", 0) + 1
+                err: Exception = exc
+                pause = min(0.1 * (2 ** min(throttles, 6)), 1.0) * (0.5 + random.random() / 2)
+            elif code in _RETRYABLE_CODES:
+                attempt += 1
+                if attempt >= _MAX_CALL_ATTEMPTS:
+                    raise
+                err = exc
+                pause = min(0.1 * (2 ** attempt), 1.0) * (0.5 + random.random() / 2)
+            else:
                 raise
-            err: Exception = exc
         except (ReadTimeoutError, ConnectTimeoutError, EndpointConnectionError, ConnectionClosedError) as exc:
+            attempt += 1
+            if attempt >= _MAX_CALL_ATTEMPTS:
+                raise
             err = exc
-        attempt += 1
-        if attempt >= _MAX_CALL_ATTEMPTS:
-            raise err
-        pause = min(0.1 * (2 ** attempt), 1.0) * (0.5 + random.random() / 2)
+            pause = min(0.1 * (2 ** attempt), 1.0) * (0.5 + random.random() / 2)
+        if stats is not None:
+            stats["retried"] = stats.get("retried", 0) + 1
         if time.time() + pause >= deadline:
             raise TimeoutError("corpus read passed the request's time budget") from err
         time.sleep(pause)
@@ -1867,15 +1883,16 @@ class _DeadlineClient:
     def __init__(self, client: Any, deadline: float) -> None:
         self._client = client
         self.deadline = deadline
+        self.stats: Dict[str, int] = {"throttled": 0, "retried": 0}
 
     def query(self, **kw: Any) -> Dict[str, Any]:
-        return _ddb_call(self._client.query, self.deadline, **kw)
+        return _ddb_call(self._client.query, self.deadline, self.stats, **kw)
 
     def scan(self, **kw: Any) -> Dict[str, Any]:
-        return _ddb_call(self._client.scan, self.deadline, **kw)
+        return _ddb_call(self._client.scan, self.deadline, self.stats, **kw)
 
     def batch_get_item(self, **kw: Any) -> Dict[str, Any]:
-        return _ddb_call(self._client.batch_get_item, self.deadline, **kw)
+        return _ddb_call(self._client.batch_get_item, self.deadline, self.stats, **kw)
 
 
 def _pages(call: Callable[..., Dict[str, Any]], **params: Any):
@@ -2175,9 +2192,9 @@ def _build_corpus_state(previous: Optional[_CorpusState], deadline: float) -> _C
     state.retry_at = state.refreshed_at + _REFRESH_RETRY_AFTER_S if incomplete else 0.0
     state.entries_list = None
     logger.info(
-        "[INFO] feed corpus full build: entries=%d documents=%d mark=%d incomplete=%s ms=%d",
+        "[INFO] feed corpus full build: entries=%d documents=%d mark=%d incomplete=%s throttled=%d retried=%d ms=%d",
         len(state.entries), len(state.doc_items), state.tracker_mark, state.incomplete,
-        int((time.time() - started) * 1000),
+        client.stats["throttled"], client.stats["retried"], int((time.time() - started) * 1000),
     )
     return state
 
@@ -2323,9 +2340,10 @@ def _refresh_corpus_state(state: _CorpusState, deadline: float) -> None:
     if "*" in state.incomplete:
         state.incomplete = [p for p in state.incomplete if p != "*"]
     logger.info(
-        "[INFO] feed corpus refresh: rows=%d fetched=%d tombstones=%d docs=%d added=%s removed=%s mark=%d ms=%d",
+        "[INFO] feed corpus refresh: rows=%d fetched=%d tombstones=%d docs=%d added=%s removed=%s mark=%d "
+        "throttled=%d retried=%d ms=%d",
         len(rows), len(fetch), len(tracker_removals) + len(document_removals), len(doc_updates), added, removed,
-        state.tracker_mark, int((time.time() - started) * 1000),
+        state.tracker_mark, client.stats["throttled"], client.stats["retried"], int((time.time() - started) * 1000),
     )
 
 

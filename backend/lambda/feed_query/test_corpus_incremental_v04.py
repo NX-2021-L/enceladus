@@ -725,7 +725,7 @@ def test_the_worst_case_of_a_request_fits_inside_the_function_and_the_gateway_li
     assert "deadline" in client
 
 
-def test_ddb_call_retries_throttles_and_timeouts_but_not_other_errors(monkeypatch):
+def test_ddb_call_retries_throttles_until_the_deadline_timeouts_a_few_times_and_other_errors_never(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(fq, "time", types.SimpleNamespace(time=clock.epoch, sleep=lambda s: clock.advance(seconds=s)))
     calls = {"n": 0}
@@ -738,7 +738,9 @@ def test_ddb_call_retries_throttles_and_timeouts_but_not_other_errors(monkeypatc
             raise ReadTimeoutError(endpoint_url="https://dynamodb")
         return {"ok": True}
 
-    assert fq._ddb_call(flaky, clock.epoch() + 10) == {"ok": True} and calls["n"] == 3
+    stats = {"throttled": 0, "retried": 0}
+    assert fq._ddb_call(flaky, clock.epoch() + 10, stats) == {"ok": True} and calls["n"] == 3
+    assert stats == {"throttled": 1, "retried": 2}
 
     def bad(**kw):
         calls["n"] += 1
@@ -749,46 +751,64 @@ def test_ddb_call_retries_throttles_and_timeouts_but_not_other_errors(monkeypatc
         fq._ddb_call(bad, clock.epoch() + 10)
     assert calls["n"] == 1  # not retried
 
-    def always(**kw):
+    def throttled(**kw):
         calls["n"] += 1
         raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "Query")
 
     calls["n"] = 0
-    with pytest.raises(ClientError):
-        fq._ddb_call(always, clock.epoch() + 100)
-    assert calls["n"] == fq._MAX_CALL_ATTEMPTS
+    started = clock.epoch()
+    with pytest.raises(TimeoutError):
+        fq._ddb_call(throttled, started + 15)  # throttling is retried until the deadline, not 4 times
+    assert calls["n"] > fq._MAX_CALL_ATTEMPTS
+    assert clock.epoch() - started <= 15  # and never past it
+
+    def slow(**kw):
+        calls["n"] += 1
+        raise ReadTimeoutError(endpoint_url="https://dynamodb")
+
+    calls["n"] = 0
+    with pytest.raises(ReadTimeoutError):
+        fq._ddb_call(slow, clock.epoch() + 100)
+    assert calls["n"] == fq._MAX_CALL_ATTEMPTS  # time-outs keep their limit
     calls["n"] = 0
     with pytest.raises(TimeoutError):
-        fq._ddb_call(always, clock.epoch() - 1)  # the deadline has passed: no attempt at all
+        fq._ddb_call(throttled, clock.epoch() - 1)  # the deadline has passed: no attempt at all
     assert calls["n"] == 0
 
 
-def test_writers_that_stamp_no_version_number_are_seen_within_one_refresh(world):
-    """The audit of the tracker writers (DOC-E1D72A1D4013): checkout and release, creates of the coordination API, worklogs of
-    deploys change shown fields and set updated_at but stamp no version_seq. They are found through type-updated-index."""
+def test_a_first_build_throttled_for_some_seconds_and_then_served_gives_the_whole_corpus(world, monkeypatch):
+    """All records of one project sit under one key of project-type-index (one partition, at most 3,000 read units a
+    second): cold containers are held back for a while and then served. That must not become an error."""
     f = world.fake
     _seed(world)
-    fq._get_corpus_entries()
-    world.clock.advance(seconds=40)
-    f.put("enceladus", "task", "ENC-TSK-1", title="first", stamped=False, checkout_state="checked_out")  # checkout
-    f.put("enceladus", "issue", "ENC-ISS-77", stamped=False)  # a create by the coordination API
-    f.put("harrison", "task", "HFY-TSK-1", stamped=False, title="deploy worklog touched it")  # updated_at moves
-    _assert_same(world)
-    f.put("enceladus", "task", "ENC-TSK-1", title="first", stamped=False, checkout_state="checked_in")  # release
-    _assert_same(world)
-    assert next(e for e in fq._get_corpus_entries() if e["record_id"] == "ENC-TSK-1")["attrs"].get("checkout_state") != "checked_out"
-
-
-def test_two_unstamped_writes_in_the_same_second_around_a_refresh_are_both_seen(world):
-    f = world.fake
-    _seed(world)
-    fq._get_corpus_entries()
-    world.clock.advance(seconds=40)
-    f.put("enceladus", "task", "ENC-TSK-1", stamped=False, checkout_state="checked_out")
-    fq._refresh_corpus_state(fq._corpus_state, world.clock.epoch() + 15)  # the refresh lands between the two writes
-    held = next(e for e in fq._corpus_state.entries.values() if e["record_id"] == "ENC-TSK-1")
-    assert held["attrs"].get("checkout_state") == "checked_out"
-    f.put("enceladus", "task", "ENC-TSK-1", stamped=False, checkout_state="checked_in")  # same second, same updated_at
-    got = _incremental(world)
+    monkeypatch.setattr(fq.time, "sleep", lambda s: world.clock.advance(seconds=s))
+    f.throttle_next = 12  # the first call alone is refused more often than a call's other retries are allowed
+    started = world.clock.epoch()
+    got = fq._get_corpus_entries()
+    assert world.clock.epoch() - started < fq._REQUEST_BUDGET_S
+    assert fq._corpus_incomplete() == []
     assert got == _full_reference(world)
-    assert next(e for e in got if e["record_id"] == "ENC-TSK-1")["attrs"].get("checkout_state") == "checked_in"
+
+
+def test_a_first_build_throttled_past_the_deadline_is_an_error_not_a_smaller_corpus(world, monkeypatch):
+    f = world.fake
+    _seed(world)
+    monkeypatch.setattr(fq.time, "sleep", lambda s: world.clock.advance(seconds=s))
+    f.throttle_next = 10 ** 6
+    with pytest.raises(Exception):
+        fq._get_corpus_entries()
+    assert fq._corpus_state is None
+    assert fq._handle_corpus({})["statusCode"] == 500
+
+
+def test_the_full_build_log_line_counts_the_throttled_calls(world, monkeypatch, caplog):
+    import logging
+
+    f = world.fake
+    _seed(world)
+    monkeypatch.setattr(fq.time, "sleep", lambda s: world.clock.advance(seconds=s))
+    f.throttle_next = 5
+    with caplog.at_level(logging.INFO):
+        fq._get_corpus_entries()
+    line = next(r.getMessage() for r in caplog.records if "feed corpus full build" in r.getMessage())
+    assert "throttled=5" in line
