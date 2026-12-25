@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-24.44",
-  "updated_at": "2026-12-24T23:13:14Z",
+  "version": "2026-12-24.46",
+  "updated_at": "2026-12-25T00:26:43Z",
   "last_change_summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer.",
   "owners": [
     "enceladus-platform"
@@ -13242,7 +13242,7 @@
       "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
     },
     {
-      "version": "2026-12-24.44",
+      "version": "2026-12-24.46",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
     }
