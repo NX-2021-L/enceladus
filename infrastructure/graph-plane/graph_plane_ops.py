@@ -648,8 +648,6 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.extend(neighbour_cut_checks(fn))  # ENC-ISS-A36: the reader's neighbour and vector_search statements, run once for real
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
-        checks.extend(stamped_flow_weight_checks(fn, forms))  # ENC-TSK-T87-0X: the stamped texts that are live on gamma (ENC-TSK-T85-1B)
-        checks.append(stamped_lookup_cost_check(fn, forms))  # ENC-TSK-T87-0X: informative, 100 labelled rows against 25 unlabelled rows
         checks.append(_check(
             "path_search_depth_9", PATH_STATEMENT_DEPTH_9,
             lambda: fn.query(PATH_STATEMENT_DEPTH_9, {"from_id": "A", "to_id": "C", "project_id": "x"}),
@@ -673,6 +671,11 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
         # ENC-TSK-T87-0E: typed values, counters, version and the transaction op of the graph function. Last, on the run's own key: they empty the
         # key first, and the run's last step empties it again (the function has no drop operation, so no second key is left behind).
+        # ENC-TSK-T87-0X: the stamped flow-weight checks empty the WHOLE scratch graph (they seed their own nodes), so they run here, behind every check that
+        # needs the FIXTURE nodes (path_search_depth_9 is the last one) and behind the statement shapes, directly before read_flip_checks, which empties the
+        # key first itself. Placed between the label-only flow checks and path_search_depth_9 they would have deleted the fixture that check needs.
+        checks.extend(stamped_flow_weight_checks(fn, forms))  # the stamped texts that are live on gamma (ENC-TSK-T85-1B)
+        checks.append(stamped_lookup_cost_check(fn, forms))  # informative, 100 labelled rows against 25 unlabelled rows
         checks.extend(read_flip_checks(fn))
     finally:
         try:
@@ -2095,29 +2098,76 @@ STAMPED_LOOKUP_LABELLED_ROWS = 100
 STAMPED_LOOKUP_UNLABELLED_ROWS = 25
 
 
-def stamped_lookup_cost_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+STAMPED_INDEX_WAIT_S = 60.0     # shorter than the vector checks' wait: the statement run stays inside its time
+
+
+def _ordinary_index_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or []
+        props = props if isinstance(props, list) else [props]
+        if label in labels and prop in props and "vector" not in json.dumps(r.get("types") or {}).lower():
+            return r
+    return None
+
+
+def stamped_lookup_cost_check(fn: GraphFunction, forms: Any, wait_s: Optional[float] = None,
+                              sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
     """INFORMATIVE (required false): milliseconds per row of the stamped reinforcement text, 100 labelled rows (reinforcement_stamped_cypher('Task')) against
-    25 unlabelled rows (reinforcement_stamped_cypher('')), on a scratch graph of STAMPED_LOOKUP_NODES nodes with an ordinary index on the label's record_id.
-    The graph function has no EXPLAIN operation and gets none, so the plan is not read and nothing here passes or fails: the numbers say whether the unlabelled
-    text scans (about 79 ms a row on the live graph, ENC-TSK-T85-1B) and what the label gains."""
+    25 unlabelled rows (reinforcement_stamped_cypher('')), on a scratch graph of STAMPED_LOOKUP_NODES nodes. The engine builds an index in the BACKGROUND, so the
+    index on Task.record_id is waited for until CALL db.indexes() reads it OPERATIONAL (the helper the vector checks use) before anything is timed; the row
+    says whether the index existed before this check, its status and the seconds waited, and when it did not come the time is reported as measured WITHOUT an
+    index. An index this check created is dropped at the end. The graph function has no EXPLAIN operation and gets none, so the plan is not read and nothing
+    here passes or fails on it."""
     def timed(cypher: str, rows: int) -> float:
         params = dict(STAMPED_PARAMS, rows=[{"src": f"S{i}", "rtype": "RELATES_TO", "dst": f"S{i + 1}", "flow": 1.0} for i in range(1, rows + 1)], cycle="L1")
         t0 = time.perf_counter()
         fn.query(cypher, params)
         return (time.perf_counter() - t0) * 1000.0
 
+    def status_of(rows: List[Dict[str, Any]]) -> str:
+        r = _ordinary_index_row(rows, "Task", "record_id")
+        return "absent" if r is None else str(r.get("status", "")).upper() or "unknown"
+
     def run() -> List[Dict[str, Any]]:
         fn.query("MATCH (n:Task) DETACH DELETE n")
+        existed = False
+        try:
+            existed = _ordinary_index_row(fn.query("CALL db.indexes()"), "Task", "record_id") is not None
+        except Exception:  # noqa: BLE001 - the list is informative; without it the row says unknown
+            existed = False
         fn.query(f"UNWIND range(1, {STAMPED_LOOKUP_NODES}) AS i CREATE (:Task {{record_id: 'S' + toString(i)}})")
         fn.query("UNWIND range(1, 200) AS i MATCH (a:Task {record_id: 'S' + toString(i)}), (b:Task {record_id: 'S' + toString(i + 1)}) CREATE (a)-[:RELATES_TO]->(b)")
-        try:
-            fn.query("CREATE INDEX FOR (n:Task) ON (n.record_id)")
-            index = "created"
-        except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
-            index = f"not created: {str(exc)[:120]}"
+        created, index_note = False, "existed before this check" if existed else None
+        if not existed:
+            try:
+                fn.query("CREATE INDEX FOR (n:Task) ON (n.record_id)")
+                created, index_note = True, "created by this check"
+            except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
+                index_note = f"not created: {str(exc)[:120]}"
+        wait_s_ = STAMPED_INDEX_WAIT_S if wait_s is None else wait_s
+        status, waited = "absent", {"waited_s": 0.0, "reads": 0, "limit_s": wait_s_}
+        if created or existed:
+            def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                st = status_of(rows)
+                return [] if st == "OPERATIONAL" else [{"label": "Task", "property": "record_id", "status": st}]
+            try:
+                rows_, pending, waited = wait_until_operational(fn, not_ready, wait_s_, sleep=sleep, clock=clock)
+                status = "OPERATIONAL" if not pending else pending[0]["status"]
+            except Exception as exc:  # noqa: BLE001
+                status = f"unreadable: {str(exc)[:100]}"
+        with_index = status == "OPERATIONAL"
         labelled = timed(forms.reinforcement_stamped_cypher("Task"), STAMPED_LOOKUP_LABELLED_ROWS)
         unlabelled = timed(forms.reinforcement_stamped_cypher(""), STAMPED_LOOKUP_UNLABELLED_ROWS)
-        return [{"nodes": STAMPED_LOOKUP_NODES, "index": index, "plan": "not read: the graph function has no EXPLAIN operation",
+        if created:
+            try:
+                fn.query("DROP INDEX FOR (n:Task) ON (n.record_id)")
+            except Exception as exc:  # noqa: BLE001
+                index_note += f"; not dropped: {str(exc)[:100]}"
+        return [{"nodes": STAMPED_LOOKUP_NODES, "index": index_note, "index_existed_before": existed, "index_status": status, "index_waited_s": waited["waited_s"],
+                 "measured": "with an ordinary index on Task.record_id (OPERATIONAL)" if with_index else "WITHOUT an operational index: the labelled time is a scan",
+                 "plan": "not read: the graph function has no EXPLAIN operation",
                  "labelled_rows": STAMPED_LOOKUP_LABELLED_ROWS, "labelled_ms": round(labelled, 1),
                  "per_row_labelled_ms": round(labelled / STAMPED_LOOKUP_LABELLED_ROWS, 2),
                  "unlabelled_rows": STAMPED_LOOKUP_UNLABELLED_ROWS, "unlabelled_ms": round(unlabelled, 1),

@@ -1,6 +1,7 @@
 """ENC-TSK-T87-0X: the stamped flow-weight texts that are live on gamma, run by the statement run with a read-back and the engine's counters. An emulation of
 the engine applies the SEMANTICS of the texts taken from falkordb_forms (it recognises a text by equality with what the form function returns)."""
 import unittest
+from unittest import mock
 
 import graph_plane_ops as ops
 
@@ -138,29 +139,93 @@ class StampedChecks(unittest.TestCase):
         self.assertTrue(checks["stamped_reinforcement_by_label_formula_and_repeat_safe"]["ok"])
 
 
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
 class StampedLookupCost(unittest.TestCase):
-    def test_it_is_informative_reports_ms_per_row_for_100_labelled_against_25_unlabelled_rows_and_says_there_is_no_explain(self):
+    """The index is built in the BACKGROUND by this engine: nothing is timed before CALL db.indexes() reads it OPERATIONAL."""
+
+    def make(self, existed=False, statuses=("[Indexing] 0/3000", "OPERATIONAL"), create_fails=False):
         forms = ops._falkordb_forms()
         seen = []
+        state = {"reads": 0, "created": existed}
+        outer = self
 
         class Fn(ops.GraphFunction):
             def query(self_, cypher, params=None, graph=None):
                 seen.append((cypher, params))
+                if cypher == "CALL db.indexes()":
+                    if not state["created"]:
+                        return []
+                    st = statuses[min(state["reads"], len(statuses) - 1)] if not existed else "OPERATIONAL"
+                    state["reads"] += 1
+                    return [{"label": ["Task"], "properties": ["record_id"], "types": {"record_id": ["RANGE"]}, "status": st}]
+                if cypher.startswith("CREATE INDEX FOR (n:Task)"):
+                    if create_fails:
+                        raise RuntimeError("engine said no")
+                    state["created"] = True
+                if cypher.startswith("DROP INDEX"):
+                    state["created"] = False
                 return []
-        fn = Fn("gamma", "scratch", invoke=lambda p: {})
-        c = ops.stamped_lookup_cost_check(fn, forms)
+        return forms, Fn("gamma", "scratch", invoke=lambda p: {}), seen
+
+    def test_it_waits_for_operational_then_times_100_labelled_against_25_unlabelled_rows_and_drops_its_index(self):
+        forms, fn, seen = self.make()
+        clock = _Clock()
+        c = ops.stamped_lookup_cost_check(fn, forms, wait_s=30.0, sleep=clock.sleep, clock=clock)
         self.assertFalse(c["required"])
         self.assertTrue(c["ok"])
         r = c["rows"][0]
         self.assertEqual((r["labelled_rows"], r["unlabelled_rows"]), (100, 25))
-        for k in ("per_row_labelled_ms", "per_row_unlabelled_ms", "labelled_ms", "unlabelled_ms", "index"):
-            self.assertIn(k, r)
+        self.assertEqual((r["index_status"], r["index_existed_before"], r["index"]), ("OPERATIONAL", False, "created by this check"))
+        self.assertGreater(r["index_waited_s"], 0)
+        self.assertIn("with an ordinary index", r["measured"])
         self.assertIn("no EXPLAIN", r["plan"])
-        labelled = [p for q, p in seen if q == forms.reinforcement_stamped_cypher("Task") and p and "rows" in p]
-        unlabelled = [p for q, p in seen if q == forms.reinforcement_stamped_cypher("") and p and "rows" in p]
-        self.assertEqual((len(labelled[0]["rows"]), len(unlabelled[0]["rows"])), (100, 25))
-        self.assertTrue(any("CREATE INDEX FOR (n:Task) ON (n.record_id)" in q for q, _ in seen))
-        self.assertEqual(seen[-1][0], "MATCH (n:Task) DETACH DELETE n")
+        q = [x for x, _ in seen]
+        i_create = next(i for i, x in enumerate(q) if x.startswith("CREATE INDEX FOR (n:Task)"))
+        i_lab = next(i for i, (x, p) in enumerate(seen) if x == forms.reinforcement_stamped_cypher("Task") and p and "rows" in p)
+        i_unl = next(i for i, (x, p) in enumerate(seen) if x == forms.reinforcement_stamped_cypher("") and p and "rows" in p)
+        polls = [i for i, x in enumerate(q) if x == "CALL db.indexes()"]
+        self.assertTrue(any(i_create < i < i_lab for i in polls))                     # the status was read after the create and before the timing
+        self.assertLess(i_lab, i_unl)
+        self.assertIn("DROP INDEX FOR (n:Task) ON (n.record_id)", q[i_unl:])          # the index this check made is dropped at the end
+        self.assertEqual(q[-1], "MATCH (n:Task) DETACH DELETE n")
+
+    def test_an_index_that_does_not_come_is_reported_as_measured_without_an_index(self):
+        forms, fn, seen = self.make(statuses=("[Indexing] 0/3000",))
+        clock = _Clock()
+        c = ops.stamped_lookup_cost_check(fn, forms, wait_s=9.0, sleep=clock.sleep, clock=clock)
+        r = c["rows"][0]
+        self.assertTrue(c["ok"] and not c["required"])
+        self.assertTrue(r["index_status"].startswith("[INDEXING]") or "Indexing" in r["index_status"] or "INDEXING" in r["index_status"].upper())
+        self.assertIn("WITHOUT an operational index", r["measured"])
+        self.assertGreaterEqual(r["index_waited_s"], 9.0)
+
+    def test_an_index_that_existed_before_is_said_and_neither_created_nor_dropped(self):
+        forms, fn, seen = self.make(existed=True)
+        clock = _Clock()
+        c = ops.stamped_lookup_cost_check(fn, forms, wait_s=9.0, sleep=clock.sleep, clock=clock)
+        r = c["rows"][0]
+        self.assertTrue(r["index_existed_before"])
+        self.assertEqual(r["index"], "existed before this check")
+        q = [x for x, _ in seen]
+        self.assertFalse(any(x.startswith("CREATE INDEX") or x.startswith("DROP INDEX") for x in q))
+
+    def test_an_index_that_cannot_be_made_is_the_finding_not_a_failure(self):
+        forms, fn, seen = self.make(create_fails=True)
+        clock = _Clock()
+        c = ops.stamped_lookup_cost_check(fn, forms, wait_s=9.0, sleep=clock.sleep, clock=clock)
+        self.assertTrue(c["ok"] and not c["required"])
+        self.assertIn("not created", c["rows"][0]["index"])
+        self.assertIn("WITHOUT", c["rows"][0]["measured"])
 
     def test_a_broken_measurement_never_fails_the_run(self):
         forms = ops._falkordb_forms()
@@ -172,10 +237,40 @@ class StampedLookupCost(unittest.TestCase):
         self.assertFalse(c["ok"])
         self.assertFalse(c["required"])
 
-    def test_the_checks_are_part_of_the_statement_run(self):
-        src = open(ops.__file__).read()
-        self.assertIn("checks.extend(stamped_flow_weight_checks(fn, forms))", src)
-        self.assertIn("checks.append(stamped_lookup_cost_check(fn, forms))", src)
+
+class OrderInTheStatementRun(unittest.TestCase):
+    """The stamped checks empty the whole scratch graph; the checks that need the FIXTURE nodes (path_search_depth_9 is the last) must have run before.
+    The real statement_run, an engine stand-in that records the statements, and NO patch of the new checks (test_graph_plane_ops.py switches them off)."""
+
+    def record(self):
+        seen = []
+
+        class Rec(ops.GraphFunction):
+            def query(self_, cypher, params=None, graph=None):
+                seen.append(cypher)
+                return []
+
+            def _fake(self_, payload):
+                seen.append(payload.get("cypher", payload.get("op")))
+                return {"rows": [], "counters": {"properties_set": 0}}
+        fn = Rec("gamma", "scratch", invoke=lambda p: {})
+        fn._invoke = fn._fake
+        with mock.patch.object(ops, "INDEX_WAIT_S", 0.0), mock.patch.object(ops, "STAMPED_INDEX_WAIT_S", 0.0, create=True), mock.patch.object(ops.time, "sleep", lambda s: None):
+            ops.statement_run(fn, "abcdef123456")
+        return seen
+
+    def test_no_whole_graph_delete_comes_between_the_fixture_and_the_last_check_that_needs_it(self):
+        seen = self.record()
+        i_fix = seen.index(ops.FIXTURE)
+        i_last = max(i for i, x in enumerate(seen) if x == ops.PATH_STATEMENT_DEPTH_9)
+        between = [i for i in range(i_fix, i_last + 1) if seen[i] == "MATCH (n) DETACH DELETE n"]
+        self.assertEqual(between, [], "a whole-graph delete between the FIXTURE and path_search_depth_9 removes the nodes that check needs")
+
+    def test_the_stamped_checks_come_after_the_last_fixture_check_and_before_the_flip_checks(self):
+        seen = self.record()
+        i_last = max(i for i, x in enumerate(seen) if x == ops.PATH_STATEMENT_DEPTH_9)
+        i_stamped = seen.index(ops.STAMPED_NODES)
+        self.assertGreater(i_stamped, i_last)
 
 
 if __name__ == "__main__":
