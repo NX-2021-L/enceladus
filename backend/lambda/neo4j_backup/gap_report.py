@@ -209,9 +209,17 @@ def compare(collector: Collector, fk: Collector, started: _dt.datetime) -> Dict[
             "falkordb_nodes": sum(len(v) for v in fk_nodes.values()), "falkordb_relationships": sum(len(v) for v in fk_rels.values())}
 
 
+def _changed_after_export(doc: Dict[str, Any]) -> Any:
+    """Records changed after the export started: 0 when the comparison ran and counted none (the counter only exists once it is incremented);
+    "unknown" when no comparison ran (status not ok), never None."""
+    if doc.get("status") != "ok":
+        return "unknown"
+    return (doc.get("also_counted") or {}).get("changed_after_export_started", 0)
+
+
 def log_line(doc: Dict[str, Any]) -> str:
     t = doc.get("totals") or {}
     return ("[GAP-REPORT] status=%s nodes_missing=%s nodes_different=%s relationships_missing=%s relationships_different=%s "
             "changed_after_export=%s key=%s" % (doc.get("status"), t.get("nodes_missing"), t.get("nodes_different"),
                                                  t.get("relationships_missing"), t.get("relationships_different"),
-                                                 (doc.get("also_counted") or {}).get("changed_after_export_started"), doc.get("key")))
+                                                 _changed_after_export(doc), doc.get("key")))
