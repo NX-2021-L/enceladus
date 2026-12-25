@@ -4,9 +4,14 @@ import { Link } from '@tanstack/react-router'
 import { BarChart, Box, Cards, PieChart } from '../design-system'
 import { Tabs } from '../components/StripTabs'
 import { PageHeader } from '../components/PageHeader'
-import { feedCorpusByTypeQueryOptions, feedCorpusQueryOptions } from '../api/feedCorpusQueryOptions'
+import {
+  fetchOpenP0P1CountBatched,
+  homeFacetsQueryOptions,
+  homeLatestQueryOptions,
+  homeRecentDocumentsQueryOptions,
+} from '../api/homeCorpusBatch'
 import { recordQueryOptions } from '../api/queryOptions'
-import { fetchAwaitingCheckoutCountAll, fetchOpenP0P1Count } from '../api/homeQueue'
+import { fetchAwaitingCheckoutCountAll } from '../api/homeQueue'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { documentHref, recordHrefForType } from './recordLink'
 import { RecordId } from '../components/RecordId'
@@ -152,7 +157,7 @@ export function HomeRoute() {
   // Actionable counts strip.
   const openP0P1Query = useQuery({
     queryKey: ['home', 'open-p0-p1'] as const,
-    queryFn: ({ signal }) => fetchOpenP0P1Count({ signal }),
+    queryFn: ({ signal }) => fetchOpenP0P1CountBatched({ signal }),
   })
   const projectIds = projects.map((p) => p.project_id)
   const awaitingCheckoutQuery = useQuery({
@@ -167,10 +172,10 @@ export function HomeRoute() {
   // Dashboard-wide facets (record_type / status counts) — a limit:1 request
   // is enough since the backend computes facets over the whole filtered set
   // before slicing to `limit` (backend/lambda/feed_query/corpus.py).
-  const facetsQuery = useQuery(feedCorpusQueryOptions({ limit: 1 }))
-  const recentDocsQuery = useQuery(feedCorpusByTypeQueryOptions('document', { limit: 8 }))
+  const facetsQuery = useQuery(homeFacetsQueryOptions())
+  const recentDocsQuery = useQuery(homeRecentDocumentsQueryOptions())
   const perTypeResults = useQueries({
-    queries: DASHBOARD_RECORD_TYPES.map((type) => feedCorpusByTypeQueryOptions(type, { limit: 1 })),
+    queries: DASHBOARD_RECORD_TYPES.map((type) => homeLatestQueryOptions(type)),
   })
 
   const mostRecentByType: Partial<Record<RecordType, FeedCorpusItem>> = {}
