@@ -2,7 +2,7 @@
  * "Requires io" queue on the registry page (ENC-TSK-S84 slice 1). Pending proposals only: a row never shows
  * a component ID as existing. The suggested ID is labelled; the minted ID appears only in the results.
  */
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, Flashbar, Modal, Select } from '../design-system'
 import { Table } from '../components/StackedTable'
@@ -24,6 +24,20 @@ const DECIDE_GATE = 'component.advance'
 
 interface Draft { id: string; floor: ComponentFloor; reason: string; claims?: string }
 type Drafts = Record<string, Draft>
+
+/** One path per line under its own label. A line wraps only after "/" or ":", never inside a word or at a hyphen (ENC-TSK-U84-0A). */
+function PathGroup({ label, paths }: { label: string; paths: string[] }) {
+  return (
+    <span className="ev2-queue__pathgroup" role="group" aria-label={label}>
+      <span className="ev2-queue__sug">{label}</span>
+      {paths.map((path) => (
+        <span key={path} className="ev2-queue__path">
+          {(path.match(/[^/:]*[/:]|[^/:]+/g) ?? []).map((part, i) => <Fragment key={i}><span>{part}</span><wbr /></Fragment>)}
+        </span>
+      ))}
+    </span>
+  )
+}
 
 function draftFor(p: ComponentProposal): Draft {
   const f = floorClass(p.requested_minimum_transition_type ?? '')
@@ -87,14 +101,18 @@ export function RequiresIoQueue() {
       </span>
     ) },
     { id: 'project', header: 'Project', cell: (p: ComponentProposal) => <Tag code>{p.project_id}</Tag> },
-    { id: 'category', header: 'Category', cell: (p: ComponentProposal) => <Tag>{isManifest(p) ? 'manifest' : p.category}</Tag> },
+    { id: 'category', header: 'Category', cell: (p: ComponentProposal) => (isManifest(p) || p.category) && <Tag>{isManifest(p) ? 'manifest' : p.category}</Tag> },
     { id: 'floor', header: 'Requested floor', cell: (p: ComponentProposal) => <Tag>{isManifest(p) ? 'per component' : floorClass(p.requested_minimum_transition_type ?? '') || 'none'}</Tag> },
-    { id: 'paths', header: 'Claims or source paths', cell: (p: ComponentProposal) => (
-      <span className="ev2-queue__paths">
-        {isManifest(p) ? 'See review' : (p.ownership_claims?.length ? p.ownership_claims : Object.values(p.source_paths ?? {})).join(', ') || 'none'}
-        {p.required_checks?.length ? <><br />Required checks: {p.required_checks.join(', ')}</> : null}
-      </span>
-    ) },
+    { id: 'paths', header: 'Claims or source paths', cell: (p: ComponentProposal) => {
+      const claims = p.ownership_claims ?? []
+      const paths = claims.length ? claims : Object.values(p.source_paths ?? {})
+      return (
+        <span className="ev2-queue__paths">
+          {isManifest(p) ? 'See review' : paths.length ? <PathGroup label={claims.length ? 'Claims' : 'Source paths'} paths={paths} /> : 'none'}
+          {p.required_checks?.length ? <PathGroup label="Required checks" paths={p.required_checks} /> : null}
+        </span>
+      )
+    } },
     { id: 'session', header: 'Proposed by', cell: (p: ComponentProposal) => <TextWithIds text={p.proposing_agent_session_id ?? 'none'} /> },
     { id: 'when', header: 'Proposed', cell: (p: ComponentProposal) => (p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'none' },
   ]
