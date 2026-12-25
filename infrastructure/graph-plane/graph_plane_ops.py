@@ -4339,7 +4339,7 @@ def is_engine_refusal(text: str) -> bool:
     """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): a function error that
     carries the engine's ResponseError and one of those messages. A timeout, a throttle or an engine that is down is not a refusal."""
     # GraphFunction._boto_invoke puts the function's error payload into the message as the repr of BYTES, which writes every single quote as backslash-quote:
-    # the marker "Unknown function 'elementId'" would never match the real text (found by the local rehearsal of read-compare, ENC-TSK-T87-0V)
+    # the marker "Unknown function 'elementId'" would never match the real text (found by the local rehearsal of read-compare, ENC-TSK-T87-0W)
     text = text.replace("\\'", "'")
     return ("ResponseError" in text and any(m in text for m in ENGINE_REFUSAL_MARKERS) and not any(m in text for m in NOT_A_REFUSAL_MARKERS))
 
