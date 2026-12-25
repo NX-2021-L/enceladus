@@ -2698,15 +2698,16 @@ def vector_digest(vec: List[float]) -> str:
 # against the export it was loaded from; the nightly comparison during dual-write passes info explicitly (counted, not deciding).
 # Nodes that exist on Neo4j only, by design (ENC-TSK-T87-0H, the hub's word): refresh_projection (graph_query_api/lambda_function.py) writes the
 # GdsProjectionMeta marker to Neo4j and never replays it. They are counted apart, with this reason, and never make a comparison differ. The
-# flow-weight meta node (FlowWeightMeta) is NOT here: it stays compared, only its refresh properties are left out below.
+# flow-weight refresh watermark is a GdsProjectionMeta node named flow_weight_refresh (graph_query_api/flow_weight_refresh.py): the whole
+# GdsProjectionMeta label is left out of the comparison by this table; only the refresh properties below are left out of other nodes.
 COMPARE_NEO4J_ONLY_LABELS = {
     "GdsProjectionMeta": "written by refresh_projection on Neo4j only (the GDS projection marker), never replayed to FalkorDB",
 }
 
 COMPARE_LEFT_OUT_PROPERTIES = {
     "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
-    "last_watermark_epoch_ms": "the refresh watermark of the FlowWeightMeta node, same cause",
-    "last_refresh": "the refresh timestamp of the FlowWeightMeta node, same cause",
+    "last_watermark_epoch_ms": "the refresh watermark of the flow_weight_refresh marker (GdsProjectionMeta), same cause",
+    "last_refresh": "the refresh timestamp of the flow_weight_refresh marker (GdsProjectionMeta), same cause",
 }
 
 
@@ -3789,7 +3790,7 @@ def _repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
 
 
 
-# repair-from-export --flow-weights (ENC-TSK-T87-0M): the flow_weight of existing relationships, and the FlowWeightMeta watermark and last_refresh
+# repair-from-export --flow-weights (ENC-TSK-T87-0M): the flow_weight of existing relationships, and the flow_weight_refresh watermark and last_refresh
 # with it, are set to the export's values. Off by default; a dry run (the default) prints the counts and writes nothing. It touches no other
 # property, creates and deletes nothing. Why it exists: the graph was loaded from an export that Neo4j's later flow-weight refresh superseded; the
 # ordinary repair leaves flow_weight alone (COMPARE_LEFT_OUT_PROPERTIES).
@@ -3798,12 +3799,17 @@ def _repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
 # that a reinforcement, a decay or a refresh changed after the plan is HELD BACK and counted, never overwritten; the watermark is set last and only
 # while the graph's watermark is still not newer than the export's (a refresh that ran during the run keeps its own). A weight the plan could not
 # pair one to one (an edge repeated between the same two nodes, or missing on one side) is counted and not written.
-FLOW_META_LABEL = "FlowWeightMeta"
-FLOW_META_READ = ("MATCH (m:FlowWeightMeta) RETURN m.last_watermark_epoch_ms AS wm, m.last_refresh AS lr, m.pending_cycle_epoch_ms AS pc")
+# The refresh keeps its watermark on the GdsProjectionMeta node whose name is flow_weight_refresh (FLOW_WEIGHT_META_LABEL and FLOW_WEIGHT_META_NAME in
+# graph_query_api/flow_weight_refresh.py; a test reads both from that file). The label holds at least one other marker (the GDS projection's), so
+# EVERY place selects by label AND name: the first node of the label is not the watermark.
+FLOW_META_LABEL = "GdsProjectionMeta"
+FLOW_META_NAME = "flow_weight_refresh"
+FLOW_META_NODE = f"(m:{FLOW_META_LABEL} {{name: '{FLOW_META_NAME}'}})"
+FLOW_META_READ = (f"MATCH {FLOW_META_NODE} RETURN m.last_watermark_epoch_ms AS wm, m.last_refresh AS lr, m.pending_cycle_epoch_ms AS pc")
 # A refresh cycle sets pending_cycle_epoch_ms FIRST, then decays the weights, and moves the watermark LAST (graph_query_api/flow_weight_refresh.py):
 # a pending marker newer than the watermark means a cycle is in progress. The write statements below hold this condition IN themselves.
 FLOW_NOT_PENDING = "(m.pending_cycle_epoch_ms IS NULL OR m.pending_cycle_epoch_ms <= m.last_watermark_epoch_ms)"
-FLOW_META_SET = (f"MATCH (m:FlowWeightMeta) WHERE (m.last_watermark_epoch_ms IS NULL OR m.last_watermark_epoch_ms <= $wm) AND {FLOW_NOT_PENDING} "
+FLOW_META_SET = (f"MATCH {FLOW_META_NODE} WHERE (m.last_watermark_epoch_ms IS NULL OR m.last_watermark_epoch_ms <= $wm) AND {FLOW_NOT_PENDING} "
                  "SET m.last_watermark_epoch_ms = $wm, m.last_refresh = $lr RETURN count(m) AS w")
 # The weights are compared at the level canonical_value trusts the engines' numbers (12 significant digits): a relative tolerance of 1e-11
 # (a value rounded to 12 digits is within 5e-12 of the original, 15 digits within 5e-15). An exact comparison would hold back every row if the
@@ -3816,7 +3822,7 @@ FLOW_REL_READ = ("MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.rec
 def repair_flow_weight_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
     """Compare-and-set: the weight is written only where the edge still holds the value the plan read ($old, within FLOW_TOLERANCE relative, or none
     when it had none) and only while no refresh cycle is pending."""
-    return (f"MATCH (m:FlowWeightMeta) WHERE {FLOW_NOT_PENDING} WITH m UNWIND $rows AS r "
+    return (f"MATCH {FLOW_META_NODE} WHERE {FLOW_NOT_PENDING} WITH m UNWIND $rows AS r "
             f"MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}})-[x:{_ident(rtype)}]->"
             f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
             f"WHERE (x.flow_weight IS NULL AND r.old IS NULL) OR (r.old IS NOT NULL AND x.flow_weight IS NOT NULL "
@@ -3850,7 +3856,7 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
         eid_key[eid] = (lk, key)
         if key is not None:
             kp_of[(lk, key)] = "record_id" if props.get("record_id") else "project_id"
-        if FLOW_META_LABEL in labels and ex_meta is None:
+        if FLOW_META_LABEL in labels and props.get("name") == FLOW_META_NAME and ex_meta is None:
             ex_meta = props
     ex_w: Dict[Tuple[str, str, str, str, str], List[Optional[float]]] = collections.defaultdict(list)
     for row in _read_ndjson_gz(rels_raw):
@@ -3904,23 +3910,23 @@ def _flow_refusal(plan: Dict[str, Any]) -> Optional[str]:
     """The reason a flow-weight repair is refused (None when it may go on)."""
     em, fm = plan["ex_meta"], plan["fk_meta"]
     if em is None:
-        return "the export holds no FlowWeightMeta node: its refresh watermark is unknown, so a refresh cycle since the export cannot be ruled out"
+        return "the export holds no flow_weight_refresh marker (a GdsProjectionMeta node named flow_weight_refresh): its refresh watermark is unknown, so a refresh cycle since the export cannot be ruled out"
     ewm = _epoch_ms(em.get("last_watermark_epoch_ms"))
     if ewm is None:
-        return "the export's FlowWeightMeta has no usable last_watermark_epoch_ms"
+        return "the export's flow_weight_refresh marker has no usable last_watermark_epoch_ms"
     epc = _epoch_ms(em.get("pending_cycle_epoch_ms"))
     if epc is not None and epc > ewm:
         return (f"the export was taken in the middle of a refresh cycle: its pending_cycle_epoch_ms {epc} is newer than its watermark {ewm}, "
                 "so some of its weights are already decayed and some are not, nothing written")
     if plan["meta_rows"] != 1 or fm is None:
-        return f"the graph holds {plan['meta_rows']} FlowWeightMeta nodes (one is needed): nothing to set the watermark on, nothing written"
+        return f"the graph holds {plan['meta_rows']} flow_weight_refresh marker nodes (one is needed): nothing to set the watermark on, nothing written"
     gwm = _epoch_ms(fm.get("wm"))
     gpc = _epoch_ms(fm.get("pc"))
     if gpc is not None and (gwm is None or gpc > gwm):
         return (f"a refresh cycle is in progress on the graph: pending_cycle_epoch_ms {gpc} is newer than the watermark {gwm}; "
                 "the weights are being decayed now, nothing written")
     if gwm is not None and gwm > ewm:
-        return (f"a refresh cycle has run since the export: the graph's FlowWeightMeta watermark {gwm} is newer than the export's {ewm}; "
+        return (f"a refresh cycle has run since the export: the graph's flow_weight_refresh watermark {gwm} is newer than the export's {ewm}; "
                 "the export's weights are older than the graph's, nothing written")
     return None
 
@@ -3947,7 +3953,7 @@ def repair_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
                           "tolerance": {"kind": "relative", "value": FLOW_TOLERANCE, "level": "12 significant digits, the level canonical_value trusts; "
                                                                                           "|graph value - value read by the plan| <= value * tolerance"},
                           "rules": "export = truth for flow_weight only; sets flow_weight on EXISTING relationships paired one to one (same type and ends, "
-                                   "one edge on each side), and last_watermark_epoch_ms and last_refresh of the one FlowWeightMeta node; creates and deletes "
+                                   "one edge on each side), and last_watermark_epoch_ms and last_refresh of the one flow_weight_refresh marker node; creates and deletes "
                                    "nothing; refused when the graph's watermark is newer than the export's (a refresh cycle ran since). Against a write arriving "
                                    "during the run: each edge is written only while it still holds the value the plan read (within the relative tolerance above; an edge a "
                                    "reinforcement, decay or refresh changed meanwhile is held back and counted), only while no refresh cycle is pending "
@@ -4669,7 +4675,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sr.add_argument("--exclude-ids", default="", help="comma-separated ids of nodes without a time property that graph sync's log shows dual-write touched "
                     "after the export start (Label:key or the bare key): they are left out of the plan")
     sr.add_argument("--flow-weights", action="store_true",
-                    help="ENC-TSK-T87-0M, off by default: run ONLY the flow-weight repair: set flow_weight on existing relationships and the FlowWeightMeta "
+                    help="ENC-TSK-T87-0M, off by default: run ONLY the flow-weight repair: set flow_weight on existing relationships and the flow_weight_refresh marker "
                          "watermark and last_refresh to the export's values (a dry run without --apply prints the counts and writes nothing; refused when a "
                          "refresh cycle ran since the export)")
     sr.add_argument("--apply", action="store_true",

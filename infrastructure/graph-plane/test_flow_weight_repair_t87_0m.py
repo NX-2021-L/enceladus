@@ -16,12 +16,20 @@ def _gz(rows):
     return gzip.compress("\n".join(json.dumps(r) for r in rows).encode())
 
 
-def _export(weights, meta=None):
-    """weights: list of (type, start id, end id, flow_weight or None). Nodes are Task records T1..; meta: FlowWeightMeta props or None."""
+# The other marker of the GdsProjectionMeta label (the GDS projection's): present in every export and every graph, listed BEFORE the refresh
+# marker and carrying a NEWER time, so a plan that took the first node of the label would refuse (or write) on the wrong watermark.
+OTHER_MARKER = {"last_watermark_epoch_ms": 9_000_000, "last_refresh": 9_000_000, "pending_cycle_epoch_ms": None}
+
+
+def _export(weights, meta=None, other=True):
+    """weights: list of (type, start id, end id, flow_weight or None). Nodes are Task records T1..; meta: the flow_weight_refresh marker props or
+    None; other: also hold the other GdsProjectionMeta marker, first and newer."""
     ids = sorted({x for _t, a, b, _w in weights for x in (a, b)})
     nodes = [{"eid": "n:" + i, "labels": ["Task"], "properties": {"record_id": i}} for i in ids]
+    if other:
+        nodes.insert(0, {"eid": "n:other", "labels": ["GdsProjectionMeta"], "properties": dict(OTHER_MARKER, name="gds_projection")})
     if meta is not None:
-        nodes.append({"eid": "n:meta", "labels": ["FlowWeightMeta"], "properties": dict(meta, name="flow")})
+        nodes.append({"eid": "n:meta", "labels": ["GdsProjectionMeta"], "properties": dict(meta, name=ops.FLOW_META_NAME)})
     rels = [{"eid": f"r:{n}", "type": t, "start_eid": "n:" + a, "end_eid": "n:" + b, "properties": ({"flow_weight": w} if w is not None else {"x": 1})}
             for n, (t, a, b, w) in enumerate(weights)]
     block = {"latest": {"run_ts": EXPORT_START}}
@@ -35,6 +43,7 @@ class _Engine:
         self.rels = [(t, a, b, w) for t, a, b, w in weights]
         self.meta = dict(meta) if meta is not None else None   # keys wm, lr and optionally pc (pending_cycle_epoch_ms)
         self.writes = []
+        self.other_touched = []                                # statements that did not select the flow_weight_refresh marker by name
         self.before_write = None
         self.meta_reads = 0
         self.on_meta_read = {}                                 # call number (1 = the plan's read) -> function(engine) run BEFORE that read answers
@@ -45,6 +54,8 @@ class _Engine:
         return pc is not None and (self.meta.get("wm") is None or pc > self.meta["wm"])
 
     def query(self, cypher, params=None, graph=None):
+        if "GdsProjectionMeta" in cypher and f"name: '{ops.FLOW_META_NAME}'" not in cypher:
+            self.other_touched.append(cypher)
         if cypher == ops.FLOW_META_READ:
             self.meta_reads += 1
             hook = self.on_meta_read.get(self.meta_reads)
@@ -55,7 +66,7 @@ class _Engine:
             rd = (lambda v: v if v is None or self.read_digits is None else float(f"{v:.{self.read_digits}g}"))
             rows = [{"t": t, "al": ["Task"], "ar": a, "ap": None, "bl": ["Task"], "br": b, "bp": None, "w": rd(w)} for t, a, b, w in self.rels]
             return rows[params["skip"]:params["skip"] + params["n"]]
-        if cypher.startswith("MATCH (m:FlowWeightMeta) WHERE (m.pending_cycle_epoch_ms IS NULL") and "UNWIND $rows" in cypher:
+        if cypher.startswith(f"MATCH {ops.FLOW_META_NODE} WHERE (m.pending_cycle_epoch_ms IS NULL") and "UNWIND $rows" in cypher:
             self.writes.append(("weights", cypher))
             if self.before_write:
                 self.before_write(self)
@@ -155,11 +166,11 @@ class FlowWeightRepairTests(unittest.TestCase):
         eng = _Engine(WEIGHTS, {"wm": 500, "lr": 500})
         with self.assertRaises(ops.EmptyRefused) as e:
             _run(eng, _export(WEIGHTS, None), apply=True)
-        self.assertIn("no FlowWeightMeta", str(e.exception))
+        self.assertIn("no flow_weight_refresh marker", str(e.exception))
         eng2 = _Engine(WEIGHTS, None)
         with self.assertRaises(ops.EmptyRefused) as e2:
             _run(eng2, _export(WEIGHTS, META), apply=True)
-        self.assertIn("FlowWeightMeta nodes", str(e2.exception))
+        self.assertIn("flow_weight_refresh marker nodes", str(e2.exception))
         self.assertEqual(eng.writes + eng2.writes, [])
 
     def test_a_write_arriving_during_the_run_is_held_back_never_overwritten(self):
@@ -186,6 +197,59 @@ class FlowWeightRepairTests(unittest.TestCase):
         self.assertEqual(ev["written"]["flow_weight_meta"], 0)
         self.assertTrue(ev["refresh_ran_during_the_run"])
         self.assertFalse(ev["passed"])
+
+
+def _refresh_constants():
+    """FLOW_WEIGHT_META_LABEL and FLOW_WEIGHT_META_NAME as flow_weight_refresh.py defines them (read from its source, not typed here, so a
+    rename there turns these tests red)."""
+    import ast
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parent.parent.parent / "backend" / "lambda" / "graph_query_api" / "flow_weight_refresh.py"
+    found = {}
+    for node in ast.parse(src.read_text()).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("FLOW_WEIGHT_META_LABEL", "FLOW_WEIGHT_META_NAME"):
+                found[node.targets[0].id] = ast.literal_eval(node.value)
+    return found["FLOW_WEIGHT_META_LABEL"], found["FLOW_WEIGHT_META_NAME"]
+
+
+class FlowWeightMarkerTests(unittest.TestCase):
+    """The watermark is the GdsProjectionMeta node named flow_weight_refresh; the label holds another marker that must never be read or written."""
+
+    def test_the_repair_uses_the_label_and_name_the_refresh_uses(self):
+        label, name = _refresh_constants()
+        self.assertEqual((ops.FLOW_META_LABEL, ops.FLOW_META_NAME), (label, name))
+        for cypher in (ops.FLOW_META_READ, ops.FLOW_META_SET, ops.repair_flow_weight_cypher("Task", "record_id", "Task", "record_id", "RELATED_TO")):
+            self.assertIn(f"(m:{label} {{name: '{name}'}})", cypher)
+
+    def test_the_other_marker_is_never_read_and_the_right_one_is_taken_from_the_export_and_the_graph(self):
+        eng = _Engine([(t, a, b, w * 0.8) for t, a, b, w in WEIGHTS], {"wm": 500, "lr": 500})
+        ev = _run(eng, _export(WEIGHTS, META), apply=False)         # a dry run: the export's marker is the second node of the label, the older one
+        self.assertEqual(ev["counts"], {"to_change": 3})
+        self.assertEqual(ev["watermark"]["export"], META["last_watermark_epoch_ms"])    # not the other marker's 9,000,000
+        self.assertIsNone(ev["refused"])
+        self.assertEqual(eng.other_touched, [])
+
+    def test_the_other_marker_is_never_written(self):
+        eng = _Engine([(t, a, b, w * 0.8) for t, a, b, w in WEIGHTS], {"wm": 500, "lr": 500})
+        _run(eng, _export(WEIGHTS, META), apply=True)
+        self.assertEqual(eng.other_touched, [])
+        self.assertEqual({k for k, _ in eng.writes}, {"weights", "meta"})
+        self.assertEqual(eng.meta["wm"], META["last_watermark_epoch_ms"])    # the refresh marker took the export's older time, not the other marker's 9,000,000
+
+    def test_an_export_with_only_the_other_marker_still_refuses(self):
+        eng = _Engine(WEIGHTS, {"wm": 500, "lr": 500})
+        with self.assertRaises(ops.EmptyRefused) as e:
+            _run(eng, _export(WEIGHTS, None, other=True), apply=True)
+        self.assertIn("no flow_weight_refresh marker", str(e.exception))
+        self.assertEqual((eng.writes, eng.other_touched), ([], []))
+
+    def test_a_graph_with_only_the_other_marker_still_refuses(self):
+        eng = _Engine(WEIGHTS, None)                                 # no flow_weight_refresh node on the graph (the other one is not returned by name)
+        with self.assertRaises(ops.EmptyRefused) as e:
+            _run(eng, _export(WEIGHTS, META), apply=True)
+        self.assertIn("flow_weight_refresh marker nodes", str(e.exception))
+        self.assertEqual((eng.writes, eng.other_touched), ([], []))
 
 
 class FlowWeightRefreshInProgressTests(unittest.TestCase):
