@@ -613,6 +613,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.append(watermark_check(fn, forms))
         checks.extend(node_id_read_checks(fn, forms))  # ENC-TSK-T87-0P: the reader's ids-then-nodes form
         checks.append(node_vector_projection_check(fn, forms))  # ENC-TSK-T87-0P: informative, the same read without the vector
+        checks.extend(neighbour_cut_checks(fn))  # ENC-ISS-A36: the reader's neighbour and vector_search statements, run once for real
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
         checks.append(_check(
@@ -1136,6 +1137,295 @@ def node_vector_projection_check(fn: GraphFunction, forms: Any) -> Dict[str, Any
     return _check("node_read_without_vector_projection", forms.NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER, run,
                   lambda rows: len(rows) == 1 and "projection_error" not in rows[0] and rows[0]["rows_equal"] and rows[0]["vector_left_out"]
                   and rows[0]["other_properties_equal"] and rows[0]["projection_bytes"] < rows[0]["whole_bytes"], required=False)
+
+
+
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-0Q (ENC-ISS-A36): the exact nearest neighbours from the stored vectors against the index's, INFORMATIVE and read only.
+# The dedup signal counts, per node, its nearest 25 neighbours at score >= 0.95 (score = (1 + cosine) / 2, the Neo4j scale). Neo4j asks the
+# index for 25 results (the node itself is one of them, so at most 24 neighbours) and filters afterwards; the function engine asks for
+# min(25 * 5 + 20, 1000) = 145 candidates, filters, and keeps the nearest 25. This check computes the exact list from the vectors and says
+# which of the two shapes each index follows. It never prints a vector: only ids, counts and scores.
+# ------------------------------------------------------------------------------------------------
+VECTOR_TOPK_K = 25
+VECTOR_TOPK_THRESHOLD = 0.95
+VECTOR_TOPK_FETCH = 145            # graph_repo.NEIGHBORS_PAGE_QUERY: min(k * 5 + 20, 1000)
+VECTOR_TOPK_POOL = 150             # nodes whose exact lists are computed to find the sample
+VECTOR_TOPK_PER_CLASS = 12         # nodes sampled per class (full list, partial list, none)
+VECTOR_TOPK_PAGE = 100             # nodes per read: about 0.6 MB a reply at 256 numbers, far below the row limit
+VECTOR_TOPK_VECTOR_READ = ("MATCH (n:`{label}`) WHERE n.embedding IS NOT NULL AND id(n) >= $after "
+                           "RETURN id(n) AS eid, n.record_id AS rid, n.project_id AS pid, n.superseded_by AS sup, n.embedding AS emb ORDER BY eid LIMIT $page")
+VECTOR_TOPK_TIE = 1e-6             # scores this close to the lowest score of the other list: which of them falls inside the cut is arbitrary
+VECTOR_TOPK_INDEX_READ = ("MATCH (n:`{label}` {{record_id: $rid, project_id: $pid}}) "
+                          "CALL db.idx.vector.queryNodes('{label}', 'embedding', $fetch, n.embedding) YIELD node AS m, score "
+                          "WHERE m.record_id <> n.record_id AND m.project_id = $pid AND m.superseded_by IS NULL "
+                          "RETURN m.record_id AS b, 1.0 - score / 2.0 AS s ORDER BY s DESC")
+VECTOR_TOPK_INDEXES = "CALL db.indexes()"
+
+
+def reader_neighbors_statement(label: str = "Task") -> str:
+    """The function engine's neighbour statement AS THE READER SENDS IT (graph_repo.NEIGHBORS_PAGE_QUERY, after ENC-ISS-A36), narrowed to one node by
+    replacing only its page border; a copy here would keep measuring an old shape."""
+    graph_repo = _seam_modules()[0]
+    border = "n.record_id > $after AND n.record_id <= $last"
+    text = graph_repo.NEIGHBORS_PAGE_QUERY
+    if border not in text:
+        raise RuntimeError("graph_repo.NEIGHBORS_PAGE_QUERY no longer has the page border this check narrows: the check must be updated")
+    return text.format(label=label, prop="embedding").replace(border, "n.record_id = $rid")
+
+
+def reader_vector_search(label: str, k: int) -> Tuple[str, int]:
+    """The statement and the candidate count of the function engine's vector_search (graph_repo.vector_search_statement), with the project and
+    superseded filters the hybrid ranks use."""
+    graph_repo = _seam_modules()[0]
+    statement, fetch = graph_repo.vector_search_statement(label, "embedding", True, True, "record_id")
+    return statement, fetch(k)
+
+
+def _unit_vector(v: Any) -> Optional[List[float]]:
+    try:
+        xs = [float(x) for x in v]
+    except (TypeError, ValueError):
+        return None
+    norm = sum(x * x for x in xs) ** 0.5
+    return [x / norm for x in xs] if norm > 0 and xs else None
+
+
+def exact_top_k(units: Dict[str, List[float]], rid: str, k: int = VECTOR_TOPK_K) -> List[Tuple[str, float]]:
+    """The k nearest OTHER nodes by (1 + cosine) / 2, nearest first, ties by id: the reference list."""
+    q = units[rid]
+    scored = [(r, (1.0 + sum(a * b for a, b in zip(q, u))) / 2.0) for r, u in units.items() if r != rid]
+    scored.sort(key=lambda t: (-t[1], t[0]))
+    return scored[:k]
+
+
+def _topk_sample(units: Dict[str, List[float]], threshold: float, k: int, pool: int, per_class: int) -> Dict[str, List[Tuple[str, List[Tuple[str, float]]]]]:
+    """A fixed sample (the first ``pool`` ids by sha1 of the id) split in three classes by how many neighbours the exact list holds at the
+    threshold: full (k of them: the lists inside a large duplicate component), partial (1 to k - 1), none."""
+    order = sorted(units, key=lambda r: hashlib.sha1(r.encode()).hexdigest())[:pool]
+    classes: Dict[str, List[Tuple[str, List[Tuple[str, float]]]]] = {"full": [], "partial": [], "none": []}
+    for rid in order:
+        ex = exact_top_k(units, rid, k)
+        n = sum(1 for _, sc in ex if sc >= threshold)
+        cls = "full" if n >= k else ("partial" if n > 0 else "none")
+        if len(classes[cls]) < per_class:
+            classes[cls].append((rid, ex))
+    return classes
+
+
+def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: Optional[float], k: int) -> Dict[str, Any]:
+    """Overlap of the neighbours at the threshold (all k with threshold None), the share of the exact list found, the lowest score of each
+    list, and the score difference per common pair. A missing neighbour is a TIE when its score is within VECTOR_TOPK_TIE of the lowest score of
+    the other list, an extra one when its score is within that of the lowest score of the exact list: which of equal scores falls inside a cut is
+    arbitrary, so only "beyond ties" counts as a real miss or a real extra."""
+    e = {r: sc for r, sc in exact[:k] if threshold is None or sc >= threshold}
+    o = {r: sc for r, sc in other[:k] if threshold is None or sc >= threshold}
+    common = set(e) & set(o)
+    diffs = [abs(e[r] - o[r]) for r in common]
+    low_o, low_e = (min(o.values()) if o else None), (min(e.values()) if e else None)
+    miss = set(e) - set(o)
+    extra = set(o) - set(e)
+    miss_ties = sum(1 for r in miss if low_o is not None and abs(e[r] - low_o) <= VECTOR_TOPK_TIE)
+    extra_ties = sum(1 for r in extra if low_e is not None and abs(o[r] - low_e) <= VECTOR_TOPK_TIE)
+    return {"exact_n": len(e), "index_n": len(o), "common": len(common), "share_found": round(len(common) / len(e), 4) if e else None,
+            "share_found_with_ties": round((len(common) + miss_ties) / len(e), 4) if e else None,
+            "missing": len(miss), "missing_ties": miss_ties, "missing_beyond_ties": len(miss) - miss_ties,
+            "extra": len(extra), "extra_ties": extra_ties, "extra_beyond_ties": len(extra) - extra_ties,
+            "lowest_exact": round(low_e, 6) if low_e is not None else None, "lowest_index": round(low_o, 6) if low_o is not None else None,
+            "max_score_diff": round(max(diffs), 6) if diffs else None}
+
+
+def reference_cut_first(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: List[float], k: int, project_id: str, threshold: Optional[float],
+                        drop_rid: Optional[str] = None) -> List[Tuple[str, float]]:
+    """The reference list of a statement that cuts first: the exact nearest k over ALL nodes of the label with an embedding (other projects and
+    superseded nodes and the node itself included), cut at k, THEN the project, superseded and self filters and the threshold (no threshold with
+    None). ``nodes`` are (engine id, record id, project, superseded_by, unit vector); equal scores are ordered by engine id."""
+    scored = sorted(((((1.0 + sum(a * b for a, b in zip(q, u))) / 2.0), eid, rid, pid, sup) for eid, rid, pid, sup, u in nodes), key=lambda t: (-t[0], t[1]))
+    return [(rid, sc) for sc, eid, rid, pid, sup in scored[:k]
+            if pid == project_id and sup in (None, "") and rid != drop_rid and (threshold is None or sc >= threshold)]
+
+
+def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "enceladus", export_vectors: Optional[Dict[str, List[float]]] = None,
+                          k: int = VECTOR_TOPK_K, threshold: float = VECTOR_TOPK_THRESHOLD, pool: int = VECTOR_TOPK_POOL,
+                          per_class: int = VECTOR_TOPK_PER_CLASS, fetch: int = VECTOR_TOPK_FETCH) -> Dict[str, Any]:
+    """FalkorDB: the vectors are read through the function a page at a time (read only), the exact top k is computed here, and the index is
+    asked twice per sampled node: with k results (the shape Neo4j's statement has) and with 145 (the shape of the function engine's).
+    ``export_vectors`` (rid -> vector, from the Neo4j export the plane already reads) gives the exact list of the Neo4j side the same way."""
+    lab = _ident(label).strip("`")
+    t0 = time.perf_counter()
+    allnodes: List[Tuple[int, str, Any, Any, List[float]]] = []
+    units: Dict[str, List[float]] = {}
+    after, pages = 0, 0
+    page_q = VECTOR_TOPK_VECTOR_READ.format(label=lab)
+    while True:
+        rows = fn.query(page_q, {"after": after, "page": VECTOR_TOPK_PAGE})
+        pages += 1
+        for r in rows:
+            u = _unit_vector(r.get("emb"))
+            if u is not None and r.get("rid"):
+                allnodes.append((int(r["eid"]), str(r["rid"]), r.get("pid"), r.get("sup"), u))
+                if r.get("pid") == project_id and r.get("sup") in (None, "") and str(r["rid"]) not in units:
+                    units[str(r["rid"])] = u
+        if len(rows) < VECTOR_TOPK_PAGE:
+            break
+        after = int(rows[-1]["eid"]) + 1
+    ev_units = {r: u for r, v in (export_vectors or {}).items() if (u := _unit_vector(v)) is not None}
+    out: Dict[str, Any] = {"label": label, "project_id": project_id, "k": k, "threshold": threshold, "fetch_function_engine": fetch,
+                           "vectors_read": len(units), "vectors_read_all_projects": len(allnodes), "read_pages": pages, "export_vectors": len(ev_units) if export_vectors is not None else None,
+                           "classes": {}, "nodes": []}
+    if len(units) < 2:
+        out["note"] = "fewer than two vectors: nothing to compare"
+        return out
+    sample = _topk_sample(units, threshold, k, pool, per_class)
+    index_q = VECTOR_TOPK_INDEX_READ.format(label=lab)
+    reader_q = reader_neighbors_statement(lab)
+    vs_q, vs_fetch = reader_vector_search(lab, k)
+    for cls, items in sample.items():
+        agg = {"nodes": 0, "exact_n": 0, "exact_n_k_minus_1": 0, "index_k_n": 0, "index_fetch_n": 0, "common_k": 0, "common_fetch": 0,
+               "missing_k": 0, "missing_fetch": 0, "extra_k": 0, "extra_fetch": 0, "max_score_diff": 0.0, "export_exact_common": 0, "export_exact_n": 0,
+               "export_max_score_diff": 0.0, "reader_exact_n": 0, "reader_n": 0, "reader_common": 0, "reader_missing": 0,
+               "reader_missing_beyond_ties": 0, "reader_extra": 0, "reader_extra_beyond_ties": 0, "reader_max_score_diff": 0.0,
+               "vs_exact_n": 0, "vs_n": 0, "vs_common": 0, "vs_missing": 0, "vs_missing_beyond_ties": 0, "vs_extra": 0, "vs_extra_beyond_ties": 0,
+               "vs_max_score_diff": 0.0}
+        for rid, exact in items:
+            by_k = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": k})]
+            by_fetch = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": fetch})]
+            sk, sf = _list_stats(exact, by_k, threshold, k), _list_stats(exact, by_fetch, threshold, k)
+            ref_n = reference_cut_first(allnodes, units[rid], k, project_id, threshold, drop_rid=rid)     # the reference follows the statement's rule
+            ref_s = reference_cut_first(allnodes, units[rid], k, project_id, None)
+            reader = [(r["b"], float(r["score"])) for r in fn.query(reader_q, {"pid": project_id, "rid": rid, "fetch": fetch, "k": k, "thr": threshold})]
+            sr = _list_stats(ref_n, reader, None, 10 ** 6)
+            vs = [(r["rid"], 1.0 - float(r["dist"]) / 2.0) for r in fn.query(vs_q, {"k": k, "fetch": vs_fetch, "vec": units[rid], "pid": project_id})]
+            ssearch = _list_stats(ref_s, sorted(vs, key=lambda t: -t[1]), None, 10 ** 6)
+            n_k1 = sum(1 for _, sc in exact[:k - 1] if sc >= threshold)     # the Neo4j shape: k results include the node itself
+            row = {"id": rid, "class": cls, "exact_n": sk["exact_n"], "exact_n_if_k_minus_1": n_k1, "index_with_k": sk, "index_with_145": sf,
+                   "reader_neighbors": sr, "vector_search": ssearch}
+            if rid in ev_units:
+                ex_exp = exact_top_k(ev_units, rid, k)
+                se = _list_stats(exact, ex_exp, threshold, k)
+                row["export_exact"] = se
+                agg["export_exact_common"] += se["common"]
+                agg["export_exact_n"] += se["exact_n"]
+                agg["export_max_score_diff"] = max(agg["export_max_score_diff"], se["max_score_diff"] or 0.0)
+            out["nodes"].append(row)
+            agg["reader_exact_n"] += sr["exact_n"]
+            agg["reader_n"] += sr["index_n"]
+            agg["reader_common"] += sr["common"]
+            agg["reader_missing"] += sr["missing"]
+            agg["reader_missing_beyond_ties"] += sr["missing_beyond_ties"]
+            agg["reader_extra"] += sr["extra"]
+            agg["reader_extra_beyond_ties"] += sr["extra_beyond_ties"]
+            agg["reader_max_score_diff"] = max(agg["reader_max_score_diff"], sr["max_score_diff"] or 0.0)
+            agg["vs_exact_n"] += ssearch["exact_n"]
+            agg["vs_n"] += ssearch["index_n"]
+            agg["vs_common"] += ssearch["common"]
+            agg["vs_missing"] += ssearch["missing"]
+            agg["vs_missing_beyond_ties"] += ssearch["missing_beyond_ties"]
+            agg["vs_extra"] += ssearch["extra"]
+            agg["vs_extra_beyond_ties"] += ssearch["extra_beyond_ties"]
+            agg["vs_max_score_diff"] = max(agg["vs_max_score_diff"], ssearch["max_score_diff"] or 0.0)
+            agg["nodes"] += 1
+            agg["exact_n"] += sk["exact_n"]
+            agg["exact_n_k_minus_1"] += n_k1
+            agg["index_k_n"] += sk["index_n"]
+            agg["index_fetch_n"] += sf["index_n"]
+            for tag, st in (("k", sk), ("fetch", sf)):
+                agg["common_" + tag] += st["common"]
+                agg["missing_" + tag] += st["missing"]
+                agg["extra_" + tag] += st["extra"]
+                agg["max_score_diff"] = max(agg["max_score_diff"], st["max_score_diff"] or 0.0)
+        agg["reader_share_found"] = round(agg["reader_common"] / agg["reader_exact_n"], 4) if agg["reader_exact_n"] else None
+        agg["vs_share_found"] = round(agg["vs_common"] / agg["vs_exact_n"], 4) if agg["vs_exact_n"] else None
+        out["classes"][cls] = agg
+    try:
+        idx = [r for r in fn.query(VECTOR_TOPK_INDEXES) if lab in json.dumps(r, default=str)]
+        out["index_rows"] = [json.dumps(r, default=str)[:300] for r in idx[:5]]
+    except Exception as exc:  # noqa: BLE001 - informative
+        out["index_rows_error"] = str(exc)[:200]
+    out["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return out
+
+
+def export_vectors_for(s3: Any, bucket: str, prefix: str, label: str, project_id: str) -> Dict[str, List[float]]:
+    """rid -> vector of the Neo4j export's nodes with this label and project that are not superseded (read only; the export is already read by the plane)."""
+    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", "")
+    out: Dict[str, List[float]] = {}
+    for row in _read_ndjson_gz(nodes_raw):
+        _, labels, props = _node_fields(row)
+        if label in (labels or []) and props.get("project_id") == project_id and props.get("superseded_by") in (None, "") \
+                and props.get("record_id") and _is_vector(props.get("embedding")):
+            out[str(props["record_id"])] = props["embedding"]
+    return out
+
+
+
+# ENC-ISS-A36: the reader's two vector statements, executed once for real on the scratch graph (the map with a null value inside collect, the UNWIND form,
+# the cut at k before the filters). Six nodes of one label at growing angles from the query node; a node of another project and a superseded node sit
+# INSIDE the nearest k, so a statement that filters before it cuts returns one neighbour more than a statement that cuts first.
+NB_LABEL = "NbT"
+NB_ANGLES = (("N", "x", None, 0.00), ("A", "x", None, 0.02), ("X", "y", None, 0.03), ("B", "x", None, 0.04), ("S", "x", "N", 0.05), ("C", "x", None, 0.06))
+NB_K = 4
+
+
+def _nb_vec(angle: float) -> List[float]:
+    import math
+    return [math.cos(angle), math.sin(angle), 0.0, 0.0]
+
+
+def neighbour_cut_checks(fn: GraphFunction, wait_s: Optional[float] = None, sleep: Callable[[float], None] = time.sleep,
+                         clock: Callable[[], float] = time.monotonic) -> List[Dict[str, Any]]:
+    """Run graph_repo.NEIGHBORS_PAGE_QUERY and graph_repo.vector_search_statement as the reader sends them. Cut at k = 4 first: the nearest four of N are N, A,
+    X (other project), B; the filters leave A and B (neighbours) or N, A, B (vector_search). A filter-first statement would also return C."""
+    graph_repo = _seam_modules()[0]
+
+    def seed() -> None:
+        fn.query(f"MATCH (n:{NB_LABEL}) DETACH DELETE n")
+        for rid, proj, sup, ang in NB_ANGLES:
+            props = "record_id: $rid, project_id: $pid, embedding: vecf32($v)" + (", superseded_by: $sup" if sup else "")
+            params = {"rid": rid, "pid": proj, "v": _nb_vec(ang)}
+            if sup:
+                params["sup"] = sup
+            fn.query(f"CREATE (:{NB_LABEL} {{{props}}})", params)
+        try:
+            fn.query(f"CREATE VECTOR INDEX FOR (n:{NB_LABEL}) ON (n.embedding) OPTIONS {{dimension: 4, similarityFunction: 'cosine'}}")
+        except Exception as exc:  # noqa: BLE001
+            if "already" not in str(exc).lower():
+                raise
+
+        # an index under construction answers a search with no hits and no error: wait for the engine's own word OPERATIONAL, and say so when it does not come
+        def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            r = _vector_row(rows, NB_LABEL, "embedding")
+            return [] if r is not None and str(r.get("status", "")).upper() == "OPERATIONAL" else [{"label": NB_LABEL, "status": _status_text(r)}]
+
+        _, pending, waited = wait_until_operational(fn, not_ready, INDEX_WAIT_S if wait_s is None else wait_s, sleep=sleep, clock=clock)
+        if pending:
+            raise RuntimeError(f"index not operational after {waited['waited_s']} s (limit {waited['limit_s']} s, {waited['reads']} reads): {pending}")
+
+    try:
+        neighbours_q = reader_neighbors_statement(NB_LABEL)   # raises when the page border it narrows is gone: never a silent second replace
+    except RuntimeError as exc:
+        def lost() -> List[Dict[str, Any]]:
+            raise exc
+        return [_check("neighbours_cut_at_k_before_the_filters", "", lost, lambda rows: False),
+                _check("vector_search_cut_at_k_before_the_filters", "", lost, lambda rows: False)]
+    vs_q, vs_fetch = graph_repo.vector_search_statement(NB_LABEL, "embedding", True, True, "record_id")
+
+    def neighbours() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(neighbours_q, {"pid": "x", "rid": "N", "fetch": 40, "k": NB_K, "thr": 0.95})
+        return [{"b": [r["b"] for r in rows], "scores": [round(float(r["score"]), 4) for r in rows]}]
+
+    def search() -> List[Dict[str, Any]]:
+        seed()
+        rows = fn.query(vs_q, {"k": NB_K, "fetch": vs_fetch(NB_K), "vec": _nb_vec(0.0), "pid": "x"})
+        return [{"rid": [r["rid"] for r in rows], "dist": [round(float(r["dist"]), 6) for r in rows]}]
+
+    return [
+        _check("neighbours_cut_at_k_before_the_filters", neighbours_q, neighbours,
+               lambda rows: len(rows) == 1 and rows[0]["b"] == ["A", "B"] and rows[0]["scores"] == sorted(rows[0]["scores"], reverse=True)),
+        _check("vector_search_cut_at_k_before_the_filters", vs_q, search,
+               lambda rows: len(rows) == 1 and rows[0]["rid"] == ["N", "A", "B"] and rows[0]["dist"] == sorted(rows[0]["dist"])),
+    ]
 
 
 
@@ -3754,7 +4044,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = read_compare(fn, boto3.client("s3"), a.bucket, a.prefix, run_id)
+            s3c = boto3.client("s3")
+            evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
+                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"))
+            except Exception as exc:  # noqa: BLE001
+                evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
         else:
             fn.health()
             import boto3
