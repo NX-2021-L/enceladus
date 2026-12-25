@@ -154,3 +154,68 @@ def test_any_other_failure_is_still_unavailable_and_retryable():
         resp = lf._handle_search({"queryStringParameters": {"search_type": "traversal", "project_id": "enceladus", "record_id": "A"}})
     env = json.loads(resp["body"])["error_envelope"]
     assert resp["statusCode"] == 503 and env["code"] == "GRAPH_UNAVAILABLE" and env["retryable"] is True
+
+
+# ---- reading stops when the answer is full or the time is up (ENC-TSK-T87-0P, second round) --------------------------------------------
+
+def _fetch_calls(eng):
+    return [c for c in eng.calls if "id(n) IN $ids" in c[0]]
+
+
+def test_over_the_size_budget_no_further_chunk_is_requested(monkeypatch):
+    monkeypatch.setattr(lf, "_NODE_FETCH_CHUNK", 2)
+    monkeypatch.setattr(lf, "NODE_ANSWER_MAX_BYTES", 150)           # A and B fit (about 110 bytes), C does not
+    eng = _Engine([{"nid": i} for i in (1, 2, 3, 4, 5)])
+    res, _ = _run(lf._query_traversal, eng, None, {"record_id": "A"})
+    assert res["truncated_by"] == "size" and [n["record_id"] for n in res["nodes"]] == ["A", "B"]
+    assert len(_fetch_calls(eng)) == 2                              # chunks (1, 2) and (3, 4): the third chunk (5) was never asked for
+    full = _Engine([{"nid": i} for i in (1, 2, 3, 4, 5)])
+    monkeypatch.setattr(lf, "NODE_ANSWER_MAX_BYTES", 10_000)
+    _run(lf._query_traversal, full, None, {"record_id": "A"})
+    assert len(_fetch_calls(full)) == 3                             # without a budget all three chunks are read
+
+
+def test_keyword_over_the_size_budget_stops_reading_the_neighbours(monkeypatch):
+    monkeypatch.setattr(lf, "_NODE_FETCH_CHUNK", 2)
+    monkeypatch.setattr(lf, "NODE_ANSWER_MAX_BYTES", 150)
+    eng = _Engine([{"nid": 1, "nbrs": [2, 3, 4, 5]}])
+    res, _ = _run(lf._query_keyword, eng, None, {"query": "x"})
+    assert res["truncated_by"] == "size" and len(_fetch_calls(eng)) == 2     # ids 1,2 then 3,4: never 5
+
+
+def test_when_the_time_is_up_the_rest_is_not_read_and_the_answer_says_time(monkeypatch):
+    monkeypatch.setattr(lf, "_NODE_FETCH_CHUNK", 2)
+    monkeypatch.setattr(lf, "NODE_READ_MAX_SECONDS", -1.0)           # already over time after the first chunk
+    eng = _Engine([{"nid": i} for i in (1, 2, 3, 4, 5)])
+    res, _ = _run(lf._query_traversal, eng, None, {"record_id": "A"})
+    assert res["truncated"] is True and res["truncated_by"] == "time" and [n["record_id"] for n in res["nodes"]] == ["A", "B"]
+    assert len(_fetch_calls(eng)) == 1 and "narrow depth or edge type" in res["summary"]
+    kw = _Engine([{"nid": 1, "nbrs": [2, 3, 4]}])
+    res, _ = _run(lf._query_keyword, kw, None, {"query": "x"})
+    assert res["truncated_by"] == "time" and len(_fetch_calls(kw)) == 1 and "narrow the query" in res["summary"]
+
+
+def test_the_statements_are_the_forms_the_plane_proves_and_derive_from_the_neo4j_text():
+    forms = lf._FORMS()
+    eng = _Engine([{"nid": 1}])
+    _run(lf._query_traversal, eng, None, {"record_id": "A", "depth": 2})
+    assert eng.calls[0][0] == forms.traversal_ids_cypher(
+        "MATCH path = (child)-[:CHILD_OF*1..2]->(start) WHERE start.record_id = $record_id AND start.project_id = $project_id "
+        "UNWIND nodes(path) AS n RETURN DISTINCT n")
+    assert _fetch_calls(eng)[0][0] == forms.NODES_BY_ENGINE_IDS_CYPHER
+    kw = _Engine([{"nid": 1, "nbrs": []}])
+    _, seen = _run(lf._query_keyword, object(), [], {"query": "x", "record_type": "task"})
+    assert kw is not None and forms.keyword_ids_cypher(seen[0]).count("id(n) AS nid, collect(DISTINCT id(neighbor)) AS nbrs") == 1
+
+
+def test_the_plane_checks_use_the_reader_statements_with_only_the_label_changed():
+    import importlib.util
+    path = os.path.join(HERE, "..", "..", "..", "infrastructure", "graph-plane", "graph_plane_ops.py")
+    spec = importlib.util.spec_from_file_location("graph_plane_ops_for_0p", path)
+    ops = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ops
+    spec.loader.exec_module(ops)
+    _, seen = _run(lf._query_keyword, object(), [], {"query": "x", "record_type": "task"})
+    assert seen[0].replace("(n:Task)", "(n:IdT)") == ops.ID_READ_KEYWORD
+    _, tseen = _run(lf._query_traversal, object(), [], {"record_id": "A", "depth": 2, "edge_type": "RELATED_TO", "direction": "down"})
+    assert tseen[0].replace("RELATED_TO", "RELATES_TO") == ops.ID_READ_TRAVERSAL

@@ -13519,7 +13519,7 @@
     {
       "version": "2026-12-24.61",
       "date": "2026-12-25",
-      "summary": "ENC-TSK-T87-0P: on the function-backed engine graph_query_api traversal and keyword search read node ids first and the nodes in chunks of 200 (a function reply no longer carries 256-float embeddings for every node), build the same nodes as before, and mark an answer over 4,500,000 bytes as truncated (truncated_by size). A GraphReplyTooLarge or GraphResultCapReached is answered as status 422 with error_envelope code RESULT_TOO_LARGE or RESULT_LIMIT_REACHED, retryable false, details search_type, cause and a hint to narrow depth or edge type, instead of 503 GRAPH_UNAVAILABLE. Neo4j statements and replies unchanged."
+      "summary": "ENC-TSK-T87-0P: on the function-backed engine graph_query_api traversal and keyword search read node ids first and the nodes in chunks of 200 (a function reply no longer carries 256-float embeddings for every node), build the same nodes as before, read only as far as the answer is built, stop reading after 8 seconds, and mark an answer over 4,500,000 bytes (truncated_by size) or over the reading time (truncated_by time) as truncated. A GraphReplyTooLarge or GraphResultCapReached is answered as status 422 with error_envelope code RESULT_TOO_LARGE or RESULT_LIMIT_REACHED, retryable false, details search_type, cause and a hint to narrow depth or edge type, instead of 503 GRAPH_UNAVAILABLE. Neo4j statements and replies unchanged."
     }
   ]
 }

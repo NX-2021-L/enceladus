@@ -874,24 +874,56 @@ _ALLOWED_EDGE_TYPES = frozenset({
 
 
 NODE_ANSWER_MAX_BYTES = 4_500_000   # ENC-TSK-T87-0P: below the 6 MB a Lambda answer may carry
+NODE_READ_MAX_SECONDS = 8.0         # the connector and ELR stop waiting at 20 s (API Gateway at 30 s): the nodes are read until this much time has passed;
+                                    # a chunk of 200 nodes takes up to about 2.7 s (the function's slowest calls), so the reading ends within about 11 s
 _NODE_FETCH_CHUNK = 200            # nodes per function reply: 200 x (embedding 5.6 KB + text 3 KB) stays under 2 MB
 
 
-def _fetch_nodes_by_engine_ids(engine, ids: List[Any]) -> Dict[Any, Any]:
-    """The nodes with these engine ids, read ``_NODE_FETCH_CHUNK`` at a time (function-backed engine only)."""
-    out: Dict[Any, Any] = {}
-    for i in range(0, len(ids), _NODE_FETCH_CHUNK):
-        for r in engine.query("MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, n", {"ids": ids[i:i + _NODE_FETCH_CHUNK]},
-                              read_only=True):
-            out[r["nid"]] = r["n"]
-    return out
+class _LazyNodes:
+    """Nodes of a function-backed engine by engine id, read a chunk at a time and only when the answer being built asks for the next
+    one: when the answer is full (size) or the time is up, no further chunk is requested. ``ids`` is the order in which the answer
+    is built. The first chunk is always read; after that the time is checked before every chunk (``timed_out``)."""
+
+    def __init__(self, engine, ids: List[Any], max_seconds: Optional[float] = None) -> None:
+        import time as _time
+        self._engine = engine
+        self._ids = list(dict.fromkeys(ids))
+        self._pos = 0
+        self._cache: Dict[Any, Any] = {}
+        self._clock = _time.monotonic
+        self._deadline = self._clock() + (NODE_READ_MAX_SECONDS if max_seconds is None else max_seconds)
+        self.timed_out = False
+        self.chunks = 0
+
+    def get(self, ident: Any) -> Any:
+        while ident not in self._cache and self._pos < len(self._ids) and not self.timed_out:
+            if self.chunks and self._clock() >= self._deadline:
+                self.timed_out = True
+                break
+            chunk = self._ids[self._pos:self._pos + _NODE_FETCH_CHUNK]
+            self._pos += len(chunk)
+            self.chunks += 1
+            for r in self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True):
+                self._cache[r["nid"]] = r["n"]
+        return self._cache.get(ident)
 
 
-def _nodes_within_budget(raw_nodes) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    """_node_to_dict of each node until their JSON reaches NODE_ANSWER_MAX_BYTES; ("size") says that the rest was left out."""
+def _FORMS():
+    import falkordb_forms as _fforms
+    return _fforms
+
+
+def _nodes_within_budget(order: List[Any], lazy: "_LazyNodes") -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """_node_to_dict of each node, in ``order``, until their JSON reaches NODE_ANSWER_MAX_BYTES ("size") or the time of the reads is up
+    ("time"); the rest is neither read nor returned."""
     nodes: List[Dict[str, Any]] = []
     used = 0
-    for raw in raw_nodes:
+    for ident in order:
+        raw = lazy.get(ident)
+        if raw is None:
+            if lazy.timed_out:
+                return nodes, "time"
+            continue                                            # the node was deleted since the walk
         nd = _node_to_dict(raw)
         used += len(json.dumps(nd, default=str))
         if used > NODE_ANSWER_MAX_BYTES:
@@ -942,7 +974,7 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
     # ENC-TSK-T87-0O/0P: on the function-backed engine the walk has an explicit limit one row below the engine's (a result at the limit
     # raises there, and the engine would cut it silently), and the reply says when the limit was reached. Each node of a function reply
     # carries its 256-float embedding (3 to 5 KB) that _node_to_dict drops afterwards, so the nodes are not returned by the walk: it
-    # returns their engine ids, and the nodes are read in chunks (_fetch_nodes_by_engine_ids). Neo4j: statement and reply unchanged.
+    # returns their engine ids, and the nodes are read in chunks, only as far as the answer is built (_LazyNodes). Neo4j: statement and reply unchanged.
     _trav_limit: Optional[int] = None
     _trav_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
     truncated_by: Optional[str] = None
@@ -950,13 +982,12 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
         _trav_cap = _trav_fe.result_cap()
         if _trav_cap:
             _trav_limit = _trav_cap - 1
-        cypher = cypher[: -len("RETURN DISTINCT n")] + "RETURN DISTINCT id(n) AS nid" + (" LIMIT $limit" if _trav_limit else "")
+        cypher = _FORMS().traversal_ids_cypher(cypher, limited=bool(_trav_limit))
         _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
         if _trav_limit is not None:
             _trav_params["limit"] = _trav_limit
         ids = [r["nid"] for r in _trav_fe.query(cypher, _trav_params, read_only=True)]
-        fetched = _fetch_nodes_by_engine_ids(_trav_fe, ids)
-        nodes, truncated_by = _nodes_within_budget(fetched[i] for i in ids if i in fetched)
+        nodes, truncated_by = _nodes_within_budget(ids, _LazyNodes(_trav_fe, ids))
         if _trav_limit is not None and len(ids) >= _trav_limit:
             truncated_by = truncated_by or "limit"
     else:
@@ -975,10 +1006,11 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
         out["truncated"] = True
         out["limit"] = _trav_limit
         out["summary"] += f" (truncated at {_trav_limit})"
-    elif truncated_by == "size":
+    elif truncated_by in ("size", "time"):
         out["truncated"] = True
-        out["truncated_by"] = "size"
-        out["summary"] += f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow depth or edge type)"
+        out["truncated_by"] = truncated_by
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow depth or edge type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow depth or edge type)")
     return out
 
 
@@ -1237,33 +1269,33 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
     if _kw_fe is not None:
         # ENC-TSK-T87-0P: the matches and ALL their neighbours (a hub has hundreds) would each carry a 256-float embedding in the function's
         # reply: the statement returns engine ids and the nodes are read in chunks; the answer stops at its size budget and says so.
-        cypher = cypher.replace("RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors ",
-                                "RETURN DISTINCT id(n) AS nid, collect(DISTINCT id(neighbor)) AS nbrs ")
+        cypher = _FORMS().keyword_ids_cypher(cypher)
         rows = _kw_fe.query(cypher, {"project_id": project_id, "search_query": search_query, "limit": MAX_RESULTS}, read_only=True)
-        wanted: List[Any] = []
+        order: List[Tuple[Any, bool]] = []
         for row in rows:
-            wanted.append(row["nid"])
-            wanted.extend(i for i in (row.get("nbrs") or []) if i is not None)
-        fetched = _fetch_nodes_by_engine_ids(_kw_fe, list(dict.fromkeys(wanted)))
+            order.append((row["nid"], True))
+            order.extend((i, False) for i in (row.get("nbrs") or []) if i is not None)
+        lazy = _LazyNodes(_kw_fe, [i for i, _ in order])           # read in the order the answer is built, a chunk at a time
         used = 0
-        for row in rows:
-            group = [(fetched[row["nid"]], True)] if row["nid"] in fetched else []
-            group += [(fetched[i], False) for i in (row.get("nbrs") or []) if i in fetched]
-            for raw, is_match in group:
-                nd = _node_to_dict(raw)
-                nrid = nd.get("record_id", "")
-                if nrid in seen or (not is_match and not nrid):   # as the Neo4j loop: a match is kept once, a neighbour needs an id
-                    continue
-                used += len(json.dumps(nd, default=str))
-                if used > NODE_ANSWER_MAX_BYTES:
-                    truncated_by = "size"
+        for ident, is_match in order:
+            raw = lazy.get(ident)
+            if raw is None:
+                if lazy.timed_out:
+                    truncated_by = "time"
                     break
-                if is_match:
-                    nd["_match"] = True
-                nodes.append(nd)
-                seen.add(nrid)
-            if truncated_by:
+                continue                                            # deleted since the statement
+            nd = _node_to_dict(raw)
+            nrid = nd.get("record_id", "")
+            if nrid in seen or (not is_match and not nrid):         # as the Neo4j loop: a match is kept once, a neighbour needs an id
+                continue
+            used += len(json.dumps(nd, default=str))
+            if used > NODE_ANSWER_MAX_BYTES:
+                truncated_by = "size"
                 break
+            if is_match:
+                nd["_match"] = True
+            nodes.append(nd)
+            seen.add(nrid)
     else:
         with _graph_repo.as_repository(driver).session() as session:
             result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
@@ -1293,7 +1325,8 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
     if truncated_by:
         out["truncated"] = True
         out["truncated_by"] = truncated_by
-        out["summary"] += f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow the query or record_type)"
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow the query or record_type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow the query or record_type)")
     return out
 
 
