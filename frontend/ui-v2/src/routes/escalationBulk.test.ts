@@ -21,8 +21,8 @@ describe('title (ENC-TSK-U96)', () => {
   it('says what is asked, from the mutation type and the target', () => {
     expect(title('delivery_lease', { repo: 'a/b' })).toBe('Delivery lease for ENC-TSK-1 on a/b')
     expect(title('delivery_lease', { repo: 'a/b', merge_when_green: true })).toBe('Delivery lease for ENC-TSK-1 on a/b, may merge on its own')
-    expect(title('direct_state_override', { target_status: 'merged-main' })).toBe('Set ENC-TSK-1 to merged main')
-    expect(title('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toBe('Change how ENC-TSK-1 is closed')
+    expect(title('direct_state_override', { target_status: 'merged-main' })).toBe('Set ENC-TSK-1 to merged main, skipping the usual steps')
+    expect(title('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toBe('Change how ENC-TSK-1 is closed to no_code')
     expect(title('repo_add', { repo: 'a/b' })).toBe('Add the private repository a/b')
     expect(title('repo_add', { repo: 'a/b', private: false })).toBe('Add the public repository a/b')
   })
