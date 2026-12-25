@@ -14,6 +14,9 @@ on:
       - main
     paths:
       - "infrastructure/**"
+      - "backend/lambda/**/*.py"
+      - "tools/enceladus-mcp-server/**/*.py"
+      - "tools/metric_dimension_allowlist.json"
       - "tools/cost_resource_guard*"
       - "tools/test_cost_resource_guard.py"
       - ".github/workflows/cost-resource-guard.yml"
@@ -53,6 +56,9 @@ jobs:
 
       - name: Non-prod C3 latent-capability scan (DVP-TSK-B89; label does not bypass)
         run: python3 tools/cost_resource_guard.py --scan-nonprod
+
+      - name: Metric dimension allow-list (ENC-TSK-T75-0E, T-E5; label does not bypass)
+        run: python3 tools/cost_resource_guard.py --scan-metrics
 
       - name: Diff templates for persistent-cost additions
         run: |

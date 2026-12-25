@@ -2011,10 +2011,9 @@ def _scope_call(hook: str, *args: Any, **kwargs: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 def _required_checks_deps() -> "_required_checks.Deps":
-    ddb = _scope_deps().ddb if _scope_gate is not None else boto3.client(
-        "dynamodb", region_name=CHECKOUT_TOKENS_REGION,
-        config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 2}),
-    )
+    # The service's own client, as the older component gates use: required_checks bounds how long it waits, and a
+    # second client built here reached DynamoDB from tests that fake this one (ENC-TSK-U46 live-request guard).
+    ddb = _ddb
     table = _scope_registry_table()
 
     def component(component_id: str) -> Optional[Dict[str, Any]]:
@@ -2036,7 +2035,17 @@ def _required_checks_deps() -> "_required_checks.Deps":
             scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"actions": "read", "pull_requests": "read"}},
         )
 
-    return _required_checks.Deps(component=component, github=github)
+    def manifest(repo: str) -> List[str]:
+        import scope_store  # noqa: PLC0415 - a failed import is an unreadable manifest, not a dead service
+
+        claims = scope_store.load_manifest(ddb, table, repo)["claims"]
+        return sorted({str(c.get("component_id") or "") for c in claims} - {""})
+
+    started = _WA.get("t0")
+    return _required_checks.Deps(
+        component=component, github=github, manifest=manifest,
+        time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
+    )
 
 
 def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -> Tuple[Optional[dict], Optional[dict]]:
@@ -2057,6 +2066,30 @@ def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -
             "message": f"merged-main refused: the required checks could not be judged ({type(exc).__name__}). "
                        "Nothing was written.",
         }, None
+
+
+def _required_checks_no_code(components: list) -> Optional[dict]:
+    """ENC-TSK-U76: the answer that refuses a no_code task on a component with required_checks, or None."""
+    mode = _required_checks.mode()
+    if mode == _required_checks.OFF:
+        return None
+    try:
+        refusal = _required_checks.judge_no_code(_required_checks_deps(), components)
+    except BaseException as exc:  # noqa: BLE001 - as in _required_checks_call
+        logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
+        if mode != _required_checks.ENFORCE:
+            return None
+        refusal = {
+            "status": 503, "code": _required_checks.UNREADABLE, "details": {},
+            "message": f"no_code refused: the required checks could not be judged ({type(exc).__name__}). "
+                       "Nothing was written.",
+        }
+    if not refusal:
+        return None
+    return _error(
+        refusal["status"], refusal["message"], code=refusal["code"], retryable=refusal["status"] == 503,
+        details=refusal["details"],
+    )
 
 
 def _scope_error(refusal: Dict[str, Any]) -> dict:
@@ -2156,6 +2189,11 @@ def _handle_checkout(
         )
         if unknown_err:
             return unknown_err
+
+    if pre_components and (pre_task.get("transition_type") or "").strip().lower() == "no_code":
+        no_code_refusal = _required_checks_no_code(pre_components)  # ENC-TSK-U76
+        if no_code_refusal:
+            return no_code_refusal
 
     if pre_components:
         pre_transition_type = (pre_task.get("transition_type") or "github_pr_deploy").strip().lower()
@@ -4087,6 +4125,14 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             )
 
     uses_github_pr = transition_type in _GITHUB_PR_TYPES
+
+    # ENC-TSK-U76: no_code never reaches merged-main, where the required checks are judged.
+    if transition_type == "no_code":
+        no_code_refusal = _required_checks_no_code(
+            list(_task_components(task)) + list(task.get("checkout_components") or [])
+        )
+        if no_code_refusal:
+            return no_code_refusal
 
     # --- ENC-FTR-041: Component registry enforcement ---
     # A task with no components cannot advance here. A person closes a legacy task through
