@@ -70,6 +70,20 @@
 .ev2-bubble__btn:disabled {
   opacity: 0.4;
 }
+/* Busy: a ring in place of the icon, as on the other buttons. */
+.ev2-bubble__btn[aria-busy='true'] > svg {
+  display: none;
+}
+.ev2-bubble__btn[aria-busy='true']::after {
+  content: '';
+  box-sizing: border-box;
+  width: 1.125rem;
+  height: 1.125rem;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: var(--radius-pill);
+  animation: ev2-btn-spin 900ms linear infinite;
+}
 .ev2-bubble__btn:focus-visible,
 .ev2-dock__row:focus-visible {
   outline: 2px solid var(--focus);

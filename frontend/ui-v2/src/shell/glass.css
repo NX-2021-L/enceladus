@@ -468,17 +468,21 @@
     -webkit-mask: var(--_x) center / contain no-repeat;
     mask: var(--_x) center / contain no-repeat;
   }
+  /* The gap above the footer belongs to the scrolling part: a longer list fades out there, never cut across a box. */
   .ev2-psheet__scroll {
     flex: 1;
     min-height: 0;
+    padding-bottom: var(--space-4);
     overflow-y: auto;
     overscroll-behavior: contain;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to top, transparent, var(--canvas) 0.75rem);
+    mask-image: linear-gradient(to top, transparent, var(--canvas) 0.75rem);
   }
   .ev2-psheet__footer {
     flex: none;
     display: flex;
     gap: var(--space-2);
-    padding-top: var(--space-4);
   }
   .ev2-psheet__footer .ev2-btn {
     padding-inline: 1.375rem;

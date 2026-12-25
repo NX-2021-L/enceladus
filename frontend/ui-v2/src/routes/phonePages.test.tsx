@@ -21,7 +21,7 @@ import { TaskPrimitive } from '../primitives/TaskPrimitive'
 import { PlansList } from '../plans/PlansList'
 import { PhoneEscalation } from './PhoneEscalation'
 import { toEscalationRows } from './escalationRows'
-import { askedOf, effectsOf } from './escalationPlain'
+import { askedOf, effectsOf, requestLines } from './escalationPlain'
 import { entryTime, phoneTime, shortAge } from '../utils/phoneTime'
 
 const NOW = new Date(2026, 11, 24, 12, 0).getTime()
@@ -131,8 +131,60 @@ describe('board E6: an escalation', () => {
       payload: { repo: 'a/b', nested: { x: 1 } }, blastRadius: { records: 1, stacks: [], irreversible: true },
     }), NOW)
     expect(lines).toEqual([
-      'repo: a/b', 'More is listed in the exact request below.', '1 record changes.', 'This cannot be undone.', 'Without an answer it is denied: Tomorrow, 9:00.',
+      'The repo is set to a/b.', 'More is listed in the exact request below.', '1 record changes.', 'This cannot be undone.', 'Without an answer it is denied tomorrow at 9:00.',
     ])
+    const does = (mutation_type: string, payload: Record<string, unknown>) =>
+      effectsOf(card({ mutation_type, payload, blastRadius: undefined, expiresAt: undefined }), NOW)
+    expect(does('direct_state_override', { target_status: 'merged-main', field_values: { priority: 'P1' }, reason_code: 'x1' })).toEqual([
+      'ENC-ISS-118 is set to merged main, without the usual steps and proofs before it.', 'Its priority is set to P1.', 'The reason code is set to x1.',
+    ])
+    expect(does('direct_state_override', { target_status: 'closed', field_values: { components: ['a'] } })).toContain('More is listed in the exact request below.')
+    expect(does('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toEqual(['From then on ENC-ISS-118 is closed by the rules of no_code.'])
+    expect(does('deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' })).toEqual([
+      'From then on ENC-ISS-118 is closed by the rules of no_code, no longer by those of code_only.',
+    ])
+    expect(does('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' })).toEqual([
+      'ENC-SES-1AB may deliver to a/b for at most 7 days from your approval. It ends sooner when the session ends or stands idle.',
+      'It may not merge without asking you.',
+    ])
+    expect(does('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB', ttl_days: 1, merge_when_green: true })).toEqual([
+      'ENC-SES-1AB may deliver to a/b for at most 1 day from your approval. It ends sooner when the session ends or stands idle.',
+      'It may merge when all checks pass, without asking you each time. Never into production.',
+    ])
+    expect(does('repo_add', { repo: 'a/b' })).toEqual([
+      'The private repository a/b is created if it does not exist. One that exists is registered as it is.',
+      'The request says it is not tied to other people: agents may read all its code, also what is already there, and open and update pull requests.',
+      'Merges there happen only on your word.', 'A new repository starts without branch rules or a deploy gate.',
+    ])
+    expect(does('repo_add', { repo: 'a/b', private: false, tied_to_other_people: true, description: 'Tide tables' })).toEqual([
+      'The public repository a/b is created if it does not exist. One that exists is registered as it is.',
+      'Anyone on the internet can read it.',
+      'The request says it is tied to other people: agents may open and update pull requests there, but not read its code.',
+      'Merges there happen only on your word.', 'A new repository starts without branch rules or a deploy gate.', 'A new one is described as: Tide tables',
+    ])
+  })
+
+  it('says what the hub reads now, when it knows it', () => {
+    const lines = (mutation_type: string, payload: Record<string, unknown>, before: Record<string, unknown>) =>
+      requestLines(card({ mutation_type, payload, diff: { before, after: {}, renderedAt: at(8, 0), drift: false } })).lines
+    expect(lines('deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' }, { transition_type: 'web_deploy' })).toEqual([
+      'From then on ENC-ISS-118 is closed by the rules of no_code, no longer by those of web_deploy.', 'The request names code_only as its rules today.',
+    ])
+    expect(lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: { session_id: 'ENC-SES-0ZZ' } })).toContain('ENC-SES-0ZZ holds this now and loses it.')
+    expect(lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: null })).toHaveLength(2)
+  })
+
+  // A yes is given on these sentences: a field they claim to say must change them when it changes.
+  it.each([
+    ['direct_state_override', { target_status: 'closed', field_values: { priority: 'P1' } }, { target_status: 'open', field_values: { priority: 'P2' } }],
+    ['deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' }, { new_deploy_arc_type: 'web_deploy', current_deploy_arc_type: 'lambda_deploy' }],
+    ['delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB', ttl_days: 3, merge_when_green: false }, { repo: 'a/c', session_id: 'ENC-SES-2AB', ttl_days: 4, merge_when_green: true }],
+    ['repo_add', { repo: 'a/b', private: true, tied_to_other_people: false, description: 'x1' }, { repo: 'a/c', private: false, tied_to_other_people: true, description: 'x2' }],
+  ] as [string, Record<string, unknown>, Record<string, unknown>][])('%s: every field counted as said is in a sentence', (mutation_type, payload, other) => {
+    const said = (p: Record<string, unknown>) => requestLines(card({ mutation_type, payload: p }))
+    const { lines, known } = said(payload)
+    expect([...known].sort()).toEqual(Object.keys(payload).sort())
+    for (const field of known) expect(said({ ...payload, [field]: other[field] }).lines, field).not.toEqual(lines)
   })
 })
 
