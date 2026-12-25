@@ -2,7 +2,7 @@
  * "Requires io" queue on the registry page (ENC-TSK-S84 slice 1). Pending proposals only: a row never shows
  * a component ID as existing. The suggested ID is labelled; the minted ID appears only in the results.
  */
-import { Fragment, useState } from 'react'
+import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { Button, Flashbar, Modal, Select } from '../design-system'
 import { Table } from '../components/StackedTable'
@@ -17,6 +17,7 @@ import {
 import { floorClass } from './componentRegistry'
 import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
 import { TextWithIds } from '../components/TextWithIds'
+import { BreakablePath } from '../components/BreakablePath'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
 /** No component.approve ActionId exists in the manifest vocabulary; component.advance is the nearest decider gate. */
@@ -25,16 +26,12 @@ const DECIDE_GATE = 'component.advance'
 interface Draft { id: string; floor: ComponentFloor; reason: string; claims?: string }
 type Drafts = Record<string, Draft>
 
-/** One path per line under its own label. A line wraps only after "/" or ":", never inside a word or at a hyphen (ENC-TSK-U84-0A). */
+/** One path per line under its own label (ENC-TSK-U84-0A). */
 function PathGroup({ label, paths }: { label: string; paths: string[] }) {
   return (
     <span className="ev2-queue__pathgroup" role="group" aria-label={label}>
       <span className="ev2-queue__sug">{label}</span>
-      {paths.map((path) => (
-        <span key={path} className="ev2-queue__path">
-          {(path.match(/[^/:]*[/:]|[^/:]+/g) ?? []).map((part, i) => <Fragment key={i}><span>{part}</span><wbr /></Fragment>)}
-        </span>
-      ))}
+      {paths.map((path) => <BreakablePath key={path} path={path} />)}
     </span>
   )
 }
