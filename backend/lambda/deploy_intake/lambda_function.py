@@ -1130,21 +1130,36 @@ def _handle_get_history(project_id: str, limit: int = 10) -> Dict:
             break
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
-    results.extend(_recorded_only_deploys(ddb, project_id, limit))
+    recorded, page_cap_hit = _recorded_only_deploys(ddb, project_id, limit)
+    results.extend(recorded)
     results.sort(key=lambda r: r.get("deployed_at", ""), reverse=True)
-    return _ok({"project_id": project_id, "deployments": results[:limit]})
+    body: Dict[str, Any] = {"project_id": project_id, "deployments": results[:limit]}
+    if page_cap_hit:
+        body["recorded_only_page_cap_hit"] = True
+    return _ok(body)
 
 
-def _recorded_only_deploys(ddb, project_id: str, limit: int) -> List[Dict[str, Any]]:
+RECORDED_ONLY_MAX_PAGES = 5
+# Only the attributes the history shape reads. All are aliased: several are DynamoDB reserved words.
+_RECORDED_ONLY_FIELDS = ("record_id", "request_id", "status", "deployment_type", "change_type", "summary", "changes",
+                         "related_record_ids", "submitted_at")
+
+
+def _recorded_only_deploys(ddb, project_id: str, limit: int) -> Tuple[List[Dict[str, Any]], bool]:
     """ENC-TSK-T84-0B (ENC-ISS-814): a record_only submission (a Gen2 Lambda deploy that already happened) is stored as a
     request# row with a terminal status and never gets a deploy# row. List those rows too, newest first, in the history
-    shape. Nothing is written: no version is assigned and the changelog's deploy# rows are untouched."""
+    shape. Nothing is written: no version is assigned and the changelog's deploy# rows are untouched.
+
+    ENC-TSK-T84-1H: the status filter runs after the read, so a project with few such rows would page through every
+    request# row. The query stops after RECORDED_ONLY_MAX_PAGES pages; the second value says that older rows were left."""
     found: List[Dict[str, Any]] = []
+    names = {f"#f{i}": field for i, field in enumerate(_RECORDED_ONLY_FIELDS)}
     kwargs: Dict[str, Any] = {
         "TableName": DEPLOY_TABLE,
         "KeyConditionExpression": "project_id = :pid AND begins_with(record_id, :prefix)",
         "FilterExpression": "#st = :recorded",
-        "ExpressionAttributeNames": {"#st": "status"},
+        "ProjectionExpression": ", ".join(names),
+        "ExpressionAttributeNames": {"#st": "status", **names},
         "ExpressionAttributeValues": {
             ":pid": {"S": project_id},
             ":prefix": {"S": "request#"},
@@ -1152,7 +1167,7 @@ def _recorded_only_deploys(ddb, project_id: str, limit: int) -> List[Dict[str, A
         },
         "ScanIndexForward": False,  # request ids start with their UTC time
     }
-    while True:
+    for _ in range(RECORDED_ONLY_MAX_PAGES):
         resp = ddb.query(**kwargs)
         for item in resp.get("Items", []):
             data = _ddb_deser(item)
@@ -1170,8 +1185,9 @@ def _recorded_only_deploys(ddb, project_id: str, limit: int) -> List[Dict[str, A
                 "deployed_at": data.get("submitted_at", ""),
             })
         if len(found) >= limit or "LastEvaluatedKey" not in resp:
-            return found[:limit]
+            return found[:limit], False
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return found[:limit], True
 
 
 # ---------------------------------------------------------------------------

@@ -20,6 +20,17 @@ def fns(**per):
     return {n: {"env": e.get("env", {}), "layers": e.get("layers", [])} for n, e in per.items()}
 
 
+# ENC-TSK-T87-0G: the gate tests below judge the plane STAGE, so they read an all-empty reader file of their own. The committed
+# reader-engines.gamma.yaml changes with every reader flip and must not turn these tests red (a flip is judged in test_reader_flip_gate_t87_0g).
+_EMPTY_READERS = "".join(f'{k}: ""\n' for k in G.READERS)
+
+
+def _empty_reader_file(directory) -> Path:
+    p = Path(directory) / "reader-engines.empty.yaml"
+    p.write_text(_EMPTY_READERS)
+    return p
+
+
 class EvaluatePlaneTests(unittest.TestCase):
     def test_neo4j_plane_with_no_signal_agrees(self):
         f, _ = G.evaluate_plane("prod", "neo4j", fns(a={}, b={"env": {"X": "1"}}))
@@ -83,9 +94,11 @@ class ManifestTests(unittest.TestCase):
 
     def test_the_real_templates_agree_with_the_manifest_today(self):
         exp = G.load_expected()
-        for plane in ("prod", "gamma"):
-            f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane))
-            self.assertEqual(f, [], plane)
+        with tempfile.TemporaryDirectory() as d:
+            readers = _empty_reader_file(d)
+            for plane in ("prod", "gamma"):
+                f, _ = G.evaluate_plane(plane, exp[plane], G.render_plane(G.COMPUTE_TEMPLATE, plane, reader_file=readers))
+                self.assertEqual(f, [], plane)
 
 
 if __name__ == "__main__":
@@ -117,8 +130,11 @@ class TemplateShapeTests(unittest.TestCase):
     def with_callers(self, t):
         for name in G.GRAPH_CALLERS:
             t["Resources"][name] = copy_of(t["Resources"].pop("F")) if "F" in t["Resources"] else copy_of(t["Resources"][next(iter(G.GRAPH_CALLERS))])
-        for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G: the dual-write graph key rides three callers
+        for name in G.DUAL_WRITE_CALLERS:  # ENC-TSK-T84-1G / T85-0K: the dual-write graph key rides four callers
             t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        for name in G.DUAL_WRITE_WAIT_CALLERS:  # ENC-TSK-T85-0K: the replay budget of the refresh, under the stage
+            t["Resources"][name]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_WAIT_S"] = {
+                "Fn::If": ["FalkorDBStageOn", "15", {"Ref": "AWS::NoValue"}]}
         for key, (res, _param, cond, _base) in G.READERS.items():  # ENC-TSK-T87-0G: each reader's engine sits under its own flip
             v = t["Resources"][res]["Properties"]["Environment"]["Variables"]
             v["GRAPH_ENGINE"] = {"Fn::If": [cond, "falkordb", copy_of(v["GRAPH_ENGINE"])]}
@@ -128,7 +144,7 @@ class TemplateShapeTests(unittest.TestCase):
                 "Fn::If": [cond, {"Ref": "GraphDualWriteGraph"}, {"Ref": "AWS::NoValue"}]}
         return t
 
-    def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_three_callers(self):
+    def test_the_dual_write_key_must_sit_under_the_stage_condition_on_exactly_four_callers(self):
         t = self.with_callers(self.tpl())
         self.assertEqual(G.check_template_shape(t), [])
         t["Resources"]["GraphSyncFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = "bare"
@@ -138,10 +154,22 @@ class TemplateShapeTests(unittest.TestCase):
         self.assertTrue(any("GRAPH_DUAL_WRITE_GRAPH sites under the stage are on" in x for x in G.check_template_shape(t)))
         t = self.with_callers(self.tpl())
         other = sorted(G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS - G.DUAL_WRITE_FLIP_CALLERS)
-        self.assertEqual(other, [])        # the five callers are exactly the three with the key and the two with it under the flip
+        self.assertEqual(other, [])        # the five callers are exactly the four with the key and the one with it under the flip
         t = self.with_callers(self.tpl())
-        t["Resources"]["GraphQueryApiFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
+        t["Resources"]["ProdHealthMonitorFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("under a reader's own flip" in x for x in G.check_template_shape(t)))   # the key at the stage on a reader
+
+    def test_the_replay_wait_must_sit_under_the_stage_condition_on_graph_query_api_only(self):  # ENC-TSK-T85-0K
+        t = self.with_callers(self.tpl())
+        self.assertEqual(G.check_template_shape(t), [])
+        del t["Resources"]["GraphQueryApiFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_WAIT_S"]
+        self.assertTrue(any("GRAPH_DUAL_WRITE_WAIT_S must be an !If on FalkorDBStageOn" in x for x in G.check_template_shape(t)))
+        t = self.with_callers(self.tpl())
+        t["Resources"]["GraphQueryApiFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_WAIT_S"] = "15"
+        self.assertTrue(any("GRAPH_DUAL_WRITE_WAIT_S must be an !If on FalkorDBStageOn" in x for x in G.check_template_shape(t)))
+        t = self.with_callers(self.tpl())
+        t["Resources"]["GraphSyncFunction"]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_WAIT_S"] = copy_of(self.DUAL)
+        self.assertTrue(any("GRAPH_DUAL_WRITE_WAIT_S must be an !If on FalkorDBStageOn" in x for x in G.check_template_shape(t)))
 
     def test_the_functions_with_the_stage_and_no_sink_are_two_pinned_sets(self):
         self.assertEqual(G.NO_SINK_CALLERS, G.GRAPH_CALLERS - G.DUAL_WRITE_CALLERS)
@@ -152,18 +180,21 @@ class TemplateShapeTests(unittest.TestCase):
         t["Resources"][gone]["Properties"]["Environment"]["Variables"]["GRAPH_DUAL_WRITE_GRAPH"] = copy_of(self.DUAL)
         self.assertTrue(any("no-sink set" in f or "sites are on" in f for f in G.check_template_shape(t)))
         line = G.no_sink_line(G.GRAPH_CALLERS, G.DUAL_WRITE_CALLERS)
-        self.assertIn("known gap, owner ENC-TSK-T85-0K): GraphQueryApiFunction", line)
-        self.assertIn("lambda_function.py:2109", line)
-        self.assertIn("flow_weight_refresh.py:295", line)
+        self.assertEqual(G.NO_SINK_KNOWN_GAP, frozenset())   # ENC-TSK-T85-0K closed the only known gap
+        self.assertNotIn("known gap", line)
         self.assertTrue(line.endswith("no writes: ProdHealthMonitorFunction"))
         self.assertIn("UNPINNED: ExtraFunction", G.no_sink_line(G.GRAPH_CALLERS | {"ExtraFunction"}, G.DUAL_WRITE_CALLERS))
 
     def test_a_known_gap_without_an_owner_or_sites_fails(self):
         from unittest import mock
         t = self.with_callers(self.tpl())
-        with mock.patch.object(G, "NO_SINK_KNOWN_GAP_OWNER", " "):
+        with mock.patch.object(G, "NO_SINK_KNOWN_GAP", frozenset({"ProdHealthMonitorFunction"})), \
+                mock.patch.object(G, "NO_SINK_NO_WRITES", frozenset()), \
+                mock.patch.object(G, "NO_SINK_KNOWN_GAP_OWNER", " "):
             self.assertTrue(any("no owner" in f for f in G.check_template_shape(t)))
-        with mock.patch.object(G, "NO_SINK_KNOWN_GAP_SITES", ()):
+        with mock.patch.object(G, "NO_SINK_KNOWN_GAP", frozenset({"ProdHealthMonitorFunction"})), \
+                mock.patch.object(G, "NO_SINK_NO_WRITES", frozenset()), \
+                mock.patch.object(G, "NO_SINK_KNOWN_GAP_SITES", ()):
             self.assertTrue(any("no owner" in f for f in G.check_template_shape(t)))
 
     def test_the_real_template_passes(self):
@@ -265,7 +296,8 @@ class StageFromTheEnvFileTests(unittest.TestCase):
                 e.write_text(env_text)
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--negative-control", *argv_extra])
+                rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(_empty_reader_file(d)),
+                             "--negative-control", *argv_extra])
             return rc, out.getvalue()
 
     NEO4J = 'graph_engine_stage: "neo4j"\ngraph_dual_write_graph: ""\n'
@@ -316,7 +348,9 @@ class StageFromTheEnvFileTests(unittest.TestCase):
         exp = G.load_expected()
         stage, _key = G.read_gamma_declaration(G.GAMMA_ENV_FILE)
         self.assertEqual(stage, exp["gamma"])
-        f, _ = G.evaluate_plane("gamma", exp["gamma"], G.render_plane(G.COMPUTE_TEMPLATE, "gamma"))
+        with tempfile.TemporaryDirectory() as d:
+            f, _ = G.evaluate_plane("gamma", exp["gamma"],
+                                    G.render_plane(G.COMPUTE_TEMPLATE, "gamma", reader_file=_empty_reader_file(d)))
         self.assertEqual(f, [])
 
 
@@ -436,7 +470,8 @@ class PreDeployTransitionTests(unittest.TestCase):
                 for flag in ((), ("--pre-deploy",)):
                     out = io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--live", "--negative-control", *flag])
+                        rc = G.main(["--manifest", str(m), "--env-file", str(e), "--reader-file", str(_empty_reader_file(d)),
+                                    "--live", "--negative-control", *flag])
                     results[flag] = (rc, out.getvalue())
             finally:
                 G.live_plane = orig

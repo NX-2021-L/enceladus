@@ -8,6 +8,7 @@ Run: PYTHONPATH=backend/lambda/shared_layer/python python3 -m pytest backend/lam
 """
 from __future__ import annotations
 
+import pytest
 import contextlib
 import importlib.util
 import io
@@ -138,6 +139,7 @@ def measure_arc(mod, arc: str) -> dict:
     return counts
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class RoundTripsPerArcTests(unittest.TestCase):
     def test_requests_per_step_pinned_per_arc(self):
         for arc, expected in EXPECTED.items():

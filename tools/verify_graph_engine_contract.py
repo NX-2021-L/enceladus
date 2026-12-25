@@ -54,10 +54,14 @@ GRAPH_LAYER_MARKER = "io-kit-graph"
 ENGINE_VAR = "GRAPH_ENGINE"
 DUAL_WRITE_VAR = "GRAPH_DUAL_WRITE_GRAPH"  # ENC-TSK-T84-1G: guarded like the engine variable, on three callers only
 # ENC-TSK-T85-0J: the backup function reads the FalkorDB graph by the same key (the export), under the same stage condition.
-DUAL_WRITE_CALLERS = frozenset({"GraphSyncFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction"})
-# ENC-TSK-T87-0G: the two readers that carry the graph key ONLY under their own flip (a caller with the function name AND the key becomes a
-# dual-writer at stage dual-write; graph_query_api writes statements FalkorDB refuses, so the key must not arrive with the stage).
-DUAL_WRITE_FLIP_CALLERS = frozenset({"GraphQueryApiFunction", "ProdHealthMonitorFunction"})
+# ENC-TSK-T85-0K: graph_query_api joins them: its flow-weight writes are repeat-safe and replayed, so it carries the key (and the wait) at the stage.
+DUAL_WRITE_CALLERS = frozenset({"GraphSyncFunction", "GraphHealthMetricsFunction", "Neo4jBackupFunction", "GraphQueryApiFunction"})
+# ENC-TSK-T87-0G: the reader that carries the graph key ONLY under its own flip (a caller with the function name AND the key becomes a
+# dual-writer at stage dual-write). ENC-TSK-T85-0K: graph_query_api left this set (its writes are replayed now); prod_health_monitor writes nothing.
+DUAL_WRITE_FLIP_CALLERS = frozenset({"ProdHealthMonitorFunction"})
+# ENC-TSK-T85-0K: the time budget of the replay on a caller that writes through the sink only in a refresh cycle (one statement per edge type).
+DUAL_WRITE_WAIT_VAR = "GRAPH_DUAL_WRITE_WAIT_S"
+DUAL_WRITE_WAIT_CALLERS = frozenset({"GraphQueryApiFunction"})
 # The four readers that can flip alone: reader-file key -> (resource, parameter, condition, function name base). graph_sync has none.
 READERS = {
     "graph_query_api": ("GraphQueryApiFunction", "GraphQueryApiReadEngine", "ReadFlipGraphQueryApi", "devops-graph-query-api"),
@@ -87,7 +91,7 @@ GRAPH_CALLERS = frozenset(
 #                      r.flow_weight, :359 the decay SET (nightly, rule enceladus-graph-flow-weight-refresh-gamma), and
 #                      graph_query_api/lambda_function.py:2109 the projection marker MERGE/SET (idle while the projection prefix is unset).
 NO_SINK_NO_WRITES = frozenset({"ProdHealthMonitorFunction"})
-NO_SINK_KNOWN_GAP = frozenset({"GraphQueryApiFunction"})
+NO_SINK_KNOWN_GAP = frozenset()  # ENC-TSK-T85-0K closed the gap on graph_query_api (stamped, replayed flow-weight writes)
 NO_SINK_KNOWN_GAP_OWNER = "ENC-TSK-T85-0K"
 NO_SINK_KNOWN_GAP_SITES = (
     "graph_query_api/flow_weight_refresh.py:161", "graph_query_api/flow_weight_refresh.py:295", "graph_query_api/flow_weight_refresh.py:359",
@@ -99,9 +103,12 @@ NO_SINK_CALLERS = NO_SINK_NO_WRITES | NO_SINK_KNOWN_GAP
 def no_sink_line(carriers: "set[str]", dual: "set[str]") -> str:
     """The one line the dual-write evidence carries: every function with the engine stage on and no sink, split by whether it writes."""
     rest = set(carriers) - set(dual)
-    line = ("engine stage on, no dual-write sink: writes NOT replayed (known gap, owner " + NO_SINK_KNOWN_GAP_OWNER + "): "
-            + ", ".join(sorted(rest & NO_SINK_KNOWN_GAP)) + " [" + ", ".join(NO_SINK_KNOWN_GAP_SITES) + "]"
-            + "; no writes: " + ", ".join(sorted(rest & NO_SINK_NO_WRITES)))
+    gap = rest & NO_SINK_KNOWN_GAP
+    line = "engine stage on, no dual-write sink: "
+    if gap:
+        line += ("writes NOT replayed (known gap, owner " + NO_SINK_KNOWN_GAP_OWNER + "): "
+                 + ", ".join(sorted(gap)) + " [" + ", ".join(NO_SINK_KNOWN_GAP_SITES) + "]; ")
+    line += "no writes: " + ", ".join(sorted(rest & NO_SINK_NO_WRITES))
     if rest - NO_SINK_CALLERS:
         line += "; UNPINNED: " + ", ".join(sorted(rest - NO_SINK_CALLERS))
     return line
@@ -498,6 +505,10 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
     if dual_flip != DUAL_WRITE_FLIP_CALLERS or dual != (dual_stage | dual_flip):
         failures.append(f"{DUAL_WRITE_VAR} sites under a reader's own flip are on {sorted(dual_flip)} but must be exactly "
                         f"{sorted(DUAL_WRITE_FLIP_CALLERS)} and no other site may carry it (found {sorted(dual - dual_stage - dual_flip)})")
+    wait_sites = {lid for lid, res in resources.items() if isinstance(res, dict) and DUAL_WRITE_WAIT_VAR in _vars(res)}
+    if wait_sites != {lid for lid in dual_stage if lid in {n for n in DUAL_WRITE_WAIT_CALLERS}} or any(
+            _cond_of(_vars(resources[lid])[DUAL_WRITE_WAIT_VAR]) != "FalkorDBStageOn" for lid in wait_sites):
+        failures.append(f"{DUAL_WRITE_WAIT_VAR} must be an !If on FalkorDBStageOn on exactly {sorted(DUAL_WRITE_WAIT_CALLERS)}, found {sorted(wait_sites)}")
     for lid, res in resources.items():
         if not (isinstance(res, dict) and res.get("Type") == "AWS::Lambda::Function" and ENGINE_VAR in _vars(res)):
             continue
@@ -510,7 +521,7 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
     if carriers - dual_stage != NO_SINK_CALLERS:
         failures.append(f"functions with {ENGINE_VAR} and no {DUAL_WRITE_VAR} under the stage are {sorted(carriers - dual_stage)} but the pinned no-sink set is "
                         f"{sorted(NO_SINK_CALLERS)}: change both lists on purpose")
-    if NO_SINK_NO_WRITES & NO_SINK_KNOWN_GAP or not NO_SINK_KNOWN_GAP_OWNER.strip() or not NO_SINK_KNOWN_GAP_SITES:
+    if NO_SINK_NO_WRITES & NO_SINK_KNOWN_GAP or (NO_SINK_KNOWN_GAP and (not NO_SINK_KNOWN_GAP_OWNER.strip() or not NO_SINK_KNOWN_GAP_SITES)):
         failures.append("the no-sink sets overlap, or the known gap has no owner or no sites")
     if carriers != GRAPH_CALLERS:
         failures.append(

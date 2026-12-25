@@ -5,6 +5,8 @@ the MCP/tracker plane is itself the surface under cutover or active debugging. S
 `offline-session-protocol-DOC-FC8ABF29B738.md` for the full offline session protocol
 (boot procedure, hard rules, post-restore reconciliation).
 
+**Age:** the artifacts here were exported on 2026-08-21 and have not been re-exported since, so the dictionary snapshot (version 2026-08-17.2) is far behind the repo's `backend/lambda/coordination_api/governance_data_dictionary.json`; when you have a checkout, read that file instead.
+
 **Start here:** read this README, then `MANIFEST.md` — staleness is self-declaring via the
 per-artifact export timestamps and the recorded `governance_hash` in the manifest. Every
 claim sourced from this bundle is as-of its export timestamp, not live truth.

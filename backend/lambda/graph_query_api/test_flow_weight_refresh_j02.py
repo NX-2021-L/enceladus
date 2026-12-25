@@ -345,5 +345,6 @@ class TestOtherEngineTriples(unittest.TestCase):
         repo, fake = self._repo()
         fwr._apply_decay(repo, ["S1|RELATED_TO|D1"], mu=0.2, edge_types=["RELATED_TO"])
         q = fake.calls[0][0]
-        self.assertIn("s.record_id + '|' + type(r) + '|' + d.record_id", q)
+        # ENC-TSK-T85-0K: the non-Neo4j form is the repeat-safe stamped one (no touched list; the stamp excludes reinforced edges)
+        self.assertIn("coalesce(r.flow_cycle, '') <> $cycle", q)
         self.assertNotIn("elementId", q)
