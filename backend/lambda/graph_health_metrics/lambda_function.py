@@ -101,12 +101,19 @@ def _dedup_int(name: str, default: int) -> int:
 _neo4j_driver = None
 _creds_cache = None
 _lambda_client = None
+# ENC-TSK-T85-0D: the Fiedler invoke is made ONCE (no retry: a retry would run the whole computation and comparison again) and gives up after
+# FIEDLER_INVOKE_READ_TIMEOUT_S, inside this function's own limit of 120 s, so a slow comparison costs the Fiedler metric of this run, never the run.
+FIEDLER_INVOKE_READ_TIMEOUT_S = 75
+FUNCTION_LIMIT_S = 120
 
 
 def _get_lambda_client():
     global _lambda_client
     if _lambda_client is None:
-        _lambda_client = boto3.client("lambda")
+        from botocore.config import Config
+
+        _lambda_client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1},
+                                                              read_timeout=FIEDLER_INVOKE_READ_TIMEOUT_S, connect_timeout=5))
     return _lambda_client
 
 
@@ -139,7 +146,11 @@ def _fetch_real_fiedler_value() -> Dict[str, Any]:
         results = body.get("results") or []
         for result in results:
             if result.get("ok") and result.get("project_id") == PROJECT_ID:
-                return {"ok": True, "lambda2": float(result["lambda2"])}
+                # ENC-TSK-T85-0D: graph_query_api compares the value on the second engine in the same call.
+                found = {"ok": True, "lambda2": float(result["lambda2"])}
+                if result.get("comparison") is not None:
+                    found["comparison"] = result["comparison"]
+                return found
         return {"ok": False, "error": f"no successful lambda2 result for project_id={PROJECT_ID}: {body}"}
     except Exception as exc:  # pragma: no cover - defensive, mirrors dedup probe isolation
         logger.warning("[WARNING] cross-Lambda publish_graph_health invoke failed: %s", exc)
@@ -179,6 +190,8 @@ def _get_neo4j_driver():
 def _compute_metrics(driver) -> Dict[str, float]:
     """Compute graph health proxy metrics via pure Cypher (no GDS required)."""
     metrics: Dict[str, float] = {}
+    global _last_fiedler_comparison
+    _last_fiedler_comparison = None  # ENC-TSK-T85-0D: never carry a comparison over from an earlier run
 
     with driver.session() as session:
         # Total node count
@@ -223,6 +236,7 @@ def _compute_metrics(driver) -> Dict[str, float]:
         # skip-on-failure behavior graph_query_api's own FiedlerValue metric
         # already has via run_publish_graph_health.
         fiedler = _fetch_real_fiedler_value()
+        _last_fiedler_comparison = fiedler.get("comparison") if fiedler.get("ok") else None
         if fiedler.get("ok"):
             metrics["FiedlerAlgebraicConnectivity"] = fiedler["lambda2"]
         else:
@@ -235,6 +249,8 @@ def _compute_metrics(driver) -> Dict[str, float]:
 
     return metrics
 
+
+_last_fiedler_comparison: Optional[Dict[str, Any]] = None  # ENC-TSK-T85-0D: this run's Fiedler comparison, if any
 
 STRUCTURAL_STATEMENTS = (
     ("nodes", "MATCH (n) RETURN count(n) AS v"),
@@ -270,6 +286,11 @@ def _compare_structural(primary: Dict[str, Any], secondary: Dict[str, Any]) -> D
 def _two_engine_statistics(primary_repo) -> Optional[Dict[str, Any]]:
     """Both engines while both hold the graph. Off unless GRAPH_STATS_COMPARE=on and the secondary
     function is configured; never raises, never changes the published metrics."""
+    if (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "falkordb":
+        # This function's own engine is FalkorDB (the stage, or a reader flip): the "second engine" would be the same graph. No comparison,
+        # never agreement, even with GRAPH_STATS_COMPARE=on.
+        logger.info("[INFO] two-engine statistics not run: this function already reads FalkorDB (GRAPH_ENGINE=falkordb), a comparison would be FalkorDB with itself")
+        return None
     stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"  # the template's stage
     if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
         return None
@@ -279,6 +300,14 @@ def _two_engine_statistics(primary_repo) -> Optional[Dict[str, Any]]:
         if secondary is None:
             return {"agree": False, "error": "secondary function is not configured"}
         result = _compare_structural(_structural_counts(primary_repo), _structural_counts(secondary))
+        # The Fiedler value is a structural statistic too (criterion 1): computed on both engines by graph_query_api
+        # in the call that fetched it, compared exactly. No comparison this run (the value is not fetched, or the
+        # second engine was not asked) is NOT agreement.
+        fied = _last_fiedler_comparison
+        result["fiedler"] = fied if fied is not None else {"agree": False, "reason": "no Fiedler comparison this run"}
+        if not result["fiedler"].get("agree"):
+            result["agree"] = False
+            result["differences"] = dict(result["differences"], fiedler=result["fiedler"])
         logger.info("[INFO] two-engine statistics agree=%s primary=%s secondary=%s differences=%s",
                     result["agree"], result["primary"], result["secondary"], result["differences"])
         return result

@@ -197,6 +197,44 @@ def publish_metric_data(cw_client: Any, metric_data: List[Dict[str, Any]]) -> in
     return published
 
 
+def compare_fiedler_on_secondary(
+    primary: Dict[str, Any],
+    secondary_driver: Any,
+    project_id: str,
+    *,
+    query_laplacian_fn,
+    limit: int = DEFAULT_VERTEX_LIMIT,
+    k: int = DEFAULT_K,
+) -> Dict[str, Any]:
+    """ENC-TSK-T85-0D: the Fiedler value is a structural statistic, so it is computed on the second engine too, by
+    the SAME code and the SAME statements as on the first (compute_fiedler_value -> _query_laplacian: the
+    breadth-first giant-component sample is deterministic, the eigensolver starts from a fixed vector), and compared
+    EXACTLY: ``agree`` is True only when both values are numbers and ``==``. A difference in the last digits is a
+    difference: it is reported with both values (repr) and their gap, never rounded away. A failed computation on
+    either side is never agreement. Never raises, never changes what is published."""
+    out: Dict[str, Any] = {"agree": False, "primary": None, "secondary": None}
+    try:
+        if not primary.get("ok"):
+            out["reason"] = "the first engine produced no value: " + str(primary.get("error"))[:200]
+            return out
+        out["primary"] = repr(float(primary["lambda2"]))
+        second = compute_fiedler_value(secondary_driver, project_id, query_laplacian_fn=query_laplacian_fn,
+                                       limit=limit, k=k)
+        if not second.get("ok"):
+            out["reason"] = "the second engine produced no value: " + str(second.get("error"))[:200]
+            return out
+        a, b = float(primary["lambda2"]), float(second["lambda2"])
+        out["secondary"] = repr(b)
+        out["agree"] = a == b
+        out["n"] = {"primary": primary.get("n"), "secondary": second.get("n")}
+        if not out["agree"]:
+            out["difference"] = repr(abs(a - b))
+        return out
+    except Exception as exc:  # noqa: BLE001 - includes SecondaryBudgetExceeded
+        out["reason"] = "comparison failed: " + str(exc)[:200]
+        return out
+
+
 def run_publish_graph_health(
     driver: Any,
     cw_client: Any,
@@ -205,6 +243,7 @@ def run_publish_graph_health(
     project_ids: Optional[List[str]] = None,
     limit: int = DEFAULT_VERTEX_LIMIT,
     k: int = DEFAULT_K,
+    get_secondary_fn=None,
 ) -> Dict[str, Any]:
     """End-to-end: compute lambda-2 per project (FTR-088 CSR/Fiedler path,
     ISS-465-compliant -- no GDS) and publish each as one CloudWatch datapoint
@@ -220,6 +259,11 @@ def run_publish_graph_health(
             driver, project_id, query_laplacian_fn=query_laplacian_fn, limit=limit, k=k,
         )
         results.append(fiedler)
+        secondary = get_secondary_fn() if get_secondary_fn is not None else None
+        if secondary is not None:  # ENC-TSK-T85-0D: only while both engines hold the graph; never touches the metric
+            fiedler["comparison"] = compare_fiedler_on_secondary(
+                fiedler, secondary, project_id, query_laplacian_fn=query_laplacian_fn, limit=limit, k=k)
+            logger.info("[INFO] two-engine Fiedler project_id=%s %s", project_id, fiedler["comparison"])
         if fiedler.get("ok"):
             metric_data.append(build_fiedler_metric_datum(fiedler))
         else:
@@ -248,6 +292,7 @@ def handle_publish_graph_health(
     get_driver_fn,
     get_cloudwatch_fn,
     query_laplacian_fn,
+    get_secondary_fn=None,
 ) -> Dict[str, Any]:
     """EventBridge / direct-invoke entrypoint (action='publish_graph_health').
 
@@ -270,4 +315,5 @@ def handle_publish_graph_health(
         project_ids=project_ids,
         limit=limit,
         k=k,
+        get_secondary_fn=get_secondary_fn,
     )

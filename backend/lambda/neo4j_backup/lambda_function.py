@@ -47,6 +47,11 @@ from urllib.parse import urlparse
 
 import boto3
 
+try:  # ENC-TSK-T87-0H criterion 4: shipped beside this file; a missing module only switches the gap report off
+    import gap_report
+except ImportError:  # pragma: no cover
+    gap_report = None
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
@@ -680,7 +685,62 @@ def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_
     return out
 
 
-def _export_data(driver, s3, bucket, run_prefix, database, stage, fk):
+GAP_REPORT_MIN_LEFT_S = 240.0   # the comparison reads the whole second graph once; with less time than this left it is skipped, said so
+GAP_REPORT_KEY = "gap-report.json"
+
+
+def _gap_report_wanted(fk, cfg):
+    """The morning-after gap report (ENC-TSK-T87-0H criterion 4) runs on the PRIMARY Neo4j nightly of gamma at stage dual-write, where the
+    function is wired to the graph function (FALKORDB_FUNCTION_NAME, the right it already holds). Nowhere else; nothing new is created."""
+    return (gap_report is not None and not fk and cfg.get("env") == "gamma"
+            and (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"
+            and bool((os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip())
+            and bool(os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip()))
+
+
+def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
+    """Write <run prefix>gap-report.json and one log line. NEVER raises: a failed comparison is a status in the document (when it can be
+    written) and in the log, and the export it follows is already committed (manifest and latest.json are written)."""
+    key = run_prefix + GAP_REPORT_KEY
+    doc = {"report_version": 1, "export_started_at": started.isoformat(), "export_prefix": run_prefix, "key": key, "status": "failed",
+           "limits": {"ids_per_class": gap_report.MAX_IDS}}
+    try:
+        left = time_left_s() if time_left_s else None
+        if left is not None and left < GAP_REPORT_MIN_LEFT_S:
+            doc.update(status="skipped", reason="no time left (%.0f s left, needs %.0f s)" % (left, GAP_REPORT_MIN_LEFT_S))
+        else:
+            budget = float(os.environ.get("BACKUP_READ_BUDGET_S", "780"))
+            if left is not None:
+                budget = max(30.0, min(budget, left - 90.0))
+            reader = _open_gap_reader(budget)
+            seen = gap_report.Collector()   # streamed straight into digests: no full FalkorDB record is kept
+            try:
+                export_nodes(reader, seen.add_node, PAGE_SIZE, None)
+                export_relationships(reader, seen.add_rel, PAGE_SIZE, None)
+            finally:
+                reader.close()
+            doc.update(gap_report.compare(collector, seen, started), status="ok")
+    except Exception as exc:  # noqa: BLE001 - the export is committed; this must never fail it
+        doc.update(status="failed", error="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+    try:
+        doc["bytes"] = _put_json(s3, bucket, key, doc)["bytes"]
+    except Exception as exc:  # noqa: BLE001
+        if doc["status"] == "ok":
+            doc["status"] = "failed"
+        doc["error"] = "document not written: %s" % str(exc)[:200]
+    logger.info(gap_report.log_line(doc) + (" error=%s" % doc["error"] if doc.get("error") else "")
+                + (" reason=%s" % doc["reason"] if doc.get("reason") else ""))
+    return {"status": doc["status"], "key": key, "totals": doc.get("totals")}
+
+
+def _open_gap_reader(budget_s):
+    import graph_repo
+
+    fn = (os.environ.get("GRAPH_DUAL_WRITE_FUNCTION") or os.environ.get("FALKORDB_FUNCTION_NAME") or "").strip()
+    return graph_repo.FunctionReadRepository(fn, os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip(), read_timeout_s=25.0, budget_s=budget_s)
+
+
+def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
     """The node and relationship files of one attempt. With the engine at neo4j this is the code that always ran, in the same order and
     with the same stage names; with FalkorDB it also reads the counts before and after and returns the consistency verdict."""
     files = {}
@@ -693,7 +753,10 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk):
     stage.set("export_nodes")
     nodes_spool = GzipNdjsonSpool()
     try:
-        node_count, per_label = export_nodes(driver, nodes_spool.write_record, PAGE_SIZE, database, seen=seen_nodes, eid_key=eid_key)
+        node_sink = nodes_spool.write_record
+        if gap is not None:  # ENC-TSK-T87-0H criterion 4: the gap report keeps each record's id and digest while the export streams
+            node_sink = lambda rec: (nodes_spool.write_record(rec), gap.add_node(rec))  # noqa: E731
+        node_count, per_label = export_nodes(driver, node_sink, PAGE_SIZE, database, seen=seen_nodes, eid_key=eid_key)
         logger.info("[INFO] streamed %d nodes", node_count)
         stage.set("upload_nodes")
         files["nodes"] = _upload_spool(s3, nodes_spool, bucket, run_prefix + "nodes.ndjson.gz")
@@ -703,8 +766,11 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk):
     stage.set("export_relationships")
     rels_spool = GzipNdjsonSpool()
     try:
+        rel_sink = rels_spool.write_record
+        if gap is not None:
+            rel_sink = lambda rec: (rels_spool.write_record(rec), gap.add_rel(rec))  # noqa: E731
         rel_count, per_type = export_relationships(
-            driver, rels_spool.write_record, PAGE_SIZE, database, seen=seen_rels, eid_key=eid_key, rel_check=rel_check
+            driver, rel_sink, PAGE_SIZE, database, seen=seen_rels, eid_key=eid_key, rel_check=rel_check
         )
         logger.info("[INFO] streamed %d relationships", rel_count)
         stage.set("upload_relationships")
@@ -733,9 +799,10 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
     bucket = cfg["bucket"]
     attempts = []
     time_limit_s = time_left_s() if (fk and time_left_s) else None  # what the invocation had when the export began
+    gap = gap_report.Collector() if (emit_metric and _gap_report_wanted(fk, cfg)) else None  # ENC-TSK-T87-0H criterion 4
     while True:
         t_attempt = time.monotonic()
-        data = _export_data(driver, s3, bucket, run_prefix, database, stage, fk)
+        data = _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap)
         if not fk:
             break
         c = data["consistency"]
@@ -830,7 +897,9 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
         "[SUCCESS] snapshot s3://%s/%s (%d nodes, %d rels, %d bytes, %.1fs)",
         bucket, run_prefix, node_count, rel_count, total_bytes, duration_s,
     )
+    gap_result = _gap_report(gap, s3, bucket, run_prefix, started, time_left_s) if gap is not None else None
     return {
+        **({"gap_report": gap_result} if gap_result is not None else {}),
         "statusCode": 200,
         "ok": True,
         "env": cfg["env"],
