@@ -1025,6 +1025,7 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "required_lambda_env_vars": _arr("Lambda environment variables the component requires."),
             "deploy_targets": _arr("Deploy targets of the component."),
             "ownership_claims": _arr("Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."),
+            "required_checks": _arr("Workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Each is owner/repo:.github/workflows/name.yml, at most 10. io's approval decides the list."),
             "proposal_type": _str(
                 "component (default) proposes one component. manifest proposes a whole repository's ownership "
                 "as one decision: give repo and changes.",
