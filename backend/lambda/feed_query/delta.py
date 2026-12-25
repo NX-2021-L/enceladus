@@ -193,7 +193,7 @@ def query_version_rows(
             KeyConditionExpression="feed_scope = :scope AND version_seq > :since",
             ExpressionAttributeValues={":scope": {"S": FEED_SCOPE}, ":since": {"N": str(cursor)}},
             ProjectionExpression="project_id, record_id, record_type, item_id, version_seq, "
-            "target_project_id, target_record_id, target_record_type",
+            "target_project_id, target_record_id, target_record_type, updated_at",
             ScanIndexForward=True,
             Limit=cap,
         )
@@ -215,6 +215,7 @@ def query_version_rows(
                     "target_project_id": _ddb_str(item, "target_project_id"),
                     "target_record_id": _ddb_str(item, "target_record_id"),
                     "target_record_type": _ddb_str(item, "target_record_type"),
+                    "updated_at": _ddb_str(item, "updated_at"),
                 }
             )
         if len(items) < cap and not resp.get("LastEvaluatedKey"):
