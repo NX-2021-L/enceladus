@@ -714,13 +714,17 @@ class _FunctionReadSession:
         return False
 
     def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
-        return self._repo.read(query, parameters, **kwargs)
+        params = dict(parameters or {})
+        params.update(kwargs)
+        return self._repo._rows(query, params, read_only=True)
 
 
 class FunctionReadRepository(GraphRepository):
     """Read-only repository over the in-network graph function (``op=query``), for comparing a
     second engine against the primary (ENC-TSK-T85-0D). ``query``/``query_one``/``read`` return
-    rows as plain dicts keyed by the column names the function reports. No write path.
+    rows as plain dicts keyed by the column names the function reports. No write method. A statement run through
+    ``session()`` is sent ``read_only``, so the engine refuses a write there. ``read``/``query``/``query_one`` called
+    directly are not: the export's ``CALL db.*`` reads go that way and are not proven on the engine as read-only calls.
 
     Time bound, stated exactly (ENC-TSK-T85-0G): the client never retries (``total_max_attempts`` 1:
     in botocore ``max_attempts`` counts RETRIES, so a read timeout would run twice), each read times
@@ -775,8 +779,11 @@ class FunctionReadRepository(GraphRepository):
     def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
         params = dict(parameters or {})
         params.update(kwargs)
-        # read_only: the engine itself refuses a write statement (GRAPH.RO_QUERY), so there is no write path through here
-        body = self._invoke("query", graph=self._graph, cypher=query, params=params, read_only=True)
+        return self._rows(query, params)
+
+    def _rows(self, query: str, params: Dict[str, Any], *, read_only: bool = False) -> List[Dict[str, Any]]:
+        flags = {"read_only": True} if read_only else {}
+        body = self._invoke("query", graph=self._graph, cypher=query, params=params, **flags)
         if isinstance(body, dict) and body.get("error"):  # never an empty list for a refused or oversized read
             if body.get("error") == "reply_too_large":  # "payload size exceeded" is what the export reads to halve its page
                 raise GraphReplyTooLarge(f"graph function reply too large, payload size exceeded ({body.get('bytes')} bytes)")

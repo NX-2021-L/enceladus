@@ -92,6 +92,16 @@ class FunctionRepositoryComparisonTests(unittest.TestCase):
                 session.run("CREATE (n)")
         self.assertIs(client.events[0]["read_only"], True)
 
+    def test_only_the_session_reads_read_only(self):
+        client = _Client(reply={"header": ["v"], "rows": [[1]]})
+        repo = self._repo(client)
+        repo.read("CALL db.labels() YIELD label RETURN label")
+        repo.query_one("MATCH (n) RETURN count(n) AS v")
+        with repo.session() as session:
+            session.run("MATCH (n) RETURN n.record_id AS v", project_id="enceladus")
+        self.assertEqual([e.get("read_only") for e in client.events], [None, None, True])
+        self.assertEqual(client.events[-1]["params"], {"project_id": "enceladus"})
+
     def test_a_failure_names_its_type(self):
         def boom(*args, **kwargs):
             raise NotImplementedError
