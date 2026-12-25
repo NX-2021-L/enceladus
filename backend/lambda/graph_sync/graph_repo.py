@@ -700,6 +700,23 @@ def sink_from_env(wait_s: Optional[float] = None) -> Optional[Callable[..., None
     return lambda_invoke_sink(fn, graph, call_timeout_s=wait_s)
 
 
+class _FunctionReadSession:
+    """The session shape graph_query_api's readers use (``with repo.session() as s: s.run(text, **params)``), over
+    FunctionReadRepository.read: rows as plain dicts, the same bound and budget, no write path."""
+
+    def __init__(self, repo: "FunctionReadRepository") -> None:
+        self._repo = repo
+
+    def __enter__(self) -> "_FunctionReadSession":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+    def run(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
+        return self._repo.read(query, parameters, **kwargs)
+
+
 class FunctionReadRepository(GraphRepository):
     """Read-only repository over the in-network graph function (``op=query``), for comparing a
     second engine against the primary (ENC-TSK-T85-0D). ``query``/``query_one``/``read`` return
@@ -724,6 +741,8 @@ class FunctionReadRepository(GraphRepository):
         self._budget_s = float(budget_s)
         self._endpoint_url = endpoint_url
         self._t0: Optional[float] = None
+        self._cap_read = False
+        self._cap: Optional[int] = None
 
     def _invoke(self, op: str, **fields: Any) -> Dict[str, Any]:
         now = time.perf_counter()
@@ -750,12 +769,39 @@ class FunctionReadRepository(GraphRepository):
 
     last_response_bytes = 0
 
+    def session(self, **kwargs: Any) -> "_FunctionReadSession":
+        return _FunctionReadSession(self)
+
     def read(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Dict[str, Any]]:
         params = dict(parameters or {})
         params.update(kwargs)
-        body = self._invoke("query", graph=self._graph, cypher=query, params=params)
+        # read_only: the engine itself refuses a write statement (GRAPH.RO_QUERY), so there is no write path through here
+        body = self._invoke("query", graph=self._graph, cypher=query, params=params, read_only=True)
+        if isinstance(body, dict) and body.get("error"):  # never an empty list for a refused or oversized read
+            if body.get("error") == "reply_too_large":  # "payload size exceeded" is what the export reads to halve its page
+                raise GraphReplyTooLarge(f"graph function reply too large, payload size exceeded ({body.get('bytes')} bytes)")
+            raise GraphFunctionError(f"graph function error: {str(body.get('error'))[:300]}")
         header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
-        return [dict(zip(header, row)) for row in body.get("rows") or []]
+        rows = [dict(zip(header, row)) for row in body.get("rows") or []]
+        cap = self.result_cap() if len(rows) > 1 else None  # one row (the counts) is never a cut list: no extra call for it
+        if cap and len(rows) >= cap:
+            raise GraphResultCapReached(f"a read returned {len(rows)} rows, the engine's RESULTSET_SIZE ({cap}): it may be cut")
+        return rows
+
+    def result_cap(self) -> Optional[int]:
+        """RESULTSET_SIZE as FunctionEngine.result_cap reads it (health config, else GRAPH_FUNCTION_RESULT_CAP, else
+        10000; -1 or 0 = unlimited), asked once per repository."""
+        if not self._cap_read:
+            body = self._invoke("health", graph=self._graph)
+            try:
+                v = (body.get("config") or {}).get("RESULTSET_SIZE")
+                if v is None:
+                    v = os.environ.get("GRAPH_FUNCTION_RESULT_CAP", DEFAULT_RESULT_CAP)
+                v = int(v)
+            except (TypeError, ValueError):
+                v = DEFAULT_RESULT_CAP
+            self._cap, self._cap_read = (v if v > 0 else None), True
+        return self._cap
 
     def query(self, query: str, parameters: Optional[Dict[str, Any]] = None, **kwargs: Any) -> List[Any]:
         return self.read(query, parameters, **kwargs)

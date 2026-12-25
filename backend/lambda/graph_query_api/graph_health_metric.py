@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -218,8 +219,12 @@ def compare_fiedler_on_secondary(
             out["reason"] = "the first engine produced no value: " + str(primary.get("error"))[:200]
             return out
         out["primary"] = repr(float(primary["lambda2"]))
-        second = compute_fiedler_value(secondary_driver, project_id, query_laplacian_fn=query_laplacian_fn,
-                                       limit=limit, k=k)
+        started = time.perf_counter()
+        try:
+            second = compute_fiedler_value(secondary_driver, project_id, query_laplacian_fn=query_laplacian_fn,
+                                           limit=limit, k=k)
+        finally:
+            out["seconds"] = round(time.perf_counter() - started, 3)  # the second engine's time, also when it fails
         if not second.get("ok"):
             out["reason"] = "the second engine produced no value: " + str(second.get("error"))[:200]
             return out
@@ -231,7 +236,7 @@ def compare_fiedler_on_secondary(
             out["difference"] = repr(abs(a - b))
         return out
     except Exception as exc:  # noqa: BLE001 - includes SecondaryBudgetExceeded
-        out["reason"] = "comparison failed: " + str(exc)[:200]
+        out["reason"] = "comparison failed: " + (type(exc).__name__ + ": " + str(exc))[:200]
         return out
 
 
