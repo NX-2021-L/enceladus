@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.54",
+  "version": "2026-12-24.55",
   "updated_at": "2026-12-25T05:10:00Z",
-  "last_change_summary": "ENC-TSK-T87-0L (ENC-PLN-111 W2.5): the read comparison refuses a stale statement text. The Neo4j digest that neo4j_backup's read_compare mode writes now carries, per statement, text_sha256 (the sha256 of the statement text it was run with); the ops read-compare command refuses the run, naming the ids, when a statement's hash is missing (a digest of the old shape) or differs from the checkout's list, and never answers equal or differs for it. The read_compare mode logs its own '[READ-COMPARE] start' line (run id, event time) and one '[READ-COMPARE] success' line (run id, event time, the digest key, latest.json key, statement count; no row content); neither line can fail the invocation, and the response now also names latest_key. The gap report's [GAP-REPORT] line prints changed_after_export=0 when the comparison ran and counted none (unknown when it did not run), never None. No new resource, right, invoke or environment variable; gamma only.",
+  "last_change_summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13485,6 +13485,11 @@
       "version": "2026-12-24.54",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T87-0L (ENC-PLN-111 W2.5): the read comparison refuses a stale statement text. The Neo4j digest that neo4j_backup's read_compare mode writes now carries, per statement, text_sha256 (the sha256 of the statement text it was run with); the ops read-compare command refuses the run, naming the ids, when a statement's hash is missing (a digest of the old shape) or differs from the checkout's list, and never answers equal or differs for it. The read_compare mode logs its own '[READ-COMPARE] start' line (run id, event time) and one '[READ-COMPARE] success' line (run id, event time, the digest key, latest.json key, statement count; no row content); neither line can fail the invocation, and the response now also names latest_key. The gap report's [GAP-REPORT] line prints changed_after_export=0 when the comparison ran and counted none (unknown when it did not run), never None. No new resource, right, invoke or environment variable; gamma only."
+    },
+    {
+      "version": "2026-12-24.55",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check."
     }
   ]
 }

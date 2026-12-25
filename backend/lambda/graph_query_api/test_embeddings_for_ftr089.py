@@ -16,6 +16,7 @@ import base64
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,6 +27,15 @@ import lambda_function as lf  # noqa: E402
 def _b64url(payload: dict) -> str:
     raw = json.dumps(payload).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("utf-8").rstrip("=")
+
+
+def _payload_claims(token: str) -> dict:
+    """Test stand-in for the verifier: the payload of the test token (their tokens carry no real signature)."""
+    try:
+        payload = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except Exception:  # noqa: BLE001
+        raise ValueError("bad token")
 
 
 def _jwt(claims: dict) -> str:
@@ -63,6 +73,11 @@ def _vec(seed: float):
 
 class _EmbeddingsForTestBase(unittest.TestCase):
     def setUp(self):
+        # ENC-TSK-U99: claims count only from a VERIFIED token. These tests are about the tier gate, so the verifier is stubbed to
+        # read the payload of their test tokens; the real signature checks are in test_authenticate_verified_u99.
+        _p = patch.object(lf, "_verify_cognito_token", _payload_claims)
+        _p.start()
+        self.addCleanup(_p.stop)
         self._orig_driver = lf._get_neo4j_driver
         self._orig_key = lf.COORDINATION_INTERNAL_API_KEY
         lf.COORDINATION_INTERNAL_API_KEY = "test-internal-key"

@@ -360,7 +360,7 @@ jobs:
       - name: Graph caller unit suites (ENC-ISS-958)
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet boto3 numpy scipy pytest
+          python3 -m pip install --quiet boto3 numpy scipy pytest pyjwt "cryptography>=41,<44"
           export AWS_DEFAULT_REGION=us-west-2
           export PYTHONPATH="$PWD/backend/lambda/shared_layer/python:$PWD/backend/lambda/graph_sync"
           for d in graph_sync graph_query_api neo4j_backup prod_health_monitor graph_health_metrics titan_embedding_backfill; do
