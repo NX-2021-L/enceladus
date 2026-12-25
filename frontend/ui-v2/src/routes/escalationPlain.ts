@@ -24,7 +24,7 @@ export function askedOf(card: GateCard): string {
     return `Change how ${target} is closed${scalar(p.current_deploy_arc_type) ? ` from ${p.current_deploy_arc_type}` : ''} to ${p.new_deploy_arc_type}.`
   }
   if (type === 'delivery_lease' && scalar(p.repo)) return `Let ${scalar(p.session_id) ? p.session_id : 'the session'} deliver to ${p.repo} for ${target}.`
-  if (type === 'repo_add' && scalar(p.repo)) return `Add the ${p.private === true ? 'private ' : ''}repository ${p.repo}.`
+  if (type === 'repo_add' && scalar(p.repo)) return `Add the ${p.private === false ? 'public' : 'private'} repository ${p.repo}.`
   const calls = card.proposedCalls ?? []
   if (calls.length > 0) return `Run ${calls.map((c) => c.capability).join(', then ')}${isLink(target) ? '' : ` on ${target}`}.`
   if (card.candidates?.length) return `Choose one of ${card.candidates.length} answers.`
@@ -34,22 +34,47 @@ export function askedOf(card: GateCard): string {
 
 const quoted = (v: string | number | boolean) => (typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v))
 
-/** What the request itself does, by its kind; `known` are the fields these sentences already say. */
-function requestLines(card: Fields): { lines: string[]; known: string[] } {
+/** A field of the record as it is now: the hub's own reading, on the card next to what the request would make of it. */
+const nowIs = (card: Fields, field: string): unknown => (card.diff?.before as Fields | undefined)?.[field as keyof Fields]
+
+/**
+ * What the request itself does, by its kind; `known` are the payload fields these sentences say. A yes is given on them,
+ * so they say everything the hub's card does (coordination_api's diff, enceladus_shared/repo_add.py card_text).
+ */
+export function requestLines(card: Fields): { lines: string[]; known: string[] } {
   const p = payloadOf(card)
   const target = card.subject.record_id
   const type = card.mutation_type
   if (type === 'direct_state_override' && scalar(p.target_status)) {
-    return { lines: [`${target} is set to ${words(String(p.target_status))}, without the usual steps before it.`], known: ['target_status'] }
+    const fields = p.field_values !== null && typeof p.field_values === 'object' ? Object.entries(p.field_values) : []
+    const plain = fields.every(([, v]) => scalar(v))
+    return {
+      lines: [
+        `${target} is set to ${words(String(p.target_status))}, without the usual steps and proofs before it.`,
+        ...fields.flatMap(([key, v]) => (scalar(v) ? [`Its ${words(key)} is set to ${quoted(v)}.`] : [])),
+      ],
+      known: ['target_status', ...(plain ? ['field_values'] : [])],
+    }
   }
   if (type === 'deploy_arc_change' && scalar(p.new_deploy_arc_type)) {
-    return { lines: [`From then on ${target} is closed by the rules of ${p.new_deploy_arc_type}.`], known: ['new_deploy_arc_type', 'current_deploy_arc_type'] }
+    const named = p.current_deploy_arc_type
+    const read = nowIs(card, 'transition_type')
+    const from = scalar(read) ? read : named
+    return {
+      lines: [
+        `From then on ${target} is closed by the rules of ${p.new_deploy_arc_type}${scalar(from) ? `, no longer by those of ${from}` : ''}.`,
+        ...(scalar(named) && named !== from ? [`The request names ${named} as its rules today.`] : []),
+      ],
+      known: ['new_deploy_arc_type', 'current_deploy_arc_type'],
+    }
   }
   if (type === 'delivery_lease' && scalar(p.repo)) {
     const days = typeof p.ttl_days === 'number' ? p.ttl_days : 7
+    const holder = (nowIs(card, 'delivery_lease') as { session_id?: unknown } | null | undefined)?.session_id
     return {
       lines: [
-        `${scalar(p.session_id) ? p.session_id : 'The session'} may deliver to ${p.repo} for at most ${days} ${days === 1 ? 'day' : 'days'}.`,
+        `${scalar(p.session_id) ? p.session_id : 'The session'} may deliver to ${p.repo} for at most ${days} ${days === 1 ? 'day' : 'days'} from your approval. It ends sooner when the session ends or stands idle.`,
+        ...(scalar(holder) && holder !== p.session_id ? [`${holder} holds this now and loses it.`] : []),
         p.merge_when_green === true
           ? 'It may merge when all checks pass, without asking you each time. Never into production.'
           : 'It may not merge without asking you.',
@@ -58,12 +83,19 @@ function requestLines(card: Fields): { lines: string[]; known: string[] } {
     }
   }
   if (type === 'repo_add' && scalar(p.repo)) {
+    const open = p.private === false
     return {
       lines: [
-        `The ${p.private === false ? 'public' : 'private'} repository ${p.repo} is created at GitHub, or taken as it is if it exists.`,
-        p.tied_to_other_people === true ? 'Agents may not read its code.' : 'Agents may read its code.',
+        `The ${open ? 'public' : 'private'} repository ${p.repo} is created if it does not exist. One that exists is registered as it is.`,
+        ...(open ? ['Anyone on the internet can read it.'] : []),
+        p.tied_to_other_people === true
+          ? 'The request says it is tied to other people: agents may open and update pull requests there, but not read its code.'
+          : 'The request says it is not tied to other people: agents may read all its code, also what is already there, and open and update pull requests.',
+        'Merges there happen only on your word.',
+        'A new repository starts without branch rules or a deploy gate.',
+        ...(scalar(p.description) ? [`A new one is described as: ${p.description}`] : []),
       ],
-      known: ['repo', 'private', 'tied_to_other_people'],
+      known: ['repo', 'private', 'tied_to_other_people', 'description'],
     }
   }
   return { lines: [], known: [] }
@@ -86,7 +118,7 @@ export function effectsOf(card: GateCard, now?: number): string[] {
     if (scalar(value) && !known.includes(key)) out.push(`The ${words(key)} is set to ${quoted(value)}.`)
   }
   // Never let a short list pass for the whole request.
-  if (Object.values(payloadOf(card)).some((v) => v !== null && typeof v === 'object')) out.push('More is listed in the exact request below.')
+  if (Object.entries(payloadOf(card)).some(([key, v]) => v !== null && typeof v === 'object' && !known.includes(key))) out.push('More is listed in the exact request below.')
   const blast = card.blastRadius
   if (blast?.records) out.push(`${blast.records} ${blast.records === 1 ? 'record changes' : 'records change'}.`)
   if (blast?.irreversible || calls.some((c) => c.annotations?.destructiveHint || c.method === 'DELETE')) out.push('This cannot be undone.')
