@@ -91,6 +91,8 @@
           "owning_repository": "NX-2021-L/enceladus",
           "provenance": "UNKNOWN",
           "layer_name": "enceladus-shared",
+          "layer_arn": "arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16",
+          "declared_architecture": "arm64",
           "plane_state": {
             "prod": "PROVISIONED_ON_PLANE",
             "gamma": "PROVISIONED_ON_PLANE"
@@ -144,6 +146,8 @@
           "owning_repository": "NX-2021-L/enceladus",
           "provenance": "UNKNOWN",
           "layer_name": "enceladus-shared",
+          "layer_arn": "arn:aws:lambda:us-west-2:356364570033:layer:enceladus-shared:16",
+          "declared_architecture": "arm64",
           "plane_state": {
             "prod": "PROVISIONED_ON_PLANE",
             "gamma": "PROVISIONED_ON_PLANE"

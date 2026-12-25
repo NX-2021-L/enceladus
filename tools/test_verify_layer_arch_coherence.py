@@ -34,17 +34,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GATE = REPO_ROOT / "tools" / "verify_layer_arch_coherence.py"
 COMPUTE_REL = "infrastructure/cloudformation/02-compute.yaml"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import verify_shared_layer_version  # noqa: E402
+
+CLOSURE = Path(__file__).resolve().parents[1] / "infrastructure/component_dependency_closure.json"
 COMPUTE = REPO_ROOT / COMPUTE_REL
 
-# The AppConfig extension layer selector as it appears in the committed
-# template AFTER ENC-TSK-Q22 (DOC-5368FE6515ED FR-12, Phase D) literalized
-# it: a bare arm64-layer !Ref, no !If, no IsArm64. Architectures is ALSO
-# already a bare `- arm64` post-Q22 (was `!If [IsArm64, arm64, x86_64]`
-# under ENC-TSK-P40), so ENC-ISS-696's "collapse Architectures, forget the
-# AppConfig selector" shape can only be reproduced now by mutating the
-# selector back onto a reinstated, plane-bound IsArm64 -- see
-# _mutate_to_iss696.
-APPCFG_LAYER_REF = re.compile(r"^(\s*)- !Ref AppConfigExtensionLayerArnArm64\s*$", re.MULTILINE)
 
 
 def _load_gate_module():
@@ -88,7 +83,8 @@ class TestPositiveControl(unittest.TestCase):
         self.assertIn("[SUCCESS]", r.stdout)
 
     def test_out_of_scope_attachments_are_reported_not_silently_absorbed(self):
-        r = _run("--plane", "prod", "--offline", "--scope", "declared")
+        r = _run("--plane", "gamma",  # every prod attachment is declared now (ENC-TSK-T77-0F)
+                  "--offline", "--scope", "declared")
         self.assertIn("OUT OF SCOPE", r.stdout)
         self.assertIn("NOT passes", r.stdout)
 
@@ -96,96 +92,49 @@ class TestPositiveControl(unittest.TestCase):
 class TestNegativeControl(unittest.TestCase):
     """AC-5: reproduce ENC-ISS-696 exactly and require the gate to go red."""
 
+    # ENC-TSK-T77-0F: no prod function attaches the AppConfig extension any more,
+    # so the ENC-ISS-696 shape (an arm64/x86 disagreement between a function and a
+    # declared layer) is reproduced by flipping the functions under enceladus-shared.
     @staticmethod
-    def _mutate_to_iss696() -> str:
-        """Reproduce the ENC-ISS-696 shape against the POST-Q22 committed
-        template: Architectures is already a bare `- arm64` literal (Phase D
-        literalized it, so there is nothing left to collapse), while the
-        AppConfig extension selector is put BACK onto a plane-bound IsArm64
-        conditional -- i.e. the naive-collapse gap DOC-F3878E7260B6 section 3
-        described, just with the two literalization passes (Architectures
-        under ENC-TSK-P40/the cutover, the AppConfig selector under
-        ENC-TSK-Q22) landing at different times instead of together. On the
-        prod plane the reinstated selector then resolves to
-        AWS-AppConfig-Extension:147, which declares CompatibleArchitectures
-        ["x86_64"], against an arm64 function.
+    def _mutate_to_mismatch() -> str:
+        mutant = COMPUTE.read_text()
+        start = mutant.index("\n  TrackerMutationFunction:\n")
+        head, tail = mutant[:start], mutant[start:]
+        tail, n = re.subn(r"(Architectures:\s*\n\s*-\s*)[^\n]+", r"\1x86_64", tail, count=1)
+        assert n == 1, f"expected to flip exactly 1 function's architecture, flipped {n}"
+        return head + tail
 
-        ENC-TSK-P38 cutover / ENC-TSK-Q22 Phase D: the committed template no
-        longer declares IsArm64 at all, under which the historical ISS-696
-        condition (a selector whose condition is FALSE on prod, picking the
-        x86-declared extension against arm64 functions) is no longer
-        expressible. The mutant therefore reinstates the pre-cutover
-        plane-bound IsArm64 definition AND re-wraps the (now bare) AppConfig
-        selector !Ref in the old !If -- both in memory only -- so this
-        control keeps reproducing the exact ISS-696 shape and the gate must
-        keep biting on it."""
-        text = COMPUTE.read_text()
-        assert "IsArm64" not in text, (
-            "committed template unexpectedly still declares IsArm64 -- "
-            "ENC-TSK-Q22 Phase D literalization must have regressed"
-        )
-        mutant, m = re.subn(
-            r"(?m)^(\s*)IsGamma: !Not \[!Equals \[!Ref EnvironmentSuffix, \"\"\]\]\s*$",
-            r'\1IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]\n'
-            r'\1IsArm64: !Not [!Equals [!Ref EnvironmentSuffix, ""]]',
-            text,
-        )
-        assert m == 1, (
-            f"expected to reinstate exactly 1 pre-cutover IsArm64 definition "
-            f"right after IsGamma, reinstated {m}"
-        )
-        mutant, n = APPCFG_LAYER_REF.subn(
-            r"\1- !If [IsArm64, !Ref AppConfigExtensionLayerArnArm64, !Ref AppConfigExtensionLayerArnX86]",
-            mutant,
-        )
-        assert n == 32, f"expected to re-wrap 32 AppConfig layer selectors, re-wrapped {n}"
-        return mutant
-
-    def test_arm64_function_with_x86_declared_layer_fails_the_gate(self):
-        """ENC-TSK-Q22 changed WHY this goes red, not THAT it goes red. Phase D
-        retired component_dependency_closure.json's appconfig-extension-x86
-        entry (it was devops-governance-mart's only x86 dependency, and the
-        x86 branch it declared is unreachable now that every AppConfig
-        selector in the committed template is a bare arm64 !Ref) -- so
-        --scope declared can no longer resolve AWS-AppConfig-Extension:147's
-        architecture and attribute a per-function [FAIL] to it the way it did
-        pre-Q22. AC-7 (fails-closed count reconciliation) is what catches the
-        mutant instead: 32 functions carry a Layers attachment the reinstated
-        IsArm64 conditional routes through, the declared-scope closure
-        resolves zero of them, and a "zero attachments evaluated" run is
-        exactly the vacuous-pass shape AC-7 exists to refuse."""
-        mutant = self._mutate_to_iss696()
+    def _gate(self, plane: str, text: str):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "02-compute.yaml"
-            p.write_text(mutant)
-            r = _run("--plane", "prod", "--offline", "--scope", "declared", "--template", str(p))
+            p.write_text(text)
+            return _run("--plane", plane, "--offline", "--scope", "declared", "--template", str(p))
 
-        self.assertEqual(r.returncode, 1, f"gate did NOT go red on the ENC-ISS-696 condition:\n{r.stdout}")
-        fails = [l for l in r.stdout.splitlines() if l.startswith("[FAIL]")]
-        self.assertEqual(len(fails), 1, f"expected 1 fail-closed reconciliation [FAIL], got {len(fails)}:\n{r.stdout}")
-        self.assertIn("reconciliation", fails[0])
-        self.assertIn("vacuous pass", "\n".join(r.stdout.splitlines()))
+    def test_an_x86_function_under_an_arm64_layer_fails_on_both_planes(self):
+        mutant = self._mutate_to_mismatch()
+        for plane in ("prod", "gamma"):
+            r = self._gate(plane, mutant)
+            self.assertEqual(r.returncode, 1, f"{plane}: gate did NOT go red:\n{r.stdout}")
+            fails = [l for l in r.stdout.splitlines() if l.startswith("[FAIL]")]
+            self.assertTrue(fails, r.stdout)
+            self.assertIn("devops-tracker-mutation-api", r.stdout)
 
-        # Still ATTRIBUTED: the AppConfig extension is why nothing resolved.
-        self.assertIn("AWS-AppConfig-Extension:147", r.stdout)
-        self.assertIn("reconciliation error", r.stdout)
+    def test_a_run_that_settles_nothing_fails_closed(self):
+        """AC-7: layers present, none declared -- a vacuous pass must be refused."""
+        mutant = COMPUTE.read_text().replace("layer:enceladus-shared:16", "layer:enceladus-shared:999999")
+        r = self._gate("prod", mutant)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("vacuous pass", r.stdout)
+
+    def test_the_closure_declares_the_pinned_shared_layer(self):
+        pinned = verify_shared_layer_version.CANONICAL_SHARED_LAYER_ARN
+        self.assertIn(pinned, CLOSURE.read_text(), "bump layer_arn in component_dependency_closure.json with the pin")
 
     def test_the_negative_control_leaves_the_working_tree_untouched(self):
         """The mutation is in-memory only; the committed template must be unchanged."""
         before = COMPUTE.read_text()
-        self._mutate_to_iss696()
+        self._mutate_to_mismatch()
         self.assertEqual(COMPUTE.read_text(), before)
-
-    def test_gamma_is_unaffected_by_the_same_mutation(self):
-        """Gamma already renders arm64 and already selects the -Arm64 extension, so the
-        same mutation is a no-op there. If this ever fails, the mutation is hitting
-        something other than the prod-plane conflation it is meant to model."""
-        mutant = self._mutate_to_iss696()
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "02-compute.yaml"
-            p.write_text(mutant)
-            r = _run("--plane", "gamma", "--offline", "--scope", "declared", "--template", str(p))
-        self.assertEqual(r.returncode, 0, f"gamma should be unaffected:\n{r.stdout}")
 
 
 class TestFailsClosed(unittest.TestCase):

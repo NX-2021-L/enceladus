@@ -75,14 +75,32 @@
 .pl-dur { display: none; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--text-dim); text-align: right; }
 .pl-track { position: relative; height: 100%; min-width: 0; }
 .pl-track span { position: absolute; top: 50%; }
+/* below 560 px the 134 px label holds the toggle and the tally; the parent ID would only be clipped, so it waits for 560 */
+.pl-wave .pl-lab .enc-record-link-copyable { display: none; }
+/* below 560 px a long tag (a task ID) gives way, from its start so that its end stays readable, and the pie and tally stay whole;
+   these rules come before the width blocks: a later rule of equal weight would win over them at every width */
+.pl-wave .pl-toggle { flex: 0 1 auto; min-width: 0; }
+.pl-wave .pl-wtag { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
+/* a tag that is a task ID has its copy button here too (ENC-FTR-151): the row's gaps close up, so that the end of the ID stays readable */
+.pl-wave[data-tag-id="true"] .pl-lab { gap: 3px; }
+.pl-wave[data-tag-id="true"] .pl-toggle { gap: 2px; }
+.pl-wave[data-tag-id="true"] .pl-wtag { padding: 0 2px; }
+.pl-wave[data-tag-id="true"] .pl-chev { margin: 0 -3px 0 -2px; } /* the empty sides of the icon */
 @container (min-width: 560px) {
   .pl-lanes { --pl-label: 250px; }
   .pl-ttl { display: block; }
   .pl-wave .pl-lab .enc-record-link-copyable { display: inline-flex; }
+  .pl-wave .pl-lab .enc-record-link-copyable .enc-id { display: none; } /* the button alone: with the ID there is no room for the title */
+  .pl-wave .pl-toggle { flex: none; }
+  .pl-wave[data-tag-id="true"] .pl-lab { gap: 7px; }
+  .pl-wave[data-tag-id="true"] .pl-toggle { gap: 6px; }
+  .pl-wave[data-tag-id="true"] .pl-wtag { padding: 0 5px; }
+  .pl-wave[data-tag-id="true"] .pl-chev { margin: 0; }
 }
 @container (min-width: 880px) {
   .pl-lanes { --pl-label: 360px; --pl-dur: 128px; --pl-dur-gut: 10px; }
   .pl-row { grid-template-columns: var(--pl-label) minmax(0, 1fr) var(--pl-dur); }
+  .pl-wave .pl-lab .enc-record-link-copyable .enc-id { display: inline; }
   .pl-dur { display: grid; grid-template-columns: 1fr 1fr; column-gap: var(--space-2); }
   .pl-tally--lab { display: none; }
 }
@@ -105,13 +123,15 @@
       over the row; the record link sits above it ─────────────── */
 .pl-wave { height: 30px; margin-top: var(--space-2); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--text-dim) 7%, transparent); box-shadow: inset 3px 0 0 var(--text-dim); }
 .pl-wave .pl-ttl { color: var(--text); }
-/* below 560 px the 134 px label holds the toggle and the tally; the parent ID would only be clipped, so it waits for 560 */
-.pl-wave .pl-lab .enc-record-link-copyable { display: none; }
 .pl-toggle { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .pl-toggle::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
 .pl-chev { flex: none; width: 12px; height: 12px; color: var(--text-dim); opacity: .7; transition: transform var(--dur-base) var(--ease-orbit); }
 .pl-toggle[aria-expanded="true"] .pl-chev { transform: rotate(90deg); }
 .pl-wtag { flex: none; padding: 0 5px; border: 1px solid color-mix(in srgb, var(--text-dim) 45%, transparent); border-radius: var(--radius-xs); font-family: var(--font-mono); font-size: var(--text-2xs); line-height: 1.4; color: var(--text-dim); }
+/* ENC-TSK-V12 (io): the share of closed tasks as a pie, in the colours of the wave's window: blue while open, green when all are closed */
+.pl-pie { flex: none; width: 14px; height: 14px; color: var(--status-active-dot); }
+.pl-pie[data-complete="true"] { color: var(--status-done-dot); }
+.pl-pie:not([data-complete="true"]) .pl-pie__ring { stroke: var(--text-dim); }
 .pl-tally { flex: none; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--text-dim); }
 .pl-tally[data-complete="true"] { color: var(--status-done-text); }
 
@@ -130,7 +150,7 @@
 /* ── Task row (P-3): 26 px, no border, no padding; hover and focus are the only highlight */
 .pl-task { transition: background-color var(--dur-fast) var(--ease-orbit); }
 .pl-task:hover, .pl-task:focus-within { background: color-mix(in srgb, var(--text) 7%, transparent); }
-.pl-task .enc-id { font-size: var(--text-xs); }
+.pl-task .enc-id, .pl-wave .enc-id { font-size: var(--text-xs); }
 
 /* ── Task marks: ring, wait line, bar, dot ─────────────────── */
 .pl-c { width: 8px; height: 8px; margin-left: -4px; transform: translateY(-50%); border: 1.5px solid var(--text); border-radius: 50%; background: var(--surface); }

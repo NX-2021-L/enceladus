@@ -134,6 +134,35 @@ class PreDeployTransitionTests(unittest.TestCase):
         del live[self.callers[0]]
         self.assertTrue(self.judge("neo4j", live, missing=[self.callers[0]])[0])
 
+    def flipped(self, *names):
+        live = self.live("dual-write")
+        for n in names:
+            live[n] = {"env": {"GRAPH_ENGINE": "falkordb", "FALKORDB_FUNCTION_NAME": "f", "GRAPH_DUAL_WRITE_GRAPH": "g"}, "layers": [LAYER]}
+        return live
+
+    def test_readers_flipped_to_falkordb_pass_while_the_writer_is_at_dual_write(self):
+        readers = [n for n in self.callers if n != G.GAMMA_GRAPH_WRITER]
+        self.assertEqual(len(readers), 4)
+        for some in (readers[:1], readers):
+            for declared in ("neo4j", "dual-write"):
+                f, line = self.judge(declared, self.flipped(*some))
+                self.assertEqual(f, [], (declared, some))
+                self.assertIn("readers_at_falkordb=" + ",".join(sorted(some)), line)
+        self.assertTrue(self.judge("neo4j", self.flipped(readers[0]), pre=False)[0])
+
+    def test_no_other_mix_passes(self):
+        readers = [n for n in self.callers if n != G.GAMMA_GRAPH_WRITER]
+        self.assertTrue(self.judge("neo4j", self.flipped(G.GAMMA_GRAPH_WRITER))[0])  # writer ahead of the readers
+        live = self.flipped(readers[0])
+        live[readers[1]] = {"env": {}, "layers": []}  # neo4j next to falkordb
+        self.assertTrue(self.judge("neo4j", live)[0])
+        live = self.flipped(readers[0])
+        del live[readers[0]]["env"]["GRAPH_DUAL_WRITE_GRAPH"]
+        self.assertTrue(self.judge("neo4j", live)[0])
+        live = self.flipped(readers[0])
+        live[self.others[0]] = {"env": {"GRAPH_ENGINE": "falkordb"}, "layers": []}
+        self.assertTrue(self.judge("neo4j", live)[0])
+
     def test_production_is_as_strict_as_ever_in_every_mode(self):
         exp = {"gamma": "neo4j", "prod": "neo4j"}
         for pre in (True, False):

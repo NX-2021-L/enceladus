@@ -556,11 +556,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        # ENC-TSK-F63 AC-1: AppConfig extension layer (arch-conditional)
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -665,9 +660,15 @@ Resources:
             - !Ref "AWS::NoValue"
           # ENC-TSK-F63 AC-1: AppConfig extension env vars (feature flag polling)
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
+          # ENC-TSK-T77-0F: flags are these settings, equal to both planes' AppConfig profiles
+          # (feature-flags versions 2 and 6). Switching one takes a release.
+          ENABLE_CLAUDE_HEADLESS: "true"
+          ENABLE_COMPONENT_PROPOSAL: "true"
+          ENABLE_CONTEXT_NODES: "true"
+          ENABLE_HANDOFF_PRIMITIVE: "true"
+          ENABLE_LESSON_PRIMITIVE: "true"
+          ENABLE_MCP_GOVERNANCE_PROMPT: "true"
+          ENABLE_TYPED_RELATIONSHIPS: "true"
           # ENC-TSK-K02 / FTR-084 Ph2: intent-classifier training loop (weekly EventBridge).
           # TRAINING_HARD_DISABLED=1 is the ISS-465-style kill switch — installed before
           # the first scheduled run; io clears to "0" to enable mutations.
@@ -747,10 +748,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           # DVP-TSK-B36: the plane's own MCP Function URL (verified 2026-10-14: the runner key answers 200 with a
@@ -780,12 +777,13 @@ Resources:
           AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
           CHECKOUT_TOKENS_TABLE: !Sub "enceladus-checkout-tokens${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
+          # ENC-TSK-T77-0F: flags are fixed settings; switching one takes a release. These three are gamma only.
+          ENABLE_ID_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
+          ENABLE_LIFECYCLE_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
+          ENABLE_SCORING_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
           # ENC-TSK-H46: the Lifecycle Service to invoke when enable_lifecycle_service_extraction
-          # is ON. The flag itself lives in AppConfig (independently toggleable); it defaults OFF
-          # so this var is inert until the flag is flipped — a zero-behavior-change deploy.
+          # is ON (ENABLE_LIFECYCLE_SERVICE above); it defaults OFF,
+          # so this var is inert until the setting is on — a zero-behavior-change deploy.
           LIFECYCLE_SERVICE_FUNCTION: !Sub "enceladus-lifecycle-service${EnvironmentSuffix}"
           # ENC-TSK-L06 / B63 Ph2 AC-6: the ID Service to invoke when
           # enable_id_service_extraction is ON. Inert until the (default-OFF) flag is
@@ -854,10 +852,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1362,10 +1356,6 @@ Resources:
       Role: !GetAtt ProjectServiceRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1425,10 +1415,6 @@ Resources:
       Role: !GetAtt FeedQueryRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1484,10 +1470,6 @@ Resources:
       Role: !GetAtt CoordinationMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1531,10 +1513,6 @@ Resources:
       Role: !GetAtt DeployIntakeRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -1599,10 +1577,6 @@ Resources:
       Role: !GetAtt ReferenceSearchRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1653,11 +1627,9 @@ Resources:
       # ENC-TSK-T63-0F: auth_refresh mints no GitHub credential (ENC-TSK-T62 removed
       # the browser token route) and imports nothing from enceladus_shared, so the
       # shared layer, the GITHUB_* variables and the App-key grant are gone.
-      Layers:
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
+      # It reads no flag (ENC-TSK-T77-0B): the list is empty on purpose, so an update detaches
+      # the live layer; CloudFormation refuses a key without a value.
+      Layers: []
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1720,10 +1692,6 @@ Resources:
       Role: !GetAtt DeployOrchestratorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -1778,10 +1746,6 @@ Resources:
       Role: !GetAtt DeployFinalizeRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -1838,10 +1802,6 @@ Resources:
       Role: !GetAtt DeployDecideRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
@@ -1894,10 +1854,6 @@ Resources:
       Role: !GetAtt DeployParityValidatorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DEPLOY_TABLE: !Sub "devops-deployment-manager${EnvironmentSuffix}"
@@ -1985,10 +1941,6 @@ Resources:
       Description: Event-driven mobile feed publisher triggered by DynamoDB Streams via SQS FIFO
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           # DVP-TSK-B09 (isolation W4c): writer-first phase -- writes go to the content bucket AND the legacy bucket,
@@ -2085,10 +2037,6 @@ Resources:
       Role: !GetAtt GovernanceAuditRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
@@ -2128,10 +2076,6 @@ Resources:
       Role: !GetAtt DocPrepRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -2176,10 +2120,6 @@ Resources:
       Role: !GetAtt BedrockActionsRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -2227,10 +2167,6 @@ Resources:
       Role: !GetAtt ChangelogApiRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -2430,10 +2366,6 @@ Resources:
       Role: !GetAtt GraphSyncRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
@@ -2570,10 +2502,8 @@ Resources:
       Role: !GetAtt GraphQueryApiRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
+        # ENC-TSK-T77: no AppConfig extension layer. energy_function.py and corroboration.py read localhost:2772 only when
+        # *_FUNCTION_APPCONFIG_CONFIGURATION is set (it is set on neither plane) and fall back to {} otherwise; re-attach with that setting.
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
@@ -2685,10 +2615,6 @@ Resources:
       Role: !GetAtt ConvergenceTelemetryRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           CONVERGENCE_TABLE: !Sub "enceladus-convergence-telemetry${EnvironmentSuffix}"
@@ -2747,10 +2673,6 @@ Resources:
       Role: !GetAtt Neo4jBackupRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
@@ -2803,10 +2725,6 @@ Resources:
       Role: !GetAtt MemoryConsolidationRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -2876,10 +2794,6 @@ Resources:
       Role: !GetAtt HandoffConsolidationEngineRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           PROJECT_ID: enceladus
@@ -2942,10 +2856,6 @@ Resources:
       Role: !GetAtt UnlearningRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENTS_TABLE: !Sub "documents${EnvironmentSuffix}"
@@ -3017,10 +2927,6 @@ Resources:
       Role: !GetAtt EnvDriftAuditorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           TRACKER_API_BASE: https://8nkzqkmxqc.execute-api.us-west-2.amazonaws.com/api/v1/tracker
@@ -3748,10 +3654,6 @@ Resources:
       Role: !GetAtt GraphHealthMetricsRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
@@ -3845,10 +3747,6 @@ Resources:
       Role: !GetAtt PercolationMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           GRAPH_QUERY_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/tracker/graphsearch"
@@ -3946,10 +3844,6 @@ Resources:
       Role: !GetAtt CorpusEntropyEngineRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           TRACKER_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/tracker"
@@ -4065,10 +3959,6 @@ Resources:
       Role: !GetAtt CorpusEntropyGdmpRemediationRole.Arn
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           DOCUMENT_API_BASE: !Sub "https://enceladus-gamma.jreese.net/api/v1/documents"
@@ -4302,6 +4192,9 @@ Resources:
       Threshold: 0.1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # SQS -> Lambda Event Source Mappings
@@ -9090,11 +8983,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        # ENC-TSK-F63 AC-1: AppConfig extension layer (arm64)
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -9158,10 +9046,7 @@ Resources:
           ENCELADUS_CHANGELOG_API_BASE: https://enceladus-gamma.jreese.net/api/v1/changelog
           ENCELADUS_GITHUB_API_BASE: https://enceladus-gamma.jreese.net/api/v1/github
           ENCELADUS_GRAPH_QUERY_API_BASE: https://enceladus-gamma.jreese.net/api/v1/tracker/graphsearch
-          # ENC-TSK-F63 AC-1 / ENC-ISS-313 H02 audit: flags are migrating to AppConfig, but the
-          # AppConfig application/environment are not yet provisioned on this stack (IDs empty),
-          # so these ENABLE_* remain as the appconfig_flags.flag() env_fallback to keep gamma's
-          # live features on. AppConfig takes precedence automatically once populated.
+          # ENC-TSK-T77-0F: flags are these settings (gamma values); switching one takes a release.
           ENABLE_CLAUDE_HEADLESS: "true"
           ENABLE_COMPONENT_PROPOSAL: "true"
           ENABLE_CONTEXT_NODES: "true"
@@ -9169,13 +9054,6 @@ Resources:
           ENABLE_LESSON_PRIMITIVE: "true"
           ENABLE_TYPED_RELATIONSHIPS: "true"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
-          # ENC-TSK-J31 / ENC-ISS-462: this function is a GAMMA function but is prod-stack-owned
-          # (Condition: IsProduction, H29/ISS-386 name-collision guard), so it inherits the PROD
-          # stack's AppConfigApplicationId param. Hardcode the GAMMA AppConfig ids so a prod compute
-          # deploy sets it to read gamma feature-flags (enceladus-feature-flags-gamma), not prod's.
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, "fhhcl7m", !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, "zecfu42", !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
       Tags:
         - Key: Project
           Value: enceladus
@@ -9638,6 +9516,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # Recompute-failure alarm — the canonical record cannot rotate if the
   # storage-event recompute Lambda is erroring.
@@ -9659,6 +9540,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # The drift-checker itself failing is a blind-spot — alarm on its errors too.
   GovernanceDriftCheckErrorsAlarm:
@@ -9679,6 +9563,9 @@ Resources:
       Threshold: 1
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
+      AlarmActions:
+        - Fn::ImportValue:
+            Fn::Sub: ${DataStackName}-DeadLetterTopicArn
 
   # ---------------------------------------------------------------------------
   # ENC-PLN-068 / DOC-BDDE755DB874 — Rhythm Cycle (gamma only)

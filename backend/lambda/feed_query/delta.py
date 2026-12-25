@@ -167,6 +167,81 @@ def query_version_delta(
     return items, tombstones, latest, truncated
 
 
+def query_version_rows(
+    ddb: Any,
+    table_name: str,
+    since: int,
+    *,
+    page_cap: int = MAX_DELTA_ITEMS,
+    max_calls: int = 4,
+) -> Tuple[List[Dict[str, Any]], int, bool]:
+    """Index rows only, no hydration (ENC-TSK-V04): (rows, latest_version_seq, more).
+
+    ``rows`` are plain dicts (project_id, record_id, record_type, item_id, version_seq as int, and for a
+    tombstone row target_project_id, target_record_id, target_record_type). The query walks version_seq
+    ascending, ``page_cap`` rows per call and at most ``max_calls`` calls; ``more`` is True when rows are
+    still left after that (the caller then falls back to a full build). A failed call raises: a refresh
+    that read only part of the changes must not move its mark."""
+    rows: List[Dict[str, Any]] = []
+    latest = int(since)
+    cursor = int(since)
+    cap = max(1, int(page_cap))
+    for _ in range(max(1, int(max_calls))):
+        resp = ddb.query(
+            TableName=table_name,
+            IndexName=VERSION_SEQ_INDEX,
+            KeyConditionExpression="feed_scope = :scope AND version_seq > :since",
+            ExpressionAttributeValues={":scope": {"S": FEED_SCOPE}, ":since": {"N": str(cursor)}},
+            ProjectionExpression="project_id, record_id, record_type, item_id, version_seq, "
+            "target_project_id, target_record_id, target_record_type, updated_at",
+            ScanIndexForward=True,
+            Limit=cap,
+        )
+        items = resp.get("Items", [])
+        for item in items:
+            try:
+                seq = int(_ddb_str(item, "version_seq"))
+            except (TypeError, ValueError):
+                continue
+            latest = max(latest, seq)
+            cursor = max(cursor, seq)
+            rows.append(
+                {
+                    "project_id": _ddb_str(item, "project_id"),
+                    "record_id": _ddb_str(item, "record_id"),
+                    "record_type": _ddb_str(item, "record_type"),
+                    "item_id": _ddb_str(item, "item_id"),
+                    "version_seq": seq,
+                    "target_project_id": _ddb_str(item, "target_project_id"),
+                    "target_record_id": _ddb_str(item, "target_record_id"),
+                    "target_record_type": _ddb_str(item, "target_record_type"),
+                    "updated_at": _ddb_str(item, "updated_at"),
+                }
+            )
+        if len(items) < cap and not resp.get("LastEvaluatedKey"):
+            return rows, latest, False
+    return rows, latest, True
+
+
+def top_version_seq(ddb: Any, table_name: str) -> int:
+    """Highest version_seq in the index (one Query, descending, Limit 1); 0 for an empty index."""
+    resp = ddb.query(
+        TableName=table_name,
+        IndexName=VERSION_SEQ_INDEX,
+        KeyConditionExpression="feed_scope = :scope",
+        ExpressionAttributeValues={":scope": {"S": FEED_SCOPE}},
+        ProjectionExpression="version_seq",
+        ScanIndexForward=False,
+        Limit=1,
+    )
+    for item in resp.get("Items", []):
+        try:
+            return int(_ddb_str(item, "version_seq"))
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
 def query_document_delta(
     documents: Sequence[Mapping[str, Any]],
     since: int,
