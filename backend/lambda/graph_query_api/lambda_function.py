@@ -3852,6 +3852,14 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
     edges: List[Dict[str, str]] = []
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
+    # ENC-TSK-T87-0O: on the function-backed engine a page of its row limit or more raises (the engine would cut it silently),
+    # so the page is one row below the limit and the reply says which size was used. Neo4j: nothing changes.
+    _adj_engine = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    limit_requested = limit
+    if _adj_engine is not None:
+        _adj_cap = _adj_engine.result_cap()
+        if _adj_cap and limit >= _adj_cap:
+            limit = _adj_cap - 1
     with _graph_repo.as_repository(driver).session() as session:
         if offset == 0:
             node_count = int(
@@ -3894,21 +3902,29 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
         "summary": f"Adjacency page for {project_id}: {returned} edges (offset {offset}, has_more={has_more})",
         "query_cypher": "adjacency",
     }
+    if limit != limit_requested:
+        result["limit_requested"] = limit_requested
+        result["page_clamped"] = True
     if node_count is not None:
         result["node_count"] = node_count
         result["edge_count"] = edge_count
         result["spurious_attractor_rate"] = _recent_spurious_attractor_rate(project_id)
         try:
             import flow_weight_entropy as _fwe
-            with _graph_repo.as_repository(driver).session() as entropy_session:
-                entropy_info = _fwe.compute_from_session(entropy_session, project_id)
+            if _adj_engine is not None:  # ENC-TSK-T87-0O: paged below the engine's row limit
+                entropy_info = _fwe.compute_from_engine(_adj_engine, project_id)
+            else:
+                with _graph_repo.as_repository(driver).session() as entropy_session:
+                    entropy_info = _fwe.compute_from_session(entropy_session, project_id)
             result.update(entropy_info)
-        except Exception:  # noqa: BLE001 — enrichment must never break adjacency reads
+        except Exception as exc:  # noqa: BLE001 — enrichment must never break adjacency reads
             logger.warning(
                 "[WARNING] flow_weight_entropy enrichment failed project_id=%s",
                 project_id,
                 exc_info=True,
             )
+            # ENC-TSK-T87-0O: the reply says why the two fields are missing, not only the log
+            result["flow_weight_entropy_unavailable"] = f"{type(exc).__name__}: {str(exc)[:200]}"
     return result
 # ---------------------------------------------------------------------------
 # ENC-FTR-095 / ENC-TSK-I90: Sheaf Laplacian H1 inconsistency detection
