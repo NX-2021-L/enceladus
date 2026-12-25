@@ -119,11 +119,11 @@ on:
         default: "none"
         options: [none, vecf32, plain, skip]
       flow_weight_mode:
-        description: "ops, compare-graphs only: strict (default) = the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences (a load against the export it was loaded from); info = the count is printed and does not decide (the nightly comparison during dual-write). Any other command refuses a value other than strict"
+        description: "ops, compare-graphs: strict (default) = the flow-weight properties (flow_weight, last_watermark_epoch_ms, last_refresh) must read 0 differences (a load against the export it was loaded from); info = the count is printed and does not decide (the nightly comparison during dual-write). repair-from-export only: repair = run ONLY the flow-weight repair (ENC-TSK-T87-0M: sets flow_weight on existing relationships and the FlowWeightMeta watermark from the export; dry_run true reports, false writes; refused after a refresh cycle). Any other command refuses a value other than strict, and compare-graphs refuses repair"
         type: choice
         required: false
         default: "strict"
-        options: [strict, info]
+        options: [strict, info, repair]
       switch_time:
         description: "ops, repair-from-export only: when dual-write was switched on, UTC, YYYYMMDDTHHMMSSZ (the form of an export's run_ts). A repair that WRITES needs it and is refused when the export started earlier; a dry run with it prints whether the export starts after the switch. Any other command refuses a value here"
         type: string
@@ -629,7 +629,7 @@ jobs:
         run: |
           set -euo pipefail
           [ "${VECTORS}" != "none" ] || VECTORS=""
-          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs|repair-from-export) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (got '${COMMAND}')"; exit 1 ;; esac
+          case "${COMMAND}" in probe|statement-run|export-load|ensure-vector-indexes|empty-graph|ensure-indexes|compare-graphs|repair-from-export|read-compare) ;; *) echo "::error::command must be probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export or read-compare (got '${COMMAND}')"; exit 1 ;; esac
           printf '%s' "${GRAPH}" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || { echo "::error::graph must be 1 to 64 characters of letters, digits, dot, underscore or dash"; exit 1; }
           if [ "${COMMAND}" = "export-load" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${VECTORS}" ]; then
             echo "::error::a real export-load needs vectors (vecf32, plain or skip); the dry run reports the embeddings first"; exit 1
@@ -640,8 +640,17 @@ jobs:
           if [ "${COMMAND}" = "ensure-vector-indexes" ] && [ "${DRY_RUN}" = "true" ]; then
             echo "::error::ensure-vector-indexes writes the vector indexes and has no dry run; set dry_run to false to run it, or choose another command"; exit 1
           fi
-          if [ "${COMMAND}" != "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ]; then
-            echo "::error::flow_weight_mode applies to compare-graphs only; it would be ignored for ${COMMAND}, so a value other than strict is refused"; exit 1
+          if [ "${COMMAND}" != "compare-graphs" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ]; then
+            echo "::error::flow_weight_mode applies to compare-graphs (strict or info) and repair-from-export (repair) only; it would be ignored for ${COMMAND}, so a value other than strict is refused"; exit 1
+          fi
+          if [ "${COMMAND}" = "compare-graphs" ] && [ "${FLOW_WEIGHT_MODE:-}" = "repair" ]; then
+            echo "::error::flow_weight_mode repair is for repair-from-export; compare-graphs takes strict or info"; exit 1
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "strict" ] && [ "${FLOW_WEIGHT_MODE:-}" != "repair" ]; then
+            echo "::error::flow_weight_mode for repair-from-export is repair (the flow-weight repair) or left at strict; info is for compare-graphs"; exit 1
+          fi
+          if [ "${FLOW_WEIGHT_MODE:-}" = "repair" ] && { [ -n "${SWITCH_TIME:-}" ] || [ -n "${UPDATES_DIGEST:-}" ]; }; then
+            echo "::error::the flow-weight repair uses neither switch_time nor updates_digest; they would be ignored, so they are refused"; exit 1
           fi
           if [ "${COMMAND}" != "repair-from-export" ] && [ -n "${SWITCH_TIME:-}" ]; then
             echo "::error::switch_time applies to repair-from-export only; it would be ignored for ${COMMAND}, so it is refused"; exit 1
@@ -656,7 +665,7 @@ jobs:
           if [ -n "${SWITCH_TIME:-}" ]; then
             printf '%s' "${SWITCH_TIME}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "::error::switch_time must be UTC as YYYYMMDDTHHMMSSZ"; exit 1; }
           fi
-          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${SWITCH_TIME:-}" ]; then
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${DRY_RUN}" != "true" ] && [ -z "${SWITCH_TIME:-}" ] && [ "${FLOW_WEIGHT_MODE:-}" != "repair" ]; then
             echo "::error::a repair-from-export that writes needs switch_time (when dual-write was switched on)"; exit 1
           fi
           if [ "${COMMAND}" != "empty-graph" ] && [ "${COMMAND}" != "repair-from-export" ] && [ -n "${CONFIRM_GRAPH}" ]; then
@@ -701,6 +710,9 @@ jobs:
           fi
           if [ "${COMMAND}" = "compare-graphs" ] && [ -n "${FLOW_WEIGHT_MODE:-}" ]; then
             args+=(--flow-weight-mode "${FLOW_WEIGHT_MODE:-}")
+          fi
+          if [ "${COMMAND}" = "repair-from-export" ] && [ "${FLOW_WEIGHT_MODE:-}" = "repair" ]; then
+            args+=(--flow-weights)
           fi
           if [ "${COMMAND}" = "ensure-indexes" ] && [ "${DRY_RUN}" != "true" ]; then
             args+=(--apply)
