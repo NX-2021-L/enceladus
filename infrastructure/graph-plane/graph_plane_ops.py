@@ -1161,6 +1161,25 @@ VECTOR_TOPK_INDEX_READ = ("MATCH (n:`{label}` {{record_id: $rid, project_id: $pi
 VECTOR_TOPK_INDEXES = "CALL db.indexes()"
 
 
+def reader_neighbors_statement(label: str = "Task") -> str:
+    """The function engine's neighbour statement AS THE READER SENDS IT (graph_repo.NEIGHBORS_PAGE_QUERY, after ENC-ISS-A36), narrowed to one node by
+    replacing only its page border; a copy here would keep measuring an old shape."""
+    graph_repo = _seam_modules()[0]
+    border = "n.record_id > $after AND n.record_id <= $last"
+    text = graph_repo.NEIGHBORS_PAGE_QUERY
+    if border not in text:
+        raise RuntimeError("graph_repo.NEIGHBORS_PAGE_QUERY no longer has the page border this check narrows: the check must be updated")
+    return text.format(label=label, prop="embedding").replace(border, "n.record_id = $rid")
+
+
+def reader_vector_search(label: str, k: int) -> Tuple[str, int]:
+    """The statement and the candidate count of the function engine's vector_search (graph_repo.vector_search_statement), with the project and
+    superseded filters the hybrid ranks use."""
+    graph_repo = _seam_modules()[0]
+    statement, fetch = graph_repo.vector_search_statement(label, "embedding", True, True, "record_id")
+    return statement, fetch(k)
+
+
 def _unit_vector(v: Any) -> Optional[List[float]]:
     try:
         xs = [float(x) for x in v]
@@ -1192,13 +1211,15 @@ def _topk_sample(units: Dict[str, List[float]], threshold: float, k: int, pool: 
     return classes
 
 
-def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: float, k: int) -> Dict[str, Any]:
-    """Overlap of the neighbours at the threshold, the lowest score of each list, and the score difference per common pair."""
-    e = {r: sc for r, sc in exact[:k] if sc >= threshold}
-    o = {r: sc for r, sc in other[:k] if sc >= threshold}
+def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: Optional[float], k: int) -> Dict[str, Any]:
+    """Overlap of the neighbours at the threshold (all k with threshold None), the share of the exact list found, the lowest score of each
+    list, and the score difference per common pair."""
+    e = {r: sc for r, sc in exact[:k] if threshold is None or sc >= threshold}
+    o = {r: sc for r, sc in other[:k] if threshold is None or sc >= threshold}
     common = set(e) & set(o)
     diffs = [abs(e[r] - o[r]) for r in common]
-    return {"exact_n": len(e), "index_n": len(o), "common": len(common), "missing": len(set(e) - set(o)), "extra": len(set(o) - set(e)),
+    return {"exact_n": len(e), "index_n": len(o), "common": len(common), "share_found": round(len(common) / len(e), 4) if e else None,
+            "missing": len(set(e) - set(o)), "extra": len(set(o) - set(e)),
             "lowest_exact": round(min(e.values()), 6) if e else None, "lowest_index": round(min(o.values()), 6) if o else None,
             "max_score_diff": round(max(diffs), 6) if diffs else None}
 
@@ -1233,16 +1254,25 @@ def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "encel
         return out
     sample = _topk_sample(units, threshold, k, pool, per_class)
     index_q = VECTOR_TOPK_INDEX_READ.format(label=lab)
+    reader_q = reader_neighbors_statement(lab)
+    vs_q, vs_fetch = reader_vector_search(lab, k)
     for cls, items in sample.items():
         agg = {"nodes": 0, "exact_n": 0, "exact_n_k_minus_1": 0, "index_k_n": 0, "index_fetch_n": 0, "common_k": 0, "common_fetch": 0,
                "missing_k": 0, "missing_fetch": 0, "extra_k": 0, "extra_fetch": 0, "max_score_diff": 0.0, "export_exact_common": 0, "export_exact_n": 0,
-               "export_max_score_diff": 0.0}
+               "export_max_score_diff": 0.0, "reader_n": 0, "reader_common": 0, "reader_missing": 0, "reader_extra": 0,
+               "vs_exact_n": 0, "vs_common": 0, "vs_missing": 0, "vs_max_score_diff": 0.0}
         for rid, exact in items:
             by_k = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": k})]
             by_fetch = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": fetch})]
             sk, sf = _list_stats(exact, by_k, threshold, k), _list_stats(exact, by_fetch, threshold, k)
+            reader = [(r["b"], float(r["score"])) for r in fn.query(reader_q, {"pid": project_id, "rid": rid, "fetch": fetch, "k": k, "thr": threshold})]
+            sr = _list_stats(exact, reader, threshold, k)
+            vs = [(r["rid"], 1.0 - float(r["dist"]) / 2.0) for r in fn.query(vs_q, {"k": k, "fetch": vs_fetch, "vec": units[rid], "pid": project_id})]
+            vs_nn = [(r, sc) for r, sc in vs if r != rid]
+            ssearch = _list_stats(exact, sorted(vs_nn, key=lambda t: -t[1]), None, k)
             n_k1 = sum(1 for _, sc in exact[:k - 1] if sc >= threshold)     # the Neo4j shape: k results include the node itself
-            row = {"id": rid, "class": cls, "exact_n": sk["exact_n"], "exact_n_if_k_minus_1": n_k1, "index_with_k": sk, "index_with_145": sf}
+            row = {"id": rid, "class": cls, "exact_n": sk["exact_n"], "exact_n_if_k_minus_1": n_k1, "index_with_k": sk, "index_with_145": sf,
+                   "reader_neighbors": sr, "vector_search": ssearch}
             if rid in ev_units:
                 ex_exp = exact_top_k(ev_units, rid, k)
                 se = _list_stats(exact, ex_exp, threshold, k)
@@ -1251,6 +1281,14 @@ def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "encel
                 agg["export_exact_n"] += se["exact_n"]
                 agg["export_max_score_diff"] = max(agg["export_max_score_diff"], se["max_score_diff"] or 0.0)
             out["nodes"].append(row)
+            agg["reader_n"] += sr["index_n"]
+            agg["reader_common"] += sr["common"]
+            agg["reader_missing"] += sr["missing"]
+            agg["reader_extra"] += sr["extra"]
+            agg["vs_exact_n"] += ssearch["exact_n"]
+            agg["vs_common"] += ssearch["common"]
+            agg["vs_missing"] += ssearch["missing"]
+            agg["vs_max_score_diff"] = max(agg["vs_max_score_diff"], ssearch["max_score_diff"] or 0.0)
             agg["nodes"] += 1
             agg["exact_n"] += sk["exact_n"]
             agg["exact_n_k_minus_1"] += n_k1

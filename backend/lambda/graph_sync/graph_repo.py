@@ -1272,6 +1272,22 @@ class _FunctionSession:
         return None
 
 
+def vector_search_statement(label: str, prop: str, with_project: bool, exclude_superseded: bool, key_prop: str = "record_id") -> Tuple[str, Callable[[int], int]]:
+    """The vector_search statement of the function engine (ENC-ISS-A36) and the number of candidates to ask for a given k. Parameters: $k, $fetch,
+    $vec and, with a project, $pid. The index results are ordered by distance and cut at k FIRST, the filters apply after (Neo4j's order)."""
+    where = []
+    if with_project:
+        where.append("node.project_id = $pid")
+    if exclude_superseded:
+        where.append("node.superseded_by IS NULL")
+    flt = f" WHERE {' AND '.join(where)}" if where else ""
+    filtered = with_project or exclude_superseded
+    statement = (f"CALL db.idx.vector.queryNodes('{label}', '{prop}', $fetch, vecf32($vec)) YIELD node, score "
+                 f"WITH node, score ORDER BY score ASC LIMIT $k "
+                 f"WITH node, score{flt} RETURN node.{key_prop} AS rid, score AS dist, labels(node) AS labels")
+    return statement, (lambda k: k if not filtered else min(k * 5 + 20, 1000))
+
+
 class _FunctionRepositoryMixin:
     """Overrides for io-kit's FalkorDBRepository when its engine is a FunctionEngine. io-kit's own ``query``, ``query_one``
     and ``read`` read the engine's QueryResult by column and never reach the row-limit check, and its ``session().run(...)
@@ -1332,19 +1348,10 @@ class _FunctionRepositoryMixin:
         self._require_vector_index(label_i, prop_i)
         if k < 1:
             return []
-        filtered = project_id is not None or exclude_superseded
-        fetch = k if not filtered else min(k * 5 + 20, 1000)
-        where = []
-        params: Dict[str, Any] = {"k": k, "fetch": fetch, "vec": [float(x) for x in embedding]}
+        statement, fetch = vector_search_statement(label_i, prop_i, project_id is not None, exclude_superseded, getattr(self, "key_prop", "record_id"))
+        params: Dict[str, Any] = {"k": k, "fetch": fetch(k), "vec": [float(x) for x in embedding]}
         if project_id is not None:
-            where.append("node.project_id = $pid")
             params["pid"] = project_id
-        if exclude_superseded:
-            where.append("node.superseded_by IS NULL")
-        flt = f" WHERE {' AND '.join(where)}" if where else ""
-        statement = (f"CALL db.idx.vector.queryNodes('{label_i}', '{prop_i}', $fetch, vecf32($vec)) YIELD node, score "
-                     f"WITH node, score ORDER BY score ASC LIMIT $k "
-                     f"WITH node, score{flt} RETURN node.{self.key_prop} AS rid, score AS dist, labels(node) AS labels")
         if hasattr(self, "flush"):
             self.flush()
         try:

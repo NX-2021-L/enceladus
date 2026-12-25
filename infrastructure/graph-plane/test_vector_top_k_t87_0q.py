@@ -41,6 +41,16 @@ class FakeFn:
         if "RETURN id(n) AS eid, n.record_id AS rid, n.embedding AS emb" in cypher:
             ids = sorted(self.vecs)
             rows = [{"eid": i + 1, "rid": r, "emb": self.vecs[r]} for i, r in enumerate(ids) if i + 1 >= params["after"]][: params["page"]]
+        elif "RETURN n.record_id AS a, h.b AS b" in cypher:
+            # the reader's neighbour statement (graph_repo.NEIGHBORS_PAGE_QUERY): the index results ordered, CUT at k (the node itself included), then filtered
+            q = self.units[params["rid"]]
+            allr = sorted(((r, (1.0 + sum(a * b for a, b in zip(q, u))) / 2.0) for r, u in self.units.items()), key=lambda t: (-t[1], t[0]))
+            near = allr[: params["k"]]
+            rows = [{"a": params["rid"], "b": r, "score": sc} for r, sc in near if r != params["rid"] and sc >= params["thr"]]
+        elif "ORDER BY score ASC LIMIT $k" in cypher:
+            q = params["vec"]
+            allr = sorted(((r, (1.0 + sum(a * b for a, b in zip(q, u))) / 2.0) for r, u in self.units.items()), key=lambda t: (-t[1], t[0]))
+            rows = [{"rid": r, "dist": 2.0 * (1.0 - sc), "labels": ["Task"]} for r, sc in allr[: params["k"]]]
         elif "db.idx.vector.queryNodes" in cypher:
             q = self.units[params["rid"]]
             allr = sorted(((r, (1.0 + sum(a * b for a, b in zip(q, u))) / 2.0) for r, u in self.units.items()), key=lambda t: (-t[1], t[0]))
@@ -85,6 +95,9 @@ class VectorTopK(unittest.TestCase):
         self.assertEqual(c["partial"]["exact_n"], sum(partial))
         self.assertEqual(c["partial"]["index_k_n"], c["partial"]["index_fetch_n"])   # a list that is not full is the same in both shapes
         self.assertEqual(c["none"]["exact_n"], 0)
+        self.assertEqual(full["reader_n"], 4 * (K - 1))               # the reader's statement now cuts at k first: k - 1 neighbours, like Neo4j
+        self.assertEqual(full["reader_missing"], 4)                   # one short of the exact list of k, as designed
+        self.assertEqual(c["partial"]["reader_n"], c["partial"]["exact_n"])
 
     def test_score_differences_lowest_scores_and_overlap_are_reported_per_node(self):
         _, ev = self.run_check()
@@ -101,7 +114,7 @@ class VectorTopK(unittest.TestCase):
 
         def lossy(cypher, params=None, **kw):
             rows = orig(cypher, params, **kw)
-            if "db.idx.vector.queryNodes" in cypher and rows:
+            if "AS b, 1.0 - score / 2.0 AS s" in cypher and rows:
                 rows = [dict(r, s=r["s"] - 0.001) for r in rows[1:]]    # lose the nearest, shift every score
             return rows
         fn.query = lossy
@@ -141,9 +154,33 @@ class VectorTopK(unittest.TestCase):
         self.assertEqual([p["after"] for p in pages], [0, 8, 15, 22])
         self.assertTrue(all(p["page"] == 7 for p in pages))
 
+    def test_vector_search_is_measured_with_its_own_overlap_numbers(self):
+        _, ev = self.run_check()
+        node = next(n for n in ev["nodes"] if n["class"] == "full")
+        vs = node["vector_search"]
+        self.assertEqual(vs["exact_n"], K)
+        self.assertEqual(vs["common"], K - 1)                          # k results include the node itself: k - 1 of the exact neighbours
+        self.assertEqual(vs["share_found"], 0.8)
+        self.assertLess(vs["max_score_diff"], 1e-9)
+        agg = ev["classes"]["full"]
+        self.assertEqual((agg["vs_exact_n"], agg["vs_common"], agg["vs_missing"]), (4 * K, 4 * (K - 1), 4))
+
+    def test_the_reader_shape_comes_from_the_readers_statement_not_from_a_copy(self):
+        stmt = ops.reader_neighbors_statement("Task")
+        graph_repo = ops._seam_modules()[0]
+        self.assertEqual(stmt, graph_repo.NEIGHBORS_PAGE_QUERY.format(label="Task", prop="embedding").replace(
+            "n.record_id > $after AND n.record_id <= $last", "n.record_id = $rid"))
+        self.assertIn("[0..$k]", stmt)
+        vs, fetch = ops.reader_vector_search("Task", 25)
+        self.assertEqual(fetch, 145)
+        self.assertEqual(vs, graph_repo.vector_search_statement("Task", "embedding", True, True, "record_id")[0])
+        with mock.patch.object(graph_repo, "NEIGHBORS_PAGE_QUERY", "MATCH (n:{label}) RETURN n"):
+            with self.assertRaises(RuntimeError):
+                ops.reader_neighbors_statement("Task")                 # a changed reader statement must not be measured silently as the old shape
+
     def test_the_statements_use_the_function_engines_own_index_call(self):
         fn, _ = self.run_check()
-        idx = [c for c in fn.calls if "db.idx.vector.queryNodes" in c[0]]
+        idx = [c for c in fn.calls if "AS b, 1.0 - score / 2.0 AS s" in c[0]]
         self.assertTrue(idx and {c[1]["fetch"] for c in idx} == {K, FETCH})
         self.assertIn("WHERE m.record_id <> n.record_id AND m.project_id = $pid AND m.superseded_by IS NULL", idx[0][0])
         self.assertIn("1.0 - score / 2.0", idx[0][0])                  # the Neo4j scale, as the seam converts it
