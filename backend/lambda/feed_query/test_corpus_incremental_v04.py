@@ -85,6 +85,7 @@ class FakeDynamo:
         self.calls: Dict[str, int] = {}
         self.page_size = 3
         self.returned_attrs: set = set()
+        self.reverse_index = False  # equal index keys come back in an order that is not the id order
 
     # ---- writes -------------------------------------------------------------------------------------------
     def _next(self) -> int:
@@ -212,6 +213,8 @@ class FakeDynamo:
             rows = [it for (p, _r), it in sorted(self.items.items()) if p == pid]
             if ":rt" in values:
                 rows = [it for it in rows if it["record_type"]["S"] == values[":rt"]["S"]]
+            if self.reverse_index:
+                rows = list(reversed(rows))
             return self._page(rows, kw)
         if index == "type-updated-index":
             self._enter("type-updated-index")
