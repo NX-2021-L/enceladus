@@ -512,6 +512,8 @@ Conditions:
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # ENC-TSK-T76-0B: the production plane only (empty suffix); gamma carries no arc-walk schedule.
+  NotGamma: !Equals [!Ref EnvironmentSuffix, ""]
   # ENC-TSK-T84-0U (DOC-3E8A49AA7305 section 2): graph engine. A duplicated plane expression, deliberately: never a
   # Parameter (a new parameter takes its Default on the first deploy and could cut production over by accident),
   # never !Condition IsGamma (the env resolver rejects it). The production cutover flips THIS definition.
@@ -4272,8 +4274,10 @@ Resources:
         - Key: Component
           Value: arc-walk-metrics
 
+  # ENC-TSK-T76-0B: no schedule on gamma (the rule was disabled there; with the condition gamma's own stack removes it).
   ArcWalkMetricsSchedule:
     Type: AWS::Events::Rule
+    Condition: NotGamma
     Properties:
       Name: !Sub "enceladus-arc-walk-metrics-hourly${EnvironmentSuffix}"
       ScheduleExpression: "rate(1 hour)"
@@ -4290,6 +4294,7 @@ Resources:
 
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
+    Condition: NotGamma
     Properties:
       FunctionName: !Ref ArcWalkMetricsFunction
       Action: lambda:InvokeFunction
