@@ -1139,6 +1139,151 @@ def node_vector_projection_check(fn: GraphFunction, forms: Any) -> Dict[str, Any
 
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-0Q (ENC-ISS-A36): the exact nearest neighbours from the stored vectors against the index's, INFORMATIVE and read only.
+# The dedup signal counts, per node, its nearest 25 neighbours at score >= 0.95 (score = (1 + cosine) / 2, the Neo4j scale). Neo4j asks the
+# index for 25 results (the node itself is one of them, so at most 24 neighbours) and filters afterwards; the function engine asks for
+# min(25 * 5 + 20, 1000) = 145 candidates, filters, and keeps the nearest 25. This check computes the exact list from the vectors and says
+# which of the two shapes each index follows. It never prints a vector: only ids, counts and scores.
+# ------------------------------------------------------------------------------------------------
+VECTOR_TOPK_K = 25
+VECTOR_TOPK_THRESHOLD = 0.95
+VECTOR_TOPK_FETCH = 145            # graph_repo.NEIGHBORS_PAGE_QUERY: min(k * 5 + 20, 1000)
+VECTOR_TOPK_POOL = 150             # nodes whose exact lists are computed to find the sample
+VECTOR_TOPK_PER_CLASS = 12         # nodes sampled per class (full list, partial list, none)
+VECTOR_TOPK_PAGE = 100             # nodes per read: about 0.6 MB a reply at 256 numbers, far below the row limit
+VECTOR_TOPK_VECTOR_READ = ("MATCH (n:`{label}`) WHERE n.project_id = $pid AND n.superseded_by IS NULL AND n.embedding IS NOT NULL "
+                           "AND id(n) >= $after RETURN id(n) AS eid, n.record_id AS rid, n.embedding AS emb ORDER BY eid LIMIT $page")
+VECTOR_TOPK_INDEX_READ = ("MATCH (n:`{label}` {{record_id: $rid, project_id: $pid}}) "
+                          "CALL db.idx.vector.queryNodes('{label}', 'embedding', $fetch, n.embedding) YIELD node AS m, score "
+                          "WHERE m.record_id <> n.record_id AND m.project_id = $pid AND m.superseded_by IS NULL "
+                          "RETURN m.record_id AS b, 1.0 - score / 2.0 AS s ORDER BY s DESC")
+VECTOR_TOPK_INDEXES = "CALL db.indexes()"
+
+
+def _unit_vector(v: Any) -> Optional[List[float]]:
+    try:
+        xs = [float(x) for x in v]
+    except (TypeError, ValueError):
+        return None
+    norm = sum(x * x for x in xs) ** 0.5
+    return [x / norm for x in xs] if norm > 0 and xs else None
+
+
+def exact_top_k(units: Dict[str, List[float]], rid: str, k: int = VECTOR_TOPK_K) -> List[Tuple[str, float]]:
+    """The k nearest OTHER nodes by (1 + cosine) / 2, nearest first, ties by id: the reference list."""
+    q = units[rid]
+    scored = [(r, (1.0 + sum(a * b for a, b in zip(q, u))) / 2.0) for r, u in units.items() if r != rid]
+    scored.sort(key=lambda t: (-t[1], t[0]))
+    return scored[:k]
+
+
+def _topk_sample(units: Dict[str, List[float]], threshold: float, k: int, pool: int, per_class: int) -> Dict[str, List[Tuple[str, List[Tuple[str, float]]]]]:
+    """A fixed sample (the first ``pool`` ids by sha1 of the id) split in three classes by how many neighbours the exact list holds at the
+    threshold: full (k of them: the lists inside a large duplicate component), partial (1 to k - 1), none."""
+    order = sorted(units, key=lambda r: hashlib.sha1(r.encode()).hexdigest())[:pool]
+    classes: Dict[str, List[Tuple[str, List[Tuple[str, float]]]]] = {"full": [], "partial": [], "none": []}
+    for rid in order:
+        ex = exact_top_k(units, rid, k)
+        n = sum(1 for _, sc in ex if sc >= threshold)
+        cls = "full" if n >= k else ("partial" if n > 0 else "none")
+        if len(classes[cls]) < per_class:
+            classes[cls].append((rid, ex))
+    return classes
+
+
+def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: float, k: int) -> Dict[str, Any]:
+    """Overlap of the neighbours at the threshold, the lowest score of each list, and the score difference per common pair."""
+    e = {r: sc for r, sc in exact[:k] if sc >= threshold}
+    o = {r: sc for r, sc in other[:k] if sc >= threshold}
+    common = set(e) & set(o)
+    diffs = [abs(e[r] - o[r]) for r in common]
+    return {"exact_n": len(e), "index_n": len(o), "common": len(common), "missing": len(set(e) - set(o)), "extra": len(set(o) - set(e)),
+            "lowest_exact": round(min(e.values()), 6) if e else None, "lowest_index": round(min(o.values()), 6) if o else None,
+            "max_score_diff": round(max(diffs), 6) if diffs else None}
+
+
+def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "enceladus", export_vectors: Optional[Dict[str, List[float]]] = None,
+                          k: int = VECTOR_TOPK_K, threshold: float = VECTOR_TOPK_THRESHOLD, pool: int = VECTOR_TOPK_POOL,
+                          per_class: int = VECTOR_TOPK_PER_CLASS, fetch: int = VECTOR_TOPK_FETCH) -> Dict[str, Any]:
+    """FalkorDB: the vectors are read through the function a page at a time (read only), the exact top k is computed here, and the index is
+    asked twice per sampled node: with k results (the shape Neo4j's statement has) and with 145 (the shape of the function engine's).
+    ``export_vectors`` (rid -> vector, from the Neo4j export the plane already reads) gives the exact list of the Neo4j side the same way."""
+    lab = _ident(label).strip("`")
+    t0 = time.perf_counter()
+    units: Dict[str, List[float]] = {}
+    after, pages = 0, 0
+    page_q = VECTOR_TOPK_VECTOR_READ.format(label=lab)
+    while True:
+        rows = fn.query(page_q, {"pid": project_id, "after": after, "page": VECTOR_TOPK_PAGE})
+        pages += 1
+        for r in rows:
+            u = _unit_vector(r.get("emb"))
+            if u is not None and r.get("rid"):
+                units[str(r["rid"])] = u
+        if len(rows) < VECTOR_TOPK_PAGE:
+            break
+        after = int(rows[-1]["eid"]) + 1
+    ev_units = {r: u for r, v in (export_vectors or {}).items() if (u := _unit_vector(v)) is not None}
+    out: Dict[str, Any] = {"label": label, "project_id": project_id, "k": k, "threshold": threshold, "fetch_function_engine": fetch,
+                           "vectors_read": len(units), "read_pages": pages, "export_vectors": len(ev_units) if export_vectors is not None else None,
+                           "classes": {}, "nodes": []}
+    if len(units) < 2:
+        out["note"] = "fewer than two vectors: nothing to compare"
+        return out
+    sample = _topk_sample(units, threshold, k, pool, per_class)
+    index_q = VECTOR_TOPK_INDEX_READ.format(label=lab)
+    for cls, items in sample.items():
+        agg = {"nodes": 0, "exact_n": 0, "exact_n_k_minus_1": 0, "index_k_n": 0, "index_fetch_n": 0, "common_k": 0, "common_fetch": 0,
+               "missing_k": 0, "missing_fetch": 0, "extra_k": 0, "extra_fetch": 0, "max_score_diff": 0.0, "export_exact_common": 0, "export_exact_n": 0,
+               "export_max_score_diff": 0.0}
+        for rid, exact in items:
+            by_k = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": k})]
+            by_fetch = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": fetch})]
+            sk, sf = _list_stats(exact, by_k, threshold, k), _list_stats(exact, by_fetch, threshold, k)
+            n_k1 = sum(1 for _, sc in exact[:k - 1] if sc >= threshold)     # the Neo4j shape: k results include the node itself
+            row = {"id": rid, "class": cls, "exact_n": sk["exact_n"], "exact_n_if_k_minus_1": n_k1, "index_with_k": sk, "index_with_145": sf}
+            if rid in ev_units:
+                ex_exp = exact_top_k(ev_units, rid, k)
+                se = _list_stats(exact, ex_exp, threshold, k)
+                row["export_exact"] = se
+                agg["export_exact_common"] += se["common"]
+                agg["export_exact_n"] += se["exact_n"]
+                agg["export_max_score_diff"] = max(agg["export_max_score_diff"], se["max_score_diff"] or 0.0)
+            out["nodes"].append(row)
+            agg["nodes"] += 1
+            agg["exact_n"] += sk["exact_n"]
+            agg["exact_n_k_minus_1"] += n_k1
+            agg["index_k_n"] += sk["index_n"]
+            agg["index_fetch_n"] += sf["index_n"]
+            for tag, st in (("k", sk), ("fetch", sf)):
+                agg["common_" + tag] += st["common"]
+                agg["missing_" + tag] += st["missing"]
+                agg["extra_" + tag] += st["extra"]
+                agg["max_score_diff"] = max(agg["max_score_diff"], st["max_score_diff"] or 0.0)
+        out["classes"][cls] = agg
+    try:
+        idx = [r for r in fn.query(VECTOR_TOPK_INDEXES) if lab in json.dumps(r, default=str)]
+        out["index_rows"] = [json.dumps(r, default=str)[:300] for r in idx[:5]]
+    except Exception as exc:  # noqa: BLE001 - informative
+        out["index_rows_error"] = str(exc)[:200]
+    out["ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return out
+
+
+def export_vectors_for(s3: Any, bucket: str, prefix: str, label: str, project_id: str) -> Dict[str, List[float]]:
+    """rid -> vector of the Neo4j export's nodes with this label and project that are not superseded (read only; the export is already read by the plane)."""
+    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", "")
+    out: Dict[str, List[float]] = {}
+    for row in _read_ndjson_gz(nodes_raw):
+        _, labels, props = _node_fields(row)
+        if label in (labels or []) and props.get("project_id") == project_id and props.get("superseded_by") in (None, "") \
+                and props.get("record_id") and _is_vector(props.get("embedding")):
+            out[str(props["record_id"])] = props["embedding"]
+    return out
+
+
+
 FLOW_READ = ("MATCH (a:FlowT)-[r]->(b:FlowT) RETURN a.record_id AS s, type(r) AS t, b.record_id AS e, r.flow_weight AS w")
 
 
@@ -3754,7 +3899,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = read_compare(fn, boto3.client("s3"), a.bucket, a.prefix, run_id)
+            s3c = boto3.client("s3")
+            evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
+                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"))
+            except Exception as exc:  # noqa: BLE001
+                evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
         else:
             fn.health()
             import boto3
