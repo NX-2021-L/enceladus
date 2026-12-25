@@ -117,7 +117,7 @@ def test_real_template_appconfig_present_under_defaults():
     template = r.load_template(TEMPLATE)
     ctx = r.ResolveContext(r.build_params(template, {}))
     funcs = r.resolve_function_envs(template, ctx)
-    env = funcs["devops-coordination-api"]["resolved_env"]
+    env = funcs["enceladus-rhythm-cycle"]["resolved_env"]
     # HasAppConfigLayer True under defaults -> these are SET (the prototype's bug
     # was reporting them as "would be stripped").
     assert "APPCONFIG_APPLICATION" in env
@@ -126,9 +126,9 @@ def test_real_template_appconfig_present_under_defaults():
 
 def test_real_template_appconfig_dropped_when_layer_absent():
     template = r.load_template(TEMPLATE)
-    ctx = r.ResolveContext(r.build_params(template, {"AppConfigExtensionLayerArnX86": ""}))
+    ctx = r.ResolveContext(r.build_params(template, {"AppConfigExtensionLayerArnX86": "", "AppConfigExtensionLayerArnArm64": ""}))
     funcs = r.resolve_function_envs(template, ctx)
-    env = funcs["devops-coordination-api"]["resolved_env"]
+    env = funcs["enceladus-rhythm-cycle"]["resolved_env"]
     assert "APPCONFIG_APPLICATION" not in env
     assert "APPCONFIG_ENVIRONMENT" not in env
 
