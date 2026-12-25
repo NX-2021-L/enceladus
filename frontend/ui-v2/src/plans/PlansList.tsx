@@ -31,7 +31,7 @@ const ALL = { label: 'All projects', value: '' }
 export function PlansList({ corpus, now, loading, error, project, onProjectChange }: PlansListProps) {
   const [paged, setPaged] = useState({ project, count: PLAN_PAGE_SIZE })
   const count = paged.project === project ? paged.count : PLAN_PAGE_SIZE
-  const selection = selectPlans(corpus, { project, count })
+  const selection = selectPlans(corpus, { project, count, order: 'changed' })
   const views = planViewsOf(selection.plans, corpus, now)
   const updated = new Map(corpus.map((r) => [r.item_id, r.updated_at]))
   const projects = [...new Set(corpus.filter((r) => r.record_type.toLowerCase() === 'plan' && r.project_id).map((r) => r.project_id as string))].sort()

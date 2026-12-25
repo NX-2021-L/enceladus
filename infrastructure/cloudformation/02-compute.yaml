@@ -653,11 +653,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        # ENC-TSK-F63 AC-1: AppConfig extension layer (arch-conditional)
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -762,9 +757,15 @@ Resources:
             - !Ref "AWS::NoValue"
           # ENC-TSK-F63 AC-1: AppConfig extension env vars (feature flag polling)
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
+          # ENC-TSK-T77-0F: flags are these settings, equal to both planes' AppConfig profiles
+          # (feature-flags versions 2 and 6). Switching one takes a release.
+          ENABLE_CLAUDE_HEADLESS: "true"
+          ENABLE_COMPONENT_PROPOSAL: "true"
+          ENABLE_CONTEXT_NODES: "true"
+          ENABLE_HANDOFF_PRIMITIVE: "true"
+          ENABLE_LESSON_PRIMITIVE: "true"
+          ENABLE_MCP_GOVERNANCE_PROMPT: "true"
+          ENABLE_TYPED_RELATIONSHIPS: "true"
           # ENC-TSK-K02 / FTR-084 Ph2: intent-classifier training loop (weekly EventBridge).
           # TRAINING_HARD_DISABLED=1 is the ISS-465-style kill switch — installed before
           # the first scheduled run; io clears to "0" to enable mutations.
@@ -844,10 +845,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           # DVP-TSK-B36: the plane's own MCP Function URL (verified 2026-10-14: the runner key answers 200 with a
@@ -879,12 +876,13 @@ Resources:
           # ENC-TSK-U27-0B: the component registry (component ids at create and set, ownership-mode rows). Read only.
           COMPONENTS_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, !Ref AppConfigEnvironmentId, !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
+          # ENC-TSK-T77-0F: flags are fixed settings; switching one takes a release. These three are gamma only.
+          ENABLE_ID_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
+          ENABLE_LIFECYCLE_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
+          ENABLE_SCORING_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
           # ENC-TSK-H46: the Lifecycle Service to invoke when enable_lifecycle_service_extraction
-          # is ON. The flag itself lives in AppConfig (independently toggleable); it defaults OFF
-          # so this var is inert until the flag is flipped — a zero-behavior-change deploy.
+          # is ON (ENABLE_LIFECYCLE_SERVICE above); it defaults OFF,
+          # so this var is inert until the setting is on — a zero-behavior-change deploy.
           LIFECYCLE_SERVICE_FUNCTION: !Sub "enceladus-lifecycle-service${EnvironmentSuffix}"
           # ENC-TSK-L06 / B63 Ph2 AC-6: the ID Service to invoke when
           # enable_id_service_extraction is ON. Inert until the (default-OFF) flag is
@@ -9293,11 +9291,6 @@ Resources:
         Mode: Active
       Layers:
         - !Ref SharedLayerArn
-        # ENC-TSK-F63 AC-1: AppConfig extension layer (arm64)
-        - !If
-          - HasAppConfigLayer
-          - !Ref AppConfigExtensionLayerArnArm64
-          - !Ref AWS::NoValue
       Environment:
         Variables:
           COORDINATION_INTERNAL_API_KEY: !Ref CoordinationInternalApiKey
@@ -9361,10 +9354,7 @@ Resources:
           ENCELADUS_CHANGELOG_API_BASE: https://enceladus-gamma.jreese.net/api/v1/changelog
           ENCELADUS_GITHUB_API_BASE: https://enceladus-gamma.jreese.net/api/v1/github
           ENCELADUS_GRAPH_QUERY_API_BASE: https://enceladus-gamma.jreese.net/api/v1/tracker/graphsearch
-          # ENC-TSK-F63 AC-1 / ENC-ISS-313 H02 audit: flags are migrating to AppConfig, but the
-          # AppConfig application/environment are not yet provisioned on this stack (IDs empty),
-          # so these ENABLE_* remain as the appconfig_flags.flag() env_fallback to keep gamma's
-          # live features on. AppConfig takes precedence automatically once populated.
+          # ENC-TSK-T77-0F: flags are these settings (gamma values); switching one takes a release.
           ENABLE_CLAUDE_HEADLESS: "true"
           ENABLE_COMPONENT_PROPOSAL: "true"
           ENABLE_CONTEXT_NODES: "true"
@@ -9372,13 +9362,6 @@ Resources:
           ENABLE_LESSON_PRIMITIVE: "true"
           ENABLE_TYPED_RELATIONSHIPS: "true"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
-          # ENC-TSK-J31 / ENC-ISS-462: this function is a GAMMA function but is prod-stack-owned
-          # (Condition: IsProduction, H29/ISS-386 name-collision guard), so it inherits the PROD
-          # stack's AppConfigApplicationId param. Hardcode the GAMMA AppConfig ids so a prod compute
-          # deploy sets it to read gamma feature-flags (enceladus-feature-flags-gamma), not prod's.
-          APPCONFIG_APPLICATION: !If [HasAppConfigLayer, "fhhcl7m", !Ref "AWS::NoValue"]
-          APPCONFIG_ENVIRONMENT: !If [HasAppConfigLayer, "zecfu42", !Ref "AWS::NoValue"]
-          APPCONFIG_CONFIGURATION: feature-flags
       Tags:
         - Key: Project
           Value: enceladus

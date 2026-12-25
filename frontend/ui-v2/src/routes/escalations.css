@@ -36,6 +36,11 @@
 /* A name may wrap, so a long one is never cut off on a phone; an id in it still stays on one line. */
 .ev2-esc__names .enc-record-link-copyable { white-space: nowrap; }
 
+/* ENC-TSK-U96: a sentence, not a type name; without a floor the table squeezes it to one word a line. */
+@media (min-width: 48.0625rem) {
+  .ev2-esc__asked { display: block; min-width: 15rem; }
+}
+
 .ev2-esc__idlink {
   font-family: var(--font-mono, monospace);
   font-size: var(--text-row);

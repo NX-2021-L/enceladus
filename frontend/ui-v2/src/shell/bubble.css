@@ -163,6 +163,14 @@
   max-width: 8rem;
   text-overflow: ellipsis;
 }
+/* ENC-TSK-U97: "Coding Complete" is read whole beside four round buttons, down to a 360px phone. */
+.ev2-bubble__slot .ev2-bubble__pill--long {
+  padding-inline: var(--space-3);
+  font-size: var(--text-sm);
+}
+.ev2-bubble__pill--long .ev2-bubble__pilltext {
+  max-width: none;
+}
 /* Back keeps its word while there is room: a word that does not fit wraps below the button's own height. */
 .ev2-bubble__back {
   flex: 0 1 auto;

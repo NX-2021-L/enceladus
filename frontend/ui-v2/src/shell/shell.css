@@ -160,6 +160,11 @@
     padding-bottom: var(--ev2-bubble-clear);
     padding-inline: var(--space-4);
   }
+  /* ENC-TSK-U97: as tall as its content. Squeezed to the screen it lets the page spill out below, and the bottom
+   * padding above is lost: the last rows then stay behind the bubble however far one scrolls. */
+  .ev2-shell .ev2-shell__content-wrap {
+    flex: 1 0 auto;
+  }
   /* Without the top bar to meet it, Home's moon ended in a hard edge: it fades in at the top as it fades out below. */
   .ev2-shell .home-route__hero-image {
     -webkit-mask-image: linear-gradient(to bottom, transparent, var(--enc-void) 40%, transparent);

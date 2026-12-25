@@ -15,6 +15,8 @@ export interface LensRow {
   status?: string | null
   /** ISO time. Orders plans (R5) and, when present, siblings inside a wave parent's tree (R-1). */
   created_at?: string | null
+  /** ISO time of the last change: the order of the phone's plan list only (ENC-TSK-U97). */
+  updated_at?: string | null
   /** The only source of membership below an objective (DOC-F3E7C341EB27 section 4.2). */
   parent?: string | null
   /** Authoritative wave when set (ruling D-20). Opaque: never parsed, compared byte for byte. */
