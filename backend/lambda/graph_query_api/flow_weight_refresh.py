@@ -264,10 +264,14 @@ def _aggregate_hit_flow(
     bucket: str,
     objects: List[Tuple[str, int]],
     store=None,
+    by_key: bool = False,
 ) -> Dict[str, int]:
     """Sum traversal_count for retrieval_outcome=='hit' edge_participation
     entries across the given telemetry objects. Malformed/unreadable objects
-    are logged and skipped -- one bad record must never abort the batch."""
+    are logged and skipped -- one bad record must never abort the batch.
+
+    ENC-TSK-T85-0Z: by_key (where relationships are matched by triple) prefers the entry's edge_key, which survives a delete and
+    recreate of the relationship; an entry without one, and the plain Neo4j statement (matched by elementId), use edge_id."""
     flow: Dict[str, int] = {}
     for key, _lm_ms in objects:
         try:
@@ -282,7 +286,7 @@ def _aggregate_hit_flow(
         for p in record.get("edge_participation") or []:
             if p.get("retrieval_outcome") != "hit":
                 continue
-            edge_id = p.get("edge_id")
+            edge_id = (by_key and p.get("edge_key")) or p.get("edge_id")
             if not edge_id:
                 continue
             try:
@@ -327,7 +331,8 @@ def _cycle_id(epoch_ms: int) -> str:
 
 
 def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu: float,
-                         chunk_size: int = FLOW_WEIGHT_WRITE_CHUNK_SIZE, cycle: Optional[str] = None) -> Optional[List[str]]:
+                         chunk_size: int = FLOW_WEIGHT_WRITE_CHUNK_SIZE, cycle: Optional[str] = None,
+                         stats: Optional[Dict[str, int]] = None) -> Optional[List[str]]:
     """Batched UNWIND write of the full reinforcement/decay formula for every
     edge_id with a positive aggregated flow this cycle. Chunked so a large
     wave never becomes one oversized transaction. Never issues a per-edge
@@ -342,7 +347,7 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
     if not edge_ids:
         return []
     if _stamped(driver):
-        return _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chunk_size, cycle or _cycle_id(0))
+        return _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chunk_size, cycle or _cycle_id(0), stats)
     cypher = (
         "UNWIND $rows AS row "
         "MATCH ()-[r]-() WHERE elementId(r) = row.edge_id "
@@ -350,18 +355,29 @@ def _apply_reinforcement(driver, flow_by_edge: Dict[str, int], delta: float, mu:
         "SET r.flow_weight = coalesce(r.flow_weight, $default) "
         "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default)"
     )
+    matched = 0
     try:
         with _graph_repo.as_repository(driver).session() as session:
             for i in range(0, len(edge_ids), chunk_size):
                 chunk = edge_ids[i:i + chunk_size]
                 rows = [{"edge_id": eid, "flow": flow_by_edge[eid]} for eid in chunk]
-                session.run(
+                summary = session.run(
                     cypher, rows=rows, delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT,
                 ).consume()
+                matched += _properties_set(summary)
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return []
+    if stats is not None:
+        stats.update(matched=matched, skipped=0)
     return edge_ids
+
+
+def _properties_set(summary: Any) -> int:
+    try:
+        return int(getattr(getattr(summary, "counters", None), "properties_set", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _resolve_triples(driver, edge_ids: List[str]) -> Dict[str, List[str]]:
@@ -390,7 +406,8 @@ def _resolve_triples(driver, edge_ids: List[str]) -> Dict[str, List[str]]:
     return out
 
 
-def _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chunk_size, cycle) -> Optional[List[str]]:
+def _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chunk_size, cycle,
+                                 stats: Optional[Dict[str, int]] = None) -> Optional[List[str]]:
     """Repeat-safe reinforcement (ENC-TSK-T85-0K). Returns the submitted ids, or None when a statement failed (the cycle is then not
     finished; it is replayed whole, which the stamp makes safe)."""
     import falkordb_forms as _fforms
@@ -410,16 +427,15 @@ def _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chun
             for i in range(0, len(rows_all), chunk_size):
                 summary = _write(driver, session, _fforms.REINFORCEMENT_STAMPED_CYPHER, rows=rows_all[i:i + chunk_size],
                                  delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT, cycle=cycle)
-                try:
-                    matched += int(getattr(getattr(summary, "counters", None), "properties_set", 0) or 0) // 2
-                except (TypeError, ValueError):
-                    pass
+                matched += _properties_set(summary) // 2
         logger.info("[INFO] flow_weight reinforcement (stamped, cycle=%s): triple_submitted=%d triple_matched=%d "
                     "unmatched_or_already_stamped=%d skipped_unrecognised=%d",
                     cycle, len(rows_all), matched, max(0, len(rows_all) - matched), len(edge_ids) - len(resolved))
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return None
+    if stats is not None:
+        stats.update(matched=matched, skipped=len(edge_ids) - len(resolved))
     return edge_ids
 
 
@@ -581,10 +597,11 @@ def run_refresh(driver, s3_client, event: Optional[Dict[str, Any]] = None) -> Di
     if stamped and pending != new_watermark and not _set_pending(driver, new_watermark):
         return {"ok": False, "applied": False, "reason": "pending cycle not recorded"}
 
-    flow_by_edge = _aggregate_hit_flow(s3_client, bucket, objects, store=store)
+    flow_by_edge = _aggregate_hit_flow(s3_client, bucket, objects, store=store, by_key=stamped)
+    stats = {"matched": 0, "skipped": 0}
     edge_types = sorted(lf.GRAPH_EDGE_WEIGHTS.keys())
     if stamped:
-        touched = _apply_reinforcement(driver, flow_by_edge, delta, mu, cycle=cycle) if flow_by_edge else []
+        touched = _apply_reinforcement(driver, flow_by_edge, delta, mu, cycle=cycle, stats=stats) if flow_by_edge else []
         decayed_ok = touched is not None and _apply_decay(driver, touched, mu, edge_types, cycle=cycle) is not False
         if not decayed_ok:
             logger.error("[ERROR] flow_weight refresh cycle %s not finished; watermark stays %d, the cycle is replayed whole (stamped, safe)",
@@ -594,20 +611,22 @@ def run_refresh(driver, s3_client, event: Optional[Dict[str, Any]] = None) -> Di
         if _set_watermark(driver, new_watermark):
             _set_pending(driver, 0)  # only after the watermark moved; else the next run replays this same cycle
     else:
-        touched = _apply_reinforcement(driver, flow_by_edge, delta, mu) if flow_by_edge else []
+        touched = _apply_reinforcement(driver, flow_by_edge, delta, mu, stats=stats) if flow_by_edge else []
         _apply_decay(driver, touched, mu, edge_types)
         _set_watermark(driver, new_watermark)
 
     logger.info(
-        "[SUCCESS] flow_weight refresh applied: objects=%d hit_edges=%d reinforced=%d "
+        "[SUCCESS] flow_weight refresh applied: objects=%d hit_edges=%d submitted=%d matched=%d skipped=%d "
         "decay_edge_types=%d watermark %d -> %d",
-        len(objects), len(flow_by_edge), len(touched), len(edge_types), watermark, new_watermark,
+        len(objects), len(flow_by_edge), len(touched), stats["matched"], stats["skipped"], len(edge_types), watermark, new_watermark,
     )
     return {
         "ok": True,
         "applied": True,
         "objects_scanned": len(objects),
         "edges_reinforced": len(touched),
+        "edges_matched": stats["matched"],
+        "edges_skipped": stats["skipped"],
         "decay_edge_types": edge_types,
         "watermark_epoch_ms": new_watermark,
         "delta": delta,
