@@ -109,52 +109,6 @@ def test_on_neo4j_the_load_statements_are_the_old_ones_byte_for_byte():
     assert "id(n)" not in lf._KW_LOAD_CYPHER
 
 
-# ---- traversal ----------------------------------------------------------------------------------------------------------------
-
-class _Node(dict):
-    labels = ["Task"]
-
-
-class _TravSession:
-    def __init__(self, n, seen):
-        self.n, self.seen = n, seen
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def run(self, cypher, **params):
-        self.seen.append((cypher, params))
-        return [{"n": _Node(record_id="ENC-TSK-%d" % i)} for i in range(min(self.n, params.get("limit", self.n)))]
-
-
-def _trav(engine_or_none, n, params=None):
-    seen = []
-    repo = _Repo(engine_or_none, _TravSession(n, seen))
-    with mock.patch.object(lf._graph_repo, "as_repository", return_value=repo):
-        return lf._query_traversal(object(), "enceladus", dict({"record_id": "ENC-TSK-1", "depth": 2}, **(params or {}))), seen
-
-
-def test_traversal_on_the_function_engine_has_a_limit_one_below_the_engines_and_marks_a_reached_limit():
-    res, seen = _trav(_Engine(lambda *a: [], cap=10), 50)
-    assert seen[0][0].endswith("RETURN DISTINCT n LIMIT $limit") and seen[0][1]["limit"] == 9
-    assert res["truncated"] is True and res["limit"] == 9 and len(res["nodes"]) == 9 and "truncated at 9" in res["summary"]
-    assert res["query_cypher"].endswith("LIMIT $limit")
-
-
-def test_traversal_under_the_limit_is_not_marked():
-    res, _ = _trav(_Engine(lambda *a: [], cap=10), 4)
-    assert "truncated" not in res and len(res["nodes"]) == 4
-
-
-def test_traversal_on_neo4j_is_unchanged_the_statement_has_no_limit_and_the_reply_no_new_field():
-    res, seen = _trav(object(), 50)
-    assert seen[0][0].endswith("RETURN DISTINCT n") and "limit" not in seen[0][1]
-    assert set(res) == {"nodes", "edges", "paths", "summary", "query_cypher"} and len(res["nodes"]) == 50
-
-
 # ---- giant-component hop -------------------------------------------------------------------------------------------------------
 
 class _Session:

@@ -143,3 +143,31 @@ def reference_neighbors(edges: List[Edge], start: str, depth: int, direction: st
 
     walk(start, (), ())
     return out
+
+
+# ENC-TSK-T87-0P: whole-node reads on the function engine. A node of a function reply carries its 256-float embedding, so the traversal
+# and the keyword search read engine ids first and the nodes in chunks (graph_query_api/lambda_function.py). The texts are here so the
+# plane's statement run executes the SAME text the reader sends. The Neo4j statements are untouched in lambda_function.py.
+NODES_BY_ENGINE_IDS_CYPHER = "MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, n"
+
+_TRAVERSAL_TAIL = "RETURN DISTINCT n"
+_KEYWORD_TAIL = "RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors "
+
+
+def traversal_ids_cypher(cypher: str, limited: bool = True) -> str:
+    """The traversal statement of the Neo4j path (ends in 'RETURN DISTINCT n') as the walk that returns engine ids."""
+    if not cypher.endswith(_TRAVERSAL_TAIL):
+        raise ValueError("not a traversal statement")
+    return cypher[: -len(_TRAVERSAL_TAIL)] + "RETURN DISTINCT id(n) AS nid" + (" LIMIT $limit" if limited else "")
+
+
+def keyword_ids_cypher(cypher: str) -> str:
+    """The keyword statement of the Neo4j path as the one that returns the engine ids of a match and of its neighbours."""
+    if _KEYWORD_TAIL not in cypher:
+        raise ValueError("not a keyword statement")
+    return cypher.replace(_KEYWORD_TAIL, "RETURN DISTINCT id(n) AS nid, collect(DISTINCT id(neighbor)) AS nbrs ")
+
+# Tried, not used by the reader: the same nodes with the vector left out by a map projection. FalkorDB's documentation shows the syntax
+# only in passing (toJSON(node {.prop})), so the plane's statement run measures it as an INFORMATIVE check.
+NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER = ("MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, labels(n) AS labels, "
+                                        "n {.*, embedding: null} AS p")

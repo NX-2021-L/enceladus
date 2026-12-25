@@ -873,6 +873,67 @@ _ALLOWED_EDGE_TYPES = frozenset({
 })
 
 
+NODE_ANSWER_MAX_BYTES = 4_500_000   # ENC-TSK-T87-0P: below the 6 MB a Lambda answer may carry
+NODE_READ_MAX_SECONDS = 8.0         # the connector and ELR stop waiting at 20 s (API Gateway at 30 s): the nodes are read until this much time has passed;
+                                    # a chunk of 200 nodes takes up to about 2.7 s (the function's slowest calls), so the reading ends within about 11 s
+_NODE_FETCH_CHUNK = 200            # nodes per function reply: 200 x (embedding 5.6 KB + text 3 KB) stays under 2 MB
+
+
+class _LazyNodes:
+    """Nodes of a function-backed engine by engine id, read a chunk at a time and only when the answer being built asks for the next
+    one: when the answer is full (size) or the time is up, no further chunk is requested. ``ids`` is the order in which the answer
+    is built. The first chunk is always read; after that the time is checked before every chunk (``timed_out``)."""
+
+    def __init__(self, engine, ids: List[Any], max_seconds: Optional[float] = None) -> None:
+        import time as _time
+        self._engine = engine
+        self._ids = list(dict.fromkeys(ids))
+        self._pos = 0
+        self._cache: Dict[Any, Any] = {}
+        self._clock = _time.monotonic
+        self._deadline = self._clock() + (NODE_READ_MAX_SECONDS if max_seconds is None else max_seconds)
+        self.timed_out = False
+        self.chunks = 0
+
+    def get(self, ident: Any) -> Any:
+        while ident not in self._cache and self._pos < len(self._ids) and not self.timed_out:
+            if self.chunks and self._clock() >= self._deadline:
+                self.timed_out = True
+                break
+            chunk = self._ids[self._pos:self._pos + _NODE_FETCH_CHUNK]
+            self._pos += len(chunk)
+            self.chunks += 1
+            for r in self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True):
+                self._cache[r["nid"]] = r["n"]
+            for i in chunk:                                     # an id of a chunk that was read is read, also when its node is gone
+                self._cache.setdefault(i, None)
+        return self._cache.get(ident)
+
+
+def _FORMS():
+    import falkordb_forms as _fforms
+    return _fforms
+
+
+def _nodes_within_budget(order: List[Any], lazy: "_LazyNodes") -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """_node_to_dict of each node, in ``order``, until their JSON reaches NODE_ANSWER_MAX_BYTES ("size") or the time of the reads is up
+    ("time"); the rest is neither read nor returned."""
+    nodes: List[Dict[str, Any]] = []
+    used = 0
+    for ident in order:
+        raw = lazy.get(ident)
+        if raw is None:
+            if lazy.timed_out:
+                return nodes, "time"
+            continue                                            # the node was deleted since the walk
+        nd = _node_to_dict(raw)
+        used += len(json.dumps(nd, default=str))
+        if used > NODE_ANSWER_MAX_BYTES:
+            return nodes, "size"
+        nodes.append(nd)
+    return nodes, None
+
+
 def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
     """Walk edge hierarchy from a record_id. Supports configurable edge_type (default CHILD_OF)."""
     record_id = params.get("record_id", "")
@@ -912,22 +973,29 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
             "RETURN DISTINCT n"
         )
 
-    # ENC-TSK-T87-0O: on the function-backed engine the walk has an explicit limit one row below the engine's (a result at the limit
-    # raises there, and the engine would cut it silently), and the reply says when the limit was reached. Neo4j: statement unchanged.
+    # ENC-TSK-T87-0O/0P: on the function-backed engine the walk has an explicit limit one row below the engine's (a result at the limit
+    # raises there, and the engine would cut it silently), and the reply says when the limit was reached. Each node of a function reply
+    # carries its 256-float embedding (3 to 5 KB) that _node_to_dict drops afterwards, so the nodes are not returned by the walk: it
+    # returns their engine ids, and the nodes are read in chunks, only as far as the answer is built (_LazyNodes). Neo4j: statement and reply unchanged.
     _trav_limit: Optional[int] = None
     _trav_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    truncated_by: Optional[str] = None
     if _trav_fe is not None:
         _trav_cap = _trav_fe.result_cap()
         if _trav_cap:
             _trav_limit = _trav_cap - 1
-            cypher += " LIMIT $limit"
-    _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
-    if _trav_limit is not None:
-        _trav_params["limit"] = _trav_limit
-
-    with _graph_repo.as_repository(driver).session() as session:
-        result = session.run(cypher, **_trav_params)
-        nodes = [_node_to_dict(rec["n"]) for rec in result]
+        cypher = _FORMS().traversal_ids_cypher(cypher, limited=bool(_trav_limit))
+        _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
+        if _trav_limit is not None:
+            _trav_params["limit"] = _trav_limit
+        ids = [r["nid"] for r in _trav_fe.query(cypher, _trav_params, read_only=True)]
+        nodes, truncated_by = _nodes_within_budget(ids, _LazyNodes(_trav_fe, ids))
+        if _trav_limit is not None and len(ids) >= _trav_limit:
+            truncated_by = truncated_by or "limit"
+    else:
+        with _graph_repo.as_repository(driver).session() as session:
+            result = session.run(cypher, record_id=record_id, project_id=project_id)
+            nodes = [_node_to_dict(rec["n"]) for rec in result]
 
     out = {
         "nodes": nodes,
@@ -936,10 +1004,15 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
         "summary": f"Traversal ({direction}, {edge_type}) from {record_id}, depth {depth}: {len(nodes)} nodes",
         "query_cypher": cypher,
     }
-    if _trav_limit is not None and len(nodes) >= _trav_limit:
+    if truncated_by == "limit":
         out["truncated"] = True
         out["limit"] = _trav_limit
         out["summary"] += f" (truncated at {_trav_limit})"
+    elif truncated_by in ("size", "time"):
+        out["truncated"] = True
+        out["truncated_by"] = truncated_by
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow depth or edge type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow depth or edge type)")
     return out
 
 
@@ -1193,31 +1266,70 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
 
     nodes = []
     seen = set()
-    with _graph_repo.as_repository(driver).session() as session:
-        result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
-        for rec in result:
-            main_node = _node_to_dict(rec["n"])
-            rid = main_node.get("record_id", "")
-            if rid not in seen:
-                main_node["_match"] = True
-                nodes.append(main_node)
-                seen.add(rid)
-            for neighbor in rec.get("neighbors", []):
-                if neighbor is not None:
-                    nd = _node_to_dict(neighbor)
-                    nrid = nd.get("record_id", "")
-                    if nrid and nrid not in seen:
-                        nodes.append(nd)
-                        seen.add(nrid)
+    truncated_by: Optional[str] = None
+    _kw_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    if _kw_fe is not None:
+        # ENC-TSK-T87-0P: the matches and ALL their neighbours (a hub has hundreds) would each carry a 256-float embedding in the function's
+        # reply: the statement returns engine ids and the nodes are read in chunks; the answer stops at its size budget and says so.
+        cypher = _FORMS().keyword_ids_cypher(cypher)
+        rows = _kw_fe.query(cypher, {"project_id": project_id, "search_query": search_query, "limit": MAX_RESULTS}, read_only=True)
+        order: List[Tuple[Any, bool]] = []
+        for row in rows:
+            order.append((row["nid"], True))
+            order.extend((i, False) for i in (row.get("nbrs") or []) if i is not None)
+        lazy = _LazyNodes(_kw_fe, [i for i, _ in order])           # read in the order the answer is built, a chunk at a time
+        used = 0
+        for ident, is_match in order:
+            raw = lazy.get(ident)
+            if raw is None:
+                if lazy.timed_out:
+                    truncated_by = "time"
+                    break
+                continue                                            # deleted since the statement
+            nd = _node_to_dict(raw)
+            nrid = nd.get("record_id", "")
+            if nrid in seen or (not is_match and not nrid):         # as the Neo4j loop: a match is kept once, a neighbour needs an id
+                continue
+            used += len(json.dumps(nd, default=str))
+            if used > NODE_ANSWER_MAX_BYTES:
+                truncated_by = "size"
+                break
+            if is_match:
+                nd["_match"] = True
+            nodes.append(nd)
+            seen.add(nrid)
+    else:
+        with _graph_repo.as_repository(driver).session() as session:
+            result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
+            for rec in result:
+                main_node = _node_to_dict(rec["n"])
+                rid = main_node.get("record_id", "")
+                if rid not in seen:
+                    main_node["_match"] = True
+                    nodes.append(main_node)
+                    seen.add(rid)
+                for neighbor in rec.get("neighbors", []):
+                    if neighbor is not None:
+                        nd = _node_to_dict(neighbor)
+                        nrid = nd.get("record_id", "")
+                        if nrid and nrid not in seen:
+                            nodes.append(nd)
+                            seen.add(nrid)
 
     matched = sum(1 for n in nodes if n.get("_match"))
-    return {
+    out = {
         "nodes": nodes,
         "edges": [],
         "paths": [],
         "summary": f"Keyword '{search_query}': {matched} matches, {len(nodes)} total nodes (with neighbors)",
         "query_cypher": cypher,
     }
+    if truncated_by:
+        out["truncated"] = True
+        out["truncated_by"] = truncated_by
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow the query or record_type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow the query or record_type)")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -4391,6 +4503,16 @@ def _handle_search(event: Dict) -> Dict:
 
     try:
         result = handler_fn(driver, project_id, qs)
+    except (_graph_repo.GraphReplyTooLarge, _graph_repo.GraphResultCapReached) as exc:
+        # ENC-TSK-T87-0P: the result is too large for the engine, whatever the number of tries: its own answer, never "unavailable, retry"
+        logger.warning("[WARNING] Graph query result too large: search_type=%s project_id=%s cause=%s: %s", search_type, project_id,
+                       type(exc).__name__, str(exc)[:200])
+        too_large = isinstance(exc, _graph_repo.GraphReplyTooLarge)
+        return _error(422, "The result is too large to return: " + str(exc)[:300],
+                      code="RESULT_TOO_LARGE" if too_large else "RESULT_LIMIT_REACHED", retryable=False,
+                      search_type=search_type, cause=type(exc).__name__,
+                      hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
+                           "the same request will fail again.")
     except Exception:
         logger.exception("[ERROR] Graph query failed: search_type=%s project_id=%s", search_type, project_id)
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
