@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { computePrimaryActions, isCheckedOut, arcFor } from './transitionArcs'
+import { bubbleLabel, computePrimaryActions, isCheckedOut, arcFor } from './transitionArcs'
 
 /**
  * ENC-TSK-M33 -- transition-computation logic tested against representative
@@ -126,5 +126,12 @@ describe('computePrimaryActions -- representative records', () => {
   it('plan arcs and feature arcs are exposed for completeness (no transition_type dependency)', () => {
     expect(arcFor('plan')).toEqual(['drafted', 'started', 'complete', 'incomplete'])
     expect(arcFor('feature')).toEqual(['planned', 'in-progress', 'completed', 'production', 'deprecated'])
+  })
+})
+
+describe('bubbleLabel (ENC-TSK-U98)', () => {
+  it('names the step without its arrow, so the search button stays inside the bubble on a narrow phone', () => {
+    expect(bubbleLabel({ kind: 'advance', label: 'Coding Complete →' })).toBe('Coding Complete')
+    expect(bubbleLabel({ kind: 'check-in', label: 'Check In' })).toBe('Check in')
   })
 })

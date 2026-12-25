@@ -20,7 +20,7 @@ import { TextWithIds } from './TextWithIds'
 import { getEnceladusCorpusStore } from '../search/corpusSource'
 import { MarkdownContent } from './MarkdownContent'
 import { useRecordMutation } from '../hooks/useRecordMutation'
-import { computePrimaryActions, type TransitionAction } from '../utils/transitionArcs'
+import { bubbleLabel, computePrimaryActions, type TransitionAction } from '../utils/transitionArcs'
 import { usePhoneShell, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import { PhoneFacts, PhoneHead, PhoneMore, PhoneSection, type PhoneFact } from './PhonePage'
 import { entryTime, phoneTime } from '../utils/phoneTime'
@@ -333,8 +333,7 @@ export function RecordDetailHub({
   const next = primaryActions.find((a) => a.kind === 'check-in') ?? primaryActions.find((a) => a.kind === 'advance' && !a.disabled)
   const mainAction = next
     ? {
-        // As the board writes it; the wide screen's button keeps its own spelling.
-        label: next.kind === 'check-in' ? 'Check in' : next.label,
+        label: bubbleLabel(next),
         disabled: recordMutation.isPending,
         run: () => (next.kind === 'check-in' ? runCheckIn() : openTransition(next)),
       }
