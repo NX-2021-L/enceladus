@@ -17,6 +17,7 @@ import './componentRegistry.css'
 import { OwnershipNotices, OwnershipSummary } from './OwnershipReview'
 import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
 import { RecordId } from '../components/RecordId'
+import { CopyIdButton } from '../components/CopyIdButton'
 import { TextWithIds } from '../components/TextWithIds'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
@@ -68,7 +69,7 @@ export function ProposalReviewRoute() {
 
   return (
     <div className="ev2-page">
-      <PageHeader title={p?.component_name ?? 'Proposal review'} description={ref} />
+      <PageHeader title={p?.component_name ?? 'Proposal review'} description={<>{ref} <CopyIdButton id={ref} /></>} />
       {q.loadError && <Alert type="error" header="Could not load the proposal">{q.loadError}</Alert>}
       {last && last.state === 'ok' && (
         <Alert type="success" header={<TextWithIds text={last.verdict !== 'approve' ? 'Rejected. No component was created.'
