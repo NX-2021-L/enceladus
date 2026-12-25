@@ -44,6 +44,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1264,26 +1265,64 @@ _TRANSFORM = {
 _MAX_PROJECT_FANOUT_WORKERS = 24
 
 
-def _query_project_tracker_records(
-    pid: str, cutoff: dt.datetime
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Query every tracker record for ONE project via project-type-index.
+def _corpus_record_from_raw(
+    raw_item: Dict[str, Any], pid: str, cutoff: dt.datetime
+) -> Optional[Tuple[str, Dict[str, Any], Optional[dt.datetime]]]:
+    """One raw tracker item -> (record_type, transformed record, stale_after) or None when it is not a corpus row.
 
-    Factored out of what were two near-identical copies of this loop
-    (_query_all_records / _query_corpus_tracker_records, ENC-TSK-L23) so the
-    per-project fetch happens in exactly one place. Called concurrently, one
-    call per active project (ENC-TSK-M36) -- previously each caller ran this
-    same paginated query SEQUENTIALLY across every active project, which is
-    the confirmed root cause of the ~20s feed/tasks.json and feed/corpus
-    cold-cache latency (ENC-TSK-M36): N projects x paginated GSI query, one
-    at a time, no concurrency.
-    """
-    ddb = _get_ddb()
+    The ONE place that decides what a corpus record looks like (ENC-TSK-V04): the full read and the incremental
+    refresh both call it, so a refreshed record equals a fully built one. ``stale_after`` is the instant a closed
+    record passes the age cutoff without being written (None for an open record); both closed-age rules
+    (_is_stale_closed at read time, this value later) use the same arithmetic. A single malformed record is
+    skipped, as before (ENC-TSK-C31)."""
+    record_type = _ddb_str(raw_item, "record_type")
+    if record_type not in _TRANSFORM:
+        return None
+    try:
+        if _is_stale_closed(raw_item, cutoff):
+            return None
+        transformed = _TRANSFORM[record_type](raw_item, pid)
+        # ENC-TSK-Q34 (AC-2): corpus entries carry the tracker version_seq so clients can seed their delta cursor.
+        version_seq = _ddb_int(raw_item, "version_seq")
+        if version_seq > 0:
+            transformed["version_seq"] = version_seq
+        stale_after: Optional[dt.datetime] = None
+        if _ddb_str(raw_item, "status").replace("-", "_").lower() in _CLOSED_STATUSES:
+            parsed = _parse_iso8601(_ddb_str(raw_item, "updated_at"))
+            if parsed is not None:
+                stale_after = parsed + dt.timedelta(days=CLOSED_ITEM_MAX_AGE_DAYS)
+    except Exception as rec_exc:  # noqa: BLE001
+        logger.error(
+            "feed_query: skipping record_type=%s item_id=%s project=%s: %s",
+            record_type,
+            _ddb_str(raw_item, "item_id") or "?",
+            pid,
+            rec_exc,
+        )
+        return None
+    return record_type, transformed, stale_after
+
+
+def _read_project_records(
+    pid: str,
+    cutoff: dt.datetime,
+    ddb: Any,
+    *,
+    strict: bool,
+    deadline: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, dt.datetime]]:
+    """Every tracker record of ONE project via project-type-index, plus the stale_after of its closed records.
+
+    strict=False keeps the long-standing behaviour: a failed page read is logged and what was read so far is
+    returned (the callers of /feed/tasks.json and friends rely on it). strict=True (the corpus, ENC-ISS-732)
+    raises instead, so a partial project is never taken for a whole one; ``deadline`` (time.time() value) stops
+    a project that cannot finish in time, so retries cannot push a request past the function's time limit."""
     tasks: List[Dict[str, Any]] = []
     issues: List[Dict[str, Any]] = []
     features: List[Dict[str, Any]] = []
     lessons: List[Dict[str, Any]] = []
     plans: List[Dict[str, Any]] = []
+    stale: Dict[str, dt.datetime] = {}
 
     paginator = ddb.get_paginator("query")
     try:
@@ -1293,30 +1332,15 @@ def _query_project_tracker_records(
             KeyConditionExpression="project_id = :pid",
             ExpressionAttributeValues={":pid": {"S": pid}},
         ):
+            if deadline is not None and time.time() > deadline:
+                raise TimeoutError(f"corpus read of project {pid} passed its time budget")
             for raw_item in page.get("Items", []):
-                record_type = _ddb_str(raw_item, "record_type")
-                if record_type not in _TRANSFORM:
+                got = _corpus_record_from_raw(raw_item, pid, cutoff)
+                if got is None:
                     continue
-                # Per-record isolation: a single malformed record must not
-                # take down the entire feed response (ENC-TSK-C31).
-                try:
-                    if _is_stale_closed(raw_item, cutoff):
-                        continue
-                    transformed = _TRANSFORM[record_type](raw_item, pid)
-                    # ENC-TSK-Q34 (AC-2): corpus entries carry the tracker
-                    # version_seq so clients can seed their delta cursor.
-                    version_seq = _ddb_int(raw_item, "version_seq")
-                    if version_seq > 0:
-                        transformed["version_seq"] = version_seq
-                except Exception as rec_exc:  # noqa: BLE001
-                    logger.error(
-                        "feed_query: skipping record_type=%s item_id=%s project=%s: %s",
-                        record_type,
-                        _ddb_str(raw_item, "item_id") or "?",
-                        pid,
-                        rec_exc,
-                    )
-                    continue
+                record_type, transformed, stale_after = got
+                if stale_after is not None:
+                    stale[_ddb_str(raw_item, "item_id")] = stale_after
                 if record_type == "task":
                     tasks.append(transformed)
                 elif record_type == "issue":
@@ -1327,9 +1351,25 @@ def _query_project_tracker_records(
                     lessons.append(transformed)
                 elif record_type == "plan":
                     plans.append(transformed)
-    except (BotoCoreError, ClientError) as exc:
+    except (BotoCoreError, ClientError, TimeoutError) as exc:
         logger.error("DynamoDB query failed for project %s: %s", pid, exc)
+        if strict:
+            raise
 
+    return tasks, issues, features, lessons, plans, stale
+
+
+def _query_project_tracker_records(
+    pid: str, cutoff: dt.datetime
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Query every tracker record for ONE project via project-type-index (fail-open, as before).
+
+    Factored out of what were two near-identical copies of this loop
+    (_query_all_records / _query_corpus_tracker_records, ENC-TSK-L23) so the
+    per-project fetch happens in exactly one place. Called concurrently, one
+    call per active project (ENC-TSK-M36). The corpus itself no longer uses this fail-open form: it reads through
+    _read_project_records(strict=True) and reports a failed project (ENC-ISS-732)."""
+    tasks, issues, features, lessons, plans, _stale = _read_project_records(pid, cutoff, _get_ddb(), strict=False)
     return tasks, issues, features, lessons, plans
 
 
@@ -1636,12 +1676,15 @@ def _deserialize_document_item(item: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _scan_documents_for_corpus() -> List[Dict[str, Any]]:
-    ddb = _get_ddb()
+def _scan_documents(ddb: Any, *, strict: bool, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Full Scan of the documents table. strict=False is the long-standing fail-open form (a failed page ends the scan
+    with what was read); strict=True raises (ENC-ISS-732) so the corpus can report the failure."""
     items: List[Dict[str, Any]] = []
     scan_params: Dict[str, Any] = {"TableName": DOCUMENTS_TABLE}
     try:
         while True:
+            if deadline is not None and time.time() > deadline:
+                raise TimeoutError("corpus documents scan passed its time budget")
             resp = ddb.scan(**scan_params)
             for raw_item in resp.get("Items", []):
                 try:
@@ -1652,16 +1695,27 @@ def _scan_documents_for_corpus() -> List[Dict[str, Any]]:
             if not isinstance(last_key, dict) or not last_key:
                 break
             scan_params["ExclusiveStartKey"] = last_key
-    except (BotoCoreError, ClientError) as exc:
+    except (BotoCoreError, ClientError, TimeoutError) as exc:
         logger.error("Corpus documents scan failed: %s", exc)
+        if strict:
+            raise
     return items
 
 
+def _scan_documents_for_corpus() -> List[Dict[str, Any]]:
+    return _scan_documents(_get_ddb(), strict=False)
+
+
 def _get_document_items() -> List[Dict[str, Any]]:
-    """Deserialized DOCUMENTS_TABLE rows, cached per container for the corpus
-    TTL. Shared by the corpus and the document half of /feed/delta (ENC-TSK-Q34)
-    so a delta call on a warm container costs no extra scan."""
+    """Deserialized DOCUMENTS_TABLE rows, cached per container for the corpus TTL. Shared by the corpus and the document
+    half of /feed/delta (ENC-TSK-Q34) so a delta call on a warm container costs no extra scan. With the incremental
+    corpus (ENC-TSK-V04) the rows come from the corpus state (bookkeeping rows left out, which the delta skips anyway)."""
     global _document_cache_items, _document_cache_at
+    if _corpus_incremental_enabled():
+        _get_corpus_entries()
+        state = _corpus_state
+        if state is not None:
+            return list(state.doc_items.values())
     now = time.time()
     if _document_cache_items is not None and now - _document_cache_at < _CORPUS_CACHE_TTL:
         return _document_cache_items
@@ -1670,7 +1724,9 @@ def _get_document_items() -> List[Dict[str, Any]]:
     return _document_cache_items
 
 
-def _get_corpus_entries() -> List[Dict[str, Any]]:
+def _get_corpus_entries_full() -> List[Dict[str, Any]]:
+    """The corpus as it was built before ENC-TSK-V04: a full read after every TTL. Kept as the way back
+    (FEED_CORPUS_INCREMENTAL=off) and as the reference the correctness test compares against."""
     global _corpus_cache_entries, _corpus_cache_at
     now = time.time()
     if _corpus_cache_entries is not None and now - _corpus_cache_at < _CORPUS_CACHE_TTL:
@@ -1690,6 +1746,423 @@ def _get_corpus_entries() -> List[Dict[str, Any]]:
     _corpus_cache_entries = tracker_entries + document_entries
     _corpus_cache_at = now
     return _corpus_cache_entries
+
+
+# ---------------------------------------------------------------------------
+# Incremental corpus (ENC-TSK-V04; ENC-ISS-A05, ENC-ISS-732; design DOC-E1D72A1D4013)
+# ---------------------------------------------------------------------------
+# One full build per container, then each refresh reads only what changed: the tracker through version-seq-index
+# (the index /feed/delta already uses), documents through project-updated-index. A failed project read keeps the
+# project's last good entries and is reported in the answer (incomplete, incomplete_projects).
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _corpus_incremental_enabled() -> bool:
+    """FEED_CORPUS_INCREMENTAL, read on every call, default on. 'off' gives the corpus exactly as before."""
+    return (os.environ.get("FEED_CORPUS_INCREMENTAL") or "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+# A full rebuild at least this often (default 6 h) is the safety net for anything a refresh cannot see.
+_FULL_REBUILD_MAX_AGE_S = _env_number("FEED_CORPUS_FULL_REBUILD_S", 21600.0)
+# A refresh starts this many version numbers below the mark: a change can get its number before another and show up in
+# the index after it. Rows already held at that version are skipped without a read, so the overlap costs index rows only.
+_REFRESH_SEQ_OVERLAP = int(_env_number("FEED_CORPUS_SEQ_OVERLAP", 200))
+# Documents: updated_at is written by the writer and the index is eventually consistent; re-read the last two minutes.
+_REFRESH_DOC_OVERLAP_S = 120.0
+_REFRESH_RETRY_AFTER_S = 5.0
+# One build or refresh may take this long (seconds) before it gives up and reports the failure: the function's limit is
+# 60 s and the gateway in front of it answers at about 30 s, so reads, retries and the answer must fit inside that.
+_CORPUS_READ_BUDGET_S = _env_number("FEED_CORPUS_READ_BUDGET_S", 18.0)
+_REFRESH_MAX_ROWS_CALLS = 4  # 4 x 500 rows; more changes than that and the container builds in full
+
+_ddb_corpus = None
+
+
+def _get_ddb_corpus():
+    """Client for the corpus reads: standard retries, 6 attempts, short socket timeouts. The worst case of one call is
+    bounded by the time budget above, not by the retry count (see _CORPUS_READ_BUDGET_S)."""
+    global _ddb_corpus
+    if _ddb_corpus is None:
+        _ddb_corpus = boto3.client(
+            "dynamodb",
+            region_name=DYNAMODB_REGION,
+            config=Config(
+                retries={"max_attempts": 6, "mode": "standard"},
+                connect_timeout=3,
+                read_timeout=5,
+                max_pool_connections=32,
+            ),
+        )
+    return _ddb_corpus
+
+
+class _CorpusState:
+    """What one container knows about the corpus between requests."""
+
+    def __init__(self) -> None:
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        self.stale_after: Dict[str, dt.datetime] = {}
+        self.doc_items: Dict[str, Dict[str, Any]] = {}
+        self.tracker_mark = 0
+        self.doc_since = ""
+        self.built_at = 0.0
+        self.refreshed_at = 0.0
+        self.retry_at = 0.0
+        self.incomplete: List[str] = []
+        self.entries_list: Optional[List[Dict[str, Any]]] = None
+
+
+_corpus_state: Optional[_CorpusState] = None
+_corpus_lock = threading.Lock()
+
+
+class _NeedFullBuild(Exception):
+    """More changed than a refresh may carry: build in full."""
+
+
+def _iso_z(epoch: float) -> str:
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _state_entries(state: _CorpusState) -> List[Dict[str, Any]]:
+    if state.entries_list is None:
+        state.entries_list = sorted(state.entries.values(), key=lambda e: str(e.get("record_key") or ""))
+    return state.entries_list
+
+
+def _state_put_tracker(
+    state: _CorpusState,
+    tasks: List[Dict[str, Any]],
+    issues: List[Dict[str, Any]],
+    features: List[Dict[str, Any]],
+    lessons: List[Dict[str, Any]],
+    plans: List[Dict[str, Any]],
+    stale: Dict[str, Tuple[str, dt.datetime]],
+) -> None:
+    for entry in feed_corpus.build_tracker_entries_from_records(tasks, issues, features, lessons, plans):
+        state.entries[entry["record_key"]] = entry
+    for key, (_pid, when) in stale.items():
+        state.stale_after[key] = when
+    state.entries_list = None
+
+
+def _state_drop_project(state: _CorpusState, pid: str) -> None:
+    for key in [k for k, e in state.entries.items() if e.get("source") == "tracker" and e.get("project_id") == pid]:
+        state.entries.pop(key, None)
+        state.stale_after.pop(key, None)
+    state.entries_list = None
+
+
+def _state_put_document(state: _CorpusState, item: Dict[str, Any]) -> None:
+    if feed_corpus.is_document_counter_row(item):
+        return
+    document_id = str(item.get("document_id") or "")
+    key = feed_corpus.document_record_key(document_id)
+    state.doc_items[document_id] = item
+    entry = feed_corpus.build_document_entry(item)
+    if entry:
+        state.entries[key] = entry
+    else:
+        state.entries.pop(key, None)  # archived or deleted
+    state.entries_list = None
+
+
+def _stale_for(pid: str, stale: Dict[str, dt.datetime]) -> Dict[str, Tuple[str, dt.datetime]]:
+    return {feed_corpus.tracker_record_key(pid, item_id): (pid, when) for item_id, when in stale.items()}
+
+
+def _read_documents_by_index(ddb: Any, since_iso: str, project_ids: List[str], deadline: float) -> List[Dict[str, Any]]:
+    """Documents of the given projects updated after ``since_iso``, through project-updated-index (no table scan)."""
+    out: List[Dict[str, Any]] = []
+
+    def one(pid: str) -> List[Dict[str, Any]]:
+        got: List[Dict[str, Any]] = []
+        for page in ddb.get_paginator("query").paginate(
+            TableName=DOCUMENTS_TABLE,
+            IndexName="project-updated-index",
+            KeyConditionExpression="project_id = :pid AND updated_at > :since",
+            ExpressionAttributeValues={":pid": {"S": pid}, ":since": {"S": since_iso}},
+        ):
+            if time.time() > deadline:
+                raise TimeoutError("corpus document refresh passed its time budget")
+            for raw_item in page.get("Items", []):
+                try:
+                    got.append(_deserialize_document_item(raw_item))
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("feed_query corpus: skipping document item: %s", exc)
+        return got
+
+    if not project_ids:
+        return out
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(project_ids))) as pool:
+        for part in pool.map(one, project_ids):
+            out.extend(part)
+    return out
+
+
+def _build_corpus_state(previous: Optional[_CorpusState]) -> _CorpusState:
+    """A full read. A project that cannot be read keeps its entries from ``previous`` (last good) and is listed in
+    ``incomplete``; with no earlier state it is simply missing from this one and listed the same way. Raises only
+    when nothing usable can be built."""
+    started = time.time()
+    deadline = started + _CORPUS_READ_BUDGET_S
+    ddb = _get_ddb_corpus()
+    state = _CorpusState()
+    # The mark is read BEFORE the data: whatever is written during the build is applied again by the next refresh.
+    state.tracker_mark = feed_delta.top_version_seq(ddb, DYNAMODB_TABLE)
+    state.doc_since = _iso_z(started - _REFRESH_DOC_OVERLAP_S)
+    projects = _get_active_projects()
+    if not projects:
+        raise RuntimeError("no active projects readable")
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLOSED_ITEM_MAX_AGE_DAYS)
+
+    def read(proj: Dict[str, str]):
+        pid = proj["project_id"]
+        try:
+            return pid, _read_project_records(pid, cutoff, ddb, strict=True, deadline=deadline), None
+        except Exception as exc:  # noqa: BLE001 - reported per project below
+            return pid, None, exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(_MAX_PROJECT_FANOUT_WORKERS, len(projects))) as pool:
+        results = list(pool.map(read, projects))
+
+    # Same order of building as the full path: all projects' records by type, then the entries.
+    all_tasks: List[Dict[str, Any]] = []
+    all_issues: List[Dict[str, Any]] = []
+    all_features: List[Dict[str, Any]] = []
+    all_lessons: List[Dict[str, Any]] = []
+    all_plans: List[Dict[str, Any]] = []
+    stale_all: Dict[str, Tuple[str, dt.datetime]] = {}
+    failed: List[str] = []
+    for pid, res, exc in results:
+        if exc is not None or res is None:
+            failed.append(pid)
+            logger.error("feed_query corpus: project %s not read (%s); keeping its last good entries", pid, exc)
+            continue
+        tasks, issues, features, lessons, plans, stale = res
+        all_tasks.extend(tasks)
+        all_issues.extend(issues)
+        all_features.extend(features)
+        all_lessons.extend(lessons)
+        all_plans.extend(plans)
+        stale_all.update(_stale_for(pid, stale))
+    _state_put_tracker(state, all_tasks, all_issues, all_features, all_lessons, all_plans, stale_all)
+    for pid in failed:
+        if previous is not None:
+            for key, entry in previous.entries.items():
+                if entry.get("source") == "tracker" and entry.get("project_id") == pid:
+                    state.entries[key] = entry
+                    if key in previous.stale_after:
+                        state.stale_after[key] = previous.stale_after[key]
+    incomplete = list(failed)
+    try:
+        for item in _scan_documents(ddb, strict=True, deadline=deadline):
+            _state_put_document(state, item)
+    except Exception as exc:  # noqa: BLE001
+        incomplete.append("documents")
+        logger.error("feed_query corpus: documents not read (%s); keeping the last good ones", exc)
+        if previous is not None:
+            for did, item in previous.doc_items.items():
+                _state_put_document(state, item)
+        state.doc_since = previous.doc_since if previous is not None else ""
+    state.incomplete = sorted(incomplete)
+    state.built_at = started
+    state.refreshed_at = time.time()
+    state.retry_at = state.refreshed_at + _REFRESH_RETRY_AFTER_S if incomplete else 0.0
+    state.entries_list = None
+    logger.info(
+        "[INFO] feed corpus full build: entries=%d documents=%d mark=%d incomplete=%s ms=%d",
+        len(state.entries), len(state.doc_items), state.tracker_mark, state.incomplete,
+        int((time.time() - started) * 1000),
+    )
+    return state
+
+
+def _refresh_corpus_state(state: _CorpusState) -> None:
+    """Apply what changed since the last read. Every read happens first; the state is changed only after all of them
+    succeeded, so a failed refresh leaves the state exactly as it was (the caller reports it and tries again soon)."""
+    started = time.time()
+    deadline = started + _CORPUS_READ_BUDGET_S
+    ddb = _get_ddb_corpus()
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLOSED_ITEM_MAX_AGE_DAYS)
+
+    rows, latest, more = feed_delta.query_version_rows(
+        ddb, DYNAMODB_TABLE, max(0, state.tracker_mark - _REFRESH_SEQ_OVERLAP), max_calls=_REFRESH_MAX_ROWS_CALLS
+    )
+    if more:
+        raise _NeedFullBuild()
+
+    removals: Dict[str, int] = {}  # record_key -> tombstone version_seq
+    fetch: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for row in rows:
+        seq = int(row["version_seq"])
+        if row["record_type"] == feed_delta.FEED_TOMBSTONE_RECORD_TYPE:
+            target_record = row["target_record_id"]
+            item_id = row["item_id"] or target_record.split("#", 1)[-1]
+            key = (
+                feed_corpus.document_record_key(item_id)
+                if row["target_record_type"] == "document"
+                else feed_corpus.tracker_record_key(row["target_project_id"], item_id)
+            )
+            removals[key] = max(removals.get(key, 0), seq)
+            continue
+        if row["record_type"] not in _TRANSFORM or not row["project_id"] or not row["record_id"]:
+            continue
+        item_id = row["item_id"] or row["record_id"].split("#", 1)[-1]
+        key = feed_corpus.tracker_record_key(row["project_id"], item_id)
+        held = state.entries.get(key)
+        if held is not None and int(held.get("version_seq") or 0) >= seq:
+            continue  # already held at this version (the overlap rows)
+        fetch[key] = {"project_id": {"S": row["project_id"]}, "record_id": {"S": row["record_id"]}}
+
+    new_records: Dict[str, Tuple[str, Dict[str, Any], Optional[dt.datetime]]] = {}
+    drops: List[str] = []
+    keys = list(fetch.values())
+    for start in range(0, len(keys), 100):
+        batch = keys[start : start + 100]
+        pending = batch
+        for attempt in range(4):
+            resp = ddb.batch_get_item(RequestItems={DYNAMODB_TABLE: {"Keys": pending, "ConsistentRead": False}})
+            for raw_item in resp.get("Responses", {}).get(DYNAMODB_TABLE, []):
+                pid = _ddb_str(raw_item, "project_id")
+                key = feed_corpus.tracker_record_key(pid, _ddb_str(raw_item, "item_id"))
+                got = _corpus_record_from_raw(raw_item, pid, cutoff)
+                if got is None:
+                    drops.append(key)  # not a corpus row any more (closed too long, or not a feed type)
+                else:
+                    new_records[key] = got
+            pending = resp.get("UnprocessedKeys", {}).get(DYNAMODB_TABLE, {}).get("Keys", [])
+            if not pending:
+                break
+            if time.time() > deadline:
+                raise TimeoutError("corpus refresh passed its time budget")
+            time.sleep(0.05 * (2 ** attempt))
+        if pending:
+            raise RuntimeError("corpus refresh: keys left unprocessed")
+
+    doc_projects = sorted(
+        ({p["project_id"] for p in _get_active_projects()} | {str(i.get("project_id") or "") for i in state.doc_items.values()})
+        - {""}
+    )
+    doc_started = time.time()
+    doc_updates = _read_documents_by_index(ddb, state.doc_since, doc_projects, deadline) if state.doc_since else None
+    if doc_updates is None:
+        raise _NeedFullBuild()
+
+    # ---- all reads done: apply ----
+    for key, seq in removals.items():
+        held = state.entries.get(key)
+        if held is not None and seq > int(held.get("version_seq") or 0):
+            state.entries.pop(key, None)
+            state.stale_after.pop(key, None)
+            if held.get("source") == "document":
+                state.doc_items.pop(str(held.get("record_id") or ""), None)
+    for key in drops:
+        state.entries.pop(key, None)
+        state.stale_after.pop(key, None)
+    by_type: Dict[str, List[Dict[str, Any]]] = {"task": [], "issue": [], "feature": [], "lesson": [], "plan": []}
+    stale: Dict[str, Tuple[str, dt.datetime]] = {}
+    for key, (record_type, transformed, stale_after) in new_records.items():
+        by_type.setdefault(record_type, []).append(transformed)
+        state.stale_after.pop(key, None)
+        if stale_after is not None:
+            stale[key] = (str(transformed.get("project_id") or ""), stale_after)
+    _state_put_tracker(
+        state, by_type["task"], by_type["issue"], by_type["feature"], by_type["lesson"], by_type["plan"], stale
+    )
+    for item in doc_updates:
+        _state_put_document(state, item)
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    for key in [k for k, when in state.stale_after.items() if now_dt > when]:
+        state.entries.pop(key, None)
+        state.stale_after.pop(key, None)
+        state.entries_list = None
+    state.entries_list = None
+    state.tracker_mark = max(state.tracker_mark, latest)
+    state.doc_since = _iso_z(doc_started - _REFRESH_DOC_OVERLAP_S)
+    state.refreshed_at = time.time()
+    if "*" in state.incomplete:
+        state.incomplete = [p for p in state.incomplete if p != "*"]
+    logger.info(
+        "[INFO] feed corpus refresh: rows=%d fetched=%d tombstones=%d docs=%d mark=%d ms=%d",
+        len(rows), len(fetch), len(removals), len(doc_updates), state.tracker_mark, int((time.time() - started) * 1000),
+    )
+
+
+def _retry_incomplete(state: _CorpusState) -> None:
+    """Read again only what the last build could not read (one project, or the documents)."""
+    started = time.time()
+    deadline = started + _CORPUS_READ_BUDGET_S
+    ddb = _get_ddb_corpus()
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=CLOSED_ITEM_MAX_AGE_DAYS)
+    still: List[str] = []
+    for pid in list(state.incomplete):
+        if pid == "*":
+            continue
+        try:
+            if pid == "documents":
+                items = _scan_documents(ddb, strict=True, deadline=deadline)
+                state.doc_items.clear()
+                for key in [k for k, e in state.entries.items() if e.get("source") == "document"]:
+                    state.entries.pop(key, None)
+                for item in items:
+                    _state_put_document(state, item)
+                state.doc_since = _iso_z(started - _REFRESH_DOC_OVERLAP_S)
+            else:
+                tasks, issues, features, lessons, plans, stale = _read_project_records(
+                    pid, cutoff, ddb, strict=True, deadline=deadline
+                )
+                _state_drop_project(state, pid)
+                _state_put_tracker(state, tasks, issues, features, lessons, plans, _stale_for(pid, stale))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("feed_query corpus: retry of %s failed: %s", pid, exc)
+            still.append(pid)
+    state.incomplete = sorted(still + (["*"] if "*" in state.incomplete else []))
+    state.retry_at = time.time() + _REFRESH_RETRY_AFTER_S if state.incomplete else 0.0
+
+
+def _corpus_incomplete() -> List[str]:
+    """Projects (or "documents", or "*" for a refresh that failed) whose last read failed; empty = complete."""
+    state = _corpus_state
+    return list(state.incomplete) if state is not None and _corpus_incremental_enabled() else []
+
+
+def _get_corpus_entries() -> List[Dict[str, Any]]:
+    global _corpus_state, _corpus_cache_entries, _corpus_cache_at
+    if not _corpus_incremental_enabled():
+        return _get_corpus_entries_full()
+    with _corpus_lock:  # threads of one container share one read
+        now = time.time()
+        state = _corpus_state
+        try:
+            if state is None or now - state.built_at >= _FULL_REBUILD_MAX_AGE_S:
+                state = _corpus_state = _build_corpus_state(state)
+            elif now - state.refreshed_at >= _CORPUS_CACHE_TTL:
+                try:
+                    _refresh_corpus_state(state)
+                except _NeedFullBuild:
+                    state = _corpus_state = _build_corpus_state(state)
+                if state.incomplete and now >= state.retry_at:
+                    _retry_incomplete(state)
+            elif state.incomplete and now >= state.retry_at:
+                _retry_incomplete(state)
+        except Exception as exc:  # noqa: BLE001
+            if state is None:
+                raise
+            logger.error("feed_query corpus: read failed (%s); serving the last good corpus and saying so", exc)
+            state.incomplete = sorted(set(state.incomplete) | {"*"})
+            state.refreshed_at = now - _CORPUS_CACHE_TTL + _REFRESH_RETRY_AFTER_S
+            state.retry_at = now + _REFRESH_RETRY_AFTER_S
+        entries = _state_entries(state)
+        _corpus_cache_entries = entries
+        _corpus_cache_at = state.refreshed_at
+        return entries
 
 
 # ---------------------------------------------------------------------------
@@ -2522,6 +2995,11 @@ def _handle_corpus(qs: Dict[str, Any]) -> Dict[str, Any]:
         "version": "1.0",
         **page,
     }
+    # ENC-ISS-732: say so when a project (or the documents, or a whole refresh) could not be read; absent when complete.
+    incomplete_projects = _corpus_incomplete()
+    if incomplete_projects:
+        body["incomplete"] = True
+        body["incomplete_projects"] = incomplete_projects
     return {
         "statusCode": 200,
         "headers": {

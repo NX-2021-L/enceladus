@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.62",
-  "updated_at": "2026-12-25T09:30:00Z",
-  "last_change_summary": "ENC-TSK-T87-0T: a statement the graph engine ends at its own time limit ('Query timed out', 10 s on gamma) is graph_repo.GraphQueryTimeLimit and graph_query_api answers it as status 422, code QUERY_TIME_LIMIT_REACHED, retryable false (hint: a smaller depth or a narrower filter); a timeout of the function call or of the network and every other function failure stay 503 GRAPH_UNAVAILABLE retryable true.",
+  "version": "2026-12-24.63",
+  "updated_at": "2026-12-25T11:45:00Z",
+  "last_change_summary": "ENC-TSK-V04: feed_query builds the corpus once per container and then refreshes only what changed (tracker through version-seq-index, documents through project-updated-index), reads a project strictly and, when a project cannot be read, keeps that project's last good entries and says so: GET /api/v1/feed/corpus answers incomplete true and incomplete_projects (project ids, 'documents', or '*' for a failed refresh) only when something could not be read, otherwise the body is unchanged; switch FEED_CORPUS_INCREMENTAL, read in code, default on, off gives the corpus built in full after every 30 seconds as before.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13525,6 +13525,11 @@
       "version": "2026-12-24.62",
       "date": "2026-12-25",
       "summary": "ENC-TSK-T87-0T: graph_repo has its own error class, GraphQueryTimeLimit, for a statement the graph engine ends at its own time limit (the engine's text 'Query timed out'; Lambda's task timeout and a read timeout of the call do not count and stay GraphFunctionError). graph_query_api answers it as status 422 with error_envelope code QUERY_TIME_LIMIT_REACHED, retryable false, details search_type and cause and a hint to use a smaller depth or a narrower filter, because the graph is not down and the same request ends the same way each time; every other failure still answers 503 GRAPH_UNAVAILABLE, retryable true. The Neo4j path is unchanged: it sets no query time limit of its own (QUERY_TIMEOUT_SECONDS is defined and unused), so a query that runs too long ends at the server's transaction timeout, if one is set, or at the Lambda or API Gateway limit."
+    },
+    {
+      "version": "2026-12-24.63",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-V04 (ENC-ISS-A05, ENC-ISS-732, design DOC-E1D72A1D4013): feed_query keeps the corpus per container and, after one full build, refreshes it from the rows that changed: tracker records through version-seq-index (from the mark minus an overlap of 200 version numbers; a row already held at that version is not read again; a tombstone removes a record only if its number is higher than the held record's), documents through project-updated-index (updated_at after the last read minus 120 seconds; the audit# and counter rows of the documents table are bookkeeping and never appear in that index or in the corpus). A full rebuild runs at least every 6 hours (FEED_CORPUS_FULL_REBUILD_S) and whenever more than 2,000 rows changed at once. Closed records that pass the 365-day cutoff without a write leave the cache by their own date. Reads of the corpus use their own client (standard retries, 6 attempts, 3 s connect and 5 s read timeouts) and an 18 second budget (FEED_CORPUS_READ_BUDGET_S), so a build cannot pass the gateway's limit. A project that cannot be read keeps its last good entries; GET /api/v1/feed/corpus then adds incomplete true and incomplete_projects to the body (project ids, 'documents', or '*' when a refresh failed and the last good corpus is served); a complete answer is byte for byte what it was. The documents half of GET /api/v1/feed/delta takes its rows from the same state instead of scanning the table every 30 seconds. FEED_CORPUS_INCREMENTAL=off (read on each call, default on) gives the pre-change behaviour: a full read after every 30 seconds. /feed/tasks.json and the other record lists are not changed."
     }
   ]
 }
