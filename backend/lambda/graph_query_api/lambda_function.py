@@ -657,7 +657,7 @@ def _verify_cognito_token(token: str) -> Dict[str, Any]:
     except ValueError as id_token_error:
         # an access token carries no audience: same keys, same signature and expiry checks, then the client must be ours
         try:
-            import jwt as _jwt  # the shared layer's PyJWT; _verify_token above already refused if it is missing
+            import jwt as _jwt  # PyJWT from this function's requirements; _verify_token above already refused if it is missing
 
             header = _jwt.get_unverified_header(token)
             if header.get("alg") != "RS256":
@@ -2877,6 +2877,15 @@ def _edge_key(src: Any, rel_type: Any, dst: Any) -> str:
     return f"{src}|{rel_type}|{dst}"
 
 
+def _telemetry_edge_key(src: Any, rel_type: Any, dst: Any) -> Optional[str]:
+    """ENC-TSK-T85-0Z: the edge key stored beside edge_id, or None where a part is missing or holds the separator (the entry then
+    carries edge_id alone, so a key never splits into the wrong three parts)."""
+    parts = (src, rel_type, dst)
+    if not all(isinstance(p, str) and p and "|" not in p for p in parts):
+        return None
+    return _edge_key(*parts)
+
+
 def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids):
     """AC-1 (edges_traversed + node_sequence) and AC-10 (edge_participation).
 
@@ -2974,6 +2983,9 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 "traversal_count": 1,
                 "retrieval_outcome": outcome,
             }
+            edge_key = _telemetry_edge_key(s, etype, e)
+            if edge_key:
+                participation[edge_id]["edge_key"] = edge_key
         else:
             agg["traversal_count"] += 1
             if outcome == "hit":
