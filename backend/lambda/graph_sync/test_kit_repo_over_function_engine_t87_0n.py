@@ -316,3 +316,35 @@ def test_against_the_real_kit_package_over_every_kind_of_call():
     assert run.data() == [{"n": 1, "m": "a"}, {"n": 2, "m": "b"}]
     assert run.consume().counters.properties_set == 4
     assert all("read_only" not in c["params"] for c in cl.queries())
+
+
+# ---- ENC-TSK-T87-0O: a missing layer is logged once; a broken layer is not hidden --------------------------------------------------
+
+def test_a_missing_layer_logs_once_and_passes_statements_through(monkeypatch, caplog):
+    import builtins
+    real = builtins.__import__
+
+    def no_layer(name, *a, **k):
+        if name.startswith("iokit_graph"):
+            raise ImportError(name)
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_layer)
+    monkeypatch.setattr(graph_repo, "_KIT_SEAM_MISSING_LOGGED", False)
+    with caplog.at_level("INFO"):
+        prepare, wrap = graph_repo._kit_seam()
+        graph_repo._kit_seam()
+    assert prepare("CALL gds.list()", {}) == ("CALL gds.list()", {}) and wrap([{"a": 1}]) == [{"a": 1}]
+    assert len([r for r in caplog.records if "iokit_graph.seam is not importable" in r.getMessage()]) == 1
+
+
+def test_an_error_inside_the_layers_import_is_raised_not_hidden(monkeypatch):
+    import builtins
+    real = builtins.__import__
+
+    def broken(name, *a, **k):
+        if name.startswith("iokit_graph"):
+            raise RuntimeError("layer broken")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", broken)
+    with pytest.raises(RuntimeError, match="layer broken"):
+        graph_repo._kit_seam()
