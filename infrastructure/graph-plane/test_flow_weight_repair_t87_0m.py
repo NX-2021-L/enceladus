@@ -143,7 +143,7 @@ class FlowWeightRepairTests(unittest.TestCase):
         export = [("RELATED_TO", "T1", "T2", 1.0), ("RELATED_TO", "T2", "T3", 2.0), ("CAUSED_BY", "T1", "T3", 0.5)]  # CAUSED_BY not in the graph
         eng = _Engine(graph, {"wm": 500, "lr": 500})
         ev = _run(eng, _export(export, META), apply=True)
-        self.assertEqual(ev["counts"], {"equal": 1, "repeated_edge_not_written": 1, "not_in_falkordb": 1, "only_in_falkordb": 1})
+        self.assertEqual(ev["counts"], {"equal": 1, "repeated_edge_count_differs": 1, "not_in_falkordb": 1, "only_in_falkordb": 1})
         self.assertEqual(ev["would_set"], 0)
         self.assertEqual([w for _t, _a, _b, w in eng.rels], [1.0, 9.0, 9.0, 3.0])
 
