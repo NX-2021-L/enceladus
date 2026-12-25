@@ -40,13 +40,28 @@ const containerBlocks = [...stripped.matchAll(/@container\s*\(min-width:\s*(\d+)
 }))
 const baseRules = parseRules(stripped.replace(/@container[^{]*\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, '').replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, '').replace(/@starting-style\s*\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, ''))
 
-/** The value of `prop` for `selector` at a card width: the base rule, then each applicable @container block in source order. */
+/** Every rule outside @media and @starting-style, base and @container, in the order of the file. */
+const placed = (() => {
+  const blank = (re: RegExp, text: string) => text.replace(re, (m) => ' '.repeat(m.length))
+  const plain = blank(/@(?:media|starting-style)[^{]*\{(?:[^{}]*\{[^{}]*\})*\s*\}/g, stripped)
+  const out: { at: number; minWidth: number; rule: Rule }[] = []
+  const collect = (text: string, from: number, minWidth: number) => {
+    for (const m of text.matchAll(/([^{}@]+)\{([^{}]*)\}/g)) out.push({ at: from + (m.index as number), minWidth, rule: { selector: (m[1] as string).trim(), decls: parseDecls(m[2] as string) } })
+  }
+  const containers = /@container\s*\(min-width:\s*(\d+)px\)\s*\{((?:[^{}]*\{[^{}]*\})*)\s*\}/g
+  for (const m of plain.matchAll(containers)) collect(m[2] as string, (m.index as number) + m[0].indexOf('{') + 1, Number(m[1]))
+  collect(blank(containers, plain), 0, 0)
+  return out.sort((a, b) => a.at - b.at)
+})()
+
+/**
+ * The value of `prop` for `selector` at a card width: of the rules that apply, the last one in the file wins, as in a browser.
+ * An @container block has no weight of its own, so a base rule that stands after it wins at every width (ENC-TSK-V12).
+ */
 function widthRule(selector: string, prop: string, cardWidth: number): string | undefined {
   let value: string | undefined
-  for (const r of baseRules) if (r.selector.split(',').map((s) => s.trim()).includes(selector) && prop in r.decls) value = r.decls[prop]
-  for (const b of containerBlocks) {
-    if (b.minWidth > cardWidth) continue
-    for (const r of b.rules) if (r.selector.split(',').map((s) => s.trim()).includes(selector) && prop in r.decls) value = r.decls[prop]
+  for (const { minWidth, rule: r } of placed) {
+    if (minWidth <= cardWidth && r.selector.split(',').map((s) => s.trim()).includes(selector) && prop in r.decls) value = r.decls[prop]
   }
   return value
 }
@@ -201,10 +216,16 @@ describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () 
     expect(widthRule('.pl-wave .pl-toggle', 'flex', 559)).toBe('0 1 auto')
     expect(widthRule('.pl-wave .pl-toggle', 'flex', 560)).toBe('none')
     expect(rule('.pl-wave .pl-wtag')['text-overflow']).toBe('ellipsis')
-    // widthRule reads the base rules first, whatever their place; the browser goes by place. So the narrow rule must stand first.
-    const places = [...stripped.matchAll(/\.pl-wave \.pl-toggle \{ flex: ([^;}]+)/g)]
-    expect(places.map((m) => (m[1] as string).trim())).toEqual(['0 1 auto', 'none'])
-    expect((places[0] as RegExpMatchArray).index).toBeLessThan(stripped.indexOf('@container (min-width: 560px)'))
+  })
+
+  it('shows the copy button of a wave\'s own task from 560 px of card and its ID from 880 px; the title gives way, not the ID (ENC-FTR-151)', () => {
+    const link = '.pl-wave .pl-lab .enc-record-link-copyable'
+    for (const w of [342, 559]) expect(widthRule(link, 'display', w)).toBe('none')
+    for (const w of [560, 879, 880, 1072]) expect(widthRule(link, 'display', w)).toBe('inline-flex')
+    for (const w of [560, 879]) expect(widthRule(link + ' .enc-id', 'display', w)).toBe('none')
+    for (const w of [880, 1072]) expect(widthRule(link + ' .enc-id', 'display', w)).toBe('inline')
+    expect(rule('.pl-lab .enc-record-link-copyable').flex).toBe('none')
+    expect(rule('.pl-ttl')).toMatchObject({ flex: '1 1 auto', 'min-width': '0' })
   })
 
   it('keeps the dashed wait line for a task not yet checked out (io: "keep dotted line for not started")', () => {
