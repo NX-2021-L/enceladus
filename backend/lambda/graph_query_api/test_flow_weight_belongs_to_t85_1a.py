@@ -97,8 +97,8 @@ class Refresh(keyed.Refresh):
         self.assertEqual((result["edges_reinforced"], result["edges_matched"], result["edges_skipped"]), (1, 1, 0))
         self.assertIn("belongs_to_rows=1 belongs_to_ms=", log)
         weight = g.edges[EDGE]["w"]
-        sent = next(p for q, p in g.statements if q == ff.BELONGS_TO_STAMPED_CYPHER)
-        self.assertEqual(g.run(ff.BELONGS_TO_STAMPED_CYPHER, sent).counters.properties_set, 0)  # the stamp blocks a second one
+        sent = next(p for q, p in g.statements if q == ff.belongs_to_stamped_cypher("Task"))
+        self.assertEqual(g.run(ff.belongs_to_stamped_cypher("Task"), sent).counters.properties_set, 0)  # the stamp blocks a second one
         self.assertEqual(g.edges[EDGE]["w"], weight)
 
     def test_belongs_to_is_matched_by_live_element_id(self):
@@ -110,8 +110,8 @@ class Refresh(keyed.Refresh):
         other = ("ENC-TSK-001", "RELATED_TO", "enceladus")  # a record whose id equals the project id
         g = MiniGraph({EDGE: {"w": 1.0}, other: {"w": 1.0}})
         self._run(_repo(g, "falkordb"), keyed._entry(edge_key="|".join(EDGE)))
-        self.assertFalse([p for q, p in g.statements if q == ff.REINFORCEMENT_STAMPED_CYPHER and p["rows"]])
-        (sent,) = [p for q, p in g.statements if q == ff.BELONGS_TO_STAMPED_CYPHER]
+        self.assertFalse([p for q, p in g.statements if q == ff.reinforcement_stamped_cypher("Task") and p["rows"]])
+        (sent,) = [p for q, p in g.statements if q == ff.belongs_to_stamped_cypher("Task")]
         self.assertEqual([r["rtype"] for r in sent["rows"]], ["BELONGS_TO"])
 
 

@@ -75,8 +75,7 @@ REINFORCEMENT_STAMPED_CYPHER = (
 
 
 # ENC-TSK-T85-1A (ENC-ISS-A34): a Project node has project_id and no record_id, so a BELONGS_TO row's dst is a project_id and
-# BELONGS_TO rows have their own statement. The relationship type alone decides which statement a row goes to. The source end is
-# matched like the statement above (no label: not every id names one).
+# BELONGS_TO rows have their own statement. The relationship type alone decides which statement a row goes to.
 BELONGS_TO_STAMPED_CYPHER = (
     "UNWIND $rows AS row "
     "MATCH (a {record_id: row.src})-[r:BELONGS_TO]->(p:Project {project_id: row.dst}) "
@@ -86,6 +85,57 @@ BELONGS_TO_STAMPED_CYPHER = (
     "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
     "r.flow_cycle = $cycle"
 )
+
+
+# ENC-TSK-T85-1B: without a label on the source end every row scans the whole graph (about 79 ms a row on FalkorDB, and the engine
+# ends a statement at 10 s). The two texts above stay for rows whose id names no label below; the functions add the label, which
+# the record_id index of that label serves. The labels are a fixed list, never data. The package of this function cannot import
+# graph_sync's lambda_function, which owns ID_PREFIX_TO_LABEL, so these entries are held to it by a unit test.
+REINFORCEMENT_LABELS = {
+    "TSK": "Task",
+    "ISS": "Issue",
+    "FTR": "Feature",
+    "PLN": "Plan",
+    "LSN": "Lesson",
+    "DOC": "Document",
+}
+
+
+def record_label(record_id: str) -> str:
+    """The label a record id names ('' when none of REINFORCEMENT_LABELS): 'DOC-...' or '<PROJ>-<TYPE>-...'."""
+    parts = str(record_id or "").split("-")
+    if parts[0].upper() == "DOC":
+        return REINFORCEMENT_LABELS["DOC"]
+    return REINFORCEMENT_LABELS.get(parts[1].upper(), "") if len(parts) > 1 else ""
+
+
+def _check_label(label: str) -> None:
+    if label not in REINFORCEMENT_LABELS.values():
+        raise ValueError(f"not a reinforcement label: {label!r}")
+
+
+def reinforcement_stamped_cypher(label: str) -> str:
+    """REINFORCEMENT_STAMPED_CYPHER with the source end found by label; the target end is filtered."""
+    if not label:
+        return REINFORCEMENT_STAMPED_CYPHER
+    _check_label(label)
+    return (
+        "UNWIND $rows AS row "
+        f"MATCH (a:{label} {{record_id: row.src}})-[r]->(b) "
+        "WHERE b.record_id = row.dst AND type(r) = row.rtype AND coalesce(r.flow_cycle, '') <> $cycle "
+        "WITH DISTINCT r, row "
+        "SET r.flow_weight = coalesce(r.flow_weight, $default) "
+        "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
+        "r.flow_cycle = $cycle"
+    )
+
+
+def belongs_to_stamped_cypher(label: str) -> str:
+    """BELONGS_TO_STAMPED_CYPHER with the source end found by label."""
+    if not label:
+        return BELONGS_TO_STAMPED_CYPHER
+    _check_label(label)
+    return BELONGS_TO_STAMPED_CYPHER.replace("(a {record_id: row.src})", f"(a:{label} {{record_id: row.src}})")
 
 
 def decay_stamped_cypher(edge_type: str) -> str:

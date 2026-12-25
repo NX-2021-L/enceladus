@@ -114,6 +114,11 @@ FLOW_WEIGHT_META_NAME = "flow_weight_refresh"
 
 # Chunk size for the touched-edge UNWIND batch write.
 FLOW_WEIGHT_WRITE_CHUNK_SIZE = 500
+# ENC-TSK-T85-1B, stamped form. The engine ends a statement at 10 s, and the second write of one repository session has
+# GRAPH_DUAL_WRITE_WAIT_S in all (15 s on gamma). 100 labelled rows stay under 10 s even if the index were not used (79 ms a row);
+# 25 unlabelled rows take about 2 s.
+FLOW_WEIGHT_LABELLED_CHUNK_SIZE = 100
+FLOW_WEIGHT_UNLABELLED_CHUNK_SIZE = 25
 
 try:
     FLOW_WEIGHT_MAX_OBJECTS_PER_RUN = int(os.environ.get("FLOW_WEIGHT_MAX_OBJECTS_PER_RUN", "5000"))
@@ -423,26 +428,37 @@ def _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chun
         flow_by_triple[key] = flow_by_triple.get(key, 0) + flow_by_edge[eid]
     rows_all = [{"src": k[0], "rtype": k[1], "dst": k[2], "flow": v} for k, v in sorted(flow_by_triple.items())]
     # ENC-TSK-T85-1A: BELONGS_TO ends at a Project (no record_id), so those rows have their own statement.
-    batches = (
-        (_fforms.REINFORCEMENT_STAMPED_CYPHER, [row for row in rows_all if row["rtype"] != "BELONGS_TO"]),
-        (_fforms.BELONGS_TO_STAMPED_CYPHER, [row for row in rows_all if row["rtype"] == "BELONGS_TO"]),
-    )
+    # ENC-TSK-T85-1B: one statement text per source label (indexed lookup); rows whose id names none go unlabelled, few at a time.
+    groups: Dict[Tuple[bool, str], List[Dict[str, Any]]] = {}
+    for row in rows_all:
+        groups.setdefault((row["rtype"] == "BELONGS_TO", _fforms.record_label(row["src"])), []).append(row)
     belongs_to_ms = 0.0
+    belongs_to_rows = 0
+    statements = 0
     matched = 0
+    by_label: Dict[str, int] = {}
     try:
         with _graph_repo.as_repository(driver).session() as session:
-            for cypher, rows in batches:
+            for (belongs_to, label), rows in sorted(groups.items()):
+                by_label[label or "none"] = by_label.get(label or "none", 0) + len(rows)
+                build = _fforms.belongs_to_stamped_cypher if belongs_to else _fforms.reinforcement_stamped_cypher
+                cypher = build(label)
+                size = min(chunk_size, FLOW_WEIGHT_LABELLED_CHUNK_SIZE if label else FLOW_WEIGHT_UNLABELLED_CHUNK_SIZE)
                 started = time.perf_counter()
-                for i in range(0, len(rows), chunk_size):
-                    summary = _write(driver, session, cypher, rows=rows[i:i + chunk_size],
+                for i in range(0, len(rows), size):
+                    summary = _write(driver, session, cypher, rows=rows[i:i + size],
                                      delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT, cycle=cycle)
                     matched += _properties_set(summary) // 2
-                if cypher == _fforms.BELONGS_TO_STAMPED_CYPHER:
-                    belongs_to_ms = (time.perf_counter() - started) * 1000.0
+                    statements += 1
+                if belongs_to:
+                    belongs_to_rows += len(rows)
+                    belongs_to_ms += (time.perf_counter() - started) * 1000.0
         logger.info("[INFO] flow_weight reinforcement (stamped, cycle=%s): triple_submitted=%d triple_matched=%d "
-                    "unmatched_or_already_stamped=%d skipped_unrecognised=%d belongs_to_rows=%d belongs_to_ms=%.0f",
+                    "unmatched_or_already_stamped=%d skipped_unrecognised=%d belongs_to_rows=%d belongs_to_ms=%.0f "
+                    "statements=%d rows_by_label=%s",
                     cycle, len(rows_all), matched, max(0, len(rows_all) - matched),
-                    len(edge_ids) - len(resolved), len(batches[1][1]), belongs_to_ms)
+                    len(edge_ids) - len(resolved), belongs_to_rows, belongs_to_ms, statements,
+                    ",".join(f"{k}:{v}" for k, v in sorted(by_label.items())))
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return None
