@@ -90,4 +90,8 @@ export interface FeedCorpusPage {
   next_cursor: string | null
   facets: Record<string, Record<string, number>>
   total_matches: number
+  /** ENC-ISS-732 / ENC-TSK-V04: present and true only when the function could not read every project (or the documents,
+   *  or a refresh) and served the last good corpus; absent otherwise. Carried through to the data, shown nowhere yet. */
+  incomplete?: boolean
+  incomplete_projects?: string[]
 }
