@@ -966,6 +966,19 @@ def _load_read_statements():
     return canon, listed
 
 
+def _log_read_compare(kind, run_id=None, event_time=None, result=None):
+    """The read_compare mode's own start and success lines (ENC-TSK-T87-0L): run id, event time, and on success the two keys written and the
+    statement count; no row content. A failure to build or write a line never fails the invocation."""
+    try:
+        if kind == "start":
+            logger.info("[READ-COMPARE] start run_id=%s event_time=%s", run_id, event_time)
+        else:
+            logger.info("[READ-COMPARE] success run_id=%s event_time=%s digest_key=%s latest_key=%s statements=%s",
+                        run_id, event_time, (result or {}).get("key"), (result or {}).get("latest_key"), len((result or {}).get("statements") or []))
+    except Exception:  # noqa: BLE001 - a log line must never fail the backup function
+        pass
+
+
 def _read_compare(driver, database, cfg, event, run_id, s3=None):
     canon, listed = _load_read_statements()
     wanted = event.get("statements")
@@ -998,9 +1011,10 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
     s3 = s3 or _get_s3()
     written = _put_json(s3, cfg["bucket"], key, document)
     # the pointer is written last: a reader that finds it finds a complete document
-    _put_json(s3, cfg["bucket"], "%s%s/read-compare/latest.json" % (cfg["prefix"], cfg["env"]),
+    latest_key = "%s%s/read-compare/latest.json" % (cfg["prefix"], cfg["env"])
+    _put_json(s3, cfg["bucket"], latest_key,
               {"run_id": run_id, "event_time": event["event_time"], "key": key, "bytes": written["bytes"], "sha256": written["sha256"], "env": cfg["env"]})
-    return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"],
+    return {"mode": READ_COMPARE_MODE, "run_id": run_id, "env": cfg["env"], "bucket": cfg["bucket"], "key": key, "latest_key": latest_key, "bytes": written["bytes"],
             "sha256": written["sha256"], "ms": int((time.time() - started) * 1000),
             "statements": [dict(canon.summary(docs[i]), ms=docs[i]["ms"]) for i in wanted]}
 
@@ -1038,7 +1052,10 @@ def lambda_handler(event, context):
 
         if read_compare_run:
             stage.set("read_compare")
-            return _read_compare(driver, database, cfg, event, read_compare_run)
+            _log_read_compare("start", run_id=read_compare_run, event_time=event.get("event_time"))
+            result = _read_compare(driver, database, cfg, event, read_compare_run)
+            _log_read_compare("success", run_id=read_compare_run, event_time=event.get("event_time"), result=result)
+            return result
         if dry_run:
             return _dry_run(driver, database, stage)
         left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if hasattr(context, "get_remaining_time_in_millis") else None

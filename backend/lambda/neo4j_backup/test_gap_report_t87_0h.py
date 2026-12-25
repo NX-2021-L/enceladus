@@ -288,3 +288,19 @@ def test_an_error_while_collecting_never_touches_the_export(wired, monkeypatch, 
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[GAP-REPORT]")]
     assert len(lines) == 1 and "status=failed" in lines[0] and "secret" not in lines[0]
     assert ("bk", "neo4j-backups/gamma/latest.json") in s3.objects
+
+
+# ---- ENC-TSK-T87-0L: the log line prints 0, never None, for changed_after_export -----------------------------------------------------
+
+def test_the_log_line_prints_zero_not_none_when_no_record_changed_after_the_export():
+    doc = {"status": "ok", "totals": {"nodes_missing": 0, "nodes_different": 0, "relationships_missing": 0, "relationships_different": 0},
+           "also_counted": {"nodes_equal": 5}, "key": "k"}
+    line = gr.log_line(doc)
+    assert "changed_after_export=0 " in line and "None" not in line
+
+
+def test_the_log_line_prints_the_counted_value_when_there_is_one_and_unknown_when_no_comparison_ran():
+    doc = {"status": "ok", "totals": {}, "also_counted": {"changed_after_export_started": 3}, "key": "k"}
+    assert "changed_after_export=3 " in gr.log_line(doc)
+    failed = {"status": "failed", "totals": {}, "key": "k"}
+    assert "changed_after_export=unknown " in gr.log_line(failed) and "None" not in gr.log_line(failed).split("changed_after_export=")[1].split(" ")[0]

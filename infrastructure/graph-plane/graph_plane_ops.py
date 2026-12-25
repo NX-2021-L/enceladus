@@ -3135,6 +3135,12 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
     missing = [i for i in run_ids if i not in neo]
     if missing:
         raise RuntimeError(f"the Neo4j digest has no statement {', '.join(missing)} (the shipped list and the digest disagree)")
+    # ENC-TSK-T87-0L: the digest carries a sha256 of the text each statement was run with. A statement whose hash is missing (a digest of the old
+    # shape) or differs from this checkout's list was run with another text: the run fails and names the ids, it never says equal or differs.
+    stale = [i for i in run_ids if neo[i].get("text_sha256") != canon.statement_text_sha256(listed[i]["statement"])]
+    if stale:
+        raise RuntimeError(f"the Neo4j digest was made with another text (hash missing or different) for statement(s) {', '.join(stale)}: "
+                           "the run is refused; use a digest written by the current list")
     health = fn._invoke({"op": "health"})
     cap = (health.get("config") or {}).get("RESULTSET_SIZE")
     row_cap = cap if isinstance(cap, int) and cap > 0 else None
