@@ -722,6 +722,20 @@ class OpsPartRoutingTests(unittest.TestCase):
             for option in spec.get("options", []):
                 self.assertTrue(str(option), name)
 
+    def test_the_commands_validate_inputs_accepts_are_exactly_the_options_of_the_command_input_and_its_error_text_names_them_all(self):
+        """ENC-TSK-T87-0W: read-compare was an option of the input but refused by Validate inputs; a new command can no longer miss the list."""
+        import re
+        steps = self.jobs["ops"]["steps"]
+        validate = next(st for st in steps if st.get("name") == "Validate inputs")["run"]
+        case = re.search(r'case "\$\{COMMAND\}" in ([^)]*)\) ;; \*\) echo "::error::command must be ([^"]*)"', validate)
+        self.assertIsNotNone(case, "the case line of Validate inputs was not found")
+        accepted = case.group(1).split("|")
+        self.assertEqual(sorted(accepted), sorted(self.inputs["command"]["options"]))
+        self.assertEqual(accepted, self.inputs["command"]["options"])      # the same order too, so a diff reads as one line
+        named = re.split(r", | or ", re.sub(r" \(got.*$", "", case.group(2)))
+        self.assertEqual(sorted(named), sorted(self.inputs["command"]["options"]))
+        self.assertIn("read-compare", accepted)
+
     def _first_step(self):
         steps = self.jobs["prepare"]["steps"]
         first = steps[0]
@@ -834,9 +848,37 @@ class OpsPartRoutingTests(unittest.TestCase):
         self.assertEqual(self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z", updates_digest=h)[-5:],
                          ["--updates-digest", h, "--confirm-graph", "enceladus", "--apply"])
 
+    def test_the_flow_weight_repair_rides_on_flow_weight_mode_because_the_dispatch_is_at_its_25_inputs(self):
+        # ENC-TSK-T87-0M: a 26th input would break GitHub's limit of 25, so the repair is the value 'repair' of flow_weight_mode
+        self.assertEqual(len(self.inputs), 25)
+        self.assertNotIn("flow_weights", self.inputs)
+        self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")
+        # a dry run and a writing run of the flow-weight repair are valid; the writing run needs confirm_graph and NOT switch_time
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="repair"), 0)
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", flow_weight_mode="repair"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "", flow_weight_mode="repair"), 0)       # confirm_graph missing
+        # refused for every other command, for compare-graphs, and with the inputs of the ordinary repair
+        for command in ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs"):
+            self.assertNotEqual(self._validate(command, "enceladus", "true", "none", flow_weight_mode="repair"), 0, command)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="info"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="repair", switch_time="20261225T001500Z"), 0)
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", flow_weight_mode="repair", updates_digest="ab" * 32), 0)
+        # the ordinary repair is unchanged: it still needs switch_time to write, and gets no --flow-weights
+        self.assertNotEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus"), 0)
+        self.assertEqual(self._validate("repair-from-export", "enceladus", "false", "none", "enceladus", switch_time="20261225T001500Z"), 0)
+        self.assertNotIn("--flow-weights", self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", switch_time="20261225T001500Z"))
+        # the flag reaches the script for the repair only, and a dry run does not add --apply
+        dry = self._args("repair-from-export", "enceladus", "true", flow_weight_mode="repair")
+        self.assertIn("--flow-weights", dry)
+        self.assertNotIn("--apply", dry)
+        wet = self._args("repair-from-export", "enceladus", "false", confirm_graph="enceladus", flow_weight_mode="repair")
+        self.assertIn("--flow-weights", wet)
+        self.assertEqual(wet[-3:], ["--confirm-graph", "enceladus", "--apply"])
+        self.assertNotIn("--flow-weights", self._args("compare-graphs", "enceladus", "true", flow_weight_mode="info"))
+
     def test_flow_weight_mode_is_a_compare_graphs_option_strict_by_default(self):
         self.assertEqual(self.inputs["flow_weight_mode"]["default"], "strict")
-        self.assertEqual(self.inputs["flow_weight_mode"]["options"], ["strict", "info"])
+        self.assertEqual(self.inputs["flow_weight_mode"]["options"], ["strict", "info", "repair"])
         self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="info"), 0)
         self.assertEqual(self._validate("compare-graphs", "enceladus", "true", "none", flow_weight_mode="strict"), 0)
         self.assertNotEqual(self._validate("repair-from-export", "enceladus", "true", "none", flow_weight_mode="info"), 0)  # refused elsewhere
