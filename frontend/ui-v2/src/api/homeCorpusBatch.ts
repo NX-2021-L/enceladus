@@ -13,7 +13,7 @@
  */
 
 import { queryOptions, type QueryFunctionContext } from '@tanstack/react-query'
-import { SessionExpiredError, fetchFeedCorpusBatch, fetchFeedCorpusPage } from './client'
+import { FeedHttpError, SessionExpiredError, fetchFeedCorpusBatch, fetchFeedCorpusPage } from './client'
 import { feedCorpusByTypeQueryOptions, feedCorpusQueryOptions } from './feedCorpusQueryOptions'
 import { fetchOpenP0P1Count } from './homeQueue'
 import { DASHBOARD_RECORD_TYPES } from '../routes/homeDashboard'
@@ -37,11 +37,22 @@ export const HOME_BATCH_QUERIES_JSON = JSON.stringify(HOME_BATCH_QUERIES)
 /** How long the first query function waits for its siblings before the one request goes out. */
 export const HOME_BATCH_WINDOW_MS = 5
 
-type BatchOutcome = Map<string, { status: number; body: FeedCorpusPage | { error?: string } }> | null
+/** What the one request came to: its answers; "use the single requests" (the function does not take the request); or the
+ *  failure itself, which every tile shows as if its own request had failed. */
+type BatchOutcome =
+  | { kind: 'results'; byName: Map<string, { status: number; body: FeedCorpusPage | { error?: string } }> }
+  | { kind: 'fallback' }
+  | { kind: 'error'; error: unknown }
+
+/** Statuses by which a function REFUSES the request itself (it does not know the parameter, or will not take the query
+ *  string): only these send the tiles back to the single requests. 429, 5xx, time-outs and network errors do not: the
+ *  function is struggling, nine more requests would be nine more builds, so every tile gets the error and the normal
+ *  retry of the query joins the next window and sends ONE request again. */
+const REFUSED_STATUSES: ReadonlySet<number> = new Set([400, 404, 414])
 
 let pending: Promise<BatchOutcome> | null = null
-/** True once a function answered 200 without `results`: it does not know the parameter. Kept for the page's life so an
- *  older function is not asked twice per tile. */
+/** True once the function showed it does not take the parameter (200 without `results`, or a refusal status). Kept for
+ *  the page's life so an older function is not asked twice per tile. */
 let unsupported = false
 
 /** Forget what was learned (tests, and a deploy that changes the function under a long-lived tab is picked up on reload). */
@@ -55,16 +66,20 @@ async function sendBatch(): Promise<BatchOutcome> {
     const answer = await fetchFeedCorpusBatch(HOME_BATCH_QUERIES_JSON)
     if (!answer || !Array.isArray(answer.results)) {
       unsupported = true
-      return null
+      return { kind: 'fallback' }
     }
-    const byName: NonNullable<BatchOutcome> = new Map()
+    const byName: Extract<BatchOutcome, { kind: 'results' }>['byName'] = new Map()
     for (const r of answer.results) {
       if (r && typeof r.name === 'string') byName.set(r.name, { status: r.status, body: r.body as FeedCorpusPage })
     }
-    return byName
+    return { kind: 'results', byName }
   } catch (err) {
     if (err instanceof SessionExpiredError) throw err
-    return null // the batch request failed: every tile asks for itself
+    if (err instanceof FeedHttpError && REFUSED_STATUSES.has(err.status)) {
+      unsupported = true
+      return { kind: 'fallback' }
+    }
+    return { kind: 'error', error: err }
   }
 }
 
@@ -85,7 +100,9 @@ function joinBatch(): Promise<BatchOutcome> {
 export async function homeCorpusAnswer(name: string, single: () => Promise<FeedCorpusPage>): Promise<FeedCorpusPage> {
   if (unsupported) return single()
   const outcome = await joinBatch()
-  const hit = outcome?.get(name)
+  if (outcome.kind === 'fallback') return single()
+  if (outcome.kind === 'error') throw outcome.error
+  const hit = outcome.byName.get(name)
   if (!hit) return single()
   if (hit.status === 200 && hit.body && (hit.body as FeedCorpusPage).success !== false) return hit.body as FeedCorpusPage
   throw new Error(`Request failed (${hit.status}): feed/corpus`)

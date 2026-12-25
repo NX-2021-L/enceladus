@@ -106,11 +106,50 @@ describe('Home corpus batch', () => {
     expect(fetchMock.mock.calls.every((c) => !String(c[0]).includes('queries='))).toBe(true)
   })
 
-  it('falls back to the single requests when the batch request itself fails', async () => {
-    fetchMock.mockImplementation(async (url: string) => (String(url).includes('queries=') ? json({}, 500) : json(page({ total_matches: 2 }))))
+  it('a 500 of the one request causes NO single request: every tile gets the error, the retry sends ONE request again', async () => {
+    fetchMock.mockImplementation(async () => json({}, 500))
     const t = startAllTiles()
-    await Promise.all([t.facets, t.docs, t.p0p1, ...t.types])
+    const settled = await Promise.allSettled([t.facets, t.docs, t.p0p1, ...t.types])
+    expect(settled.every((r) => r.status === 'rejected')).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // the normal retry of all nine tiles joins the next window: one request, not nine
+    fetchMock.mockClear()
+    fetchMock.mockImplementation(async () => json(batchBody()))
+    const t2 = startAllTiles()
+    const again = await Promise.allSettled([t2.facets, t2.docs, t2.p0p1, ...t2.types])
+    expect(again.every((r) => r.status === 'fulfilled')).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([429, 502, 503, 504])('a %i of the one request causes no single request either', async (status) => {
+    fetchMock.mockImplementation(async () => json({}, status))
+    const t = startAllTiles()
+    const settled = await Promise.allSettled([t.facets, t.docs, t.p0p1, ...t.types])
+    expect(settled.every((r) => r.status === 'rejected')).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('a network error or time-out causes no single request', async () => {
+    fetchMock.mockImplementation(async () => {
+      throw new TypeError('Failed to fetch')
+    })
+    const t = startAllTiles()
+    const settled = await Promise.allSettled([t.facets, t.docs, t.p0p1, ...t.types])
+    expect(settled.every((r) => r.status === 'rejected')).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([400, 404, 414])('a %i (the function refuses the request itself) falls back once per tile and is remembered', async (status) => {
+    fetchMock.mockImplementation(async (url: string) => (String(url).includes('queries=') ? json({}, status) : json(page({ total_matches: 2 }))))
+    const t = startAllTiles()
+    const all = await Promise.all([t.facets, t.docs, t.p0p1, ...t.types])
+    expect(all).toHaveLength(9)
     expect(fetchMock).toHaveBeenCalledTimes(1 + 9)
+    fetchMock.mockClear()
+    const t2 = startAllTiles()
+    await Promise.all([t2.facets, t2.docs, t2.p0p1, ...t2.types])
+    expect(fetchMock).toHaveBeenCalledTimes(9)
+    expect(fetchMock.mock.calls.every((c) => !String(c[0]).includes('queries='))).toBe(true)
   })
 
   it('a query answered with another status than 200 fails only its own tile', async () => {
