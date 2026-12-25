@@ -24,6 +24,7 @@ except Exception:  # noqa: BLE001
         raise
 
 POOL, CLIENT = "us-west-2_testpool", "client-web-app"
+ISS = "https://cognito-idp.us-west-2.amazonaws.com/" + POOL
 
 
 def _key():
@@ -52,7 +53,7 @@ class VerifiedAuthTests(unittest.TestCase):
             p.stop()
 
     def tok(self, key=None, kid="kid1", alg="RS256", **claims):
-        base = {"sub": "u", "aud": CLIENT, "exp": int(time.time()) + 600, "token_use": "id", "cognito:username": "io"}
+        base = {"sub": "u", "iss": ISS, "aud": CLIENT, "exp": int(time.time()) + 600, "token_use": "id", "cognito:username": "io"}
         base.update(claims)
         base = {k: v for k, v in base.items() if v is not None}
         return jwt.encode(base, key or self.good, algorithm=alg, headers={"kid": kid})
@@ -60,6 +61,14 @@ class VerifiedAuthTests(unittest.TestCase):
     @staticmethod
     def cookie(t):
         return {"headers": {"cookie": "enceladus_id_token=" + t}}
+
+    @staticmethod
+    def header(t):
+        return {"headers": {"authorization": "Bearer " + t}}
+
+    def assert_refused_both_ways(self, t, why):
+        for event in (self.cookie(t), self.header(t)):
+            self.assertEqual(lf._authenticate(event), "Authentication required", why)
 
     # ---- accepted: what the signed-in web app and the other callers really send ----
     def test_the_web_apps_id_token_cookie_is_accepted_in_both_cookie_forms(self):
@@ -83,7 +92,8 @@ class VerifiedAuthTests(unittest.TestCase):
             self.assertEqual(lf._authenticate(event), "Authentication required")
 
     def test_a_token_signed_by_another_key_is_refused_even_with_a_known_kid(self):
-        self.assertEqual(lf._authenticate(self.cookie(self.tok(key=self.other))), "Authentication required")
+        self.assert_refused_both_ways(self.tok(key=self.other), "id token")
+        self.assert_refused_both_ways(self.tok(key=self.other, aud=None, token_use="access", client_id=CLIENT), "access token")
 
     def test_expired_wrong_audience_wrong_client_and_unknown_kid_are_refused(self):
         refused = [self.tok(exp=int(time.time()) - 5), self.tok(aud="some-other-client"),
@@ -91,15 +101,21 @@ class VerifiedAuthTests(unittest.TestCase):
                    self.tok(aud=None, token_use="id"),                                   # no audience, not an access token
                    self.tok(kid="unknown-kid")]
         for t in refused:
-            self.assertEqual(lf._authenticate(self.cookie(t)), "Authentication required", t[:20])
+            self.assert_refused_both_ways(t, t[:20])
+
+    def test_a_token_without_this_pools_issuer_is_refused_in_both_kinds(self):
+        for iss in (None, "https://cognito-idp.us-west-2.amazonaws.com/us-west-2_otherpool",
+                    "https://cognito-idp.us-east-1.amazonaws.com/" + POOL, ISS + "/", POOL):
+            self.assert_refused_both_ways(self.tok(iss=iss), "id token, iss=%r" % iss)
+            self.assert_refused_both_ways(self.tok(iss=iss, aud=None, token_use="access", client_id=CLIENT), "access token, iss=%r" % iss)
 
     def test_an_unsigned_or_symmetric_token_is_refused(self):
         header = {"alg": "none", "kid": "kid1"}
         import base64
         b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()  # noqa: E731
-        unsigned = b(header) + "." + b({"sub": "u", "aud": CLIENT, "exp": int(time.time()) + 600}) + "."
+        unsigned = b(header) + "." + b({"sub": "u", "iss": ISS, "aud": CLIENT, "exp": int(time.time()) + 600}) + "."
         self.assertEqual(lf._authenticate(self.cookie(unsigned)), "Authentication required")
-        hs = jwt.encode({"sub": "u", "aud": CLIENT, "exp": int(time.time()) + 600}, "x" * 40, algorithm="HS256", headers={"kid": "kid1"})
+        hs = jwt.encode({"sub": "u", "iss": ISS, "aud": CLIENT, "exp": int(time.time()) + 600}, "x" * 40, algorithm="HS256", headers={"kid": "kid1"})
         self.assertEqual(lf._authenticate(self.cookie(hs)), "Authentication required")
 
     def test_when_the_key_set_cannot_be_fetched_every_token_is_refused(self):
@@ -122,8 +138,8 @@ class VerifiedAuthTests(unittest.TestCase):
         self.assertEqual(out["statusCode"], 401)
 
     def test_a_token_without_an_expiry_is_refused_in_both_kinds(self):
-        no_exp_id = jwt.encode({"sub": "u", "aud": CLIENT, "token_use": "id"}, self.good, algorithm="RS256", headers={"kid": "kid1"})
-        no_exp_access = jwt.encode({"sub": "u", "token_use": "access", "client_id": CLIENT}, self.good, algorithm="RS256", headers={"kid": "kid1"})
+        no_exp_id = jwt.encode({"sub": "u", "iss": ISS, "aud": CLIENT, "token_use": "id"}, self.good, algorithm="RS256", headers={"kid": "kid1"})
+        no_exp_access = jwt.encode({"sub": "u", "iss": ISS, "token_use": "access", "client_id": CLIENT}, self.good, algorithm="RS256", headers={"kid": "kid1"})
         for t in (no_exp_id, no_exp_access):
             self.assertEqual(lf._authenticate(self.cookie(t)), "Authentication required")
             self.assertEqual(lf._authenticate({"headers": {"authorization": "Bearer " + t}}), "Authentication required")

@@ -635,6 +635,17 @@ def _cookie_token(event: Dict) -> str:
 
 
 def _verify_cognito_token(token: str) -> Dict[str, Any]:
+    """Claims of a sign-in token that _decode_pool_token accepts and whose issuer is this user pool, or ValueError."""
+    claims = _decode_pool_token(token)
+    from enceladus_shared import auth as _shared_auth  # importable: _decode_pool_token has just used it
+
+    pool = _shared_auth.COGNITO_USER_POOL_ID
+    if claims.get("iss") != "https://cognito-idp.%s.amazonaws.com/%s" % (pool.split("_", 1)[0], pool):
+        raise ValueError("token issuer is not this user pool")
+    return claims
+
+
+def _decode_pool_token(token: str) -> Dict[str, Any]:
     """Verify a sign-in token against the user pool's published keys and return its claims, or raise ValueError.
 
     Two token kinds are accepted, both signed by this pool's keys and unexpired: the ID token the web app sends in the

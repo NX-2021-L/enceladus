@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.57",
-  "updated_at": "2026-12-25T05:10:00Z",
-  "last_change_summary": "ENC-TSK-T85-0Z: pathway telemetry edge_participation entries carry edge_key source|TYPE|target beside edge_id; the flow-weight refresh matches by it where it matches by triple and reports submitted, matched and skipped.",
+  "version": "2026-12-24.58",
+  "updated_at": "2026-12-25T07:30:00Z",
+  "last_change_summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13500,6 +13500,11 @@
       "version": "2026-12-24.57",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0Z: pathway telemetry edge_participation entries carry edge_key source|TYPE|target beside edge_id; the flow-weight refresh matches by it where it matches by triple and reports submitted, matched and skipped."
+    },
+    {
+      "version": "2026-12-24.58",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool."
     }
   ]
 }
