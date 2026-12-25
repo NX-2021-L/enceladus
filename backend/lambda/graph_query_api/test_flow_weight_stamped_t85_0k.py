@@ -60,10 +60,12 @@ class MiniGraph:
         self.statements.append((q, p))
         if self.fail_on and self.fail_on in q:
             raise RuntimeError("injected")
-        if q in (ff.REINFORCEMENT_STAMPED_CYPHER, ff.BELONGS_TO_STAMPED_CYPHER):
+        labels = [""] + sorted(ff.REINFORCEMENT_LABELS.values())
+        belongs_to = [ff.belongs_to_stamped_cypher(x) for x in labels]
+        if q in belongs_to + [ff.reinforcement_stamped_cypher(x) for x in labels]:
             n = 0
             for row in p["rows"]:
-                if (row["rtype"] == "BELONGS_TO") != (q == ff.BELONGS_TO_STAMPED_CYPHER):
+                if (row["rtype"] == "BELONGS_TO") != (q in belongs_to):
                     continue  # one matches BELONGS_TO to a Project, the other both ends on record_id
                 e = self.edges.get((row["src"], row["rtype"], row["dst"]))
                 if e is None or e.get("cycle", "") == p["cycle"]:
