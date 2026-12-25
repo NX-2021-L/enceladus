@@ -146,6 +146,18 @@ export function Prose({ children, projectId }: { children: ReactNode; projectId?
   return <MarkdownContent text={text} projectId={projectId} />
 }
 
+/** A record's description under its heading. On phones a record without one shows no empty heading (ENC-TSK-U97). */
+export function DescriptionSection({ text, projectId }: { text?: string | null; projectId?: string }) {
+  const phone = usePhoneShell()
+  if (phone && !text?.trim()) return null
+  return (
+    <>
+      <SectionHeading>Description</SectionHeading>
+      <Prose projectId={projectId}>{text}</Prose>
+    </>
+  )
+}
+
 /** Mono metric value — tabular numerics, teal (Law 2 — fracture as detail). */
 export function Metric({ children }: { children: ReactNode }) {
   return (

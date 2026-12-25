@@ -6,6 +6,7 @@
 import type { ReactNode } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { RecordId } from './RecordId'
+import { TextWithIds } from './TextWithIds'
 import './phonePage.css'
 
 export interface PhoneFact {
@@ -20,7 +21,7 @@ export function PhoneHead({ kind, id, title, children }: { kind: string; id: str
         <span className="ev2-pp__kind">{kind}</span>
         <RecordId id={id} />
       </span>
-      <h1 className="ev2-pp__title">{title}</h1>
+      <h1 className="ev2-pp__title"><TextWithIds text={title} /></h1>
       <span className="ev2-pp__pills">{children}</span>
     </header>
   )

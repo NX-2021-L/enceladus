@@ -92,6 +92,20 @@ describe('board E5: a record', () => {
     expect(container.querySelectorAll('.ev2-pp__log > li')).toHaveLength(7)
   })
 
+  it('names a worklog entry only by a status it carries', () => {
+    const entry = (status: string) => ({ timestamp: at(8, 0), status, description: `Said by ${status}` })
+    show(<TaskPrimitive record={{ ...TASK, history: [entry('worklog'), entry('in-progress')] } as never} />)
+    const tops = [...container.querySelectorAll('.ev2-pp__logtop')].map((e) => e.textContent!.toLowerCase())
+    expect(tops[0]).toContain('in progress')
+    expect(tops[1]).not.toContain('worklog')
+  })
+
+  it('shows no empty Description heading when the task has none', () => {
+    show(<TaskPrimitive record={{ ...TASK, description: ' ' }} />)
+    expect(headings()).not.toContain('Description')
+    expect(headings()).toContain('Acceptance criteria')
+  })
+
   it('keeps the card and its tabs on wide screens', () => {
     phone = false
     show(<TaskPrimitive record={TASK} />)
@@ -170,7 +184,10 @@ describe('board E6: an escalation', () => {
     expect(lines('deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' }, { transition_type: 'web_deploy' })).toEqual([
       'From then on ENC-ISS-118 is closed by the rules of no_code, no longer by those of web_deploy.', 'The request names code_only as its rules today.',
     ])
-    expect(lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: { session_id: 'ENC-SES-0ZZ' } })).toContain('ENC-SES-0ZZ holds this now and loses it.')
+    expect(lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: { session_id: 'ENC-SES-0ZZ' } })).toContain('ENC-SES-0ZZ was given this last. A yes ends that.')
+    const held = (deadline: string) => lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: { session_id: 'ENC-SES-0ZZ', deadline } })
+    expect(held('2999-01-01T00:00:00Z')).toHaveLength(3)
+    expect(held('2020-01-01T00:00:00Z')).toHaveLength(2)
     expect(lines('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' }, { delivery_lease: null })).toHaveLength(2)
   })
 
@@ -202,6 +219,13 @@ describe('board E8: Plans', () => {
     expect(row.querySelector('.ev2-rc__feed-time')!.textContent).toBe('41m')
     expect(row.querySelector('[role="progressbar"]')!.getAttribute('aria-label')).toBe('1 of 2 tasks closed')
     expect(container.querySelector('.pl-legend')).toBeNull()
+  })
+
+  it('stands newest first by the age it shows', () => {
+    const plan = (n: number, created_at: string, updated_at?: string) => ({ item_id: `ENC-PLN-${n}`, record_type: 'plan', project_id: 'sample', title: `Plan ${n}`, status: 'started', objectives_set: [], created_at, updated_at })
+    const corpus = [plan(1, at(1, 0), at(11, 19)), plan(2, at(3, 0), at(4, 0)), plan(3, at(9, 0))]
+    show(<PlansList corpus={corpus as never} now={NOW} loading={false} error={null} project="" onProjectChange={() => {}} />)
+    expect([...container.querySelectorAll('.ev2-rc__feed-title')].map((e) => e.textContent)).toEqual(['Plan 1', 'Plan 3', 'Plan 2'])
   })
 })
 

@@ -214,7 +214,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
         </span>
       ),
     },
-    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.title}</span> },
+    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names ev2-esc__asked"><TextWithIds text={row.title} /></span> },
     { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names"><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
@@ -382,7 +382,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
           <div className="ev2-esc__focus-head">
             <RecordId id={focusRow.id} className="ev2-esc__mono" /> <Tag code>{focusRow.projectId}</Tag> <Tag>{focusRow.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={focusRow.risk} title="Gate risk" /> <StatusPill status={focusRow.status} kind="escalation" />
           </div>
-          <div className="ev2-esc__prose">{focusRow.title}</div>
+          <div className="ev2-esc__prose"><TextWithIds text={focusRow.title} /></div>
           {focusCanAct ? (
             <>
               {pageNote}
@@ -626,7 +626,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
       <div className="ev2-esc__mono">
-        <EscalationTarget row={row} /> {row.title}
+        <EscalationTarget row={row} /> <TextWithIds text={row.title} />
         {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
       </div>
       <button type="button" className="ev2-esc__idlink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -636,7 +636,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <div className="ev2-esc__bulkpreview" data-testid="bulk-preview">
           {calls.map((c) => <ProposedCallPreview key={c.callHash} call={c} diff={card.diff} />)}
           {calls.length === 0 && card.diff && <DiffView diff={card.diff} />}
-          {calls.length === 0 && !card.diff && <p className="ev2-esc__prose">This card carries no proposed call or computed diff; the hub applies its requested mutation: {row.title}.</p>}
+          {calls.length === 0 && !card.diff && <p className="ev2-esc__prose">This card carries no proposed call or computed diff; the hub applies its requested mutation: <TextWithIds text={row.title} />.</p>}
         </div>
       )}
       {note !== undefined && (
