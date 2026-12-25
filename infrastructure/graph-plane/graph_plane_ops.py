@@ -1647,8 +1647,71 @@ def _flow_summary(ex: "collections.Counter", fk: "collections.Counter", mode: st
         only_e, only_f = sum((e - f).values()), sum((f - e).values())
         out[prop] = {"export_only_or_other_value": only_e, "falkordb_only_or_other_value": only_f, "differing": max(only_e, only_f),
                      "export_with_property": sum(e.values()), "falkordb_with_property": sum(f.values()), "why_it_can_differ": why}
-    return {"mode": mode, "decides": mode == "strict", "per_property": out,
+    return {"mode": mode, "decides": mode == "strict", "per_property": out, "flow_weight_ratio": flow_weight_ratio(ex, fk),
             "ok": all(v["differing"] == 0 for v in out.values()) if mode == "strict" else True}
+
+
+# ENC-TSK-T87-0M: the ratio FalkorDB / export of each flow_weight that differs, as a small histogram per edge type. Information only: it never
+# changes ok or passed. The delivery note expects about 1.25 (mu 0.2), unproven: the bin that holds it is named, the data decides.
+FLOW_RATIO_BINS = ((0.5, "below_0.5"), (0.9, "0.5_to_0.9"), (1.1, "0.9_to_1.1"), (1.2, "1.1_to_1.2"), (1.3, "1.2_to_1.3_expected_1.25"),
+                   (1.5, "1.3_to_1.5"), (2.0, "1.5_to_2"), (float("inf"), "2_and_above"))
+
+
+def _ratio_bin(ratio: float) -> str:
+    for upper, name in FLOW_RATIO_BINS:
+        if ratio < upper:
+            return name
+    return FLOW_RATIO_BINS[-1][1]
+
+
+def _flow_values_by_entity(counter: "collections.Counter") -> Dict[str, List[Tuple[str, Any]]]:
+    """Relationship entities only ('R|type|...'): entity -> its flow_weight values as (canonical json, number), sorted (a repeated edge keeps every value)."""
+    out: Dict[str, List[Tuple[str, Any]]] = collections.defaultdict(list)
+    for (entity, prop, value), n in counter.items():
+        if prop != "flow_weight" or not entity.startswith("R|"):
+            continue
+        try:
+            num = float(json.loads(value))
+        except (TypeError, ValueError):
+            num = None
+        out[entity].extend([(value, num)] * n)
+    return {k: sorted(v, key=lambda t: (t[1] is None, t[1] if t[1] is not None else 0.0, t[0])) for k, v in out.items()}
+
+
+def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> Dict[str, Any]:
+    """Per edge type: edges with flow_weight on each side, edges with it on both, equal, differing (with the ratio FalkorDB/export in bins),
+    and edges that carry it on one side only. A repeated edge (same type and ends) is paired in sorted value order."""
+    e_by, f_by = _flow_values_by_entity(ex), _flow_values_by_entity(fk)
+    per_type: Dict[str, Dict[str, Any]] = {}
+
+    def row(t: str) -> Dict[str, Any]:
+        return per_type.setdefault(t, {"export_with_property": 0, "falkordb_with_property": 0, "both": 0, "equal": 0, "differing": 0,
+                                       "export_only": 0, "falkordb_only": 0, "ratio_unavailable": 0,
+                                       "ratio_bins": {name: 0 for _u, name in FLOW_RATIO_BINS}})
+    for entity in sorted(set(e_by) | set(f_by)):
+        t = entity.split("|", 2)[1]
+        r = row(t)
+        ev, fv = e_by.get(entity, []), f_by.get(entity, [])
+        r["export_with_property"] += len(ev)
+        r["falkordb_with_property"] += len(fv)
+        pairs = min(len(ev), len(fv))
+        r["export_only"] += len(ev) - pairs
+        r["falkordb_only"] += len(fv) - pairs
+        for (ej, en), (fj, fn_) in zip(ev, fv):
+            r["both"] += 1
+            if ej == fj:
+                r["equal"] += 1
+                continue
+            r["differing"] += 1
+            if en is None or fn_ is None or en <= 0:
+                r["ratio_unavailable"] += 1
+            else:
+                r["ratio_bins"][_ratio_bin(fn_ / en)] += 1
+    total: Dict[str, Any] = {k: sum(v[k] for v in per_type.values()) for k in
+                             ("export_with_property", "falkordb_with_property", "both", "equal", "differing", "export_only", "falkordb_only", "ratio_unavailable")}
+    total["ratio_bins"] = {name: sum(v["ratio_bins"][name] for v in per_type.values()) for _u, name in FLOW_RATIO_BINS}
+    return {"information_only": True, "ratio": "FalkorDB value / export value, of the edges that carry flow_weight on both sides and differ",
+            "bins": [name for _u, name in FLOW_RATIO_BINS], "per_edge_type": {k: per_type[k] for k in sorted(per_type)}, "all_edge_types": total}
 
 
 def property_digest(props: Optional[Dict[str, Any]]) -> str:
@@ -2437,7 +2500,18 @@ def _repair_totals(cls: Dict[str, Any]) -> Dict[str, Dict[str, int]]:
 def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
                        page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None,
                        updates_digest: Optional[str] = None, exclude_ids: Optional[Iterable[str]] = None,
-                       sync_log_checked_through: Optional[str] = None) -> Dict[str, Any]:
+                       sync_log_checked_through: Optional[str] = None, flow_weights: bool = False) -> Dict[str, Any]:
+    """flow_weights (ENC-TSK-T87-0M): off by default. True runs ONLY the flow-weight repair (repair_flow_weights) and no other repair."""
+    if flow_weights:
+        return repair_flow_weights(fn, s3, bucket, prefix, run_id, apply=apply, page=page, node_page=node_page)
+    return _repair_from_export(fn, s3, bucket, prefix, run_id, apply, page, node_page, switch_time, updates_digest, exclude_ids,
+                               sync_log_checked_through)
+
+
+def _repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
+                        page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE, switch_time: Optional[str] = None,
+                        updates_digest: Optional[str] = None, exclude_ids: Optional[Iterable[str]] = None,
+                        sync_log_checked_through: Optional[str] = None) -> Dict[str, Any]:
     """exclude_ids (ENC-TSK-T85-0Y): ids of nodes without a time property that graph sync's log shows dual-write touched after the export start
     ("Label:key" or the bare key): they are left out of the plan, like a node changed since the export.
     updates_digest (ENC-TSK-T85-0W, 0Y): the digest a dry run printed for its planned property updates, relationship and node updates together. Empty: a writing run writes NO property
@@ -2628,6 +2702,203 @@ def repair_from_export(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, r
                     and not after["node_creates"] and not after["node_updates"] and held == 0)   # ENC-ISS-A23: held nodes still differ
     return ev
 
+
+
+# repair-from-export --flow-weights (ENC-TSK-T87-0M): the flow_weight of existing relationships, and the FlowWeightMeta watermark and last_refresh
+# with it, are set to the export's values. Off by default; a dry run (the default) prints the counts and writes nothing. It touches no other
+# property, creates and deletes nothing. Why it exists: the graph was loaded from an export that Neo4j's later flow-weight refresh superseded; the
+# ordinary repair leaves flow_weight alone (COMPARE_LEFT_OUT_PROPERTIES).
+# REFUSED when a refresh cycle has run since the export (the graph's watermark is NEWER than the export's): the export's weights would be OLD.
+# A write arriving during the run: every edge is written with a compare-and-set against the value the plan read (x.flow_weight = old), so an edge
+# that a reinforcement, a decay or a refresh changed after the plan is HELD BACK and counted, never overwritten; the watermark is set last and only
+# while the graph's watermark is still not newer than the export's (a refresh that ran during the run keeps its own). A weight the plan could not
+# pair one to one (an edge repeated between the same two nodes, or missing on one side) is counted and not written.
+FLOW_META_LABEL = "FlowWeightMeta"
+FLOW_META_READ = ("MATCH (m:FlowWeightMeta) RETURN m.last_watermark_epoch_ms AS wm, m.last_refresh AS lr, m.pending_cycle_epoch_ms AS pc")
+# A refresh cycle sets pending_cycle_epoch_ms FIRST, then decays the weights, and moves the watermark LAST (graph_query_api/flow_weight_refresh.py):
+# a pending marker newer than the watermark means a cycle is in progress. The write statements below hold this condition IN themselves.
+FLOW_NOT_PENDING = "(m.pending_cycle_epoch_ms IS NULL OR m.pending_cycle_epoch_ms <= m.last_watermark_epoch_ms)"
+FLOW_META_SET = (f"MATCH (m:FlowWeightMeta) WHERE (m.last_watermark_epoch_ms IS NULL OR m.last_watermark_epoch_ms <= $wm) AND {FLOW_NOT_PENDING} "
+                 "SET m.last_watermark_epoch_ms = $wm, m.last_refresh = $lr RETURN count(m) AS w")
+# The weights are compared at the level canonical_value trusts the engines' numbers (12 significant digits): a relative tolerance of 1e-11
+# (a value rounded to 12 digits is within 5e-12 of the original, 15 digits within 5e-15). An exact comparison would hold back every row if the
+# engine returned fewer digits than it stores.
+FLOW_TOLERANCE = 1e-11
+FLOW_REL_READ = ("MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
+                 "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, r.flow_weight AS w ORDER BY id(r) SKIP $skip LIMIT $n")
+
+
+def repair_flow_weight_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
+    """Compare-and-set: the weight is written only where the edge still holds the value the plan read ($old, within FLOW_TOLERANCE relative, or none
+    when it had none) and only while no refresh cycle is pending."""
+    return (f"MATCH (m:FlowWeightMeta) WHERE {FLOW_NOT_PENDING} WITH m UNWIND $rows AS r "
+            f"MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}})-[x:{_ident(rtype)}]->"
+            f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
+            f"WHERE (x.flow_weight IS NULL AND r.old IS NULL) OR (r.old IS NOT NULL AND x.flow_weight IS NOT NULL "
+            f"AND abs(x.flow_weight - r.old) <= $tol * abs(r.old)) "
+            f"SET x.flow_weight = r.new RETURN count(x) AS w")
+
+
+def _num(v: Any) -> Optional[float]:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _epoch_ms(v: Any) -> Optional[int]:
+    """A watermark or refresh time as epoch milliseconds: a number as it is, an ISO time converted (FalkorDB holds no datetime; the plane's own form
+    sets both properties to the epoch milliseconds, graph_query_api/falkordb_forms.py WATERMARK_FALKORDB_SET)."""
+    n = _num(v)
+    if n is not None:
+        return int(n)
+    t = _parse_ts(v)
+    return int(t.timestamp() * 1000) if t is not None else None
+
+
+def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, page: int, node_page: int) -> Dict[str, Any]:
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix)
+    start = _export_start(block["latest"])
+    eid_key: Dict[str, Tuple[str, Optional[str]]] = {}
+    kp_of: Dict[Tuple[str, str], str] = {}
+    ex_meta: Optional[Dict[str, Any]] = None
+    for row in _read_ndjson_gz(nodes_raw):
+        eid, labels, props = _node_fields(row)
+        lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
+        eid_key[eid] = (lk, key)
+        if key is not None:
+            kp_of[(lk, key)] = "record_id" if props.get("record_id") else "project_id"
+        if FLOW_META_LABEL in labels and ex_meta is None:
+            ex_meta = props
+    ex_w: Dict[Tuple[str, str, str, str, str], List[Optional[float]]] = collections.defaultdict(list)
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, a, b, rprops = _rel_fields(row)
+        (sl, sk), (el, ek) = eid_key.get(a, ("", None)), eid_key.get(b, ("", None))
+        if sk is not None and ek is not None:
+            ex_w[(rtype, sl, sk, el, ek)].append(_num(rprops.get("flow_weight")))
+    timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
+    fk_w: Dict[Tuple[str, str, str, str, str], List[Optional[float]]] = collections.defaultdict(list)
+    for row in _paged(fn, FLOW_REL_READ, page, timing, "relationships"):
+        (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
+        if sk is not None and ek is not None:
+            fk_w[(row["t"], sl, sk, el, ek)].append(_num(row.get("w")))
+    counts: Dict[str, int] = collections.defaultdict(int)
+    per_type: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
+    updates: List[Dict[str, Any]] = []
+    for rk in sorted(set(ex_w) | set(fk_w)):
+        e, f = ex_w.get(rk), fk_w.get(rk)
+        t = per_type[rk[0]]
+        if e is None:
+            counts["only_in_falkordb"] += 1
+            t["only_in_falkordb"] += 1
+            continue
+        if f is None:
+            counts["not_in_falkordb"] += 1
+            t["not_in_falkordb"] += 1
+            continue
+        if len(e) != 1 or len(f) != 1:
+            counts["repeated_edge_not_written"] += 1
+            t["repeated_edge_not_written"] += 1
+            continue
+        new, old = e[0], f[0]
+        if new is None:
+            counts["export_has_no_weight"] += 1
+            t["export_has_no_weight"] += 1
+            continue
+        if old is not None and canonical_value(old) == canonical_value(new):
+            counts["equal"] += 1
+            t["equal"] += 1
+            continue
+        key = "to_set_where_falkordb_has_none" if old is None else "to_change"
+        counts[key] += 1
+        t[key] += 1
+        updates.append({"rk": rk, "skp": kp_of.get((rk[1], rk[2]), "record_id"), "ekp": kp_of.get((rk[3], rk[4]), "record_id"), "old": old, "new": new})
+    meta_rows = fn.query(FLOW_META_READ)
+    return {"start": start, "block": block, "ex_meta": ex_meta, "fk_meta": (meta_rows[0] if meta_rows else None), "meta_rows": len(meta_rows),
+            "counts": dict(counts), "per_type": {k: dict(sorted(v.items())) for k, v in sorted(per_type.items())}, "updates": updates, "timing": timing}
+
+
+def _flow_refusal(plan: Dict[str, Any]) -> Optional[str]:
+    """The reason a flow-weight repair is refused (None when it may go on)."""
+    em, fm = plan["ex_meta"], plan["fk_meta"]
+    if em is None:
+        return "the export holds no FlowWeightMeta node: its refresh watermark is unknown, so a refresh cycle since the export cannot be ruled out"
+    ewm = _epoch_ms(em.get("last_watermark_epoch_ms"))
+    if ewm is None:
+        return "the export's FlowWeightMeta has no usable last_watermark_epoch_ms"
+    epc = _epoch_ms(em.get("pending_cycle_epoch_ms"))
+    if epc is not None and epc > ewm:
+        return (f"the export was taken in the middle of a refresh cycle: its pending_cycle_epoch_ms {epc} is newer than its watermark {ewm}, "
+                "so some of its weights are already decayed and some are not, nothing written")
+    if plan["meta_rows"] != 1 or fm is None:
+        return f"the graph holds {plan['meta_rows']} FlowWeightMeta nodes (one is needed): nothing to set the watermark on, nothing written"
+    gwm = _epoch_ms(fm.get("wm"))
+    gpc = _epoch_ms(fm.get("pc"))
+    if gpc is not None and (gwm is None or gpc > gwm):
+        return (f"a refresh cycle is in progress on the graph: pending_cycle_epoch_ms {gpc} is newer than the watermark {gwm}; "
+                "the weights are being decayed now, nothing written")
+    if gwm is not None and gwm > ewm:
+        return (f"a refresh cycle has run since the export: the graph's FlowWeightMeta watermark {gwm} is newer than the export's {ewm}; "
+                "the export's weights are older than the graph's, nothing written")
+    return None
+
+
+def repair_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_id: str, apply: bool = False,
+                        page: int = COMPARE_PAGE, node_page: int = COMPARE_NODE_PAGE) -> Dict[str, Any]:
+    plan = _plan_flow_weights(fn, s3, bucket, prefix, page, node_page)
+    refusal = _flow_refusal(plan)
+    em, fm = plan["ex_meta"] or {}, plan["fk_meta"] or {}
+    ewm = _epoch_ms(em.get("last_watermark_epoch_ms"))
+    elr = _epoch_ms(em.get("last_refresh"))
+    elr = elr if elr is not None else ewm
+    bins: Dict[str, int] = {name: 0 for _u, name in FLOW_RATIO_BINS}
+    for u in plan["updates"]:
+        if u["old"] is not None and u["new"] > 0:
+            bins[_ratio_bin(u["old"] / u["new"])] += 1   # FalkorDB value / export value
+    ev: Dict[str, Any] = {"command": "repair-from-export", "mode": "flow-weights", "run_id": run_id, "graph": fn.graph, "apply": apply,
+                          "export_started": plan["start"].isoformat(), "export_latest": plan["block"].get("latest"),
+                          "counts": plan["counts"], "per_type": plan["per_type"], "would_set": len(plan["updates"]),
+                          "ratio_falkordb_over_export_of_the_planned": {"bins": bins, "note": "information only; the expected ratio is about 1.25 (mu 0.2), unproven"},
+                          "watermark": {"export": ewm, "graph": _epoch_ms(fm.get("wm")), "would_set_last_watermark_epoch_ms": ewm,
+                                        "would_set_last_refresh": elr},
+                          "refused": refusal, "deletes": 0, "creates": 0, "other_properties_touched": 0, "timing": plan["timing"],
+                          "tolerance": {"kind": "relative", "value": FLOW_TOLERANCE, "level": "12 significant digits, the level canonical_value trusts; "
+                                                                                          "|graph value - value read by the plan| <= value * tolerance"},
+                          "rules": "export = truth for flow_weight only; sets flow_weight on EXISTING relationships paired one to one (same type and ends, "
+                                   "one edge on each side), and last_watermark_epoch_ms and last_refresh of the one FlowWeightMeta node; creates and deletes "
+                                   "nothing; refused when the graph's watermark is newer than the export's (a refresh cycle ran since). Against a write arriving "
+                                   "during the run: each edge is written only while it still holds the value the plan read (within the relative tolerance above; an edge a "
+                                   "reinforcement, decay or refresh changed meanwhile is held back and counted), only while no refresh cycle is pending "
+                                   "(pending_cycle_epoch_ms newer than the watermark: refused before the first write, read twice, and checked inside every write "
+                                   "statement), and the watermark is set last, only while the graph's is not newer and no cycle is pending."}
+    if not apply:
+        ev["passed"] = None
+        return ev
+    if refusal:
+        raise EmptyRefused(refusal)
+    # read the graph's meta again directly before the first write: a cycle that started after the plan was read is refused here, and the write
+    # statements check it once more inside themselves (a cycle that starts between this read and a statement holds that statement back)
+    fresh_rows = fn.query(FLOW_META_READ)
+    again = _flow_refusal(dict(plan, fk_meta=(fresh_rows[0] if fresh_rows else None), meta_rows=len(fresh_rows)))
+    if again:
+        raise EmptyRefused(again + " (read again directly before the first write)")
+    groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for u in plan["updates"]:
+        rtype, sl, sk, el, ek = u["rk"]
+        groups[(rtype, sl, u["skp"], el, u["ekp"])].append({"s": sk, "e": ek, "old": u["old"], "new": u["new"]})
+    written = held = 0
+    for (rtype, sl, skp, el, ekp), rows in groups.items():
+        for chunk in _batches(rows, REPAIR_BATCH):
+            res = fn.query(repair_flow_weight_cypher(sl, skp, el, ekp, rtype), {"rows": chunk, "tol": FLOW_TOLERANCE})
+            w = int(res[0]["w"]) if res else 0
+            written += w
+            held += len(chunk) - w
+    meta_res = fn.query(FLOW_META_SET, {"wm": ewm, "lr": elr})
+    meta_written = int(meta_res[0]["w"]) if meta_res else 0
+    ev["written"] = {"flow_weight": written, "flow_weight_meta": meta_written}
+    ev["held_back_changed_since_the_plan"] = held
+    ev["refresh_ran_during_the_run"] = bool(meta_written == 0)
+    after = _plan_flow_weights(fn, s3, bucket, prefix, page, node_page)
+    ev["after"] = {"counts": after["counts"], "would_set": len(after["updates"]), "graph_watermark": _epoch_ms((after["fk_meta"] or {}).get("wm"))}
+    ev["passed"] = bool(not after["updates"] and meta_written == 1 and held == 0)
+    return ev
 
 
 # ensure-indexes (ENC-TSK-T85-0O): the ORDINARY (range) indexes the seam's lookups need on FalkorDB. Without them every replayed
@@ -3281,6 +3552,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "export start (--exclude-ids is its answer). Without it a node without a time property that differs is HELD, never planned as an update.")
     sr.add_argument("--exclude-ids", default="", help="comma-separated ids of nodes without a time property that graph sync's log shows dual-write touched "
                     "after the export start (Label:key or the bare key): they are left out of the plan")
+    sr.add_argument("--flow-weights", action="store_true",
+                    help="ENC-TSK-T87-0M, off by default: run ONLY the flow-weight repair: set flow_weight on existing relationships and the FlowWeightMeta "
+                         "watermark and last_refresh to the export's values (a dry run without --apply prints the counts and writes nothing; refused when a "
+                         "refresh cycle ran since the export)")
     sr.add_argument("--apply", action="store_true",
                     help="write what is missing or different from the export; without it the command only reports. RULE: every apply needs a "
                          "dry run directly before it and the lead's word on that dry run's numbers (an edge deleted after the export between "
@@ -3356,7 +3631,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence = repair_from_export(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, apply=a.apply,
                                               switch_time=a.switch_time or None, updates_digest=a.updates_digest or None,
                                               exclude_ids=[x for x in a.exclude_ids.split(",") if x.strip()],
-                                              sync_log_checked_through=a.sync_log_checked_through or None)
+                                              sync_log_checked_through=a.sync_log_checked_through or None, flow_weights=a.flow_weights)
             except EmptyRefused as exc:
                 print(f"refused: {exc}", file=sys.stderr)
                 return 2
