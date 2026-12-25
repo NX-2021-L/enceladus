@@ -449,6 +449,12 @@ class StatementRunTests(unittest.TestCase):
         p6 = mock.patch.object(ops, "neighbour_cut_checks", lambda fn: [])  # ENC-ISS-A36: test_neighbour_cut_checks_a36.py runs them
         p6.start()
         self.addCleanup(p6.stop)
+        p7 = mock.patch.object(ops, "stamped_flow_weight_checks", lambda fn, forms: [])  # ENC-TSK-T87-0X: test_stamped_flow_weight_checks_t87_0x.py runs them
+        p7.start()
+        self.addCleanup(p7.stop)
+        p8 = mock.patch.object(ops, "stamped_lookup_cost_check", lambda fn, forms: {"name": "y", "ok": True, "required": False})
+        p8.start()
+        self.addCleanup(p8.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly
@@ -1127,7 +1133,7 @@ class DualWriteFormTests(unittest.TestCase):
                     return [{"c": 0}]
                 return []  # every write accepted, every read-back empty: nothing was stored
 
-        with mock.patch.object(ops, "INDEX_WAIT_S", 0.0):    # the neighbour checks wait for an OPERATIONAL index row this engine never gives
+        with mock.patch.object(ops, "INDEX_WAIT_S", 0.0), mock.patch.object(ops, "STAMPED_INDEX_WAIT_S", 0.0):    # the neighbour checks wait for an OPERATIONAL index row this engine never gives
             ev = ops.statement_run(Amnesiac(), "abcdef123456")
         self.assertFalse(ev["readbacks_ok"])
         self.assertFalse(ev["dual_write_writes_ok"])
@@ -2729,7 +2735,8 @@ class RepairShapeChecksTests(unittest.TestCase):
         from unittest import mock
         fn = StatementRunTests()._fn([{"hops": 2, "ids": ["A", "B", "C"]}], StatementRunTests.GOOD_WALK)
         red = [{"name": "repair_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
-        with mock.patch.object(ops, "repair_shape_checks", lambda f: red), mock.patch.object(ops, "neighbour_cut_checks", lambda f: []):
+        with mock.patch.object(ops, "repair_shape_checks", lambda f: red), mock.patch.object(ops, "neighbour_cut_checks", lambda f: []), \
+                mock.patch.object(ops, "STAMPED_INDEX_WAIT_S", 0.0):
             ev = ops.statement_run(fn, "abcdef123456")
         self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
         self.assertFalse(ev["passed"])

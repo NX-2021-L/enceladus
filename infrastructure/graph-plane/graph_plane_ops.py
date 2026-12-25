@@ -83,6 +83,38 @@ def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
     return out
 
 
+FUNCTION_ERROR_TEXT_MAX = 2000      # the message of a function error is kept up to this many characters (no stack trace in the text)
+
+
+class GraphFunctionPayloadError(RuntimeError):
+    """A graph function error with the Lambda error payload's own fields: ``error_type`` (errorType, for example ResponseError: the engine's own error
+    class) and ``error_message`` (errorMessage as it is, not cut at 300 bytes, not escaped). The text is "graph function error: <errorType>: <errorMessage>"."""
+
+    def __init__(self, error_type: str, error_message: str) -> None:
+        self.error_type, self.error_message = error_type, error_message
+        super().__init__(f"graph function error: {error_type}: {error_message[:FUNCTION_ERROR_TEXT_MAX]}")
+
+
+def function_error_from_payload(raw: bytes) -> RuntimeError:
+    """The exception for a Lambda FunctionError payload: the structured one when the payload is JSON with an errorMessage, else the decoded text."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        body = None
+    if isinstance(body, dict) and isinstance(body.get("errorMessage"), str):
+        return GraphFunctionPayloadError(str(body.get("errorType") or ""), body["errorMessage"])
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return RuntimeError(f"graph function error: {text[:FUNCTION_ERROR_TEXT_MAX]}")
+
+
+def error_head(exc: BaseException) -> str:
+    """The text of an error that a decision may read: the engine's message BEFORE ', errCtx:' (the context repeats the statement and its parameters, so a
+    word in it - connect, timeout, an id - says nothing about the error)."""
+    text = getattr(exc, "error_message", None)
+    text = text if isinstance(text, str) else str(exc)
+    return text.split(", errCtx:", 1)[0]
+
+
 class GraphFunction:
     """The plane's graph function. ``invoke`` is injectable for tests."""
 
@@ -101,7 +133,7 @@ class GraphFunction:
                              Payload=json.dumps(payload, default=str).encode())
         raw = resp["Payload"].read()
         if resp.get("FunctionError"):
-            raise RuntimeError(f"graph function error: {raw[:300]!r}")
+            raise function_error_from_payload(raw)
         return json.loads(raw or b"{}")
 
     def query(self, cypher: str, params: Optional[Dict[str, Any]] = None, graph: Optional[str] = None
@@ -639,6 +671,11 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
             evidence["statement_shapes"] = {"error": str(exc)[:300]}
         # ENC-TSK-T87-0E: typed values, counters, version and the transaction op of the graph function. Last, on the run's own key: they empty the
         # key first, and the run's last step empties it again (the function has no drop operation, so no second key is left behind).
+        # ENC-TSK-T87-0X: the stamped flow-weight checks empty the WHOLE scratch graph (they seed their own nodes), so they run here, behind every check that
+        # needs the FIXTURE nodes (path_search_depth_9 is the last one) and behind the statement shapes, directly before read_flip_checks, which empties the
+        # key first itself. Placed between the label-only flow checks and path_search_depth_9 they would have deleted the fixture that check needs.
+        checks.extend(stamped_flow_weight_checks(fn, forms))  # the stamped texts that are live on gamma (ENC-TSK-T85-1B)
+        checks.append(stamped_lookup_cost_check(fn, forms))  # informative, 100 labelled rows against 25 unlabelled rows
         checks.extend(read_flip_checks(fn))
     finally:
         try:
@@ -1399,7 +1436,7 @@ def neighbour_cut_checks(fn: GraphFunction, wait_s: Optional[float] = None, slee
         try:
             fn.query(f"CREATE VECTOR INDEX FOR (n:{NB_LABEL}) ON (n.embedding) OPTIONS {{dimension: 4, similarityFunction: 'cosine'}}")
         except Exception as exc:  # noqa: BLE001
-            if "already" not in str(exc).lower():
+            if "already" not in error_head(exc).lower():
                 raise
 
         # an index under construction answers a search with no hits and no error: wait for the engine's own word OPERATIONAL, and say so when it does not come
@@ -1454,7 +1491,7 @@ LARGEST_NODE_FETCH_CHUNK = 200          # lambda_function._NODE_FETCH_CHUNK
 LARGEST_ANSWER_MAX_BYTES = 4_500_000    # lambda_function.NODE_ANSWER_MAX_BYTES
 LARGEST_READ_MAX_SECONDS = 8.0          # lambda_function.NODE_READ_MAX_SECONDS
 LARGEST_DEPTHS = (2, 5)                 # the reader's default depth (params.get("depth", 2)) and its MAX_DEPTH
-LARGEST_TOTAL_SECONDS = 900.0           # the whole check: later reads are skipped (and said so) after this
+LARGEST_TOTAL_SECONDS = 600.0           # the whole check: later reads are skipped (and said) after this; lowered from 900 (ENC-TSK-T87-0V)
 LARGEST_PAUSE_SECONDS = 3.0             # between two walks: the graph is LIVE, a waiting write must get through (the dual-write sink gives up after about 2 s)
 LARGEST_MIN_FREE_SHARE = 0.30           # before a depth-5 walk: below this free share of the function's memory the walk is skipped, with the numbers
 # What the reader answers when the engine ends a statement after its 10 s (TIMEOUT_DEFAULT): the function replies with the engine's "Query timed out",
@@ -1477,7 +1514,7 @@ def largest_traversal_statement(edge_type: str, depth: int) -> str:
 def _is_engine_timeout(exc: BaseException) -> bool:
     """The engine ended a statement at its own time limit (FalkorDB: 'Query timed out'; the function passes the text on). A timeout of the call
     or of the network is not one: it stays an error."""
-    return "query timed out" in str(exc).lower()          # the engine's own text, as graph_repo.engine_time_limit reads it
+    return "query timed out" in error_head(exc).lower()   # the engine's own text, as graph_repo.engine_time_limit reads it; never the errCtx
 
 
 def _node_answer_bytes(cell: Any) -> int:
@@ -1656,7 +1693,7 @@ def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Calla
 # ------------------------------------------------------------------------------------------------
 PAIR_TIE = 1e-6
 PAIR_EXAMPLES = 20
-PAIR_BUDGET_SECONDS = 1500.0            # the whole check; the ops job limit is 45 minutes (graph-plane-deploy.yml line 603)
+PAIR_BUDGET_SECONDS = 1000.0            # the whole check; the ops job limit is 45 minutes (graph-plane-deploy.yml line 603); lowered from 1500 (ENC-TSK-T87-0V)
 
 
 def _dedup_module() -> Any:
@@ -1950,6 +1987,200 @@ def flow_weight_check(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
     return out
 
 
+# ENC-TSK-T87-0X: the STAMPED flow-weight texts that are live on gamma (ENC-TSK-T85-1B): reinforcement_stamped_cypher(label), belongs_to_stamped_cypher(label)
+# (both also with an empty label) and decay_stamped_cypher(edge_type), taken from falkordb_forms, never copied. On the scratch graph only.
+STAMPED_NODES = (
+    "CREATE (:Task {record_id: 'SCR-TSK-001'}), (:Task {record_id: 'SCR-TSK-002'}), (:Issue {record_id: 'SCR-ISS-001'}), "
+    "(:Misc {record_id: 'ZZZ-OTHER-001'}), (:Project {project_id: 'scr'})")
+STAMPED_EDGES = (
+    "MATCH (t1:Task {record_id: 'SCR-TSK-001'}), (t2:Task {record_id: 'SCR-TSK-002'}), (i1:Issue {record_id: 'SCR-ISS-001'}), "
+    "(u1:Misc {record_id: 'ZZZ-OTHER-001'}), (p:Project {project_id: 'scr'}) "
+    "CREATE (t1)-[:RELATES_TO]->(t2), (i1)-[:RELATES_TO]->(t2), (u1)-[:RELATES_TO]->(t2), (t1)-[:BELONGS_TO]->(p), (i1)-[:BELONGS_TO]->(p)")
+STAMPED_READ = ("MATCH (a)-[r]->(b) RETURN coalesce(a.record_id, a.project_id) AS s, type(r) AS t, coalesce(b.record_id, b.project_id) AS e, "
+                "r.flow_weight AS w, r.flow_cycle AS c")
+STAMPED_PARAMS = {"delta": 0.5, "mu": 0.1, "default": 1.0}
+STAMPED_FLOW = 2.0
+STAMPED_ROWS = (  # (src, rtype, dst, label named by the source id)
+    ("SCR-TSK-001", "RELATES_TO", "SCR-TSK-002"), ("SCR-ISS-001", "RELATES_TO", "SCR-TSK-002"), ("ZZZ-OTHER-001", "RELATES_TO", "SCR-TSK-002"),
+    ("SCR-TSK-001", "BELONGS_TO", "scr"), ("SCR-ISS-001", "BELONGS_TO", "scr"))
+
+
+def _stamped_statements(forms: Any, rows: Any = STAMPED_ROWS) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """The statements the reader sends for these rows, grouped as the reinforcement does: by relationship type (BELONGS_TO has its own text) and by the
+    label the source id names (forms.record_label; '' = the unlabelled text). Every text comes from falkordb_forms."""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for src, rtype, dst in rows:
+        label = forms.record_label(src)
+        groups.setdefault((rtype == "BELONGS_TO", label), []).append({"src": src, "rtype": rtype, "dst": dst, "flow": STAMPED_FLOW})
+    out = []
+    for (belongs, label), grp in sorted(groups.items()):
+        text = forms.belongs_to_stamped_cypher(label) if belongs else forms.reinforcement_stamped_cypher(label)
+        out.append((text, grp))
+    return out
+
+
+def stamped_flow_weight_checks(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
+    """Checks of the stamped texts with a read-back and the counters of the engine: the weight after the first run is the formula
+    default + delta * flow - mu * default and the edge carries the cycle; the SAME cycle again sets 0 properties; decay stamps an unstamped edge and leaves
+    a stamped one alone, and a second decay with the same cycle sets 0 properties."""
+    want = STAMPED_PARAMS["default"] + STAMPED_PARAMS["delta"] * STAMPED_FLOW - STAMPED_PARAMS["mu"] * STAMPED_PARAMS["default"]
+    decayed = STAMPED_PARAMS["default"] * (1 - STAMPED_PARAMS["mu"])
+
+    def run(cypher: str, params: Dict[str, Any]) -> int:
+        body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": cypher, "params": params})
+        return int((body.get("counters") or {}).get("properties_set") or 0)
+
+    def seed() -> None:
+        fn.query("MATCH (n) DETACH DELETE n")
+        fn.query(STAMPED_NODES)
+        fn.query(STAMPED_EDGES)
+
+    def state() -> Dict[str, Any]:
+        return {f"{r['s']}|{r['t']}|{r['e']}": {"w": r["w"], "c": r["c"]} for r in fn.query(STAMPED_READ)}
+
+    def close(a: Any, b: float) -> bool:
+        return isinstance(a, (int, float)) and abs(float(a) - b) < 1e-9
+
+    def reinforce(which: str) -> List[Dict[str, Any]]:
+        seed()
+        stmts = [(t, g) for t, g in _stamped_statements(forms) if (("BELONGS_TO" in t) == (which == "belongs"))]
+        first = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C1")) for t, g in stmts]
+        after_first = state()
+        second = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C1")) for t, g in stmts]
+        third = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C2")) for t, g in stmts]
+        return [{"statements": len(stmts), "first_properties_set": first, "second_same_cycle_properties_set": second, "next_cycle_properties_set": third,
+                 "weights": after_first}]
+
+    def expect_reinforce(which: str):
+        keys = [f"{s}|{t}|{e}" for s, t, e in STAMPED_ROWS if (t == "BELONGS_TO") == (which == "belongs")]
+
+        def check(rows: List[Dict[str, Any]]) -> bool:
+            r = rows[0]
+            w = r["weights"]
+            return (r["statements"] >= 2 and all(n > 0 for n in r["first_properties_set"])
+                    and all(close((w.get(k) or {}).get("w"), want) and (w.get(k) or {}).get("c") == "C1" for k in keys)
+                    and all(n == 0 for n in r["second_same_cycle_properties_set"])             # the same cycle changes nothing
+                    and all(n > 0 for n in r["next_cycle_properties_set"]))                    # another cycle does
+        return check
+
+    def decay() -> List[Dict[str, Any]]:
+        seed()
+        stmt = next(t for t, g in _stamped_statements(forms) if "BELONGS_TO" not in t and "(a:Task" in t)
+        run(stmt, dict(STAMPED_PARAMS, rows=[{"src": "SCR-TSK-001", "rtype": "RELATES_TO", "dst": "SCR-TSK-002", "flow": STAMPED_FLOW}], cycle="C1"))
+        decay_q = forms.decay_stamped_cypher("RELATES_TO")
+        first = run(decay_q, dict(STAMPED_PARAMS, cycle="C1"))
+        w1 = state()
+        second = run(decay_q, dict(STAMPED_PARAMS, cycle="C1"))
+        return [{"first_properties_set": first, "second_same_cycle_properties_set": second, "weights": w1}]
+
+    def expect_decay(rows: List[Dict[str, Any]]) -> bool:
+        r, w = rows[0], rows[0]["weights"]
+        return (close((w.get("SCR-TSK-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), want)                  # stamped this cycle: left alone
+                and close((w.get("SCR-ISS-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), decayed)           # unstamped: lowered
+                and close((w.get("ZZZ-OTHER-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), decayed)
+                and (w.get("SCR-TSK-001|BELONGS_TO|scr") or {}).get("w") is None                           # another type: untouched
+                and r["first_properties_set"] > 0 and r["second_same_cycle_properties_set"] == 0)
+
+    out = [_check("stamped_reinforcement_by_label_formula_and_repeat_safe", forms.reinforcement_stamped_cypher("Task"),
+                  lambda: reinforce("reinforce"), expect_reinforce("reinforce")),
+           _check("stamped_belongs_to_by_label_formula_and_repeat_safe", forms.belongs_to_stamped_cypher("Task"),
+                  lambda: reinforce("belongs"), expect_reinforce("belongs")),
+           _check("stamped_decay_leaves_the_stamped_edge_and_lowers_the_unstamped_one", forms.decay_stamped_cypher("RELATES_TO"), decay, expect_decay)]
+    try:
+        fn.query("MATCH (n) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+STAMPED_LOOKUP_NODES = 3000
+STAMPED_LOOKUP_LABELLED_ROWS = 100
+STAMPED_LOOKUP_UNLABELLED_ROWS = 25
+
+
+STAMPED_INDEX_WAIT_S = 60.0     # shorter than the vector checks' wait: the statement run stays inside its time
+
+
+def _ordinary_index_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[Dict[str, Any]]:
+    for r in rows:
+        labels = r.get("label")
+        labels = labels if isinstance(labels, list) else [labels]
+        props = r.get("properties") or []
+        props = props if isinstance(props, list) else [props]
+        if label in labels and prop in props and "vector" not in json.dumps(r.get("types") or {}).lower():
+            return r
+    return None
+
+
+def stamped_lookup_cost_check(fn: GraphFunction, forms: Any, wait_s: Optional[float] = None,
+                              sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """INFORMATIVE (required false): milliseconds per row of the stamped reinforcement text, 100 labelled rows (reinforcement_stamped_cypher('Task')) against
+    25 unlabelled rows (reinforcement_stamped_cypher('')), on a scratch graph of STAMPED_LOOKUP_NODES nodes. The engine builds an index in the BACKGROUND, so the
+    index on Task.record_id is waited for until CALL db.indexes() reads it OPERATIONAL (the helper the vector checks use) before anything is timed; the row
+    says whether the index existed before this check, its status and the seconds waited, and when it did not come the time is reported as measured WITHOUT an
+    index. An index this check created is dropped at the end. The graph function has no EXPLAIN operation and gets none, so the plan is not read and nothing
+    here passes or fails on it."""
+    def timed(cypher: str, rows: int) -> float:
+        params = dict(STAMPED_PARAMS, rows=[{"src": f"S{i}", "rtype": "RELATES_TO", "dst": f"S{i + 1}", "flow": 1.0} for i in range(1, rows + 1)], cycle="L1")
+        t0 = time.perf_counter()
+        fn.query(cypher, params)
+        return (time.perf_counter() - t0) * 1000.0
+
+    def status_of(rows: List[Dict[str, Any]]) -> str:
+        r = _ordinary_index_row(rows, "Task", "record_id")
+        return "absent" if r is None else str(r.get("status", "")).upper() or "unknown"
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query("MATCH (n:Task) DETACH DELETE n")
+        existed = False
+        try:
+            existed = _ordinary_index_row(fn.query("CALL db.indexes()"), "Task", "record_id") is not None
+        except Exception:  # noqa: BLE001 - the list is informative; without it the row says unknown
+            existed = False
+        fn.query(f"UNWIND range(1, {STAMPED_LOOKUP_NODES}) AS i CREATE (:Task {{record_id: 'S' + toString(i)}})")
+        fn.query("UNWIND range(1, 200) AS i MATCH (a:Task {record_id: 'S' + toString(i)}), (b:Task {record_id: 'S' + toString(i + 1)}) CREATE (a)-[:RELATES_TO]->(b)")
+        created, index_note = False, "existed before this check" if existed else None
+        if not existed:
+            try:
+                fn.query("CREATE INDEX FOR (n:Task) ON (n.record_id)")
+                created, index_note = True, "created by this check"
+            except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
+                index_note = f"not created: {str(exc)[:120]}"
+        wait_s_ = STAMPED_INDEX_WAIT_S if wait_s is None else wait_s
+        status, waited = "absent", {"waited_s": 0.0, "reads": 0, "limit_s": wait_s_}
+        if created or existed:
+            def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                st = status_of(rows)
+                return [] if st == "OPERATIONAL" else [{"label": "Task", "property": "record_id", "status": st}]
+            try:
+                rows_, pending, waited = wait_until_operational(fn, not_ready, wait_s_, sleep=sleep, clock=clock)
+                status = "OPERATIONAL" if not pending else pending[0]["status"]
+            except Exception as exc:  # noqa: BLE001
+                status = f"unreadable: {str(exc)[:100]}"
+        with_index = status == "OPERATIONAL"
+        labelled = timed(forms.reinforcement_stamped_cypher("Task"), STAMPED_LOOKUP_LABELLED_ROWS)
+        unlabelled = timed(forms.reinforcement_stamped_cypher(""), STAMPED_LOOKUP_UNLABELLED_ROWS)
+        if created:
+            try:
+                fn.query("DROP INDEX FOR (n:Task) ON (n.record_id)")
+            except Exception as exc:  # noqa: BLE001
+                index_note += f"; not dropped: {str(exc)[:100]}"
+        return [{"nodes": STAMPED_LOOKUP_NODES, "index": index_note, "index_existed_before": existed, "index_status": status, "index_waited_s": waited["waited_s"],
+                 "measured": "with an ordinary index on Task.record_id (OPERATIONAL)" if with_index else "WITHOUT an operational index: the labelled time is a scan",
+                 "plan": "not read: the graph function has no EXPLAIN operation",
+                 "labelled_rows": STAMPED_LOOKUP_LABELLED_ROWS, "labelled_ms": round(labelled, 1),
+                 "per_row_labelled_ms": round(labelled / STAMPED_LOOKUP_LABELLED_ROWS, 2),
+                 "unlabelled_rows": STAMPED_LOOKUP_UNLABELLED_ROWS, "unlabelled_ms": round(unlabelled, 1),
+                 "per_row_unlabelled_ms": round(unlabelled / STAMPED_LOOKUP_UNLABELLED_ROWS, 2)}]
+
+    out = _check("stamped_flow_weight_lookup_cost_informative", forms.reinforcement_stamped_cypher(""), run, lambda rows: bool(rows), required=False)
+    try:
+        fn.query("MATCH (n:Task) DETACH DELETE n")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 LOOKUP_NODES = 3000
 LOOKUP_ROWS = 200
 
@@ -2156,7 +2387,8 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
             row["outcome"] = "created"
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
-            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            head = error_head(exc).lower()
+            row["outcome"] = "already_existed" if "already" in head and "index" in head else "error"
             if row["outcome"] == "error":
                 row["error"] = msg[:300]
         results.append(row)
@@ -3902,7 +4134,8 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
             row["outcome"] = "created"
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
-            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            head = error_head(exc).lower()
+            row["outcome"] = "already_existed" if "already" in head and "index" in head else "error"
             if row["outcome"] == "error":
                 row["error"] = msg[:300]
         results.append(row)
@@ -4335,10 +4568,14 @@ NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOAD
                          "Task timed out", "ECONN", "Broken pipe")
 
 
-def is_engine_refusal(text: str) -> bool:
-    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): a function error that
-    carries the engine's ResponseError and one of those messages. A timeout, a throttle or an engine that is down is not a refusal."""
-    return ("ResponseError" in text and any(m in text for m in ENGINE_REFUSAL_MARKERS) and not any(m in text for m in NOT_A_REFUSAL_MARKERS))
+def is_engine_refusal(text: str, error_type: Optional[str] = None) -> bool:
+    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): the function's error is the engine's
+    ResponseError (``error_type``, from the Lambda error payload; without it the word ResponseError must be in the message) and its message, BEFORE
+    ', errCtx:', is one of the known refusals. The errCtx repeats the statement and its parameters, so neither a refusal marker nor a not-a-refusal marker
+    (connect, timeout ...) is read inside it. A timeout, a throttle or an engine that is down is not a refusal."""
+    head = text.split(", errCtx:", 1)[0]
+    typed = (error_type == "ResponseError") if error_type else ("ResponseError" in head)
+    return bool(typed and any(m in head for m in ENGINE_REFUSAL_MARKERS) and not any(m in head for m in NOT_A_REFUSAL_MARKERS))
 
 
 def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any) -> Dict[str, Any]:
@@ -4351,9 +4588,35 @@ def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any)
         return {"id": i, "result": "accepted_unexpectedly"}
     except Exception as exc:  # noqa: BLE001
         text = f"{type(exc).__name__}: {exc}"
-        if is_engine_refusal(text):
+        if is_engine_refusal(getattr(exc, "error_message", None) or str(exc), getattr(exc, "error_type", None)):
             return {"id": i, "result": "rejected_as_expected", "error": text[:200]}
         return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
+
+
+EARLY_COMPARISON_SUFFIX = "-comparison"      # only the log-group STREAM keeps it; the function's evidence op takes a run id of exactly 32 hex characters
+
+
+def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str], stream: Optional[str], sink: str,
+                          fn: Any, emitter: Optional[Callable[..., None]] = None, new_id: Optional[Callable[[], str]] = None) -> Dict[str, Any]:
+    """ENC-TSK-T87-0V: the digest comparison is written as its OWN document, right after read_compare returns and before the informative checks (which can
+    run long). The function's evidence op accepts a run id only when it is exactly 32 characters of 0-9a-f (graph-function.yaml, handler), so the early
+    document gets an id of its own (uuid4 hex) and names the run in parent_run_id; the full document written at the end records that id in
+    early_comparison_emit.run_id. Both ids are printed in ONE line at the moment of the early emit, so the document can be found even if the job is stopped
+    before the full document exists. The command stays the same. A failure of this emit is returned (and recorded in the full document) and never stops
+    the run."""
+    import uuid
+
+    rid = (new_id or (lambda: uuid.uuid4().hex))()
+    print(f"[EARLY-COMPARISON] command={command} parent_run_id={run_id} early_run_id={rid}", flush=True)
+    try:
+        doc = dict(evidence)
+        doc["early_comparison_document"] = True
+        doc["parent_run_id"] = run_id
+        doc["run_id"] = rid
+        (emitter or emit)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
+        return {"ok": True, "run_id": rid, "parent_run_id": run_id}
+    except Exception as exc:  # noqa: BLE001 - recorded, never stops the run
+        return {"ok": False, "run_id": rid, "parent_run_id": run_id, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -4509,6 +4772,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             s3c = boto3.client("s3")
             evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            evidence["early_comparison_emit"] = early_comparison_emit(a.cmd, run_id, evidence, a.evidence_log_group or None, a.evidence_stream or None, a.evidence_sink, fn)
             read_cache: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
                 read_cache["Task"] = read_label_nodes(fn, "Task", "enceladus")        # read once, used by vector_top_k and by the pair set below
