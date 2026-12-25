@@ -162,7 +162,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect([...row.children].map((c) => c.className)).toEqual(['pl-lab', 'pl-track', 'pl-dur'])
     const lab = q('.pl-lab', row)
     // ENC-TSK-T53 (P-5): no pill inside a row; the tally is mono text, shown in the label until the 880 px column shows it.
-    expect([...lab.children].map((c) => c.className)).toEqual(['pl-toggle', 'pl-tally pl-tally--lab', 'enc-record-link-copyable', 'pl-ttl'])
+    expect([...lab.children].map((c) => c.getAttribute('class'))).toEqual(['pl-toggle', 'pl-pie', 'pl-tally pl-tally--lab', 'enc-record-link-copyable', 'pl-ttl'])
     expect(row.querySelector('.enc-pill')).toBeNull()
     const button = q<HTMLButtonElement>('button.pl-toggle', lab)
     expect(button.type).toBe('button')
@@ -176,6 +176,29 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('.pl-track .pl-band', row).dataset.open).toBeUndefined()
     expect(qa('.pl-dur span', row).map((s) => s.textContent)).toEqual(['1/1', '23m'])
     expect(q('.pl-dur .pl-tally', row).dataset.complete).toBe('true')
+  })
+
+  it('draws the share of closed tasks as a pie on every wave row: nothing at 0, full and marked only when all are closed (ENC-TSK-V12)', () => {
+    show(buildDemoCorpus(), createWaveOverrideStore(() => null))
+    const rows = qa('.pl-wave')
+    const seen = new Set<string>()
+    for (const row of rows) {
+      const [closed, total] = (q('.pl-tally--lab', row).textContent as string).split('/').map(Number) as [number, number]
+      const pie = q('.pl-lab > svg.pl-pie', row)
+      expect(pie.getAttribute('aria-hidden')).toBe('true')
+      const wedge = pie.querySelector('.pl-pie__wedge')
+      const full = total > 0 && closed === total
+      expect(pie.getAttribute('data-complete')).toBe(full ? 'true' : null)
+      if (closed === 0) expect(wedge).toBeNull()
+      else {
+        expect(wedge?.getAttribute('pathLength')).toBe('100')
+        const [dash, rest] = (wedge?.getAttribute('stroke-dasharray') as string).split(' ').map(Number) as [number, number]
+        expect(dash).toBeCloseTo((closed / total) * 100, 6)
+        expect(rest).toBe(100)
+      }
+      seen.add(closed === 0 ? 'empty' : full ? 'full' : 'part')
+    }
+    expect([...seen].sort()).toEqual(['empty', 'full', 'part'])
   })
 
   it('draws a task lane: wait line, work bar by status role, creation ring, close dot, durations', () => {

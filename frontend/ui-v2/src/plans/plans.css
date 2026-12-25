@@ -79,6 +79,7 @@
   .pl-lanes { --pl-label: 250px; }
   .pl-ttl { display: block; }
   .pl-wave .pl-lab .enc-record-link-copyable { display: inline-flex; }
+  .pl-wave .pl-toggle { flex: none; }
 }
 @container (min-width: 880px) {
   .pl-lanes { --pl-label: 360px; --pl-dur: 128px; --pl-dur-gut: 10px; }
@@ -112,6 +113,13 @@
 .pl-chev { flex: none; width: 12px; height: 12px; color: var(--text-dim); opacity: .7; transition: transform var(--dur-base) var(--ease-orbit); }
 .pl-toggle[aria-expanded="true"] .pl-chev { transform: rotate(90deg); }
 .pl-wtag { flex: none; padding: 0 5px; border: 1px solid color-mix(in srgb, var(--text-dim) 45%, transparent); border-radius: var(--radius-xs); font-family: var(--font-mono); font-size: var(--text-2xs); line-height: 1.4; color: var(--text-dim); }
+/* ENC-TSK-V12 (io): the share of closed tasks as a pie, in the colours of the wave's window: blue while open, green when all are closed */
+.pl-pie { flex: none; width: 14px; height: 14px; color: var(--status-active-dot); }
+.pl-pie[data-complete="true"] { color: var(--status-done-dot); }
+.pl-pie:not([data-complete="true"]) .pl-pie__ring { stroke: var(--text-dim); }
+/* below 560 px a long tag (a task ID) gives way, from its start so that its end stays readable, and the pie and tally stay whole */
+.pl-wave .pl-toggle { flex: 0 1 auto; min-width: 0; }
+.pl-wave .pl-wtag { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .pl-tally { flex: none; font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; color: var(--text-dim); }
 .pl-tally[data-complete="true"] { color: var(--status-done-text); }
 
