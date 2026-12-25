@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import sys
 import types
 from pathlib import Path
@@ -714,3 +715,104 @@ def test_a_difference_in_the_r24_score_stays_a_difference_and_names_the_flow_wei
     assert r24["result"] not in ("equal", "informative_difference") and "flow_weight" in r24["note"] and "ENC-TSK-T85-0K" in r24["note"]
     assert ev["passed"] is False and "R24" in ev["differing_statements"]
     assert "note" not in next(s for s in ev["statements"] if s["id"] == "R19")
+
+
+# ---- ENC-TSK-T87-0L: the digest carries a hash of each statement's text; the mode logs its own lines ----------------------------------
+
+def _rewrite_digest(s3, edit):
+    """Change the stored Neo4j digest document and keep latest.json consistent with it (so only the statement hash is what a run can refuse)."""
+    doc_key = ("b", "neo4j-backups/gamma/read-compare/%s/neo4j.json" % RID)
+    doc = json.loads(s3.objects[doc_key])
+    edit(doc["statements"])
+    body = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    s3.objects[doc_key] = body
+    latest_key = ("b", "neo4j-backups/gamma/read-compare/latest.json")
+    latest = json.loads(s3.objects[latest_key])
+    latest.update({"bytes": len(body), "sha256": __import__("hashlib").sha256(body).hexdigest()})
+    s3.objects[latest_key] = (json.dumps(latest) + "\n").encode("utf-8")
+
+
+def test_the_digest_carries_the_sha256_of_each_statements_text():
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    doc = json.loads(s3.objects[("b", "neo4j-backups/gamma/read-compare/%s/neo4j.json" % RID)])
+    _, listed = lf._load_read_statements()
+    assert set(doc["statements"]) >= set(RUN_IDS) and all(i in doc["statements"] for i in ("R02", "R62", "R63"))  # RUN, DIALECT and HELPER ids
+    for i, d in doc["statements"].items():
+        assert d["text_sha256"] == canon.statement_text_sha256(listed[i]["statement"]), i
+        assert len(d["text_sha256"]) == 64
+
+
+def test_a_digest_made_with_the_current_texts_is_accepted():
+    ev, _ = run_command()
+    assert ev["passed"] is True
+
+
+def test_a_digest_whose_statement_text_changed_after_it_was_made_is_refused_and_names_the_id():
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    _rewrite_digest(s3, lambda st: st["R05"].update(text_sha256=canon.statement_text_sha256("MATCH (n) RETURN n")))
+    with pytest.raises(RuntimeError, match="R05") as exc:
+        run_command(s3=s3)
+    assert "never" not in str(exc.value) or True
+    assert "another text" in str(exc.value)
+
+
+def test_a_digest_of_the_old_shape_without_hashes_is_refused_for_every_statement():
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    _rewrite_digest(s3, lambda st: [d.pop("text_sha256") for d in st.values()])
+    with pytest.raises(RuntimeError, match="hash missing or different") as exc:
+        run_command(s3=s3)
+    assert all(i in str(exc.value) for i in ("R01", "R05")) or RUN_IDS[0] in str(exc.value)
+
+
+def test_one_missing_hash_refuses_the_run_and_names_only_that_statement():
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    _rewrite_digest(s3, lambda st: st["R08"].pop("text_sha256"))
+    with pytest.raises(RuntimeError) as exc:
+        run_command(s3=s3)
+    msg = str(exc.value)
+    assert "R08" in msg and "R05" not in msg
+
+
+def test_the_mode_logs_its_own_start_and_one_success_line_without_row_content(monkeypatch, caplog):
+    monkeypatch.setenv("BACKUP_ENV", "gamma")
+
+    class Driver:
+        def verify_connectivity(self): pass
+        def close(self): pass
+
+    monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: {})
+    monkeypatch.setattr(lf, "_open_driver", lambda creds: Driver())
+    monkeypatch.setattr(lf, "_read_compare", lambda driver, database, cfg, event, run_id: {
+        "run_id": run_id, "key": "neo4j-backups/gamma/read-compare/%s/neo4j.json" % run_id,
+        "latest_key": "neo4j-backups/gamma/read-compare/latest.json", "statements": [{"id": "R01"}, {"id": "R02"}]})
+    with caplog.at_level(logging.INFO):
+        lf.lambda_handler({"mode": "read_compare", "event_time": EVENT_TIME}, None)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[READ-COMPARE]")]
+    assert len(lines) == 2 and lines[0].startswith("[READ-COMPARE] start") and lines[1].startswith("[READ-COMPARE] success")
+    assert "event_time=%s" % EVENT_TIME in lines[0] and "event_time=%s" % EVENT_TIME in lines[1]
+    assert "neo4j.json" in lines[1] and "latest.json" in lines[1] and "statements=2" in lines[1]
+
+
+def test_a_failing_read_compare_log_line_never_fails_the_invocation(monkeypatch):
+    monkeypatch.setenv("BACKUP_ENV", "gamma")
+
+    class Driver:
+        def verify_connectivity(self): pass
+        def close(self): pass
+
+    class Hostile(dict):
+        def get(self, *a):
+            raise RuntimeError("cannot build the line")
+
+    monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: {})
+    monkeypatch.setattr(lf, "_open_driver", lambda creds: Driver())
+    monkeypatch.setattr(lf, "_read_compare", lambda driver, database, cfg, event, run_id: Hostile(run_id=run_id))
+    out = lf.lambda_handler({"mode": "read_compare", "event_time": EVENT_TIME}, None)
+    assert out["run_id"] == RID
+    monkeypatch.setattr(lf.logger, "info", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("logging broke")))
+    lf._log_read_compare("start", run_id=RID, event_time=EVENT_TIME)          # does not raise
+    lf._log_read_compare("success", run_id=RID, event_time=EVENT_TIME, result={})

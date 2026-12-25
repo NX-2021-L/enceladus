@@ -300,6 +300,12 @@ def tokens_of(title):
     return [t for t in re.findall(r"[a-z0-9]+", str(title).lower()) if len(t) > 2][:6]
 
 
+def statement_text_sha256(text):
+    """sha256 of the statement text a digest was made with (ENC-TSK-T87-0L): the Neo4j digest carries it per statement, and read-compare refuses a
+    digest whose hash is missing or differs from the checkout's list, so a changed statement text is never compared against an older result."""
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
 def run_statement(stmt, execute, titles=None, row_cap=None, text=None, paging=None):
     """Run one listed statement on one engine through ``execute(text, params) -> (columns, rows)`` and return its digest document.
     ``text`` is the engine's own form of a DIALECT statement; ``paging`` (see paging_for) walks an export page statement to its end.
@@ -328,7 +334,8 @@ def run_statement(stmt, execute, titles=None, row_cap=None, text=None, paging=No
             if (row_cap and len(rows) >= row_cap) or (params.get("limit") == LIMIT_ALL and len(rows) >= LIMIT_ALL):
                 capped.append(label)
             runs.append(run)
-    doc = {"id": stmt["id"], "rule": rule, "runs": runs, "n": sum(r["n"] for r in runs), "d": _h([r["d"] for r in runs])}
+    doc = {"id": stmt["id"], "rule": rule, "runs": runs, "n": sum(r["n"] for r in runs), "d": _h([r["d"] for r in runs]),
+           "text_sha256": statement_text_sha256(text)}
     if capped:
         doc["capped"] = capped
     return doc
