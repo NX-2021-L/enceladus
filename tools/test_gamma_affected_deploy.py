@@ -168,10 +168,12 @@ class GitHistory(unittest.TestCase):
 class DeployHistory(unittest.TestCase):
     """Deployments are newest first. Each diff is keyed by its base sha."""
 
-    def _compute(self, deployments, statuses, diffs, head="head"):
+    def _compute(self, deployments, statuses, diffs, head="head", named=()):
+        named = {i: cat.NAMED_FUNCTION_DEPLOY_TASK for i in named}
         def run(cmd):
             if cmd[:2] == ["gh", "api"] and "deployments?environment=gamma" in cmd[2]:
-                return json.dumps([{"id": i, "sha": s, "task": cat.LAMBDA_CODE_DEPLOY_TASK} for i, s in deployments])
+                return json.dumps([{"id": i, "sha": s, "task": named.get(i, cat.LAMBDA_CODE_DEPLOY_TASK)}
+                                   for i, s in deployments])
             if cmd[:2] == ["gh", "api"] and "/statuses" in cmd[2]:
                 dep_id = int(cmd[2].split("/deployments/")[1].split("/")[0])
                 states = statuses[dep_id]
@@ -192,6 +194,18 @@ class DeployHistory(unittest.TestCase):
                                {"good": [self.A], "cancelled": [self.B]})
         self.assertFalse(result["full_scope"], result["reason"])
         self.assertEqual(result["affected_functions"], ["feed_query", "tracker_mutation"])
+
+    def test_a_one_function_deploy_is_never_the_baseline(self):
+        for states in (["success"], ["in_progress"]):
+            result = self._compute([(2, "named"), (1, "good")], {2: states, 1: ["success"]},
+                                   {"good": [self.A], "named": [self.B]}, named=(2,))
+            self.assertEqual(result["base_sha"], "good", states)
+            self.assertEqual(result["affected_functions"], ["feed_query", "tracker_mutation"], states)
+
+    def test_a_failed_one_function_deploy_widens(self):
+        result = self._compute([(2, "named"), (1, "good")], {2: ["failure"], 1: ["success"]},
+                               {"good": [self.A], "named": [self.B]}, named=(2,))
+        self.assertTrue(result["full_scope"], result["reason"])
 
     def test_unreadable_status_counts_as_unfinished(self):
         result = self._compute([(2, "unknown"), (1, "good")], {2: None, 1: ["success"]},
@@ -260,6 +274,18 @@ class WorkflowWiring(unittest.TestCase):
         for target, event in (("prod", "workflow_dispatch"), ("prod", "push"), ("gamma", "workflow_dispatch")):
             outputs = self._outputs("Compute affected-set", {"TARGET": target, "EVENT_NAME": event})
             self.assertEqual(outputs["full_scope"], "true", (target, event))
+
+    def test_a_named_function_is_the_whole_scope(self):
+        for target in ("gamma", "prod"):
+            outputs = self._outputs("Compute affected-set",
+                                    {"TARGET": target, "EVENT_NAME": "workflow_dispatch", "FUNCTION": "feed_query"})
+            self.assertEqual((outputs["full_scope"], outputs["affected_functions_json"]), ("false", '["feed_query"]'))
+
+    def test_an_unknown_function_is_refused(self):
+        for name in ("no_such_function", "__none__", "feed_query,tracker_mutation", "../lambda/feed_query"):
+            with self.assertRaises(subprocess.CalledProcessError, msg=name):
+                self._outputs("Compute affected-set",
+                              {"TARGET": "gamma", "EVENT_NAME": "workflow_dispatch", "FUNCTION": name})
 
     def test_build_list(self):
         for full, affected, expected in (("true", "[]", ""), ("false", "[]", "__none__"),

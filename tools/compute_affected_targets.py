@@ -115,6 +115,8 @@ EXTRA_SOURCE_MAP = {
 # record is only trustworthy evidence of a real Lambda deploy if it carries
 # this exact task.
 LAMBDA_CODE_DEPLOY_TASK = "lambda-artifacts"
+# ENC-TSK-U03-0E: a deploy of one named function (_deploy.yml input "function").
+NAMED_FUNCTION_DEPLOY_TASK = "lambda-artifacts-named"
 
 
 def _run(cmd: List[str]) -> Optional[str]:
@@ -180,16 +182,17 @@ def _deploy_history_in(environment: str, repo: str) -> dict:
         # record (candidate 2) and hardens the same-sha short-circuit
         # (candidate 3): fail-open by falling through to the next matching
         # deployment, or to full_scope=True if none match.
-        if dep.get("task") != LAMBDA_CODE_DEPLOY_TASK:
+        if dep.get("task") not in (LAMBDA_CODE_DEPLOY_TASK, NAMED_FUNCTION_DEPLOY_TASK):
             continue
         sha = dep.get("sha")
         states = _deployment_states(repo, dep_id)
         # A later "inactive" status does not erase an earlier success, so look at every state.
-        if sha and "success" in states:
+        # A one-function deploy is never the baseline: its commit is diffed as well, like an unfinished deploy.
+        if sha and "success" in states and dep.get("task") == LAMBDA_CODE_DEPLOY_TASK:
             history["base_sha"] = sha
             return history
         # A newer deploy that did not succeed may have updated some functions before it stopped.
-        if states & {"failure", "error"}:
+        if states & {"failure", "error"} and "success" not in states:
             history["failed_sha"] = history["failed_sha"] or sha or "unknown"
         else:
             history["unfinished_shas"].append(sha or "")
