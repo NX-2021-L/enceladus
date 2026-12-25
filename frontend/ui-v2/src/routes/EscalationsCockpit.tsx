@@ -214,7 +214,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
         </span>
       ),
     },
-    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names"><TextWithIds text={row.title} /></span> },
+    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names ev2-esc__asked"><TextWithIds text={row.title} /></span> },
     { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names"><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
