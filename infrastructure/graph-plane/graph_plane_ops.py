@@ -1245,14 +1245,10 @@ def reference_cut_first(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: 
             if pid == project_id and sup in (None, "") and rid != drop_rid and (threshold is None or sc >= threshold)]
 
 
-def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "enceladus", export_vectors: Optional[Dict[str, List[float]]] = None,
-                          k: int = VECTOR_TOPK_K, threshold: float = VECTOR_TOPK_THRESHOLD, pool: int = VECTOR_TOPK_POOL,
-                          per_class: int = VECTOR_TOPK_PER_CLASS, fetch: int = VECTOR_TOPK_FETCH) -> Dict[str, Any]:
-    """FalkorDB: the vectors are read through the function a page at a time (read only), the exact top k is computed here, and the index is
-    asked twice per sampled node: with k results (the shape Neo4j's statement has) and with 145 (the shape of the function engine's).
-    ``export_vectors`` (rid -> vector, from the Neo4j export the plane already reads) gives the exact list of the Neo4j side the same way."""
+def read_label_nodes(fn: Any, label: str, project_id: str) -> Tuple[List[Tuple[int, str, Any, Any, List[float]]], Dict[str, List[float]], int]:
+    """ALL nodes of the label with an embedding (all projects, superseded included), a page of VECTOR_TOPK_PAGE by node id: (engine id, record id, project,
+    superseded_by, unit vector), the live ones of the project by record id, and the number of pages. Read only; the reply of a page is about 0.6 MB."""
     lab = _ident(label).strip("`")
-    t0 = time.perf_counter()
     allnodes: List[Tuple[int, str, Any, Any, List[float]]] = []
     units: Dict[str, List[float]] = {}
     after, pages = 0, 0
@@ -1269,6 +1265,19 @@ def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "encel
         if len(rows) < VECTOR_TOPK_PAGE:
             break
         after = int(rows[-1]["eid"]) + 1
+    return allnodes, units, pages
+
+
+def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "enceladus", export_vectors: Optional[Dict[str, List[float]]] = None,
+                          k: int = VECTOR_TOPK_K, threshold: float = VECTOR_TOPK_THRESHOLD, pool: int = VECTOR_TOPK_POOL,
+                          per_class: int = VECTOR_TOPK_PER_CLASS, fetch: int = VECTOR_TOPK_FETCH,
+                          nodes_read: Optional[Tuple[List[Any], Dict[str, List[float]], int]] = None) -> Dict[str, Any]:
+    """FalkorDB: the vectors are read through the function a page at a time (read only), the exact top k is computed here, and the index is
+    asked twice per sampled node: with k results (the shape Neo4j's statement has) and with 145 (the shape of the function engine's).
+    ``export_vectors`` (rid -> vector, from the Neo4j export the plane already reads) gives the exact list of the Neo4j side the same way."""
+    lab = _ident(label).strip("`")
+    t0 = time.perf_counter()
+    allnodes, units, pages = nodes_read if nodes_read is not None else read_label_nodes(fn, lab, project_id)
     ev_units = {r: u for r, v in (export_vectors or {}).items() if (u := _unit_vector(v)) is not None}
     out: Dict[str, Any] = {"label": label, "project_id": project_id, "k": k, "threshold": threshold, "fetch_function_engine": fetch,
                            "vectors_read": len(units), "vectors_read_all_projects": len(allnodes), "read_pages": pages, "export_vectors": len(ev_units) if export_vectors is not None else None,
@@ -1630,6 +1639,250 @@ def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Calla
             if depth == max(LARGEST_DEPTHS) and row.get("truncated_by") == "engine_timeout":
                 timed_out_at_depth5 = True
     out["depth5_stopped_after_engine_timeout"] = timed_out_at_depth5
+    out["total_ms"] = round((clock() - t0) * 1000.0, 1)
+    out["ended_at"] = now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    return out
+
+
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-0U (ENC-ISS-A36): the exact PAIR SET of the dedup signal for EVERY node and every label it uses, against the pair set the reader's own
+# vector_neighbors returns, and against the same exact set from the Neo4j export's vectors. INFORMATIVE and read only. The exact side is computed on
+# the runner from vectors already read (no load on the graph; pure Python, no dependency); the reader side is ONE pass of vector_neighbors per label, the
+# load of one hourly health run. Only record ids, counts and scores are reported: never a vector.
+# A pair differing between the two sets is split into: a TIE (its exact score is within 1e-6 of the k-th score of the cut list it sits in: which of equal
+# scores falls inside the cut is arbitrary: the place after the k-th has the k-th's score), an EDGE score (within 1e-6 of the threshold), or BEYOND both (a real index miss or extra). Order of the tests:
+# tie, edge, beyond.
+# ------------------------------------------------------------------------------------------------
+PAIR_TIE = 1e-6
+PAIR_EXAMPLES = 20
+PAIR_BUDGET_SECONDS = 1500.0            # the whole check; the ops job limit is 45 minutes (graph-plane-deploy.yml line 603)
+
+
+def _dedup_module() -> Any:
+    """graph_query_api/dedup_convergence.py loaded by path (it imports graph_repo, which _seam_modules puts on the path): the labels, k, threshold and
+    normalize_pair of the dedup signal are the ones it uses, not copies."""
+    import importlib.util
+    import os as _os
+
+    _seam_modules()
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "dedup_convergence.py"))
+    spec = importlib.util.spec_from_file_location("dedup_convergence_for_pairs", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def exact_pair_set(nodes: List[Tuple[Any, str, Any, Any, List[float]]], project_id: str, k: int, threshold: float, normalize: Callable[[str, str], Tuple[str, str]],
+                   tie: float = PAIR_TIE) -> Dict[str, Any]:
+    """The exact pair set of one label from its unit vectors: for each live node the nearest k over ALL nodes of the label (itself, other projects and
+    superseded nodes included, equal scores by id), cut at k, THEN the project, superseded, self and threshold filters (reference_cut_first's rule). Returns
+    {pairs: {key: {score, boundary}}, kth: {rid: the k-th score when equal scores straddle the cut, else None}, live: {rid: unit}}."""
+    import heapq
+    from operator import mul
+
+    ids = [n[0] for n in nodes]
+    vecs = [n[4] for n in nodes]
+    pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    kth: Dict[str, Optional[float]] = {}
+    live: Dict[str, List[float]] = {}
+    for qi, (eid, rid, pid, sup, qu) in enumerate(nodes):
+        if pid != project_id or sup not in (None, ""):
+            continue
+        live.setdefault(normalize(rid, rid)[0], qu)
+        scores = [(1.0 + sum(map(mul, qu, v))) / 2.0 for v in vecs]
+        top = heapq.nsmallest(k + 1, range(len(nodes)), key=lambda i: (-scores[i], ids[i]))
+        kscore = scores[top[k - 1]] if len(top) >= k else None
+        # equal scores STRADDLE the cut when the place after the k-th has the k-th's score: which of them is inside is arbitrary
+        straddle = kscore is not None and len(top) > k and abs(scores[top[k]] - kscore) <= tie
+        kth[normalize(rid, rid)[0]] = kscore if straddle else None
+        for i in top[:k]:
+            _, brid, bpid, bsup, _u = nodes[i]
+            if bpid != project_id or bsup not in (None, "") or brid == rid or scores[i] < threshold:
+                continue
+            key = normalize(rid, brid)
+            boundary = straddle and abs(scores[i] - kscore) <= tie
+            old = pairs.get(key)
+            if old is None:
+                pairs[key] = {"score": scores[i], "boundary": boundary}
+            else:
+                old["boundary"] = old["boundary"] and boundary      # tie-explained only when EVERY list that holds the pair has it on a straddled cut
+    return {"pairs": pairs, "kth": kth, "live": live}
+
+
+def classify_pair_difference(exact: Dict[str, Any], reader: Dict[Tuple[str, str], float], threshold: float, tie: float = PAIR_TIE,
+                             examples: int = PAIR_EXAMPLES) -> Dict[str, Any]:
+    """Missing (exact, not in the reader's set) and extra (reader's, not exact) pairs, each split into tie, edge (score within ``tie`` of the threshold)
+    and beyond; up to ``examples`` record id pairs of the beyond kind; records with a twin on one side and none on the other."""
+    from operator import mul
+
+    ep, kth, live = exact["pairs"], exact["kth"], exact["live"]
+    missing = sorted(set(ep) - set(reader))
+    extra = sorted(set(reader) - set(ep))
+
+    def exact_score(key: Tuple[str, str]) -> Optional[float]:
+        a, b = live.get(key[0]), live.get(key[1])
+        return None if a is None or b is None else (1.0 + sum(map(mul, a, b))) / 2.0
+
+    def kind(key: Tuple[str, str], score: Optional[float], boundary: bool) -> str:
+        if boundary:
+            return "tie"
+        if score is not None and abs(score - threshold) <= tie:
+            return "edge"
+        return "beyond"
+
+    out: Dict[str, Any] = {"exact_pairs": len(ep), "reader_pairs": len(reader), "common": len(set(ep) & set(reader))}
+    for name, keys in (("missing", missing), ("extra", extra)):
+        counts = {"tie": 0, "edge": 0, "beyond": 0}
+        ex: List[Dict[str, Any]] = []
+        for key in keys:
+            sc = ep[key]["score"] if name == "missing" else exact_score(key)
+            if name == "missing":
+                boundary = ep[key]["boundary"]
+            else:
+                boundary = any(kth.get(r) is not None and sc is not None and abs(sc - kth[r]) <= tie for r in key)
+            kd = kind(key, sc, boundary)
+            counts[kd] += 1
+            if kd == "beyond" and len(ex) < examples:
+                ex.append({"pair": list(key), "exact_score": None if sc is None else round(sc, 6), "reader_score": None if name == "missing" else round(reader[key], 6)})
+        out[name] = len(keys)
+        out[name + "_ties"], out[name + "_edge"], out[name + "_beyond"] = counts["tie"], counts["edge"], counts["beyond"]
+        out[name + "_beyond_examples"] = ex
+    exact_nodes = {r for key in ep for r in key}
+    reader_nodes = {r for key in reader for r in key}
+    only_exact = sorted(exact_nodes - reader_nodes)
+    only_reader = sorted(reader_nodes - exact_nodes)
+    out["records_with_twin_exact_only"], out["records_with_twin_exact_only_examples"] = len(only_exact), only_exact[:examples]
+    out["records_with_twin_reader_only"], out["records_with_twin_reader_only_examples"] = len(only_reader), only_reader[:examples]
+    return out
+
+
+class _PlaneLambdaClient:
+    """boto3's lambda client shape over the plane's GraphFunction, so graph_repo.FunctionEngine (what the reader uses) runs through the plane's own invoke."""
+
+    def __init__(self, fn: Any) -> None:
+        self._fn = fn
+
+    def invoke(self, FunctionName: str = "", InvocationType: str = "", Payload: Any = b"", **_kw: Any) -> Dict[str, Any]:
+        import io as _io
+
+        body = self._fn._invoke(json.loads(Payload))
+        return {"Payload": _io.BytesIO(json.dumps(body, default=str).encode())}
+
+
+def reader_pair_rows(fn: Any, label: str, project_id: str, k: int, threshold: float,
+                     engine_factory: Optional[Callable[[Any], Any]] = None) -> List[Any]:
+    """The reader's own vector_neighbors (graph_repo's function-engine override: NEIGHBORS_PAGE_QUERY, cut at k first, paged) for one label, run over the plane's
+    invoke: the load of one hourly health run for this label. Rows a, b, score."""
+    graph_repo = _seam_modules()[0]
+    engine = engine_factory(fn) if engine_factory else graph_repo.FunctionEngine(fn.name, fn.graph, client=_PlaneLambdaClient(fn))
+
+    class _Kit:
+        engine_name = "falkordb"
+        key_prop = "record_id"
+
+        def __init__(self, eng: Any) -> None:
+            self.engine = eng
+
+        def flush(self) -> None:
+            return None
+
+        def require_vector_engine(self) -> Any:
+            return self.engine.module_version()
+
+        def _require_vector_index(self, label: str, prop: str) -> None:
+            return None
+
+    repo = graph_repo._with_function_overrides(_Kit(engine))
+    return list(repo.vector_neighbors(label, "embedding", int(k), float(threshold), project_id=project_id))
+
+
+def export_label_nodes(s3: Any, bucket: str, prefix: str, labels: List[str]) -> Dict[str, List[Tuple[int, str, Any, Any, List[float]]]]:
+    """label -> ALL nodes of the Neo4j export with an embedding (all projects, superseded included) as (position, record id, project, superseded_by,
+    unit vector); the position stands in for an engine id (the export has none). Read only; the export is already read by the plane."""
+    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", "")
+    out: Dict[str, List[Tuple[int, str, Any, Any, List[float]]]] = {lab: [] for lab in labels}
+    for pos, row in enumerate(_read_ndjson_gz(nodes_raw)):
+        _, node_labels, props = _node_fields(row)
+        if not props.get("record_id") or not _is_vector(props.get("embedding")):
+            continue
+        u = _unit_vector(props["embedding"])
+        for lab in labels:
+            if lab in (node_labels or []) and u is not None:
+                out[lab].append((pos, str(props["record_id"]), props.get("project_id"), props.get("superseded_by"), u))
+    return out
+
+
+def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional[Dict[str, Tuple[List[Any], Dict[str, List[float]], int]]] = None,
+                      export_nodes: Optional[Dict[str, List[Any]]] = None, clock: Callable[[], float] = time.monotonic,
+                      budget_s: float = PAIR_BUDGET_SECONDS, engine_factory: Optional[Callable[[Any], Any]] = None,
+                      reader_rows: Optional[Callable[[str], List[Any]]] = None, dedup: Any = None,
+                      now: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """Per label of the dedup signal: the exact pairs from the function's vectors, the reader's pairs (vector_neighbors once), their difference split into
+    tie / edge / beyond, and the exact pairs from the export's vectors. Totals over the union of the labels (what DuplicatePairStock counts)."""
+    import datetime as _dt
+
+    dd = dedup or _dedup_module()
+    k, thr, normalize = int(dd.DEFAULT_VECTOR_TOP_K), float(dd.DEFAULT_COSINE_THRESHOLD), dd.normalize_pair
+    labels = list(dd.DEFAULT_LABEL_VECTOR_INDEXES)
+    now = now or (lambda: _dt.datetime.now(_dt.timezone.utc))
+    t0 = clock()
+    out: Dict[str, Any] = {"project_id": project_id, "k": k, "threshold": thr, "tie": PAIR_TIE, "labels": {}, "started_at": now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "budget_s": budget_s, "tie_rule": "a pair is a tie when its exact score is within 1e-6 of the k-th score of the cut list it sits in; edge: within "
+                                                              "1e-6 of the threshold; tested in this order, the rest is beyond"}
+    exact_union: Dict[Tuple[str, str], float] = {}
+    reader_union: Dict[Tuple[str, str], float] = {}
+    export_union: Dict[Tuple[str, str], float] = {}
+    for label in labels:
+        row: Dict[str, Any] = {}
+        out["labels"][label] = row
+        if clock() - t0 > budget_s:
+            row["skipped"] = f"the check passed {budget_s} s"
+            continue
+        try:
+            nodes = (fn_nodes or {}).get(label) or read_label_nodes(fn, label, project_id)
+            allnodes = nodes[0]
+            row["nodes_all_projects"], row["nodes_live"] = len(allnodes), len(nodes[1])
+            t1 = clock()
+            ex = exact_pair_set(allnodes, project_id, k, thr, normalize)
+            row["exact_ms"] = round((clock() - t1) * 1000.0, 1)
+            t2 = clock()
+            rows = reader_rows(label) if reader_rows else reader_pair_rows(fn, label, project_id, k, thr, engine_factory)
+            row["reader_ms"] = round((clock() - t2) * 1000.0, 1)
+            reader: Dict[Tuple[str, str], float] = {}
+            for r in rows:
+                get = r.get if hasattr(r, "get") else r.__getitem__
+                a, b = get("a"), get("b")
+                if a and b:
+                    key = normalize(a, b)
+                    sc = float(get("score") or 0.0)
+                    if key not in reader or sc > reader[key]:
+                        reader[key] = sc
+            row.update(classify_pair_difference(ex, reader, thr))
+            for key, info in ex["pairs"].items():
+                exact_union[key] = max(exact_union.get(key, 0.0), info["score"])
+            for key, sc in reader.items():
+                reader_union[key] = max(reader_union.get(key, 0.0), sc)
+            if export_nodes is not None:
+                t3 = clock()
+                xe = exact_pair_set(export_nodes.get(label) or [], project_id, k, thr, normalize)
+                row["export_exact_pairs"] = len(xe["pairs"])
+                row["export_exact_ms"] = round((clock() - t3) * 1000.0, 1)
+                fk, xk = set(ex["pairs"]), set(xe["pairs"])
+                row["export_vs_function_exact"] = {"common": len(fk & xk), "only_export": len(xk - fk), "only_function": len(fk - xk),
+                                                   "examples_only_export": [list(p) for p in sorted(xk - fk)[:PAIR_EXAMPLES]],
+                                                   "examples_only_function": [list(p) for p in sorted(fk - xk)[:PAIR_EXAMPLES]]}
+                for key, info in xe["pairs"].items():
+                    export_union[key] = max(export_union.get(key, 0.0), info["score"])
+        except Exception as exc:  # noqa: BLE001 - recorded, never decides passed
+            row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    eu, ru = set(exact_union), set(reader_union)
+    out["union"] = {"exact_pairs_function_vectors": len(eu), "reader_pairs": len(ru), "common": len(eu & ru), "missing": len(eu - ru), "extra": len(ru - eu),
+                    "examples_missing": [list(p) for p in sorted(eu - ru)[:PAIR_EXAMPLES]], "examples_extra": [list(p) for p in sorted(ru - eu)[:PAIR_EXAMPLES]]}
+    if export_nodes is not None:
+        xu = set(export_union)
+        out["union"].update(exact_pairs_export_vectors=len(xu), export_exact_vs_function_exact={"common": len(eu & xu), "only_export": len(xu - eu), "only_function": len(eu - xu)})
     out["total_ms"] = round((clock() - t0) * 1000.0, 1)
     out["ended_at"] = now().strftime("%Y-%m-%dT%H:%M:%SZ")
     return out
@@ -4252,10 +4505,20 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             s3c = boto3.client("s3")
             evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            read_cache: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
-                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"))
+                read_cache["Task"] = read_label_nodes(fn, "Task", "enceladus")        # read once, used by vector_top_k and by the pair set below
+                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"),
+                                                                 nodes_read=read_cache["Task"])
             except Exception as exc:  # noqa: BLE001
                 evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+                read_cache.pop("Task", None)
+            try:  # ENC-TSK-T87-0U: the exact pair set of every label against the reader's own pairs and the export's; informative, own budget
+                evidence["pair_set_exact"] = pair_set_evidence(
+                    fn, "enceladus", fn_nodes=read_cache,
+                    export_nodes=export_label_nodes(s3c, a.bucket, a.prefix.rstrip("/") + "/", list(_dedup_module().DEFAULT_LABEL_VECTOR_INDEXES)))
+            except Exception as exc:  # noqa: BLE001
+                evidence["pair_set_exact"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             try:  # ENC-TSK-T87-0S: the largest real answer of the reader's chunked node read; informative, read only
                 evidence["largest_answer_read"] = largest_answer_evidence(fn, "enceladus")
             except Exception as exc:  # noqa: BLE001
