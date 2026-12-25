@@ -325,6 +325,45 @@ class OpsWorkflowTests(unittest.TestCase):
             self.assertTrue(buf.getvalue().startswith("GRAPH_EVIDENCE {"), command)
         self.assertTrue(script.exists())
 
+    def test_the_early_comparison_document_goes_through_the_real_evidence_op_and_a_suffixed_run_id_is_refused(self):
+        """ENC-TSK-T87-0V: the function's evidence op takes a run id of exactly 32 hex characters. The early document is sent through the REAL
+        send_evidence_via_function and the REAL evidence branch of the inline handler; the chunks join to the same JSON; an id with a suffix is refused."""
+        script = self.root / "infrastructure" / "graph-plane" / "graph_plane_ops.py"
+        spec = importlib.util.spec_from_file_location("graph_plane_ops_evidence_t87_0v", script)
+        ops = importlib.util.module_from_spec(spec)
+        import sys
+        sys.modules[spec.name] = ops
+        spec.loader.exec_module(ops)
+        h = self._handler()
+        out = io.StringIO()
+
+        def invoke(payload):
+            with contextlib.redirect_stdout(out):
+                return h(payload, None)
+        fn = ops.GraphFunction("gamma", "enceladus", invoke=invoke)
+        parent = "c" * 32
+        big = {"command": "read-compare", "run_id": parent, "passed": True, "statements": [{"id": "R%02d" % i, "digest": "d" * 64, "rows": i} for i in range(4000)]}
+        sent = {}
+
+        def real_emit(command, run_id, evidence, log_group, stream=None, sink="stdout", fn=None):
+            sent["id"], sent["text"] = run_id, json.dumps(evidence, indent=2, sort_keys=True, default=str)
+            ops.send_evidence_via_function(fn, command, run_id, sent["text"])      # the real sender: the same chunking and the same op
+        res = ops.early_comparison_emit("read-compare", parent, big, None, "read-compare/" + parent, "function", fn, emitter=real_emit)
+        self.assertEqual(res["ok"], True, res)
+        self.assertRegex(res["run_id"], r"^[0-9a-f]{32}$")
+        lines = [json.loads(x[len("GRAPH_EVIDENCE "):]) for x in out.getvalue().splitlines() if x.startswith("GRAPH_EVIDENCE ")]
+        self.assertGreater(len(lines), 1)                                              # more than one chunk: the joining is really tested
+        self.assertEqual({x["run_id"] for x in lines}, {res["run_id"]})
+        joined = "".join(x["doc"] for x in sorted(lines, key=lambda x: x["seq"]))
+        self.assertEqual(joined, sent["text"])
+        doc = json.loads(joined)
+        self.assertEqual((doc["parent_run_id"], doc["early_comparison_document"], len(doc["statements"])), (parent, True, 4000))
+        self.assertTrue(all(len(x["doc"]) <= 200000 and x["total"] <= 1000 for x in lines))
+        # the same document with a suffixed id (43 characters) is refused by the real op: this is the reason the early id is its own uuid
+        with self.assertRaises(ValueError) as ctx:
+            ops.send_evidence_via_function(fn, "read-compare", parent + "-comparison", sent["text"])
+        self.assertIn("bad evidence chunk", str(ctx.exception))
+
     def test_op_memory_returns_the_five_numbers_only(self):
         info = {"used_memory": 100, "used_memory_rss": 150, "used_memory_peak": 120, "maxmemory": 0, "total_system_memory": 2000,
                 "mem_fragmentation_ratio": 1.5, "used_memory_human": "100B", "secret_like": "x"}

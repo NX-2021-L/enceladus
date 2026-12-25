@@ -10,22 +10,44 @@ import graph_plane_ops as ops
 
 
 class Helper(unittest.TestCase):
-    def test_the_early_document_has_the_run_id_with_the_suffix_and_the_stream_with_it(self):
+    PARENT = "a" * 32
+    EARLY = "b" * 32
+
+    def test_the_early_document_has_an_id_of_its_own_names_the_run_and_both_ids_are_printed_in_one_line(self):
         calls = []
 
         def emitter(command, run_id, evidence, log_group, stream=None, sink="stdout", fn=None):
             calls.append((command, run_id, evidence, log_group, stream, sink, fn))
-        res = ops.early_comparison_emit("read-compare", "123", {"passed": True, "statements": [1]}, "lg", "read-compare/123", "log-group", "FN", emitter=emitter)
-        self.assertEqual(res, {"ok": True, "run_id": "123-comparison"})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            res = ops.early_comparison_emit("read-compare", self.PARENT, {"passed": True, "statements": [1]}, "lg", "read-compare/" + self.PARENT, "log-group", "FN",
+                                            emitter=emitter, new_id=lambda: self.EARLY)
+        self.assertEqual(res, {"ok": True, "run_id": self.EARLY, "parent_run_id": self.PARENT})
         command, rid, doc, lg, stream, sink, fn = calls[0]
-        self.assertEqual((command, rid, lg, stream, sink, fn), ("read-compare", "123-comparison", "lg", "read-compare/123-comparison", "log-group", "FN"))
+        self.assertEqual((command, rid, lg, sink, fn), ("read-compare", self.EARLY, "lg", "log-group", "FN"))
+        self.assertTrue(stream.endswith("-comparison"))                                         # only the stream keeps the suffix
         self.assertTrue(doc["early_comparison_document"] and doc["passed"] is True)
+        self.assertEqual((doc["parent_run_id"], doc["run_id"]), (self.PARENT, self.EARLY))
+        line = [x for x in buf.getvalue().splitlines() if x.startswith("[EARLY-COMPARISON]")]
+        self.assertEqual(len(line), 1)
+        self.assertIn(f"parent_run_id={self.PARENT}", line[0])
+        self.assertIn(f"early_run_id={self.EARLY}", line[0])
+        self.assertEqual(len(rid), 32)
+
+    def test_the_default_id_is_32_lowercase_hex(self):
+        got = []
+        with redirect_stdout(io.StringIO()):
+            ops.early_comparison_emit("read-compare", self.PARENT, {}, None, None, "stdout", None, emitter=lambda *a, **k: got.append(a[1]))
+        self.assertRegex(got[0], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(got[0], self.PARENT)
 
     def test_a_failing_emit_is_returned_and_never_raised(self):
         def emitter(*a, **k):
             raise RuntimeError("the sink said no")
-        res = ops.early_comparison_emit("read-compare", "9", {"passed": True}, None, None, "function", object(), emitter=emitter)
-        self.assertEqual((res["ok"], res["run_id"]), (False, "9-comparison"))
+        with redirect_stdout(io.StringIO()):
+            res = ops.early_comparison_emit("read-compare", self.PARENT, {"passed": True}, None, None, "function", object(), emitter=emitter,
+                                            new_id=lambda: self.EARLY)
+        self.assertEqual((res["ok"], res["run_id"], res["parent_run_id"]), (False, self.EARLY, self.PARENT))
         self.assertIn("the sink said no", res["error"])
 
     def test_the_budgets_are_600_and_1000_seconds(self):
@@ -54,7 +76,7 @@ class Wiring(unittest.TestCase):
 
         def fake_emit(command, run_id, evidence, log_group, stream=None, sink="stdout", fn=None, **kw):
             order.append("emit:" + run_id)
-            if early_fails and run_id.endswith("-comparison"):
+            if early_fails and evidence.get("early_comparison_document"):
                 raise RuntimeError("sink down")
             fake_emit.docs[run_id] = evidence
         fake_emit.docs = {}
@@ -80,22 +102,25 @@ class Wiring(unittest.TestCase):
     def test_the_comparison_is_emitted_before_the_informative_checks_and_the_full_document_at_the_end(self):
         code, order, docs = self.run_main()
         self.assertEqual(code, 0)
-        i_early = order.index("emit:" + next(r for r in docs if r.endswith("-comparison")))
+        early = [r for r, d in docs.items() if d.get("early_comparison_document")][0]
+        i_early = order.index("emit:" + early)
         self.assertLess(order.index("read_compare"), i_early)
         for later in ("read_label_nodes", "vector_top_k", "pair_set", "largest"):
             self.assertLess(i_early, order.index(later), later)
         self.assertEqual(order[-1].startswith("emit:"), True)
-        full = [r for r in docs if not r.endswith("-comparison")][0]
+        full = [r for r, d in docs.items() if not d.get("early_comparison_document")][0]
         self.assertEqual(docs[full]["early_comparison_emit"]["ok"], True)
+        self.assertEqual(docs[full]["early_comparison_emit"]["run_id"], early)
+        self.assertRegex(early, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(early, full)
+        self.assertEqual(docs[early]["parent_run_id"], full)
         self.assertIn("vector_top_k", docs[full])
-        early = [r for r in docs if r.endswith("-comparison")][0]
         self.assertNotIn("vector_top_k", docs[early])
-        self.assertTrue(docs[early]["early_comparison_document"])
 
     def test_a_failing_early_emit_is_recorded_and_the_run_goes_on(self):
         code, order, docs = self.run_main(early_fails=True)
         self.assertEqual(code, 0)
-        full = [r for r in docs if not r.endswith("-comparison")][0]
+        full = [r for r, d in docs.items() if not d.get("early_comparison_document")][0]
         self.assertEqual(docs[full]["early_comparison_emit"]["ok"], False)
         self.assertIn("sink down", docs[full]["early_comparison_emit"]["error"])
         for later in ("vector_top_k", "pair_set", "largest"):
@@ -104,7 +129,7 @@ class Wiring(unittest.TestCase):
     def test_when_the_comparison_itself_fails_nothing_early_is_emitted(self):
         code, order, docs = self.run_main(comparison_raises=True)
         self.assertEqual(code, 2)
-        self.assertFalse([r for r in docs if r.endswith("-comparison")])
+        self.assertFalse([r for r, d in docs.items() if d.get("early_comparison_document")])
 
 
 if __name__ == "__main__":

@@ -4356,22 +4356,30 @@ def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any)
         return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
 
 
-EARLY_COMPARISON_SUFFIX = "-comparison"
+EARLY_COMPARISON_SUFFIX = "-comparison"      # only the log-group STREAM keeps it; the function's evidence op takes a run id of exactly 32 hex characters
 
 
 def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str], stream: Optional[str], sink: str,
-                          fn: Any, emitter: Optional[Callable[..., None]] = None) -> Dict[str, Any]:
+                          fn: Any, emitter: Optional[Callable[..., None]] = None, new_id: Optional[Callable[[], str]] = None) -> Dict[str, Any]:
     """ENC-TSK-T87-0V: the digest comparison is written as its OWN document, right after read_compare returns and before the informative checks (which can
-    run long), under the run id with the suffix -comparison. The full document is still written at the end. A failure of this emit is returned (and recorded in
-    the full document) and never stops the run: a timeout of the job then costs only the informative parts."""
-    rid = run_id + EARLY_COMPARISON_SUFFIX
+    run long). The function's evidence op accepts a run id only when it is exactly 32 characters of 0-9a-f (graph-function.yaml, handler), so the early
+    document gets an id of its own (uuid4 hex) and names the run in parent_run_id; the full document written at the end records that id in
+    early_comparison_emit.run_id. Both ids are printed in ONE line at the moment of the early emit, so the document can be found even if the job is stopped
+    before the full document exists. The command stays the same. A failure of this emit is returned (and recorded in the full document) and never stops
+    the run."""
+    import uuid
+
+    rid = (new_id or (lambda: uuid.uuid4().hex))()
+    print(f"[EARLY-COMPARISON] command={command} parent_run_id={run_id} early_run_id={rid}", flush=True)
     try:
         doc = dict(evidence)
         doc["early_comparison_document"] = True
+        doc["parent_run_id"] = run_id
+        doc["run_id"] = rid
         (emitter or emit)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
-        return {"ok": True, "run_id": rid}
+        return {"ok": True, "run_id": rid, "parent_run_id": run_id}
     except Exception as exc:  # noqa: BLE001 - recorded, never stops the run
-        return {"ok": False, "run_id": rid, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        return {"ok": False, "run_id": rid, "parent_run_id": run_id, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
 
 
 def main(argv: Optional[List[str]] = None) -> int:
