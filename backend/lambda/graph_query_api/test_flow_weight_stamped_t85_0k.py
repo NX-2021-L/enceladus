@@ -60,14 +60,11 @@ class MiniGraph:
         self.statements.append((q, p))
         if self.fail_on and self.fail_on in q:
             raise RuntimeError("injected")
-        belongs = [lb for lb in ff.LABEL_BY_ID_CODE.values() if q == ff.belongs_to_stamped_cypher(lb)]
-        if q == ff.REINFORCEMENT_STAMPED_CYPHER or belongs:
+        if q in (ff.REINFORCEMENT_STAMPED_CYPHER, ff.BELONGS_TO_STAMPED_CYPHER):
             n = 0
             for row in p["rows"]:
-                if belongs:
-                    row = dict(row, rtype="BELONGS_TO") if ff.record_label(row["src"]) == belongs[0] else dict(row, rtype="")
-                elif row["rtype"] == "BELONGS_TO":
-                    continue  # the unlabelled statement matches both ends on record_id; a Project has none
+                if (row["rtype"] == "BELONGS_TO") != (q == ff.BELONGS_TO_STAMPED_CYPHER):
+                    continue  # one matches BELONGS_TO to a Project, the other both ends on record_id
                 e = self.edges.get((row["src"], row["rtype"], row["dst"]))
                 if e is None or e.get("cycle", "") == p["cycle"]:
                     continue

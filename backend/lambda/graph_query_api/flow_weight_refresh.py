@@ -77,6 +77,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import graph_repo as _graph_repo  # ENC-TSK-T83-0D: repository seam
@@ -421,35 +422,32 @@ def _apply_reinforcement_stamped(driver, flow_by_edge, edge_ids, delta, mu, chun
         key = (src, rtype, dst)
         flow_by_triple[key] = flow_by_triple.get(key, 0) + flow_by_edge[eid]
     rows_all = [{"src": k[0], "rtype": k[1], "dst": k[2], "flow": v} for k, v in sorted(flow_by_triple.items())]
-    # ENC-TSK-T85-1A: BELONGS_TO ends at a Project (no record_id), so it has its own statement per source label.
-    by_statement: Dict[str, List[Dict[str, Any]]] = {}
-    unlabelled = 0
-    for row in rows_all:
-        if row["rtype"] != "BELONGS_TO":
-            by_statement.setdefault(_fforms.REINFORCEMENT_STAMPED_CYPHER, []).append(row)
-            continue
-        label = _fforms.record_label(row["src"])
-        if label:
-            by_statement.setdefault(_fforms.belongs_to_stamped_cypher(label), []).append(row)
-        else:
-            unlabelled += 1
+    # ENC-TSK-T85-1A: BELONGS_TO ends at a Project (no record_id), so those rows have their own statement.
+    batches = (
+        (_fforms.REINFORCEMENT_STAMPED_CYPHER, [row for row in rows_all if row["rtype"] != "BELONGS_TO"]),
+        (_fforms.BELONGS_TO_STAMPED_CYPHER, [row for row in rows_all if row["rtype"] == "BELONGS_TO"]),
+    )
+    belongs_to_ms = 0.0
     matched = 0
     try:
         with _graph_repo.as_repository(driver).session() as session:
-            for cypher, rows in by_statement.items():
+            for cypher, rows in batches:
+                started = time.perf_counter()
                 for i in range(0, len(rows), chunk_size):
                     summary = _write(driver, session, cypher, rows=rows[i:i + chunk_size],
                                      delta=delta, mu=mu, default=FLOW_WEIGHT_DEFAULT, cycle=cycle)
                     matched += _properties_set(summary) // 2
+                if cypher == _fforms.BELONGS_TO_STAMPED_CYPHER:
+                    belongs_to_ms = (time.perf_counter() - started) * 1000.0
         logger.info("[INFO] flow_weight reinforcement (stamped, cycle=%s): triple_submitted=%d triple_matched=%d "
-                    "unmatched_or_already_stamped=%d skipped_unrecognised=%d",
+                    "unmatched_or_already_stamped=%d skipped_unrecognised=%d belongs_to_rows=%d belongs_to_ms=%.0f",
                     cycle, len(rows_all), matched, max(0, len(rows_all) - matched),
-                    len(edge_ids) - len(resolved) + unlabelled)
+                    len(edge_ids) - len(resolved), len(batches[1][1]), belongs_to_ms)
     except Exception:
         logger.exception("[ERROR] flow_weight reinforcement batch write failed")
         return None
     if stats is not None:
-        stats.update(matched=matched, skipped=len(edge_ids) - len(resolved) + unlabelled)
+        stats.update(matched=matched, skipped=len(edge_ids) - len(resolved))
     return edge_ids
 
 

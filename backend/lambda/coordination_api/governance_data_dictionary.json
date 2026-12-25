@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.58",
-  "updated_at": "2026-12-25T07:30:00Z",
-  "last_change_summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool.",
+  "version": "2026-12-24.59",
+  "updated_at": "2026-12-25T08:00:00Z",
+  "last_change_summary": "ENC-TSK-T85-1A: flow-weight refresh reinforces BELONGS_TO edges that end at a Project node; pathway telemetry keys such an end by project_id.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13505,6 +13505,11 @@
       "version": "2026-12-24.58",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool."
+    },
+    {
+      "version": "2026-12-24.59",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-1A: flow-weight refresh reinforces BELONGS_TO edges that end at a Project node; pathway telemetry keys such an end by project_id."
     }
   ]
 }

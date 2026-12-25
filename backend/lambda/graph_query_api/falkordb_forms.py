@@ -74,35 +74,18 @@ REINFORCEMENT_STAMPED_CYPHER = (
 )
 
 
-# ENC-TSK-T85-1A (ENC-ISS-A34): a Project node has project_id and no record_id, so a BELONGS_TO row's dst is a project_id. Both
-# ends are labelled so each is an index lookup. The label comes from the source id (the same codes graph_sync labels nodes by).
-LABEL_BY_ID_CODE = {
-    "TSK": "Task", "ISS": "Issue", "FTR": "Feature", "PLN": "Plan", "LSN": "Lesson", "DOC": "Document", "GEN": "Generation",
-    "REC": "Recipe", "RUN": "RecipeRun", "DPL": "DeploymentDecision", "SES": "AgentSession", "AGT": "AgentIdentity",
-}
-
-
-def record_label(record_id: str) -> str:
-    """The node label of a record id, or "" where the id does not name one."""
-    parts = str(record_id or "").split("-")
-    if parts[0].upper() == "DOC":
-        return "Document"
-    if parts[0].lower() == "comp":
-        return "Component"
-    return LABEL_BY_ID_CODE.get(parts[1].upper(), "") if len(parts) > 1 else ""
-
-
-def belongs_to_stamped_cypher(label: str) -> str:
-    """REINFORCEMENT_STAMPED_CYPHER for BELONGS_TO edges of ONE source label."""
-    return (
-        "UNWIND $rows AS row "
-        f"MATCH (a:{label} {{record_id: row.src}})-[r:BELONGS_TO]->(b:Project {{project_id: row.dst}}) "
-        "WHERE coalesce(r.flow_cycle, '') <> $cycle "
-        "WITH DISTINCT r, row "
-        "SET r.flow_weight = coalesce(r.flow_weight, $default) "
-        "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
-        "r.flow_cycle = $cycle"
-    )
+# ENC-TSK-T85-1A (ENC-ISS-A34): a Project node has project_id and no record_id, so a BELONGS_TO row's dst is a project_id and
+# BELONGS_TO rows have their own statement. The relationship type alone decides which statement a row goes to. The source end is
+# matched like the statement above (no label: not every id names one).
+BELONGS_TO_STAMPED_CYPHER = (
+    "UNWIND $rows AS row "
+    "MATCH (a {record_id: row.src})-[r:BELONGS_TO]->(p:Project {project_id: row.dst}) "
+    "WHERE coalesce(r.flow_cycle, '') <> $cycle "
+    "WITH DISTINCT r, row "
+    "SET r.flow_weight = coalesce(r.flow_weight, $default) "
+    "  + $delta * row.flow - $mu * coalesce(r.flow_weight, $default), "
+    "r.flow_cycle = $cycle"
+)
 
 
 def decay_stamped_cypher(edge_type: str) -> str:
@@ -123,7 +106,8 @@ PENDING_CYCLE_READ = "RETURN m.pending_cycle_epoch_ms AS pending"
 # Neo4j only (dual-write): the telemetry edge id of a Neo4j-engine reader is an elementId; resolve it to the triple before the write.
 ELEMENT_ID_TO_TRIPLE_CYPHER = (
     "MATCH (a)-[r]->(b) WHERE elementId(r) IN $ids "
-    "RETURN elementId(r) AS id, a.record_id AS src, type(r) AS rtype, coalesce(b.record_id, b.project_id) AS dst"
+    "RETURN elementId(r) AS id, coalesce(a.record_id, a.project_id) AS src, type(r) AS rtype, "
+    "coalesce(b.record_id, b.project_id) AS dst"
 )
 
 
