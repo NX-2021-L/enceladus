@@ -225,11 +225,36 @@
     gap: var(--space-2);
     margin-bottom: var(--space-3);
   }
-  .ev2-esc__notesheet .io-sheet__close {
+  /* Board E6: a small sheet. No grab bar and no cross, Cancel closes it; every part 10px from the next. */
+  .ev2-esc__notesheet :is(.io-sheet__close, .ev2-psheet__handle) {
     display: none;
   }
-  .ev2-esc__notesheet .io-sheet__title {
+  .io-sheet[data-side='bottom'].ev2-esc__notesheet .io-sheet__panel {
+    padding-top: 0.875rem;
+    padding-bottom: max(0.875rem, calc(var(--io-safe-bottom) - var(--ev2-bubble-inset)));
+  }
+  /* The keyboard covers the home bar. */
+  .ev2-shell[data-io-keyboard='open'] .io-sheet[data-side='bottom'].ev2-esc__notesheet .io-sheet__panel {
+    padding-bottom: 0.875rem;
+  }
+  .io-sheet[data-side='bottom'].ev2-psheet.ev2-esc__notesheet .io-sheet__panel .io-sheet__header {
+    padding: var(--space-0) var(--space-0) 0.625rem;
+  }
+  .io-sheet[data-side='bottom'].ev2-esc__notesheet .io-sheet__title {
     font-size: var(--text-base);
+    line-height: 1.5;
+  }
+  /* Room for the field's focus ring, which stands 2px outside it. */
+  .ev2-esc__notesheet .io-sheet__body {
+    min-height: 0;
+    overflow: visible;
+  }
+  .ev2-esc__notesheet .ev2-psheet__scroll {
+    margin: -2px;
+    padding: 2px;
+  }
+  .ev2-esc__notesheet .ev2-psheet__footer {
+    padding-top: 0.625rem;
   }
   .ev2-esc__notesheet .ev2-psheet__footer > * {
     flex: 1;
@@ -237,16 +262,27 @@
   .ev2-esc__notesheet .ev2-esc__textarea {
     display: block;
     box-sizing: border-box;
+    height: 5.75rem;
+    line-height: 1.4;
     resize: none;
   }
-  /* The field sits at the sheet's edges: its focus line is drawn inside, or the scrolling body would cut it. */
-  .ev2-esc__notesheet .ev2-esc__textarea:focus {
-    outline-offset: -2px;
+  .ev2-esc__choices {
+    margin: var(--space-0);
+    padding: var(--space-0);
+    border: 0;
+  }
+  .ev2-esc__choices .ev2-esc__candidate {
+    min-height: 44px;
+    margin: var(--space-0);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
   }
   .ev2-esc__notehint {
-    margin: var(--space-3) var(--space-0) var(--space-0);
+    margin: 0.625rem var(--space-0) var(--space-0);
     font-family: var(--font-body);
     font-size: var(--text-sm);
+    line-height: 1.4;
     color: var(--enc-frost);
   }
 }

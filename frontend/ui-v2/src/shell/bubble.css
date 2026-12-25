@@ -57,6 +57,7 @@
   font-family: var(--font-heading);
   font-size: var(--text-base);
   font-weight: var(--fw-medium);
+  line-height: 1.5;
   white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
@@ -68,6 +69,20 @@
 }
 .ev2-bubble__btn:disabled {
   opacity: 0.4;
+}
+/* Busy: a ring in place of the icon, as on the other buttons. */
+.ev2-bubble__btn[aria-busy='true'] > svg {
+  display: none;
+}
+.ev2-bubble__btn[aria-busy='true']::after {
+  content: '';
+  box-sizing: border-box;
+  width: 1.125rem;
+  height: 1.125rem;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: var(--radius-pill);
+  animation: ev2-btn-spin 900ms linear infinite;
 }
 .ev2-bubble__btn:focus-visible,
 .ev2-dock__row:focus-visible {
@@ -87,6 +102,13 @@
 .ev2-bubble__btn img {
   width: 1.875rem;
   height: 1.875rem;
+}
+.ev2-bubble__btn--mark {
+  padding: var(--space-0);
+}
+.ev2-bubble__btn--place:not([aria-current='page']) {
+  gap: 0.375rem;
+  padding-inline: 0.625rem;
 }
 .ev2-bubble__btn[aria-current='page'] {
   padding-inline: 0.875rem;
@@ -118,6 +140,11 @@
   padding-inline: 0.875rem;
   border: 1px solid var(--border-strong);
   background: var(--surface-raised);
+  line-height: 1;
+}
+/* A page's own buttons are a little wider than Paste. */
+.ev2-bubble__slot .ev2-bubble__pill {
+  padding-inline: var(--space-4);
 }
 .ev2-bubble__pill:active {
   background: var(--enc-slate);
@@ -142,8 +169,9 @@
   flex-wrap: wrap;
   align-content: flex-start;
   justify-content: flex-start;
+  gap: 0.375rem;
   overflow: hidden;
-  padding-inline: 0.6875rem;
+  padding-inline: 0.625rem 0.875rem;
   line-height: var(--control-h-lg);
 }
 .ev2-bubble__back svg {
@@ -151,6 +179,10 @@
 }
 .ev2-bubble:has(.ev2-bubble__pill ~ .ev2-bubble__pill) .ev2-bubble__backword {
   display: none;
+}
+.ev2-bubble:has(.ev2-bubble__pill ~ .ev2-bubble__pill) .ev2-bubble__back {
+  justify-content: center;
+  padding-inline: var(--space-0);
 }
 .ev2-bubble__space {
   flex: 1;
@@ -170,7 +202,8 @@
   flex: none;
   width: 1.125rem;
   height: 1.125rem;
-  margin-inline: 0.8125rem var(--space-1);
+  margin-inline: var(--space-3) 0.3125rem;
+  stroke-width: 1.75;
   color: var(--text);
 }
 .ev2-bubble__field {
@@ -182,6 +215,7 @@
   outline: none;
   background: transparent;
   color: var(--text);
+  caret-color: var(--link-hover);
   font-family: var(--font-body);
   font-size: var(--text-base);
 }
@@ -190,8 +224,8 @@
   outline: none;
 }
 .ev2-bubble__field::placeholder {
-  color: var(--text);
-  opacity: 0.8;
+  color: var(--enc-frost);
+  opacity: 1;
 }
 
 .ev2-dock__slot:empty {
@@ -227,6 +261,70 @@
   color: var(--enc-frost);
   font-family: var(--font-body);
   font-size: var(--text-xs);
+}
+.ev2-dock__scrim {
+  position: fixed;
+  /* io-inset-exempt top left right bottom: a full-bleed backdrop. */
+  inset: var(--space-0);
+  z-index: -1;
+  background: color-mix(in srgb, var(--canvas) 70%, transparent);
+}
+.ev2-dock__panel--recent {
+  padding: 0.625rem 0.375rem 0.375rem;
+}
+.ev2-dock__panel--recent .ev2-dock__heading {
+  padding: var(--space-0) var(--space-3) 0.125rem;
+  border: 0;
+  font-family: var(--font-heading);
+  font-size: var(--text-sm);
+  font-weight: var(--fw-medium);
+  line-height: 1.5;
+}
+.ev2-dock__recent {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  height: var(--control-h-lg);
+  padding: var(--space-0) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--text-base);
+  text-align: start;
+  cursor: pointer;
+}
+.ev2-dock__recent:active {
+  background: var(--tint-teal-20);
+}
+.ev2-dock__recent:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-1 * var(--space-1));
+}
+.ev2-dock__recent > svg {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  stroke-width: 1.75;
+}
+.ev2-dock__recenttext {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ev2-dock__recent .enc-record-link-copyable {
+  align-items: center;
+}
+.ev2-dock__recentid {
+  font-family: var(--font-mono);
+}
+/* A search page's own field is not in this dock (searchSplit.css), so its recent searches stand one bubble higher. */
+.ev2-dock--over-search {
+  z-index: calc(var(--z-sticky) - 1);
+  margin-bottom: calc(var(--ev2-bubble-h) + var(--space-2));
 }
 .ev2-dock__list {
   margin: var(--space-0);

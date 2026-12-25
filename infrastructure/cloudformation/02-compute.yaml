@@ -5103,6 +5103,17 @@ Resources:
             - FalkorDBStageIsPrimary
             - '{"source_engine": "neo4j"}'
             - '{"source_engine": "falkordb"}'
+        # ENC-TSK-T87-0H: the Neo4j side of the read comparison. A second target on this rule, so the existing permission below covers it and
+        # the graph-plane job needs no right to invoke the function. The input transformer carries the rule's firing time (a constant input
+        # would not): the function derives the run id from it, so every day has its own digest document under the backup prefix. Gamma only:
+        # the rule itself exists only where FalkorDBStageOn is true (never production), and the function also refuses any other environment.
+        # C2: one more invocation a day, Neo4j reads of the listed statements.
+        - Arn: !GetAtt Neo4jBackupFunction.Arn
+          Id: neo4j-read-compare
+          InputTransformer:
+            InputPathsMap:
+              t: "$.time"
+            InputTemplate: '{"mode": "read_compare", "event_time": "<t>"}'
 
   Neo4jBackupSecondPermission:
     Type: AWS::Lambda::Permission

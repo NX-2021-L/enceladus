@@ -8,7 +8,7 @@ Run: python3 -m pytest test_component_required_checks_u76.py -q
 import unittest
 
 from test_component_ownership_api import (
-    AGENT, APP, HUMAN, PRIVATE, Base, L, body_of, code_of, component, event, proposal_body,
+    AGENT, APP, HUMAN, PRIVATE, Base, L, body_of, code_of, component, create_change, event, proposal_body,
 )
 
 FLOW = ".github/workflows/design-fidelity.yml"
@@ -57,6 +57,28 @@ class RequiredChecksTests(Base):
         resp = self.approve(ref)
         self.assertEqual(resp["statusCode"], 200, resp["body"])
         self.assertEqual(self.row("comp-ui")["required_checks"], [ENTRY])
+
+    def test_a_manifest_create_keeps_it_through_approval(self):
+        change = create_change("comp-ui", [f"{APP}:web/**"], component_repo_dir="web", required_checks=[ENTRY])
+        ref = self.proposed(self.manifest_body([change]))
+        self.assertEqual(self.view(ref)["changes"][0]["required_checks"], [ENTRY])
+        resp = self.approve(ref)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(self.row("comp-ui")["required_checks"], [ENTRY])
+
+    def test_a_manifest_create_refuses_a_check_that_is_no_workflow_file(self):
+        change = create_change("comp-ui", [f"{APP}:web/**"], component_repo_dir="web",
+                               required_checks=[f"{APP}:README.md"])
+        self.assertEqual(code_of(self.propose(self.manifest_body([change]))), "CLAIM_SYNTAX")
+
+    def test_a_set_claims_change_refuses_required_checks_by_name(self):
+        self.seed(component("comp-ui"))
+        for value in ([ENTRY], []):
+            change = {"action": "set_claims", "component_id": "comp-ui",
+                      "ownership_claims": [f"{APP}:web/**"], "required_checks": value}
+            resp = self.propose(self.manifest_body([change]))
+            self.assertEqual(resp["statusCode"], 400, resp["body"])
+            self.assertIn("changes[0].required_checks", resp["body"])
 
     def test_io_may_replace_the_list_at_approval(self):
         ref = self.proposed(proposal_body("comp-ui", [f"{APP}:web/**"], required_checks=[ENTRY]))

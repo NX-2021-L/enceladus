@@ -36,7 +36,6 @@ const LEFT_OUT: Record<string, [times: number, why: string]> = {
   'shell/HeaderSearch.tsx: nav.id': [1, 'a suggestion; renderRecordId below draws its id with the button'],
   'shell/HeaderSearch.tsx: escalationId': [1, 'a suggestion; renderRecordId below draws its id with the button'],
   'shell/HeaderSearch.tsx: row.id': [1, 'a suggestion; renderRecordId below draws its id with the button'],
-  'shell/PhoneBubble.tsx: item.recordId': [1, 'a suggestion; BubbleMenu draws its id with the button'],
 }
 
 const KIND = '(?:record|item|document|component|session|escalation|task|issue|plan|feature|recipe|run|agent_type|request|lesson|proposal)'

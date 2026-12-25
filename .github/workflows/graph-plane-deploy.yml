@@ -97,11 +97,11 @@ on:
         required: false
         default: ""
       command:
-        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs or repair-from-export (other parts ignore it)"
+        description: "ops only: which script command: probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export or read-compare (other parts ignore it)"
         type: choice
         required: false
         default: "probe"
-        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export]
+        options: [probe, statement-run, export-load, ensure-vector-indexes, empty-graph, ensure-indexes, compare-graphs, repair-from-export, read-compare]
       graph:
         description: "ops only: graph key. probe and statement-run append their own scratch suffix and clean it; export-load and ensure-vector-indexes write exactly this key (use a fresh scratch key); empty-graph counts or empties exactly this key (give it again as confirm_graph)"
         type: string
