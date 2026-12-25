@@ -228,6 +228,15 @@ describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () 
     expect(rule('.pl-ttl')).toMatchObject({ flex: '1 1 auto', 'min-width': '0' })
   })
 
+  it('closes up the gaps of a wave tagged with its task ID on a narrow card only, and hides its copy button at no width (ENC-TSK-V15)', () => {
+    const row = '.pl-wave[data-tag-id="true"]'
+    const at = (w: number) => [widthRule(`${row} .pl-lab`, 'gap', w), widthRule(`${row} .pl-toggle`, 'gap', w), widthRule(`${row} .pl-wtag`, 'padding', w), widthRule(`${row} .pl-chev`, 'margin', w)]
+    for (const w of [342, 559]) expect(at(w)).toEqual(['3px', '2px', '0 2px', '0 -3px 0 -2px'])
+    // from 560 px of card the row has the measures of every other wave row
+    for (const w of [560, 880, 1072]) expect(at(w)).toEqual([rule('.pl-lab').gap, rule('.pl-toggle').gap, rule('.pl-wtag').padding, '0'])
+    expect(placed.filter(({ rule: r }) => /\.ev2-copy/.test(r.selector) && 'display' in r.decls)).toEqual([])
+  })
+
   it('keeps the dashed wait line for a task not yet checked out (io: "keep dotted line for not started")', () => {
     expect(rule('.pl-wait')['border-top']).toBe('1.5px solid var(--text-dim)')
     expect(rule('.pl-wait[data-open="true"]')['border-top-style']).toBe('dashed')
