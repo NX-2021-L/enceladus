@@ -195,6 +195,11 @@ def digest_run(rule, columns, rows):
     """One run (one parameter set) of one statement -> {"n", "d", "entries": [[key, rowhash, {field: hash}]]}. Hashes only."""
     if rule in SPECIAL_RULES:
         return _digest_special(rule, rows)
+    if rule == "flow" and list(columns) == ["total"]:
+        # ENC-TSK-T87-0O (R11): FalkorDB's form counts the rows of the pattern in one aggregate, because the pattern returns more rows than the
+        # engine's result limit; the run's row count is that total, which the rule "flow" compares with the Neo4j row count.
+        total = int(rows[0]["total"]) if rows else 0
+        return {"n": total, "d": _h(["flow-total", total]), "entries": []}
     cooked = []
     for i, row in enumerate(rows):
         cells = [canon(row[c]) for c in columns]

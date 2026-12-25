@@ -1182,13 +1182,21 @@ NEIGHBORS_CURSOR_QUERY = (
 )
 
 
+_KIT_SEAM_MISSING_LOGGED = False
+
+
 def _kit_seam() -> Tuple[Callable[[str, Dict[str, Any]], Tuple[str, Dict[str, Any]]], Callable[[List[Dict[str, Any]]], List[Any]]]:
     """io-kit's ``prepare`` (refuses gds., fulltext and raw vector calls) and ``wrap_rows`` (Record values) when its layer is
     attached, else pass-throughs (tests and tools without the layer)."""
+    global _KIT_SEAM_MISSING_LOGGED
     try:
         from iokit_graph.seam import prepare, wrap_rows  # type: ignore[import-not-found]
         return prepare, wrap_rows
-    except Exception:  # noqa: BLE001 - layer not attached
+    except ImportError:  # layer not attached (tests, tools); any other error of the layer's own import is raised, not hidden
+        if not _KIT_SEAM_MISSING_LOGGED:
+            _KIT_SEAM_MISSING_LOGGED = True
+            logger.info("[INFO] iokit_graph.seam is not importable: statements are sent without the layer's refusals (gds, fulltext, raw vector calls) "
+                        "and rows are not wrapped")
         return (lambda q, p: (q, p)), (lambda rows: rows)
 
 

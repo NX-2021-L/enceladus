@@ -629,7 +629,7 @@ def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkey
 def test_the_evidence_names_where_each_falkordb_form_came_from():
     ev, _ = run_command()
     src = {s["id"]: s["falkordb_form_from"] for s in ev["statements"] if "falkordb_form_from" in s}
-    assert set(src) == {"R02", "R03", "R12", "R16", "R26", "R51", "R52", "R62", "R63"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+    assert set(src) == {"R02", "R03", "R11", "R12", "R16", "R26", "R51", "R52", "R62", "R63"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
 
 
 # ---- compare only what the statement fixes -----------------------------------------------------------------------------------------
@@ -816,3 +816,17 @@ def test_a_failing_read_compare_log_line_never_fails_the_invocation(monkeypatch)
     monkeypatch.setattr(lf.logger, "info", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("logging broke")))
     lf._log_read_compare("start", run_id=RID, event_time=EVENT_TIME)          # does not raise
     lf._log_read_compare("success", run_id=RID, event_time=EVENT_TIME, result={})
+
+
+# ---- ENC-TSK-T87-0O: R11 on FalkorDB is counted in one aggregate, the pattern returns more rows than the engine's result limit -------------
+
+def test_r11_on_falkordb_runs_a_count_and_its_total_is_compared_with_the_neo4j_row_count():
+    r11 = LISTED["R11"]
+    assert "RETURN count(r) AS total" in r11["falkordb_form"] and r11["falkordb_form"].startswith(r11["statement"].split(" RETURN ")[0])
+    assert r11["statement"].endswith("RETURN coalesce(r.flow_weight, 1.0) AS fw")     # the Neo4j text is untouched
+    neo = canon.digest_run("flow", ["fw"], [{"fw": 0.5}] * 40000)
+    fal = canon.digest_run("flow", ["total"], [{"total": 40000}])
+    other = canon.digest_run("flow", ["total"], [{"total": 39999}])
+    assert fal["n"] == neo["n"] == 40000 and canon.compare_statement("flow", neo, fal)["result"] == "equal"
+    assert canon.compare_statement("flow", neo, other)["result"] == "differs"
+    assert canon.digest_run("flow", ["total"], []) ["n"] == 0

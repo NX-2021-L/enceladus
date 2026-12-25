@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.59",
-  "updated_at": "2026-12-25T08:00:00Z",
-  "last_change_summary": "ENC-TSK-T85-1A: flow-weight refresh reinforces BELONGS_TO edges that end at a Project node; pathway telemetry keys such an end by project_id.",
+  "version": "2026-12-24.60",
+  "updated_at": "2026-12-25T08:10:00Z",
+  "last_change_summary": "ENC-TSK-T87-0O: graph_query_api reads stay under the function engine's 10,000-row limit (entropy, keyword load, hop, dedup nodes paged; traversal limited and marked; adjacency page clamped and says so; the reply names a missing entropy enrichment).",
   "owners": [
     "enceladus-platform"
   ],
@@ -13510,6 +13510,11 @@
       "version": "2026-12-24.59",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-1A: flow-weight refresh reinforces BELONGS_TO edges that end at a Project node; pathway telemetry keys such an end by project_id."
+    },
+    {
+      "version": "2026-12-24.60",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-T87-0O: on the function-backed engine graph_query_api reads stay under the engine's 10,000-row limit: the flow-weight entropy read, the keyword index load, the giant-component hop and the dedup node sets are paged; traversal has a limit and a truncated mark; an adjacency page at the limit is one row below it and the reply shows limit_requested and page_clamped; the adjacency reply names why the entropy fields are missing (flow_weight_entropy_unavailable). Neo4j statements and replies unchanged."
     }
   ]
 }

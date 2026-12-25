@@ -151,6 +151,9 @@
     "project_id"
    ],
    "statement": "MATCH (a)-[r]-(b) WHERE a.project_id = $project_id AND b.project_id = $project_id AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) AND coalesce(a.is_placeholder, false) = false AND coalesce(b.is_placeholder, false) = false AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL RETURN coalesce(r.flow_weight, 1.0) AS fw",
+   "falkordb_form": "MATCH (a)-[r]-(b) WHERE a.project_id = $project_id AND b.project_id = $project_id AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) AND coalesce(a.is_placeholder, false) = false AND coalesce(b.is_placeholder, false) = false AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL RETURN count(r) AS total",
+   "falkordb_reason": "the statement returns a row per relationship per orientation (about 2 x 17,000 on gamma) and the engine's result limit is 10,000: a run that reaches it fails as a cap; the reader on FalkorDB (flow_weight_entropy.compute_from_engine) reads the same weights in pages by relationship id, and the comparison counts the rows of this pattern in one aggregate",
+   "rule_for_the_form": "flow: the row count of Neo4j equals the total of FalkorDB; the weights themselves stay informative",
    "rule": "flow"
   },
   {
