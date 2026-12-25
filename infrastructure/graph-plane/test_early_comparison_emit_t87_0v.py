@@ -132,19 +132,108 @@ class Wiring(unittest.TestCase):
         self.assertFalse([r for r, d in docs.items() if d.get("early_comparison_document")])
 
 class EngineRefusalText(unittest.TestCase):
-    """Found by the local rehearsal of read-compare: GraphFunction puts the function's error payload into the message as the repr of BYTES, which writes
-    each single quote as backslash-quote, so the refusal of elementId (R51, R52) was read as 'not an engine refusal' and the run could not pass."""
+    """ENC-TSK-T87-0W: the function's error payload is read as a structure (errorType, errorMessage as they are) and a refusal is decided on the engine's
+    message BEFORE ', errCtx:'. The old text path cut the payload at 300 bytes and escaped each single quote (found by the local rehearsal and by the lead)."""
 
-    def test_the_refusal_text_as_the_real_invoke_path_writes_it_is_an_engine_refusal(self):
-        raw = b'{"errorMessage": "ResponseError: Unknown function \'elementId\'", "errorType": "ResponseError"}'
-        text = f"RuntimeError: {RuntimeError(f'graph function error: {raw[:300]!r}')}"
-        self.assertIn("\\'elementId\\'", text)                                   # the quotes really are escaped in this text
-        self.assertTrue(ops.is_engine_refusal(text))
+    # the four engine refusals of the DIALECT statements, each with a real-length errCtx (ids of 14 characters) that also holds the words connect and timeout
+    REFUSALS = {
+        "R02": "Type mismatch: expected List, String, or Null but was Path",
+        "R03": "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",
+        "R12": "Type mismatch: expected List, String, or Null but was VecF32",
+        "R51": "Unknown function 'elementId'",
+    }
 
-    def test_a_timeout_or_a_down_engine_is_still_not_a_refusal(self):
-        raw = b'{"errorMessage": "ResponseError: Unknown function \'elementId\' Query timed out"}'
-        self.assertFalse(ops.is_engine_refusal(f"RuntimeError: graph function error: {raw!r}"))
-        self.assertFalse(ops.is_engine_refusal("RuntimeError: graph function error: b'{\"errorMessage\": \"Connection refused\"}'"))
+    @staticmethod
+    def payload(message, error_type="ResponseError"):
+        import json as _json
+        return _json.dumps({"errorMessage": message, "errorType": error_type, "requestId": "8f3c2d1e-5b7a-4c9d-9e0f-1a2b3c4d5e6f",
+                            "stackTrace": ["  File \"/var/task/lambda_function.py\", line 291, in handler\n    out = _result(run(event[\"cypher\"]))\n"]}).encode()
+
+    @staticmethod
+    def ctx(i):
+        return (", errCtx: MATCH path = shortestPath((a {record_id: 'ENC-TSK-0123456'})-[:RELATES_TO*1..5]-(b {record_id: 'ENC-TSK-6543210'})) "
+                "WHERE a.project_id = $project_id AND (connect OR timeout) RETURN path, errCtx2: %s" % ("x" * 120))
+
+    def test_all_four_refusal_messages_with_a_real_length_errctx_are_refusals_through_the_structured_error(self):
+        for sid, msg in self.REFUSALS.items():
+            exc = ops.function_error_from_payload(self.payload(msg + self.ctx(sid)))
+            self.assertIsInstance(exc, ops.GraphFunctionPayloadError)
+            self.assertEqual((exc.error_type, exc.error_message), ("ResponseError", msg + self.ctx(sid)))       # as they are: not cut, not escaped
+            self.assertTrue(str(exc).startswith("graph function error: ResponseError: "))
+            self.assertNotIn("stackTrace", str(exc))
+            self.assertTrue(ops.is_engine_refusal(exc.error_message, exc.error_type), sid)
+            self.assertTrue(ops.is_engine_refusal(str(exc)), sid)                      # the text path too (no errorType): ResponseError is in the text
+
+    def test_the_message_is_not_cut_at_300_bytes_and_the_refusal_still_reads(self):
+        exc = ops.function_error_from_payload(self.payload(self.REFUSALS["R03"] + ", errCtx: " + "y" * 1000))
+        self.assertEqual(len(exc.error_message), len(self.REFUSALS["R03"]) + len(", errCtx: ") + 1000)
+        self.assertTrue(ops.is_engine_refusal(exc.error_message, exc.error_type))
+
+    def test_a_word_in_the_errctx_decides_nothing(self):
+        for word in ("connect", "timeout", "Connection refused", "Query timed out", "throttle"):
+            msg = self.REFUSALS["R51"] + ", errCtx: RETURN elementId(n) AS x -- " + word
+            exc = ops.function_error_from_payload(self.payload(msg))
+            self.assertTrue(ops.is_engine_refusal(exc.error_message, exc.error_type), word)
+        # and a refusal marker in the errCtx of a NON-refusal does not make it one
+        exc = ops.function_error_from_payload(self.payload("Query timed out, errCtx: Unknown function 'elementId'"))
+        self.assertFalse(ops.is_engine_refusal(exc.error_message, exc.error_type))
+
+    def test_a_real_query_timeout_a_down_engine_and_a_lambda_task_timeout_are_not_refusals(self):
+        for message, etype in (("Query timed out", "ResponseError"), ("Connection refused", "ConnectionError"),
+                               ("Max pending queries exceeded", "ResponseError"), ("2026-12-25T09:00:00Z Task timed out after 25.00 seconds", "Sandbox.Timedout"),
+                               ("Unknown function 'elementId'", "ConnectionError")):
+            exc = ops.function_error_from_payload(self.payload(message, etype))
+            self.assertFalse(ops.is_engine_refusal(exc.error_message, exc.error_type), (message, etype))
+
+    def test_an_error_that_is_not_json_is_the_decoded_text_and_the_head_cut_reads_the_message_only(self):
+        exc = ops.function_error_from_payload(b"plain text, not json")
+        self.assertNotIsInstance(exc, ops.GraphFunctionPayloadError)
+        self.assertEqual(str(exc), "graph function error: plain text, not json")
+        self.assertEqual(ops.error_head(ops.function_error_from_payload(self.payload("Index already exists, errCtx: CREATE INDEX"))), "Index already exists")
+
+    def test_the_real_boto_path_raises_the_structured_error(self):
+        import sys
+        import types
+
+        class Lam:
+            def invoke(self, **kw):
+                return {"FunctionError": "Unhandled", "Payload": io.BytesIO(EngineRefusalText.payload(EngineRefusalText.REFUSALS["R51"] + EngineRefusalText.ctx("R51")))}
+        fake = types.ModuleType("boto3")
+        fake.client = lambda *a, **k: Lam()
+        saved = sys.modules.get("boto3")
+        sys.modules["boto3"] = fake
+        try:
+            fn = ops.GraphFunction("gamma", "enceladus")
+            with self.assertRaises(ops.GraphFunctionPayloadError) as ctx:
+                fn._invoke({"op": "query"})
+        finally:
+            if saved is None:
+                sys.modules.pop("boto3", None)
+            else:
+                sys.modules["boto3"] = saved
+        self.assertTrue(ops.is_engine_refusal(ctx.exception.error_message, ctx.exception.error_type))
+
+    def test_the_dialect_check_decides_on_the_structured_error(self):
+        class Fn:
+            graph = "enceladus"
+
+            def __init__(self, message, etype="ResponseError"):
+                self.message, self.etype = message, etype
+
+            def _invoke(self, payload):
+                raise ops.function_error_from_payload(EngineRefusalText.payload(self.message, self.etype))
+        canon = ops._canon_module()
+        listed = ops.read_statements()
+        sid = next(i for i, st in listed.items() if st["class"] == "DIALECT")
+        good = ops._dialect_rejection(Fn(self.REFUSALS["R03"] + self.ctx("R03")), sid, listed[sid], canon)
+        self.assertEqual(good["result"], "rejected_as_expected")
+        bad = ops._dialect_rejection(Fn("Query timed out" + self.ctx("R03")), sid, listed[sid], canon)
+        self.assertEqual(bad["result"], "not_an_engine_refusal")
+
+    def test_the_other_readers_of_a_function_error_text_look_at_the_head_only(self):
+        timeout = ops.function_error_from_payload(self.payload("Query timed out, errCtx: MATCH (n) RETURN n"))
+        self.assertTrue(ops._is_engine_timeout(timeout))
+        self.assertFalse(ops._is_engine_timeout(ops.function_error_from_payload(self.payload("Unknown function, errCtx: -- Query timed out"))))
 
 
 

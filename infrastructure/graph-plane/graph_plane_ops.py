@@ -83,6 +83,38 @@ def memory_headroom(numbers: Dict[str, int]) -> Dict[str, Any]:
     return out
 
 
+FUNCTION_ERROR_TEXT_MAX = 2000      # the message of a function error is kept up to this many characters (no stack trace in the text)
+
+
+class GraphFunctionPayloadError(RuntimeError):
+    """A graph function error with the Lambda error payload's own fields: ``error_type`` (errorType, for example ResponseError: the engine's own error
+    class) and ``error_message`` (errorMessage as it is, not cut at 300 bytes, not escaped). The text is "graph function error: <errorType>: <errorMessage>"."""
+
+    def __init__(self, error_type: str, error_message: str) -> None:
+        self.error_type, self.error_message = error_type, error_message
+        super().__init__(f"graph function error: {error_type}: {error_message[:FUNCTION_ERROR_TEXT_MAX]}")
+
+
+def function_error_from_payload(raw: bytes) -> RuntimeError:
+    """The exception for a Lambda FunctionError payload: the structured one when the payload is JSON with an errorMessage, else the decoded text."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        body = None
+    if isinstance(body, dict) and isinstance(body.get("errorMessage"), str):
+        return GraphFunctionPayloadError(str(body.get("errorType") or ""), body["errorMessage"])
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    return RuntimeError(f"graph function error: {text[:FUNCTION_ERROR_TEXT_MAX]}")
+
+
+def error_head(exc: BaseException) -> str:
+    """The text of an error that a decision may read: the engine's message BEFORE ', errCtx:' (the context repeats the statement and its parameters, so a
+    word in it - connect, timeout, an id - says nothing about the error)."""
+    text = getattr(exc, "error_message", None)
+    text = text if isinstance(text, str) else str(exc)
+    return text.split(", errCtx:", 1)[0]
+
+
 class GraphFunction:
     """The plane's graph function. ``invoke`` is injectable for tests."""
 
@@ -101,7 +133,7 @@ class GraphFunction:
                              Payload=json.dumps(payload, default=str).encode())
         raw = resp["Payload"].read()
         if resp.get("FunctionError"):
-            raise RuntimeError(f"graph function error: {raw[:300]!r}")
+            raise function_error_from_payload(raw)
         return json.loads(raw or b"{}")
 
     def query(self, cypher: str, params: Optional[Dict[str, Any]] = None, graph: Optional[str] = None
@@ -1399,7 +1431,7 @@ def neighbour_cut_checks(fn: GraphFunction, wait_s: Optional[float] = None, slee
         try:
             fn.query(f"CREATE VECTOR INDEX FOR (n:{NB_LABEL}) ON (n.embedding) OPTIONS {{dimension: 4, similarityFunction: 'cosine'}}")
         except Exception as exc:  # noqa: BLE001
-            if "already" not in str(exc).lower():
+            if "already" not in error_head(exc).lower():
                 raise
 
         # an index under construction answers a search with no hits and no error: wait for the engine's own word OPERATIONAL, and say so when it does not come
@@ -1477,7 +1509,7 @@ def largest_traversal_statement(edge_type: str, depth: int) -> str:
 def _is_engine_timeout(exc: BaseException) -> bool:
     """The engine ended a statement at its own time limit (FalkorDB: 'Query timed out'; the function passes the text on). A timeout of the call
     or of the network is not one: it stays an error."""
-    return "query timed out" in str(exc).lower()          # the engine's own text, as graph_repo.engine_time_limit reads it
+    return "query timed out" in error_head(exc).lower()   # the engine's own text, as graph_repo.engine_time_limit reads it; never the errCtx
 
 
 def _node_answer_bytes(cell: Any) -> int:
@@ -2156,7 +2188,8 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
             row["outcome"] = "created"
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
-            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            head = error_head(exc).lower()
+            row["outcome"] = "already_existed" if "already" in head and "index" in head else "error"
             if row["outcome"] == "error":
                 row["error"] = msg[:300]
         results.append(row)
@@ -3902,7 +3935,8 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
             row["outcome"] = "created"
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
-            row["outcome"] = "already_existed" if "already" in msg.lower() and "index" in msg.lower() else "error"
+            head = error_head(exc).lower()
+            row["outcome"] = "already_existed" if "already" in head and "index" in head else "error"
             if row["outcome"] == "error":
                 row["error"] = msg[:300]
         results.append(row)
@@ -4335,13 +4369,14 @@ NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOAD
                          "Task timed out", "ECONN", "Broken pipe")
 
 
-def is_engine_refusal(text: str) -> bool:
-    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): a function error that
-    carries the engine's ResponseError and one of those messages. A timeout, a throttle or an engine that is down is not a refusal."""
-    # GraphFunction._boto_invoke puts the function's error payload into the message as the repr of BYTES, which writes every single quote as backslash-quote:
-    # the marker "Unknown function 'elementId'" would never match the real text (found by the local rehearsal of read-compare, ENC-TSK-T87-0W)
-    text = text.replace("\\'", "'")
-    return ("ResponseError" in text and any(m in text for m in ENGINE_REFUSAL_MARKERS) and not any(m in text for m in NOT_A_REFUSAL_MARKERS))
+def is_engine_refusal(text: str, error_type: Optional[str] = None) -> bool:
+    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): the function's error is the engine's
+    ResponseError (``error_type``, from the Lambda error payload; without it the word ResponseError must be in the message) and its message, BEFORE
+    ', errCtx:', is one of the known refusals. The errCtx repeats the statement and its parameters, so neither a refusal marker nor a not-a-refusal marker
+    (connect, timeout ...) is read inside it. A timeout, a throttle or an engine that is down is not a refusal."""
+    head = text.split(", errCtx:", 1)[0]
+    typed = (error_type == "ResponseError") if error_type else ("ResponseError" in head)
+    return bool(typed and any(m in head for m in ENGINE_REFUSAL_MARKERS) and not any(m in head for m in NOT_A_REFUSAL_MARKERS))
 
 
 def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any) -> Dict[str, Any]:
@@ -4354,7 +4389,7 @@ def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any)
         return {"id": i, "result": "accepted_unexpectedly"}
     except Exception as exc:  # noqa: BLE001
         text = f"{type(exc).__name__}: {exc}"
-        if is_engine_refusal(text):
+        if is_engine_refusal(getattr(exc, "error_message", None) or str(exc), getattr(exc, "error_type", None)):
             return {"id": i, "result": "rejected_as_expected", "error": text[:200]}
         return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
 
