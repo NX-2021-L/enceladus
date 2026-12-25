@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.44",
-  "updated_at": "2026-12-24T23:20:03Z",
-  "last_change_summary": "ENC-PLN-110 cost bundle (ENC-TSK-T77, ENC-TSK-T75-0E, ENC-TSK-T75-0G, ENC-TSK-T80): the AppConfig extension layer is attached only to functions that read flags; the cost guard scans metric dimensions against an allow-list; four alarms that had no action notify coordination-dead-letter; a read-only Aura capture tool is added. No dictionary definition changes.",
+  "version": "2026-12-24.45",
+  "updated_at": "2026-12-24T23:59:00Z",
+  "last_change_summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours. ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default.",
   "owners": [
     "enceladus-platform"
   ],
@@ -1761,7 +1761,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B)."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B). At most 5 pages of request# rows are read for them; the answer then carries recorded_only_page_cap_hit=true (ENC-TSK-T84-1H)."
         }
       }
     },
@@ -11750,7 +11750,7 @@
       "fields": {
         "REQUIRED_CHECKS_MODE": {
           "type": "string",
-          "definition": "Environment variable of the checkout service: off, observe or enforce. Unset or unknown is observe. It does not follow the scope check's mode row.",
+          "definition": "Environment variable of the checkout service: off, observe or enforce. Unset or unknown is observe. It does not follow the scope check's mode row. Precondition for enforce: the scope check produces a verdict for every code task. Nobody sets enforce without io's word.",
           "enum": [
             "off",
             "observe",
@@ -11759,7 +11759,7 @@
         },
         "components": {
           "type": "string",
-          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. In enforce, a move without a scope verdict is refused."
+          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. With no verdict, every component holding a claim in the repository's stored manifest stands in for the owners; an unreadable manifest or row is REQUIRED_CHECKS_UNREADABLE."
         },
         "run": {
           "type": "string",
@@ -11767,10 +11767,10 @@
         },
         "error_code": {
           "type": "string",
-          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_SCOPE_VERDICT, 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
+          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_CODE (a no_code task on a component that lists required_checks, whatever its required_transition_type; at checkout and every advance), 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
           "enum": [
             "REQUIRED_CHECKS_NOT_PASSED",
-            "REQUIRED_CHECKS_NO_SCOPE_VERDICT",
+            "REQUIRED_CHECKS_NO_CODE",
             "REQUIRED_CHECKS_UNREADABLE"
           ]
         },
@@ -13445,6 +13445,11 @@
       "version": "2026-12-24.44",
       "date": "2026-12-24",
       "summary": "ENC-PLN-110 cost bundle (ENC-TSK-T77, ENC-TSK-T75-0E, ENC-TSK-T75-0G, ENC-TSK-T80): the AppConfig extension layer is attached only to functions that read flags; the cost guard scans metric dimensions against an allow-list; four alarms that had no action notify coordination-dead-letter; a read-only Aura capture tool is added. No dictionary definition changes."
+    },
+    {
+      "version": "2026-12-24.45",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours. ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default."
     }
   ]
 }

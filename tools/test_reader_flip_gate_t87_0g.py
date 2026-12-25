@@ -32,8 +32,11 @@ def reader_file(d, **vals):
 
 class ReaderFileGateTests(unittest.TestCase):
     def test_the_repo_file_is_all_empty_and_valid(self):
+        # valid only: which reader is flipped is the point of the file and changes with every flip
         values, problems = G.read_reader_declaration(G.READER_FILE)
-        self.assertEqual((problems, set(values.values())), ([], {""}))
+        self.assertEqual(problems, [])
+        self.assertEqual(set(values), set(G.READERS))
+        self.assertTrue(set(values.values()) <= {"", "falkordb"})
 
     def test_what_is_wrong_inside_the_file_fails_the_gate(self):
         with tempfile.TemporaryDirectory() as d:
@@ -96,13 +99,14 @@ class RenderedPlaneTests(unittest.TestCase):
         for plane in (self.prod, self.render["neo4j"]):
             self.assertFalse([n for n, f in plane.items() if G.has_signal(G.signals(f["env"], f["layers"]))])
 
-    def test_with_defaults_the_stage_renders_no_graph_key_on_the_two_readers(self):
+    def test_with_defaults_the_stage_renders_no_graph_key_on_the_one_reader_that_writes_nothing(self):
+        # ENC-TSK-T85-0K: graph_query_api carries the key (and the replay wait) with the stage now; only prod_health_monitor has it under its flip
         for stage in ("dual-write", "falkordb"):
             r = self.render[stage]
-            for key in ("graph_query_api", "prod_health_monitor"):
-                self.assertNotIn("GRAPH_DUAL_WRITE_GRAPH", r[G.reader_function_name(key)]["env"], (stage, key))
-            for key in ("graph_health_metrics", "neo4j_backup"):
+            self.assertNotIn("GRAPH_DUAL_WRITE_GRAPH", r[G.reader_function_name("prod_health_monitor")]["env"], stage)
+            for key in ("graph_query_api", "graph_health_metrics", "neo4j_backup"):
                 self.assertIn("GRAPH_DUAL_WRITE_GRAPH", r[G.reader_function_name(key)]["env"], (stage, key))
+            self.assertIn("GRAPH_DUAL_WRITE_WAIT_S", r[G.reader_function_name("graph_query_api")]["env"], stage)
             self.assertEqual({f["env"]["GRAPH_ENGINE"] for n, f in r.items() if "GRAPH_ENGINE" in f["env"]}, {stage})
 
     def test_a_single_flip_changes_only_that_functions_settings(self):
@@ -116,31 +120,34 @@ class RenderedPlaneTests(unittest.TestCase):
                     if base[name] != fl[name]:
                         diff[name] = {k: (base[name]["env"].get(k), fl[name]["env"].get(k))
                                       for k in set(base[name]["env"]) | set(fl[name]["env"]) if base[name]["env"].get(k) != fl[name]["env"].get(k)}
-                self.assertEqual(set(diff), {target} if stage == "dual-write" or key in ("graph_query_api", "prod_health_monitor") else set(diff), (stage, key))
+                self.assertEqual(set(diff), {target} if stage == "dual-write" or key == "prod_health_monitor" else set(diff), (stage, key))
                 if stage == "dual-write":
                     self.assertEqual(set(diff), {target}, (stage, key))
                     self.assertEqual(fl[target]["env"]["GRAPH_ENGINE"], "falkordb")
-                    self.assertTrue(set(diff[target]) <= {"GRAPH_ENGINE", "GRAPH_DUAL_WRITE_GRAPH"}, (key, diff[target]))
+                    self.assertTrue(set(diff[target]) <= {"GRAPH_ENGINE"} | ({"GRAPH_DUAL_WRITE_GRAPH"} if key == "prod_health_monitor" else set()),
+                                    (key, diff[target]))
                     self.assertIn("GRAPH_DUAL_WRITE_GRAPH", fl[target]["env"])
                     self.assertIn("FALKORDB_FUNCTION_NAME", fl[target]["env"])
                 else:  # at stage falkordb the engine value is already falkordb: only the graph key of the two readers appears
                     self.assertTrue(set(diff) <= {target}, (stage, key, sorted(diff)))
                     self.assertTrue(all(set(v) <= {"GRAPH_DUAL_WRITE_GRAPH"} for v in diff.values()), (key, diff))
+                    if key != "prod_health_monitor":
+                        self.assertEqual(diff, {}, (stage, key))   # the key already arrives with the stage
 
     def test_a_flip_at_stage_neo4j_renders_nothing(self):
         fl = self.flipped("neo4j", graph_query_api="falkordb")
         self.assertEqual(fl, self.render["neo4j"])                                      # inert, and the gate and the workflow refuse it
 
     def test_the_gate_judges_a_flipped_render_and_refuses_a_wrong_one(self):
-        fl = self.flipped("dual-write", graph_query_api="falkordb")
-        flips = frozenset({"devops-graph-query-api-gamma"})
+        fl = self.flipped("dual-write", prod_health_monitor="falkordb")
+        flips = frozenset({"enceladus-prod-health-monitor-gamma"})
         self.assertEqual(G.evaluate_plane("gamma", "dual-write", fl, flips)[0], [])
         self.assertTrue(G.evaluate_plane("gamma", "dual-write", fl)[0])                  # engine falkordb where the file says nothing
         wrong = copy.deepcopy(fl)
-        del wrong["devops-graph-query-api-gamma"]["env"]["GRAPH_DUAL_WRITE_GRAPH"]
+        del wrong["enceladus-prod-health-monitor-gamma"]["env"]["GRAPH_DUAL_WRITE_GRAPH"]
         self.assertTrue(any("does not carry both" in x for x in G.evaluate_plane("gamma", "dual-write", wrong, flips)[0]))
         key = copy.deepcopy(self.render["dual-write"])
-        key["devops-graph-query-api-gamma"]["env"]["GRAPH_DUAL_WRITE_GRAPH"] = "enceladus"
+        key["enceladus-prod-health-monitor-gamma"]["env"]["GRAPH_DUAL_WRITE_GRAPH"] = "enceladus"
         self.assertTrue(any("without its flip" in x for x in G.evaluate_plane("gamma", "dual-write", key)[0]))
         self.assertTrue(G.evaluate_plane("gamma", "neo4j", {}, flips)[0])                # a flip at stage neo4j
         self.assertTrue(G.evaluate_plane("gamma", "dual-write", fl, frozenset({"devops-graph-sync-gamma"}))[0])   # graph_sync cannot flip
