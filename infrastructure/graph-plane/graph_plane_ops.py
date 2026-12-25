@@ -2724,6 +2724,51 @@ class FlowCounter(collections.Counter):
         self.raw: Dict[Tuple[str, str, str], List[str]] = collections.defaultdict(list)
 
 
+def _within_tolerance(a: Optional[float], b: Optional[float]) -> bool:
+    """Two flow weights are the same value when they differ by no more than FLOW_TOLERANCE relative (the tolerance of the write), so a value that
+    one engine returns with fewer digits than the other holds is not a difference. A real change (1e-9 relative, 1e-3 relative) stays one."""
+    if a is None or b is None:
+        return False
+    return abs(a - b) <= FLOW_TOLERANCE * max(abs(a), abs(b))
+
+
+def _raw_numbers(key: Tuple[str, str, str], n: int, raw: Optional[Dict[Tuple[str, str, str], List[str]]]) -> List[float]:
+    """The n numbers of one flow_weight entry: the RAW values the engine returned when the counter kept them (the canonical json is rounded to 12
+    digits, which can add up to 5e-12 of relative error to each side), else the canonical value."""
+    out: List[float] = []
+    for i in range(n):
+        try:
+            out.append(float((raw or {}).get(key, [])[i]))
+        except (IndexError, TypeError, ValueError):
+            out.append(float(json.loads(key[2])))
+    return out
+
+
+def _tolerance_match(only_e: "collections.Counter", only_f: "collections.Counter", raw_e: Optional[Dict[Tuple[str, str, str], List[str]]] = None,
+                     raw_f: Optional[Dict[Tuple[str, str, str], List[str]]] = None) -> Tuple["collections.Counter", "collections.Counter", int]:
+    """Of the flow_weight entries that are on one side only (by their 12-digit canonical value), remove the pairs of the same edge whose values are
+    within the tolerance (sorted order, as the ratio pairs them). Returns the remaining entries and how many pairs were equal only by tolerance."""
+    by_e: Dict[str, List[Tuple[float, Tuple[str, str, str]]]] = collections.defaultdict(list)
+    by_f: Dict[str, List[Tuple[float, Tuple[str, str, str]]]] = collections.defaultdict(list)
+    for src, dst, raw in ((only_e, by_e, raw_e), (only_f, by_f, raw_f)):
+        for key, n in src.items():
+            if key[1] != "flow_weight" or not key[0].startswith("R|"):
+                continue
+            try:
+                nums = _raw_numbers(key, n, raw)
+            except (TypeError, ValueError):
+                continue
+            dst[key[0]].extend((num, key) for num in nums)
+    rem_e, rem_f, matched = collections.Counter(only_e), collections.Counter(only_f), 0
+    for entity in set(by_e) & set(by_f):
+        for (en, ek), (fn_, fk_) in zip(sorted(by_e[entity]), sorted(by_f[entity])):
+            if _within_tolerance(en, fn_):
+                rem_e[ek] -= 1
+                rem_f[fk_] -= 1
+                matched += 1
+    return +rem_e, +rem_f, matched
+
+
 def _rel_diff(old: Optional[float], new: Optional[float]) -> Optional[float]:
     """|old - new| / |new| (relative to the export's value), None when it cannot be told."""
     if old is None or new is None or new == 0:
@@ -2750,8 +2795,15 @@ def _flow_summary(ex: "collections.Counter", fk: "collections.Counter", mode: st
     for prop, why in COMPARE_LEFT_OUT_PROPERTIES.items():
         e = collections.Counter({k: n for k, n in ex.items() if k[1] == prop})
         f = collections.Counter({k: n for k, n in fk.items() if k[1] == prop})
-        only_e, only_f = sum((e - f).values()), sum((f - e).values())
+        by_tol = 0
+        if prop == "flow_weight":
+            # the same relative tolerance as the repair's write: a pair that differs only in the digits one engine returned is equal
+            left_e, left_f, by_tol = _tolerance_match(e - f, f - e, getattr(ex, "raw", None), getattr(fk, "raw", None))
+            only_e, only_f = sum(left_e.values()), sum(left_f.values())
+        else:
+            only_e, only_f = sum((e - f).values()), sum((f - e).values())
         out[prop] = {"export_only_or_other_value": only_e, "falkordb_only_or_other_value": only_f, "differing": max(only_e, only_f),
+                     "equal_by_tolerance_only": by_tol,
                      "export_with_property": sum(e.values()), "falkordb_with_property": sum(f.values()), "why_it_can_differ": why}
     return {"mode": mode, "decides": mode == "strict", "per_property": out, "flow_weight_ratio": flow_weight_ratio(ex, fk),
             "ok": all(v["differing"] == 0 for v in out.values()) if mode == "strict" else True}
@@ -2777,20 +2829,18 @@ def _flow_values_by_entity(counter: "collections.Counter") -> Dict[str, List[Tup
         if prop != "flow_weight" or not entity.startswith("R|"):
             continue
         try:
-            num = float(json.loads(value))
+            nums: List[Optional[float]] = list(_raw_numbers((entity, prop, value), n, getattr(counter, "raw", None)))
         except (TypeError, ValueError):
-            num = None
-        out[entity].extend([(value, num)] * n)
+            nums = [None] * n
+        out[entity].extend((value, num) for num in nums)
     return {k: sorted(v, key=lambda t: (t[1] is None, t[1] if t[1] is not None else 0.0, t[0])) for k, v in out.items()}
 
 
 def _raw_of(counter: "collections.Counter", entity: str, value: Tuple[str, Any]) -> str:
-    """The raw repr of one flow_weight value (the canonical json is the key); the canonical json itself when the counter keeps no raw values."""
-    raw = getattr(counter, "raw", None)
-    if raw:
-        lst = raw.get((entity, "flow_weight", value[0]))
-        if lst:
-            return lst.pop(0) if len(lst) > 1 else lst[0]
+    """The raw repr of one flow_weight value as the engine returned it (value[1] is the raw number when the counter keeps raw values); the
+    canonical json itself otherwise."""
+    if getattr(counter, "raw", None) and value[1] is not None:
+        return repr(value[1])
     return value[0]
 
 
@@ -2804,7 +2854,7 @@ def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> D
 
     def row(t: str) -> Dict[str, Any]:
         return per_type.setdefault(t, {"export_with_property": 0, "falkordb_with_property": 0, "both": 0, "equal": 0, "differing": 0,
-                                       "export_only": 0, "falkordb_only": 0, "ratio_unavailable": 0,
+                                       "export_only": 0, "falkordb_only": 0, "ratio_unavailable": 0, "equal_by_tolerance_only": 0,
                                        "ratio_bins": {name: 0 for _u, name in FLOW_RATIO_BINS}})
     for entity in sorted(set(e_by) | set(f_by)):
         t = entity.split("|", 2)[1]
@@ -2822,6 +2872,10 @@ def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> D
             if ej == fj:
                 r["equal"] += 1
                 continue
+            if _within_tolerance(fn_, en):
+                r["equal"] += 1
+                r["equal_by_tolerance_only"] += 1
+                continue
             r["differing"] += 1
             differing.append({"edge_type": t, "export_value": _raw_of(ex, entity, (ej, en)), "falkordb_value": _raw_of(fk, entity, (fj, fn_)),
                               "relative_difference": _rel_diff(fn_, en)})
@@ -2830,7 +2884,8 @@ def flow_weight_ratio(ex: "collections.Counter", fk: "collections.Counter") -> D
             else:
                 r["ratio_bins"][_ratio_bin(fn_ / en)] += 1
     total: Dict[str, Any] = {k: sum(v[k] for v in per_type.values()) for k in
-                             ("export_with_property", "falkordb_with_property", "both", "equal", "differing", "export_only", "falkordb_only", "ratio_unavailable")}
+                             ("export_with_property", "falkordb_with_property", "both", "equal", "differing", "export_only", "falkordb_only", "ratio_unavailable",
+                              "equal_by_tolerance_only")}
     total["ratio_bins"] = {name: sum(v["ratio_bins"][name] for v in per_type.values()) for _u, name in FLOW_RATIO_BINS}
     return {"information_only": True, "ratio": "FalkorDB value / export value, of the edges that carry flow_weight on both sides and differ",
             "bins": [name for _u, name in FLOW_RATIO_BINS], "per_edge_type": {k: per_type[k] for k in sorted(per_type)}, "all_edge_types": total,
@@ -3855,17 +3910,21 @@ FLOW_META_SET = (f"MATCH {FLOW_META_NODE} WHERE (m.last_watermark_epoch_ms IS NU
 # engine returned fewer digits than it stores.
 FLOW_TOLERANCE = 1e-11
 FLOW_REL_READ = ("MATCH (a)-[r]->(b) RETURN type(r) AS t, labels(a) AS al, a.record_id AS ar, a.project_id AS ap, "
-                 "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, r.flow_weight AS w ORDER BY id(r) SKIP $skip LIMIT $n")
+                 "labels(b) AS bl, b.record_id AS br, b.project_id AS bp, r.flow_weight AS w, id(r) AS rid ORDER BY id(r) SKIP $skip LIMIT $n")
 
 
-def repair_flow_weight_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str) -> str:
+def repair_flow_weight_cypher(sl: str, skp: str, el: str, ekp: str, rtype: str, by_id: bool = False) -> str:
     """Compare-and-set: the weight is written only where the edge still holds the value the plan read ($old, within FLOW_TOLERANCE relative, or none
-    when it had none) and only while no refresh cycle is pending."""
+    when it had none) and only while no refresh cycle is pending. by_id: the relationship is also addressed by its own id (r.id), for the edges
+    repeated between the same two nodes, where the two ends do not name one relationship; an id that no longer belongs to that edge matches nothing."""
+    where = ("(x.flow_weight IS NULL AND r.old IS NULL) OR (r.old IS NOT NULL AND x.flow_weight IS NOT NULL "
+             "AND abs(x.flow_weight - r.old) <= $tol * abs(r.old))")
+    if by_id:
+        where = f"id(x) = r.id AND ({where})"
     return (f"MATCH {FLOW_META_NODE} WHERE {FLOW_NOT_PENDING} WITH m UNWIND $rows AS r "
             f"MATCH (a:{':'.join(_ident(x) for x in sl.split(':'))} {{{_ident(skp)}: r.s}})-[x:{_ident(rtype)}]->"
             f"(b:{':'.join(_ident(x) for x in el.split(':'))} {{{_ident(ekp)}: r.e}}) "
-            f"WHERE (x.flow_weight IS NULL AND r.old IS NULL) OR (r.old IS NOT NULL AND x.flow_weight IS NOT NULL "
-            f"AND abs(x.flow_weight - r.old) <= $tol * abs(r.old)) "
+            f"WHERE {where} "
             f"SET x.flow_weight = r.new RETURN count(x) AS w")
 
 
@@ -3905,10 +3964,12 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
             ex_w[(rtype, sl, sk, el, ek)].append(_num(rprops.get("flow_weight")))
     timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
     fk_w: Dict[Tuple[str, str, str, str, str], List[Optional[float]]] = collections.defaultdict(list)
+    fk_id: Dict[Tuple[str, str, str, str, str], List[Any]] = collections.defaultdict(list)
     for row in _paged(fn, FLOW_REL_READ, page, timing, "relationships"):
         (sl, sk), (el, ek) = _node_key(row.get("al"), row.get("ar"), row.get("ap")), _node_key(row.get("bl"), row.get("br"), row.get("bp"))
         if sk is not None and ek is not None:
             fk_w[(row["t"], sl, sk, el, ek)].append(_num(row.get("w")))
+            fk_id[(row["t"], sl, sk, el, ek)].append(row.get("rid"))
     counts: Dict[str, int] = collections.defaultdict(int)
     per_type: Dict[str, Dict[str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
     updates: List[Dict[str, Any]] = []
@@ -3925,9 +3986,38 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
             t["not_in_falkordb"] += 1
             continue
         if len(e) != 1 or len(f) != 1:
-            counts["repeated_edge_not_written"] += 1
-            t["repeated_edge_not_written"] += 1
             repeated.append({"edge_type": rk[0], "export_values": [repr(x) for x in e], "falkordb_values": [repr(x) for x in f]})
+            ids = fk_id.get(rk, [])
+            if len(e) != len(f):
+                # the two sides hold a different number of edges between these two nodes: which edge is which cannot be told, nothing is written
+                counts["repeated_edge_count_differs"] += 1
+                t["repeated_edge_count_differs"] += 1
+                continue
+            if any(x is None for x in e) or any(x is None for x in ids) or len(ids) != len(f):
+                counts["repeated_edge_not_written"] += 1     # no weight in the export, or the engine gave no id: an edge that cannot be addressed
+                t["repeated_edge_not_written"] += 1
+                continue
+            # the same number of edges on both sides: pair them in sorted value order (as the comparison does; all-equal export values make the
+            # pairing irrelevant) and write each relationship by its OWN id with the same compare-and-set as the single edges
+            counts["repeated_edges_paired"] += 1
+            t["repeated_edges_paired"] += 1
+            graph_side = sorted(zip(f, ids), key=lambda p: (p[0] is None, p[0] if p[0] is not None else 0.0))
+            for new_v, (old_v, rid) in zip(sorted(e), graph_side):
+                if old_v is not None and canonical_value(old_v) == canonical_value(new_v):
+                    counts["equal"] += 1
+                    t["equal"] += 1
+                    continue
+                if old_v is not None and _within_tolerance(old_v, new_v):
+                    # the same tolerance as the single edges and as the comparison: equal, and counted as equal only by it
+                    for c in (counts, t):
+                        c["equal"] += 1
+                        c["equal_by_tolerance_only"] += 1
+                    continue
+                key2 = "to_set_where_falkordb_has_none" if old_v is None else "to_change"
+                counts[key2] += 1
+                t[key2] += 1
+                updates.append({"rk": rk, "skp": kp_of.get((rk[1], rk[2]), "record_id"), "ekp": kp_of.get((rk[3], rk[4]), "record_id"),
+                                "old": old_v, "new": new_v, "rid": rid})
             continue
         new, old = e[0], f[0]
         if new is None:
@@ -3937,6 +4027,13 @@ def _plan_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, p
         if old is not None and canonical_value(old) == canonical_value(new):
             counts["equal"] += 1
             t["equal"] += 1
+            continue
+        if old is not None and _within_tolerance(old, new):
+            # the same tolerance as the write: not a change, counted so the evidence shows how many are equal only by it
+            counts["equal"] += 1
+            t["equal"] += 1
+            counts["equal_by_tolerance_only"] += 1
+            t["equal_by_tolerance_only"] += 1
             continue
         key = "to_set_where_falkordb_has_none" if old is None else "to_change"
         counts[key] += 1
@@ -4023,14 +4120,17 @@ def repair_flow_weights(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, 
     again = _flow_refusal(dict(plan, fk_meta=(fresh_rows[0] if fresh_rows else None), meta_rows=len(fresh_rows)))
     if again:
         raise EmptyRefused(again + " (read again directly before the first write)")
-    groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    groups: Dict[Tuple[str, str, str, str, str, bool], List[Dict[str, Any]]] = collections.defaultdict(list)
     for u in plan["updates"]:
         rtype, sl, sk, el, ek = u["rk"]
-        groups[(rtype, sl, u["skp"], el, u["ekp"])].append({"s": sk, "e": ek, "old": u["old"], "new": u["new"]})
+        row_ = {"s": sk, "e": ek, "old": u["old"], "new": u["new"]}
+        if u.get("rid") is not None:
+            row_["id"] = u["rid"]
+        groups[(rtype, sl, u["skp"], el, u["ekp"], u.get("rid") is not None)].append(row_)
     written = held = 0
-    for (rtype, sl, skp, el, ekp), rows in groups.items():
+    for (rtype, sl, skp, el, ekp, by_id), rows in groups.items():
         for chunk in _batches(rows, REPAIR_BATCH):
-            res = fn.query(repair_flow_weight_cypher(sl, skp, el, ekp, rtype), {"rows": chunk, "tol": FLOW_TOLERANCE})
+            res = fn.query(repair_flow_weight_cypher(sl, skp, el, ekp, rtype, by_id), {"rows": chunk, "tol": FLOW_TOLERANCE})
             w = int(res[0]["w"]) if res else 0
             written += w
             held += len(chunk) - w
