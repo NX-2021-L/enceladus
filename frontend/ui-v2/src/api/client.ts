@@ -216,6 +216,24 @@ export async function fetchFeedCorpusPage(
   return requestJson<FeedCorpusPage>(url, init)
 }
 
+/** One answer of GET /feed/corpus?queries=... (ENC-TSK-V05): the body of the request a query would have been alone. */
+export interface FeedCorpusBatchResult {
+  name: string
+  status: number
+  body: unknown
+}
+export interface FeedCorpusBatchResponse {
+  success?: boolean
+  results?: FeedCorpusBatchResult[]
+}
+
+/** Several corpus questions in one request (ENC-TSK-V06). A function that does not know `queries` ignores it and
+ *  answers the default single page, i.e. a body WITHOUT `results`: the caller detects support by that field. */
+export async function fetchFeedCorpusBatch(queriesJson: string, init?: FetchInit): Promise<FeedCorpusBatchResponse> {
+  const qs = new URLSearchParams({ queries: queriesJson })
+  return requestJson<FeedCorpusBatchResponse>(`${API_BASE}/feed/corpus?${qs.toString()}`, init)
+}
+
 /** Incremental feed delta (ENC-TSK-L27). ENC-TSK-Q34: `docSince` adds the
  *  document half on its own cursor (document_api's separate seq space). */
 export async function fetchFeedDelta(
