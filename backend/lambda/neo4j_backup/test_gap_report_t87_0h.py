@@ -32,12 +32,16 @@ def R(a, b, typ="RELATED_TO", **props):
 
 
 def run(ex_nodes, fk_nodes, ex_rels=(), fk_rels=()):
-    c = gr.Collector()
+    c, f = gr.Collector(), gr.Collector()
     for n in ex_nodes:
         c.add_node(n)
     for r in ex_rels:
         c.add_rel(r)
-    return gr.compare(c, fk_nodes, fk_rels, START)
+    for n in fk_nodes:
+        f.add_node(n)
+    for r in fk_rels:
+        f.add_rel(r)
+    return gr.compare(c, f, START)
 
 
 # ---- the rule is the plane's rule ----
@@ -226,3 +230,24 @@ def test_the_second_nightly_and_the_falkordb_export_write_no_report(wired):
     s3 = use(GapReader(graph))
     out = lf.lambda_handler({"source_engine": "neo4j"}, None)
     assert out["ok"] and "gap_report" not in out
+
+
+def test_the_second_side_keeps_no_full_record(wired):
+    graph, use = wired
+    use(GapReader(graph))
+    seen = {}
+    real = gr.Collector.add_node
+
+    def spy(self, rec):
+        seen.setdefault("n", 0)
+        seen["n"] += 1
+        real(self, rec)
+    gr.Collector.add_node = spy
+    try:
+        out = lf.lambda_handler({}, None)
+    finally:
+        gr.Collector.add_node = real
+    assert out["ok"] and seen["n"] >= 2 * 8 - 2   # both sides streamed through a collector
+    c = gr.Collector()
+    c.add_node(N("A", t="x" * 1000))
+    assert "xxxx" not in repr(dict(c.nodes))       # id, digest, time property and label set only

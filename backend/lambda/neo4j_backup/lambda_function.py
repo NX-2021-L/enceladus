@@ -713,13 +713,13 @@ def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
             if left is not None:
                 budget = max(30.0, min(budget, left - 90.0))
             reader = _open_gap_reader(budget)
+            seen = gap_report.Collector()   # streamed straight into digests: no full FalkorDB record is kept
             try:
-                node_rows, rel_rows = [], []
-                export_nodes(reader, node_rows.append, PAGE_SIZE, None)
-                export_relationships(reader, rel_rows.append, PAGE_SIZE, None)
+                export_nodes(reader, seen.add_node, PAGE_SIZE, None)
+                export_relationships(reader, seen.add_rel, PAGE_SIZE, None)
             finally:
                 reader.close()
-            doc.update(gap_report.compare(collector, node_rows, rel_rows, started), status="ok")
+            doc.update(gap_report.compare(collector, seen, started), status="ok")
     except Exception as exc:  # noqa: BLE001 - the export is committed; this must never fail it
         doc.update(status="failed", error="%s: %s" % (type(exc).__name__, str(exc)[:300]))
     try:

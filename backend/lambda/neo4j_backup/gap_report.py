@@ -117,26 +117,12 @@ class Collector:
         self.rels[rid].append((property_digest(p), p.get("created_at")))
 
 
-def compare(collector: Collector, node_rows, rel_rows, started: _dt.datetime) -> Dict[str, Any]:
-    """``node_rows`` / ``rel_rows``: iterables of FalkorDB records (node_record / relationship_record shape), read once each.
-    Nothing here is written to either engine."""
-    fk_nodes: Dict[str, List[Tuple[str, Optional[str]]]] = collections.defaultdict(list)
-    fk_no_key = {"nodes": 0, "relationships": 0}
-    for rec in node_rows:
-        nid = node_id(rec)
-        if nid is None:
-            fk_no_key["nodes"] += 1
-            continue
-        p = rec.get("properties") or {}
-        fk_nodes[nid].append((property_digest(p), p.get("updated_at")))
-    fk_rels: Dict[str, List[Tuple[str, Optional[str]]]] = collections.defaultdict(list)
-    for rec in rel_rows:
-        rid = rel_id(rec)
-        if rid is None:
-            fk_no_key["relationships"] += 1
-            continue
-        p = rec.get("properties") or {}
-        fk_rels[rid].append((property_digest(p), p.get("created_at")))
+def compare(collector: Collector, fk: Collector, started: _dt.datetime) -> Dict[str, Any]:
+    """``collector`` holds the export's records, ``fk`` FalkorDB's: both filled while their pages streamed, so neither side ever kept a full
+    record (only id, digest and time property). Nothing here is written to either engine."""
+    fk_nodes = fk.nodes
+    fk_rels = fk.rels
+    fk_no_key = fk.no_key
 
     def after(ts: Any) -> bool:
         t = _parse_ts(ts)
