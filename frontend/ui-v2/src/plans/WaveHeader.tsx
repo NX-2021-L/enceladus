@@ -9,12 +9,26 @@
  * and no status fill, a faint neutral plan tint and a 3 px inset rail. State shows on the window band and in the tally,
  * which is mono text ("5/5", in the done colour once every task is closed): in the right column from 880 px of card
  * width, in the label below that. The tooltip opens on hover and focus; a tap toggles the wave instead.
+ *
+ * ENC-TSK-V12 (io): a small pie between the tag and the tally shows closed / total. It is hidden from screen readers: the
+ * toggle's name already says "5 of 11 closed". It is outside the button, but the button's overlay covers it, so it toggles.
  */
 import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { RecordLink } from '../components/RecordLink'
 import { usePlanTip } from './PlanTip'
 import { pct } from './TimeAxis'
 import type { WaveView } from './planView'
+
+/** Share of closed tasks as a pie. The wedge is a circle stroked to its centre, so one dash of a 100-unit path is one percent. */
+function WavePie({ closed, total }: { closed: number; total: number }) {
+  const share = total > 0 ? (closed / total) * 100 : 0
+  return (
+    <svg className="pl-pie" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" data-complete={total > 0 && closed === total ? 'true' : undefined}>
+      <circle className="pl-pie__ring" cx="8" cy="8" r="7.25" strokeWidth="1.5" />
+      {share > 0 ? <circle className="pl-pie__wedge" cx="8" cy="8" r="3.75" strokeWidth="7.5" pathLength="100" strokeDasharray={`${share} 100`} transform="rotate(-90 8 8)" /> : null}
+    </svg>
+  )
+}
 
 export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; open: boolean; bodyId: string; onToggle: () => void }) {
   const tip = usePlanTip()
@@ -48,6 +62,7 @@ export function WaveHeader({ wave, open, bodyId, onToggle }: { wave: WaveView; o
           </svg>
           <span className="pl-wtag">{wave.tag}</span>
         </button>
+        <WavePie closed={wave.closed} total={wave.total} />
         <span className="pl-tally pl-tally--lab" data-complete={complete}>
           {wave.tallyShort}
         </span>

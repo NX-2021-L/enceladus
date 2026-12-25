@@ -190,8 +190,17 @@ describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () 
     // Green means complete and nothing else: the done bar, the close dot, a done wave's window and a complete tally.
     const green = baseRules.filter((r) => /--(?:status-done|tint-green)-/.test(Object.values(r.decls).join(' '))).map((r) => r.selector)
     expect(green.sort()).toEqual(
-      ['.pl-tally[data-complete="true"]', '.pl-wave[data-state="done"] .pl-band', '.pl-work[data-role="done"]', '.pl-z'].sort(),
+      ['.pl-pie[data-complete="true"]', '.pl-tally[data-complete="true"]', '.pl-wave[data-state="done"] .pl-band', '.pl-work[data-role="done"]', '.pl-z'].sort(),
     )
+  })
+
+  it('keeps the pie and the tally whole on a narrow card: a long wave tag gives way there, and only there (ENC-TSK-V12)', () => {
+    expect(rule('.pl-pie').flex).toBe('none')
+    expect(rule('.pl-tally').flex).toBe('none')
+    expect(widthRule('.pl-wave .pl-toggle', 'flex', 340)).toBe('0 1 auto')
+    expect(widthRule('.pl-wave .pl-toggle', 'flex', 559)).toBe('0 1 auto')
+    expect(widthRule('.pl-wave .pl-toggle', 'flex', 560)).toBe('none')
+    expect(rule('.pl-wave .pl-wtag')['text-overflow']).toBe('ellipsis')
   })
 
   it('keeps the dashed wait line for a task not yet checked out (io: "keep dotted line for not started")', () => {
