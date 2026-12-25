@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.43",
-  "updated_at": "2026-12-24T20:20:00Z",
-  "last_change_summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word.",
+  "version": "2026-12-24.58",
+  "updated_at": "2026-12-25T07:30:00Z",
+  "last_change_summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13187,6 +13187,16 @@
       "version": "2026-12-24.43",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
+    },
+    {
+      "version": "2026-12-24.55",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check."
+    },
+    {
+      "version": "2026-12-24.58",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool."
     }
   ]
 }

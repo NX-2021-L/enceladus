@@ -5,3 +5,6 @@ neo4j>=5.0,<6.0
 # wheels are resolved by the _build.yml matrix (--platform/--only-binary).
 numpy>=1.26,<3.0
 scipy>=1.11,<2.0
+# ENC-TSK-U99: sign-in token check (same pins as feed_query)
+PyJWT>=2.8.0,<3.0.0
+cryptography>=41.0.0
