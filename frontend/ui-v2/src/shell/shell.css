@@ -130,9 +130,13 @@
   html[data-shell='ios'] .ev2-sn__link[href='/settings'] {
     display: none;
   }
+  /* On the last row, beside Log out: the menu stays as tall as drawn and the line clears its edge. */
   .ev2-shell__version {
-    margin: var(--space-0);
-    padding: var(--space-2) 0.875rem;
+    margin: calc(-1 * var(--control-h)) var(--space-0) var(--space-0);
+    padding: var(--space-0) 0.875rem;
+    line-height: var(--control-h);
+    text-align: right;
+    pointer-events: none;
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     color: var(--enc-frost);

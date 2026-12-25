@@ -46,6 +46,7 @@ const placeOf = (key: string, value: string) => {
 
 const isFreeText = (token: Token) => !token.propertyKey
 const words = (value: string) => {
+  if (value === 'pr') return 'PR'
   const text = value.replace(/[-_]+/g, ' ')
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
@@ -82,10 +83,10 @@ function valuesIn(rows: readonly IndexRow[], key: string): string[] {
 
 const resultsLabel = (count: number) => `${count.toLocaleString('en-US')} ${count === 1 ? 'result' : 'results'}`
 
-function Group({ label, children }: { label: string; children: ReactNode }) {
+function Group({ label, action, children }: { label: string; action?: ReactNode; children: ReactNode }) {
   return (
     <div className="ev2-pfs__group" role="group" aria-label={label}>
-      <span className="ev2-pfs__label">{label}</span>
+      <span className="ev2-pfs__label">{label}{action}</span>
       {children}
     </div>
   )
@@ -200,7 +201,8 @@ function FilterSheet({
             </div>
           </Group>
         ) : null}
-        <Group label="Sort by">
+        {/* Beside the label, so the sheet is no taller than drawn. */}
+        <Group label="Sort by" action={<button type="button" className="ev2-pfs__more" onClick={onMore}>More filters</button>}>
           <Picker label="Sort by" value={search.sortId} onChoose={search.onSortChange}>
             {search.sortOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
           </Picker>
@@ -228,7 +230,6 @@ function FilterSheet({
             </div>
           </Group>
         ) : null}
-        <Button variant="link" onClick={onMore}>More filters</Button>
       </div>
     </PhoneSheet>
   )

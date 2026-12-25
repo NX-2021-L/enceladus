@@ -131,7 +131,24 @@ describe('board E6: an escalation', () => {
       payload: { repo: 'a/b', nested: { x: 1 } }, blastRadius: { records: 1, stacks: [], irreversible: true },
     }), NOW)
     expect(lines).toEqual([
-      'repo: a/b', 'More is listed in the exact request below.', '1 record changes.', 'This cannot be undone.', 'Without an answer it is denied: Tomorrow, 9:00.',
+      'The repo is set to a/b.', 'More is listed in the exact request below.', '1 record changes.', 'This cannot be undone.', 'Without an answer it is denied tomorrow at 9:00.',
+    ])
+    const does = (mutation_type: string, payload: Record<string, unknown>) =>
+      effectsOf(card({ mutation_type, payload, blastRadius: undefined, expiresAt: undefined }), NOW)
+    expect(does('direct_state_override', { target_status: 'merged-main', reason_code: 'x1' })).toEqual([
+      'ENC-ISS-118 is set to merged main, without the usual steps before it.', 'The reason code is set to x1.',
+    ])
+    expect(does('deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' })).toEqual([
+      'From then on ENC-ISS-118 is closed by the rules of no_code.',
+    ])
+    expect(does('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB' })).toEqual([
+      'ENC-SES-1AB may deliver to a/b for at most 7 days.', 'It may not merge without asking you.',
+    ])
+    expect(does('delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB', ttl_days: 1, merge_when_green: true })).toEqual([
+      'ENC-SES-1AB may deliver to a/b for at most 1 day.', 'It may merge when all checks pass, without asking you each time. Never into production.',
+    ])
+    expect(does('repo_add', { repo: 'a/b', tied_to_other_people: true })).toEqual([
+      'The private repository a/b is created at GitHub, or taken as it is if it exists.', 'Agents may not read its code.',
     ])
   })
 })

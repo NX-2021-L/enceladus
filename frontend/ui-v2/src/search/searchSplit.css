@@ -147,6 +147,19 @@
     font-weight: var(--fw-medium);
     line-height: 1.3;
     color: var(--enc-frost);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  /* 44px to press in the height of a label; the box below lies over its lower edge. */
+  .ev2-pfs__more {
+    min-height: var(--control-h-lg);
+    margin-block: calc((1.3em - var(--control-h-lg)) / 2);
+    padding: var(--space-0);
+    border: 0;
+    background: transparent;
+    color: var(--link-hover);
+    font: inherit;
   }
   .ev2-pfs__chips {
     display: flex;
