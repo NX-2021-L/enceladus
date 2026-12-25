@@ -101,7 +101,7 @@ export function ProposalReviewRoute() {
       {p && (
         <section className="ev2-reg__section">
           {!manifest && <p>Suggested ID: <code><TextWithIds text={p.suggested_component_id ?? 'none'} /></code> (suggestion, not yet minted)</p>}
-          <p><Tag code>{p.project_id}</Tag>{manifest ? <> <Tag>repository manifest</Tag></> : <> <Tag>{p.category}</Tag> <Tag>{floorClass(p.requested_minimum_transition_type ?? '') || 'no floor'}</Tag></>}</p>
+          <p><Tag code>{p.project_id}</Tag>{manifest ? <> <Tag>repository manifest</Tag></> : <>{p.category ? <> <Tag>{p.category}</Tag></> : null} <Tag>{floorClass(p.requested_minimum_transition_type ?? '') || 'no floor'}</Tag></>}</p>
           {!manifest && <p className="ev2-queue__paths">Source paths: {Object.values(p.source_paths ?? {}).join(', ') || 'none'}</p>}
           <p>Proposed by <TextWithIds text={p.proposing_agent_session_id ?? 'unknown'} /> at {(p.proposed_at ?? '').replace('T', ' ').slice(0, 16) || 'unknown'}</p>
         </section>
