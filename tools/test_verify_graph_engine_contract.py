@@ -375,9 +375,52 @@ class PreDeployTransitionTests(unittest.TestCase):
             out[n.replace("_", "-")] = c
         return out
 
-    def judge(self, declared, live, missing=(), pre=True):
+    def judge(self, declared, live, missing=(), pre=True, flips=()):
         exp = {"gamma": declared, "prod": "neo4j"}
-        return G.evaluate_live_plane("gamma", exp, live, list(missing), pre)
+        return G.evaluate_live_plane("gamma", exp, live, list(missing), pre, flips=frozenset(flips))
+
+    def reader_names(self):
+        return sorted(G.reader_function_name(k) for k in G.READERS)
+
+    def flipped(self, *names):
+        """Live gamma at dual-write with the named readers flipped to falkordb (both settings, as the flip deploys them)."""
+        live = self.live("dual-write")
+        for n in names:
+            live[n] = {"env": {"GRAPH_ENGINE": "falkordb", "FALKORDB_FUNCTION_NAME": "f", "GRAPH_DUAL_WRITE_GRAPH": "g"}, "layers": [LAYER]}
+        return live
+
+    # ENC-TSK-T87-0H: the two cases main carries from pull request 2265, in v4/main's rule (each reader is judged by itself; a flipped reader
+    # needs both settings; one deploy moves the stage or at most one reader).
+    def test_readers_flipped_to_falkordb_pass_while_the_writer_is_at_dual_write(self):
+        readers = self.reader_names()
+        self.assertEqual(len(readers), 4)
+        self.assertTrue(all(r in self.callers for r in readers))
+        for some in (readers[:1], readers):
+            for pre in (True, False):
+                f, line = self.judge("dual-write", self.flipped(*some), pre=pre, flips=some)
+                self.assertEqual(f, [], (some, pre))
+            self.assertTrue(self.judge("dual-write", self.flipped(*some), flips=some)[1].endswith("move: no move"))
+        # a flip needs the stage dual-write or falkordb: a reader flipped while the plane declares neo4j is refused
+        self.assertTrue(self.judge("neo4j", self.live("neo4j"), pre=False, flips=readers[:1])[0])
+
+    def test_no_other_mix_passes(self):
+        readers = self.reader_names()
+        writer = [n for n in self.callers if n not in readers][0]
+        live = self.live("dual-write")
+        live[writer] = {"env": {"GRAPH_ENGINE": "falkordb", "FALKORDB_HOST": "h.internal"}, "layers": [LAYER]}
+        self.assertTrue(self.judge("falkordb", live)[0])                   # the writer ahead of the readers
+        live = self.flipped(readers[0])
+        live[readers[1]] = {"env": {}, "layers": []}
+        self.assertTrue(self.judge("dual-write", live, flips=readers[:1])[0])   # a neo4j reader next to a falkordb one, writer at dual-write
+        live = self.flipped(readers[0])
+        del live[readers[0]]["env"]["GRAPH_DUAL_WRITE_GRAPH"]
+        self.assertTrue(self.judge("dual-write", live, flips=readers[:1])[0])   # a flipped reader without its graph key
+        live = self.flipped(readers[0])
+        live[self.others[0]] = {"env": {"GRAPH_ENGINE": "falkordb"}, "layers": []}
+        self.assertTrue(self.judge("dual-write", live, flips=readers[:1])[0])   # a function that is not a graph caller carrying falkordb
+        # v4/main only: one deploy flips at most one reader
+        f, _line = self.judge("dual-write", self.live("dual-write"), flips=readers[:2])    # live has neither flipped; the file names two
+        self.assertTrue(any("one reader per deploy" in x for x in f), f)
 
     def test_forward_declared_dual_write_live_still_neo4j_is_a_transition(self):
         f, line = self.judge("dual-write", self.live("neo4j"))

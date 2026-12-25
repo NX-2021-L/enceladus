@@ -92,6 +92,7 @@ export function RequiresIoQueue() {
     { id: 'paths', header: 'Claims or source paths', cell: (p: ComponentProposal) => (
       <span className="ev2-queue__paths">
         {isManifest(p) ? 'See review' : (p.ownership_claims?.length ? p.ownership_claims : Object.values(p.source_paths ?? {})).join(', ') || 'none'}
+        {p.required_checks?.length ? <><br />Required checks: {p.required_checks.join(', ')}</> : null}
       </span>
     ) },
     { id: 'session', header: 'Proposed by', cell: (p: ComponentProposal) => <TextWithIds text={p.proposing_agent_session_id ?? 'none'} /> },

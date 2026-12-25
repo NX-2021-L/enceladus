@@ -13,6 +13,9 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
   empty-graph     the way back from a wrong load: count a graph key's nodes and relationships (the default) or, with --apply,
                   delete them in bounded batches and read again; refuses unless the key is typed twice and gamma's graph engine
                   stage allows that key (ENC-TSK-T86-0E, see empty_graph_guards); red unless it ends at 0 nodes and 0 relationships
+  read-compare    (ENC-TSK-T87-0H) run the listed read statements on both engines, read only, and compare by digest: the FalkorDB side through
+                  this function, the Neo4j side read from S3 (the scheduled gamma backup function wrote it in its read_compare mode; digests, no row
+                  contents anywhere; refuses a digest older than 30 hours)
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -34,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import gzip
 import hashlib
 import io
@@ -47,7 +51,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1607,6 +1611,13 @@ def vector_digest(vec: List[float]) -> str:
 # they differ on nearly every weighted edge and the refresh meta node, and would hide real differences in the main digest. They are not
 # ignored: compare_graphs counts them apart, and in strict mode (the default) any difference is red, which is the check of a fresh load
 # against the export it was loaded from; the nightly comparison during dual-write passes info explicitly (counted, not deciding).
+# Nodes that exist on Neo4j only, by design (ENC-TSK-T87-0H, the hub's word): refresh_projection (graph_query_api/lambda_function.py) writes the
+# GdsProjectionMeta marker to Neo4j and never replays it. They are counted apart, with this reason, and never make a comparison differ. The
+# flow-weight meta node (FlowWeightMeta) is NOT here: it stays compared, only its refresh properties are left out below.
+COMPARE_NEO4J_ONLY_LABELS = {
+    "GdsProjectionMeta": "written by refresh_projection on Neo4j only (the GDS projection marker), never replayed to FalkorDB",
+}
+
 COMPARE_LEFT_OUT_PROPERTIES = {
     "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
     "last_watermark_epoch_ms": "the refresh watermark of the FlowWeightMeta node, same cause",
@@ -1664,6 +1675,8 @@ def _side_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]], ex_none: D
                      "missing": sum((e - f).values()), "extra": sum((f - e).values()),
                      "without_key": {"export": ex_none.get(name, 0), "falkordb": fk_none.get(name, 0)},
                      "sha256_export": _digest(ex.get(name, [])), "sha256_falkordb": _digest(fk.get(name, []))}
+        if name in COMPARE_NEO4J_ONLY_LABELS:
+            out[name]["expected_difference"] = {"reason": COMPARE_NEO4J_ONLY_LABELS[name], "export": out[name]["export"], "falkordb": out[name]["falkordb"]}
     return out
 
 
@@ -1679,7 +1692,7 @@ def _values_summary(ex: Dict[str, List[str]], fk: Dict[str, List[str]]) -> Dict[
 
 def _side_ok(summary: Dict[str, Any]) -> bool:
     return all(v["export"] == v["falkordb"] and v["missing"] == 0 and v["extra"] == 0 and v["sha256_export"] == v["sha256_falkordb"]
-               and v["without_key"]["export"] == v["without_key"]["falkordb"] for v in summary.values())
+               and v["without_key"]["export"] == v["without_key"]["falkordb"] for k, v in summary.items() if k not in COMPARE_NEO4J_ONLY_LABELS)
 
 
 def _paged(fn: "GraphFunction", cypher: str, page: int, timing: Dict[str, Any], what: str) -> Iterable[Dict[str, Any]]:
@@ -2952,10 +2965,271 @@ def empty_graph(fn: GraphFunction, run_id: str, apply: bool = False, batch: int 
     return ev
 
 
+# ------------------------------------------------------------------------------------------------
+# read-compare (ENC-TSK-T87-0H): the reader statements on both engines, compared by digest. The Neo4j side is the gamma backup function in
+# its read_compare mode, started by the second target of its existing gamma schedule (it holds the driver; no Neo4j credential reaches the
+# runner, and this job holds no right to invoke it): it writes the digest document and read-compare/latest.json to the plane's backup prefix,
+# and this script reads them. The one canonical form is read_compare_canon.py, which that function ships and this script loads from the same file.
+# ------------------------------------------------------------------------------------------------
+ONE_REPLY_LIMIT = 5_500_000
+
+
+class ReplyTooLarge(RuntimeError):
+    """The function answered {"error": "reply_too_large"}: the run fails, a result is never cut."""
+
+
+def _canon_module() -> Any:
+    import importlib.util
+    import os as _os
+
+    if "read_compare_canon" in sys.modules:
+        return sys.modules["read_compare_canon"]
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "read_compare_canon.py"))
+    spec = importlib.util.spec_from_file_location("read_compare_canon", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules["read_compare_canon"] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def read_statements() -> Dict[str, Dict[str, Any]]:
+    """The shipped list of read statements by id (the same file the backup function runs from)."""
+    import os as _os
+
+    here = _os.path.dirname(_os.path.abspath(__file__))
+    path = _os.path.normpath(_os.path.join(here, "..", "..", "backend", "lambda", "neo4j_backup", "read_statements.json"))
+    with open(path) as fh:
+        return {s["id"]: s for s in json.load(fh)["statements"]}
+
+
+# The FalkorDB forms of the DIALECT statements as DOC-6605B603BA99 writes them (R03/R16 paths, R26 pathway edges). R02 and the export pages are
+# imported from the code that uses them (falkordb_forms.py, the exporter). These two sit in the seam lane's reader branch, which is not on this
+# tree: when it lands, import them from there and delete these copies (the evidence names where each form came from).
+PATH_FORM = ("MATCH (a), (b) WHERE a.record_id = $from_id AND a.project_id = $project_id AND b.record_id = $to_id AND b.project_id = $project_id "
+             "WITH a, b, shortestPath((a)-[{types}*..{depth}]-(b)) AS path WHERE path IS NOT NULL RETURN path")
+PATHWAY_FORM = ("MATCH (anchor {{record_id: $rid, project_id: $pid}}) MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+                "AND target.record_id <> $rid WITH anchor, target, shortestPath((anchor)-[:{union}*1..3]-(target)) AS path UNWIND relationships(path) AS rel "
+                "WITH DISTINCT type(rel) AS etype, startNode(rel).record_id AS s, endNode(rel).record_id AS e RETURN etype, s, e")
+PROJECT_TYPES_QUERY = "MATCH (:Project)-[r]-() RETURN DISTINCT type(r) AS t"
+ALL_TYPES_QUERY = "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType AS t"
+
+
+class FalkorForms:
+    """The text the FalkorDB side runs for a listed statement: its own form for the DIALECT ids and R12, else the listed text unchanged."""
+
+    def __init__(self, execute: Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]], canon: Any):
+        self.execute, self.canon = execute, canon
+        self._types: Optional[List[str]] = None
+        self.source: Dict[str, str] = {}
+
+    def path_types(self) -> List[str]:
+        """Every relationship type of the graph except those that touch a Project node (read once per run), as _path_edge_allowlist does."""
+        if self._types is None:
+            _, allrows = self.execute(ALL_TYPES_QUERY, {})
+            _, projrows = self.execute(PROJECT_TYPES_QUERY, {})
+            skip = {r["t"] for r in projrows}
+            self._types = sorted(r["t"] for r in allrows if r["t"] not in skip)
+        return self._types
+
+    def text(self, stmt: Dict[str, Any]) -> str:
+        i, listed = stmt["id"], stmt["statement"]
+        if stmt.get("falkordb_form"):  # the list carries this form itself (R12)
+            self.source[i] = "read-statements list falkordb_form"
+            return stmt["falkordb_form"]
+        if i == "R02":
+            self.source[i] = "graph_query_api/falkordb_forms.py neighbors_cypher"
+            return _falkordb_forms().neighbors_cypher("-", "-", None, 2, returns="neighbor, start, path_lists")
+        if i in ("R03", "R16"):
+            self.source[i] = "DOC-6605B603BA99 (reader branch of the seam lane)"
+            depth = re.search(r"\*\.\.(\d+)\]", listed).group(1)
+            types = self.path_types()
+            return PATH_FORM.replace("[{types}*", ("[:" + "|".join(types) + "*") if types else "[*").format(depth=depth)
+        if i == "R26":
+            self.source[i] = "DOC-6605B603BA99 (reader branch of the seam lane)"
+            return PATHWAY_FORM.format(union=re.search(r"\[:([A-Za-z_|]+)\*1\.\.3\]", listed).group(1))
+        if i == "R51":
+            self.source[i] = "neo4j_backup NODE_PAGE_CYPHER_FALKORDB"
+            return _backup_module().NODE_PAGE_CYPHER_FALKORDB
+        if i == "R52":
+            self.source[i] = "neo4j_backup REL_PAGE_CYPHER_FALKORDB"
+            return _backup_module().REL_PAGE_CYPHER_FALKORDB
+        return listed
+
+
+def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]]:
+    def execute(text: str, params: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, Any]]]:
+        body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": text, "params": params, "read_only": True})
+        if not isinstance(body, dict) or "rows" not in body:
+            if isinstance(body, dict) and body.get("error") == "reply_too_large":
+                raise ReplyTooLarge(f"reply_too_large: {body.get('bytes')} bytes")
+            raise RuntimeError("unexpected reply of op query: %s" % str(body)[:200])
+        stats["bytes"] += len(json.dumps(body))
+        cols = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body["header"]]
+        return cols, [dict(zip(cols, row)) for row in body["rows"]]
+
+    return execute
+
+
+def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, Any]], ids: List[str], row_cap: Optional[int],
+                   forms: Optional[Any] = None) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    stats = {"bytes": 0}
+    execute = _falkordb_execute(fn, stats)
+    forms = forms or FalkorForms(execute, canon)
+    titles: Dict[str, Any] = {}
+    if any(set(listed[i]["params"]) & {"search_query", "tokens"} for i in ids):
+        for anchor in canon.ANCHORS:
+            _, rows = execute(listed[canon.TITLE_STATEMENT]["statement"], {"project_id": canon.PROJECT_ID, "rid": anchor})
+            if rows:
+                titles[anchor] = rows[0].get("title")
+    for i in ids:
+        t0 = time.perf_counter()
+        before = stats["bytes"]
+        try:
+            extra = listed[i].get("falkordb_params_added") or {}
+            doc = canon.run_statement(listed[i], (lambda text, params, _x=extra: execute(text, dict(params, **_x))), titles, row_cap, text=forms.text(listed[i]),
+                                      paging=canon.paging_for("falkordb", canon.rule_of(listed[i])))
+        except ReplyTooLarge as exc:
+            doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
+        except Exception as exc:  # noqa: BLE001 - an engine refusal of a RUN statement is a result, not a crash
+            doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc)[:300]}
+        doc["ms"] = int((time.perf_counter() - t0) * 1000)
+        doc["bytes"] = stats["bytes"] - before
+        if i in forms.source:
+            doc["form_from"] = forms.source[i]
+        out[i] = doc
+    return out
+
+
+DIGEST_MAX_AGE_H = 30  # the Neo4j side runs once a day; an older digest is not today's comparison
+READ_COMPARE_LATEST = "read-compare/latest.json"
+
+
+def _neo4j_digest(s3: Any, bucket: str, prefix: str, now: Optional[datetime.datetime] = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The Neo4j side of the comparison, read from S3 (ENC-TSK-T87-0H): the scheduled gamma backup function (mode read_compare) wrote the digest
+    document and read-compare/latest.json that names it. This job holds no right to invoke that function; it only reads what it wrote. The
+    document is checked against the sha256 and byte count latest.json recorded, and must be from the last DIGEST_MAX_AGE_H hours."""
+    latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + READ_COMPARE_LATEST)["Body"].read())
+    for k in ("run_id", "event_time", "key", "sha256", "bytes"):
+        if k not in latest:
+            raise RuntimeError(f"{READ_COMPARE_LATEST} has no {k}")
+    when = datetime.datetime.strptime(latest["event_time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    age_h = ((now or datetime.datetime.now(datetime.timezone.utc)) - when).total_seconds() / 3600
+    if age_h > DIGEST_MAX_AGE_H:
+        raise RuntimeError(f"the Neo4j digest is from {latest['event_time']} ({age_h:.1f} h old, more than {DIGEST_MAX_AGE_H} h): the scheduled run did not write today's")
+    body = s3.get_object(Bucket=bucket, Key=latest["key"])["Body"].read()
+    if hashlib.sha256(body).hexdigest() != latest["sha256"] or len(body) != latest["bytes"]:
+        raise RuntimeError("the digest document does not match the sha256 and size read-compare/latest.json recorded")
+    doc = json.loads(body)
+    if doc.get("engine") != "neo4j" or doc.get("env") != "gamma" or doc.get("run_id") != latest["run_id"]:
+        raise RuntimeError("the digest document is not the gamma Neo4j read comparison latest.json names")
+    return dict(latest, age_h=round(age_h, 2)), doc["statements"]
+
+
+def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+    canon = _canon_module()
+    listed = read_statements()
+    run_ids = sorted(i for i, s in listed.items() if s["class"] in ("RUN", "DIALECT", "HELPER"))  # DIALECT and HELPER: Neo4j text on Neo4j, the FalkorDB form on FalkorDB
+    latest, neo = _neo4j_digest(s3, bucket, prefix.rstrip("/") + "/", now)
+    missing = [i for i in run_ids if i not in neo]
+    if missing:
+        raise RuntimeError(f"the Neo4j digest has no statement {', '.join(missing)} (the shipped list and the digest disagree)")
+    health = fn._invoke({"op": "health"})
+    cap = (health.get("config") or {}).get("RESULTSET_SIZE")
+    row_cap = cap if isinstance(cap, int) and cap > 0 else None
+    evidence: Dict[str, Any] = {"command": "read-compare", "run_id": run_id, "graph": fn.graph, "engine_module_version": health.get("module_version"),
+                                "row_cap": row_cap, "statements": [], "refused_by_design": [], "dialect": [], "no_row_contents": True,
+                                "neo4j": {k: latest[k] for k in ("run_id", "event_time", "key", "bytes", "sha256", "age_h")},
+                                "note": "Neo4j was read when the schedule fired (event_time); FalkorDB is read now. A record written in between can show as a difference."}
+    fal = _falkordb_side(fn, canon, listed, run_ids, row_cap)
+
+    def verdict(i: str, neo_doc: Dict[str, Any], fal_doc: Dict[str, Any]) -> Dict[str, Any]:
+        rule = canon.rule_of(listed[i])
+        if fal_doc.get("too_large") or fal_doc.get("capped") or neo_doc.get("capped"):
+            return {"result": "fails_cap_or_size", "n_neo4j": neo_doc["n"], "n_falkordb": fal_doc["n"], "differing": []}
+        if fal_doc.get("error"):
+            return {"result": "falkordb_refused_a_run_statement", "n_neo4j": neo_doc["n"], "n_falkordb": 0, "differing": [], "error": fal_doc["error"][:200]}
+        out = canon.compare_statement(rule, neo_doc, fal_doc)
+        if out["result"] == "differs" and i in canon.INFORMATIVE_IDS:
+            out = dict(out, result="informative_difference",
+                       note="each engine picks its own shortest path; the helper statement %s decides" % next(h for h, s in listed.items() if s.get("helper_for") == i))
+        if out["result"] not in ("equal", "expected_difference", "informative_difference") and i in canon.FLOW_WEIGHT_NOTE_IDS:
+            out = dict(out, note="possible cause: the score uses flow_weight, which gamma's FalkorDB copy does not follow until ENC-TSK-T85-0K is on "
+                                 "and a strict reload is done; not hidden, still a difference")
+        return out
+
+    first_pass = {i: verdict(i, neo[i], fal[i]) for i in run_ids}
+    differing = [i for i in run_ids if first_pass[i]["result"] not in ("equal", "expected_difference", "informative_difference")]
+    # FalkorDB keeps moving while this runs: a statement that differs is read a second time on FalkorDB, and only what differs twice is reported.
+    # The Neo4j side is one stored read and cannot be repeated from here.
+    second_pass: Dict[str, Any] = {}
+    persistent: List[str] = []
+    if differing:
+        fal2 = _falkordb_side(fn, canon, listed, differing, row_cap)
+        for i in differing:
+            second_pass[i] = verdict(i, neo[i], fal2[i])
+            if second_pass[i]["result"] not in ("equal", "expected_difference", "informative_difference"):
+                persistent.append(i)
+    for i in run_ids:
+        res = dict(first_pass[i])
+        if i in second_pass and i not in persistent:
+            res = dict(second_pass[i], read_twice="differed once, equal on the second FalkorDB read (writes in flight)")
+        elif i in persistent:
+            res = dict(second_pass[i], read_twice="differs on both FalkorDB reads")
+        evidence["statements"].append({"id": i, "class": listed[i]["class"], "rule": canon.rule_of(listed[i]), "callers": listed[i]["callers"],
+                                       **({"falkordb_form_from": fal[i]["form_from"]} if fal[i].get("form_from") else {}),
+                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms")},
+                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes")},
+                                       "runs": len(fal[i]["runs"]), **res})
+    for i, s in sorted(listed.items()):
+        if s["class"] == "REFUSED":
+            evidence["refused_by_design"].append({"id": i, "result": "refused_as_expected", "sent_to_engine": False})
+    for i, s in sorted(listed.items()):
+        if s["class"] == "DIALECT":
+            evidence["dialect"].append(_dialect_rejection(fn, i, s, canon))
+    bad = canon.decide(evidence["statements"])
+    unexpected = [d["id"] for d in evidence["dialect"] if d["result"] != "rejected_as_expected"]
+    evidence.update({"differing_statements": bad["differing_statements"],
+                     "dialect_forms_compared": True, "dialect_unexpected": unexpected,
+                     "passed": bool(bad["passed"] and not unexpected)})
+    return evidence
+
+
+# The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the seven DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
+ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
+                          "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
+                          "Unknown function 'elementId'",                                                      # R51 R52
+                          "Type mismatch: expected List, String, or Null but was VecF32")                      # R12
+NOT_A_REFUSAL_MARKERS = ("timed out", "timeout", "Timeout", "Max pending", "LOADING", "Connection", "connect", "throttl", "Throttl", "Rate exceeded",
+                         "Task timed out", "ECONN", "Broken pipe")
+
+
+def is_engine_refusal(text: str) -> bool:
+    """True only for the engine refusing the TEXT of a statement (syntax, an unknown function or procedure, a type): a function error that
+    carries the engine's ResponseError and one of those messages. A timeout, a throttle or an engine that is down is not a refusal."""
+    return ("ResponseError" in text and any(m in text for m in ENGINE_REFUSAL_MARKERS) and not any(m in text for m in NOT_A_REFUSAL_MARKERS))
+
+
+def _dialect_rejection(fn: GraphFunction, i: str, s: Dict[str, Any], canon: Any) -> Dict[str, Any]:
+    """A DIALECT statement's Neo4j text is rejected by FalkorDB: that rejection is the right answer (the form comparison is a later step).
+    Only an engine refusal of the text counts; any other failure leaves the statement unproven and fails the run."""
+    runs = canon.bind_runs(dict(s, rule=None), None)
+    label, params = runs[0]
+    try:
+        fn._invoke({"op": "query", "graph": fn.graph, "cypher": s["statement"], "params": dict(params, after="", page=1), "read_only": True})
+        return {"id": i, "result": "accepted_unexpectedly"}
+    except Exception as exc:  # noqa: BLE001
+        text = f"{type(exc).__name__}: {exc}"
+        if is_engine_refusal(text):
+            return {"id": i, "result": "rejected_as_expected", "error": text[:200]}
+        return {"id": i, "result": "not_an_engine_refusal", "error": text[:200]}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes"):
+    for name in ("probe", "statement-run", "export-load", "ensure-vector-indexes", "read-compare"):
         s = sub.add_parser(name)
         s.add_argument("--plane", required=True, choices=["gamma"], help="gamma only; production is not touched")
         s.add_argument("--graph", required=True, help="graph key to use; export-load loads into this key")
@@ -3023,6 +3297,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sc.add_argument("--evidence-log-group", default="")
     sc.add_argument("--evidence-stream", default="")
     sc.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    sub.choices["read-compare"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
+    sub.choices["read-compare"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--bucket", default="enceladus-356364570033-us-west-2-an")
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
@@ -3093,6 +3369,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == "statement-run":
             fn.health()
             evidence = statement_run(fn, run_id)
+        elif a.cmd == "read-compare":
+            fn.health()
+            import boto3
+
+            evidence = read_compare(fn, boto3.client("s3"), a.bucket, a.prefix, run_id)
         else:
             fn.health()
             import boto3
