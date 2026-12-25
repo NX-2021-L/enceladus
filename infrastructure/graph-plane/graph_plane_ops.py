@@ -1429,6 +1429,141 @@ def neighbour_cut_checks(fn: GraphFunction, wait_s: Optional[float] = None, slee
 
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-0S: the LARGEST real answer of the reader's chunked node read, so the reply-size limits are not seen for the first time at the
+# second reader switch. INFORMATIVE and read only; it never changes "passed". Three nodes (the size limit depends on bytes, not on degree
+# alone): the best connected, the one with the most bytes in its own properties (the vector left out), one at the median degree. For each, the
+# reader's own traversal walk (graph_query_api _query_traversal, direction "both", its default depth and MAX_DEPTH, the node's most common edge
+# type) is run as the reader runs it: the walk returns engine ids (falkordb_forms.traversal_ids_cypher, limit = the engine's cap - 1), the nodes
+# are read in chunks of the reader's _NODE_FETCH_CHUNK with NODES_BY_ENGINE_IDS_CYPHER, the answer is built until the reader's NODE_ANSWER_MAX_BYTES
+# or NODE_READ_MAX_SECONDS. Only record ids, counts, bytes, milliseconds and the truncation reason are reported: no node text, no vector.
+# The reader's constants live in lambda_function.py (not importable without its side effects): test_largest_answer_read_t87_0s.py (graph_query_api)
+# compares each value here with the reader's, and the traversal text with the one the reader builds.
+# ------------------------------------------------------------------------------------------------
+LARGEST_NODE_FETCH_CHUNK = 200          # lambda_function._NODE_FETCH_CHUNK
+LARGEST_ANSWER_MAX_BYTES = 4_500_000    # lambda_function.NODE_ANSWER_MAX_BYTES
+LARGEST_READ_MAX_SECONDS = 8.0          # lambda_function.NODE_READ_MAX_SECONDS
+LARGEST_DEPTHS = (2, 5)                 # the reader's default depth (params.get("depth", 2)) and its MAX_DEPTH
+LARGEST_TOTAL_SECONDS = 900.0           # the whole check: later reads are skipped (and said so) after this
+LARGEST_DEGREE_READ = ("MATCH (n)-[r]-() WHERE n.project_id = $pid RETURN id(n) AS nid, n.record_id AS rid, count(r) AS deg")
+LARGEST_NODE_PAGE = "MATCH (n) WHERE n.project_id = $pid AND id(n) >= $after RETURN id(n) AS nid, n ORDER BY nid LIMIT $page"
+LARGEST_EDGE_TYPES = "MATCH (n)-[r]-() WHERE id(n) = $nid RETURN type(r) AS t, count(r) AS c ORDER BY c DESC"
+
+
+def largest_traversal_statement(edge_type: str, depth: int) -> str:
+    """The Neo4j-path text of graph_query_api _query_traversal for direction "both" (no weight filter)."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", edge_type):      # the reader writes the type bare, from its allowed list
+        raise ValueError("edge type is not a plain name")
+    return (f"MATCH path = (start)-[:{edge_type}*1..{int(depth)}]-(related) "
+            "WHERE start.record_id = $record_id AND start.project_id = $project_id "
+            "UNWIND nodes(path) AS n RETURN DISTINCT n")
+
+
+def _node_answer_bytes(cell: Any) -> int:
+    """The JSON size of the node as the reader's _node_to_dict builds it: its properties without the embedding, plus _labels."""
+    import json as _json
+
+    props = {k: v for k, v in _node_props(cell).items() if k != "embedding"}
+    props["_labels"] = sorted(cell.get("labels") or []) if isinstance(cell, dict) else []
+    return len(_json.dumps(props, default=str))
+
+
+def largest_answer_pick(fn: Any, project_id: str, page: int = LARGEST_NODE_FETCH_CHUNK) -> Dict[str, Any]:
+    """Pick the three nodes: the best connected, the one with the most property bytes (vector left out) and the one at the median degree.
+    Degrees come from one statement (at most one row per node); the bytes from pages of nodes read as the reader reads a chunk."""
+    degrees = {int(r["nid"]): (str(r["rid"]), int(r["deg"])) for r in fn.query(LARGEST_DEGREE_READ, {"pid": project_id}) if r.get("rid")}
+    ranked = sorted(degrees.items(), key=lambda kv: (-kv[1][1], kv[0]))
+    best_bytes: Optional[Tuple[int, int, str]] = None
+    after, pages = 0, 0
+    while True:
+        rows = fn.query(LARGEST_NODE_PAGE, {"pid": project_id, "after": after, "page": page})
+        pages += 1
+        for r in rows:
+            b = _node_answer_bytes(r["n"])
+            rid = str(_node_props(r["n"]).get("record_id") or r["nid"])
+            if best_bytes is None or b > best_bytes[0]:
+                best_bytes = (b, int(r["nid"]), rid)
+        if len(rows) < page:
+            break
+        after = int(rows[-1]["nid"]) + 1
+    picks: List[Dict[str, Any]] = []
+    if ranked:
+        nid, (rid, deg) = ranked[0]
+        picks.append({"why": "best_connected", "nid": nid, "rid": rid, "degree": deg})
+    if best_bytes:
+        nid = best_bytes[1]
+        picks.append({"why": "most_property_bytes", "nid": nid, "rid": best_bytes[2], "degree": degrees.get(nid, ("", 0))[1], "node_bytes": best_bytes[0]})
+    if ranked:
+        nid, (rid, deg) = ranked[len(ranked) // 2]
+        picks.append({"why": "median_degree", "nid": nid, "rid": rid, "degree": deg})
+    return {"nodes_with_edges": len(ranked), "node_pages_read": pages, "picks": picks}
+
+
+def largest_answer_read(fn: Any, project_id: str, nid: int, rid: str, forms: Any, depth: int, edge_type: str, limit: int,
+                        clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """One traversal answer built as the reader builds it (ids first, the nodes in chunks, stop at the size or the time budget)."""
+    import json as _json
+
+    t0 = clock()
+    out: Dict[str, Any] = {"record_id": rid, "depth": depth, "edge_type": edge_type}
+    stmt = forms.traversal_ids_cypher(largest_traversal_statement(edge_type, depth), limited=True)
+    ids = list(dict.fromkeys(r["nid"] for r in fn.query(stmt, {"record_id": rid, "project_id": project_id, "limit": limit})))
+    walk_ms = round((clock() - t0) * 1000.0, 1)
+    out.update(ids=len(ids), walk_ms=walk_ms, limit=limit, limit_reached=len(ids) >= limit)
+    deadline = clock() + LARGEST_READ_MAX_SECONDS
+    used, nodes, chunks, truncated, max_reply = 0, 0, 0, None, 0
+    pos = 0
+    t1 = clock()
+    while pos < len(ids) and truncated is None:
+        if chunks and clock() >= deadline:
+            truncated = "time"
+            break
+        chunk = ids[pos:pos + LARGEST_NODE_FETCH_CHUNK]
+        pos += len(chunk)
+        chunks += 1
+        rows = fn.query(forms.NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk})
+        max_reply = max(max_reply, len(_json.dumps(rows, default=str)))      # the function reply, the vector included
+        for r in rows:
+            b = _node_answer_bytes(r["n"])
+            if used + b > LARGEST_ANSWER_MAX_BYTES:
+                truncated = "size"
+                break
+            used += b
+            nodes += 1
+    out.update(chunks=chunks, nodes_read=nodes, answer_bytes=used, largest_reply_bytes=max_reply, read_ms=round((clock() - t1) * 1000.0, 1),
+               total_ms=round((clock() - t0) * 1000.0, 1), truncated_by=truncated or ("limit" if out["limit_reached"] else "none"))
+    return out
+
+
+def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """The three nodes, each at the reader's default depth and at its maximum depth, with the node's most common edge type."""
+    graph_repo = _seam_modules()[0]
+    forms = _falkordb_forms()
+    t0 = clock()
+    limit = int(graph_repo.DEFAULT_RESULT_CAP) - 1                       # the reader's limit one row below the engine's cap
+    picked = largest_answer_pick(fn, project_id)
+    out: Dict[str, Any] = {"project_id": project_id, "chunk": LARGEST_NODE_FETCH_CHUNK, "max_bytes": LARGEST_ANSWER_MAX_BYTES,
+                           "max_read_seconds": LARGEST_READ_MAX_SECONDS, "nodes_with_edges": picked["nodes_with_edges"],
+                           "node_pages_read": picked["node_pages_read"], "reads": []}
+    for pick in picked["picks"]:
+        edge_types = [str(r["t"]) for r in fn.query(LARGEST_EDGE_TYPES, {"nid": pick["nid"]})]
+        edge_type = edge_types[0] if edge_types else "CHILD_OF"
+        for depth in LARGEST_DEPTHS:
+            row = {"why": pick["why"], "degree": pick["degree"]}
+            if pick.get("node_bytes") is not None:
+                row["node_bytes"] = pick["node_bytes"]
+            if clock() - t0 > LARGEST_TOTAL_SECONDS:
+                row.update(record_id=pick["rid"], depth=depth, skipped=f"the check passed {LARGEST_TOTAL_SECONDS} s")
+            else:
+                try:
+                    row.update(largest_answer_read(fn, project_id, pick["nid"], pick["rid"], forms, depth, edge_type, limit, clock))
+                except Exception as exc:  # noqa: BLE001 - recorded, never decides passed
+                    row.update(record_id=pick["rid"], depth=depth, edge_type=edge_type, error=f"{type(exc).__name__}: {str(exc)[:200]}")
+            out["reads"].append(row)
+    out["total_ms"] = round((clock() - t0) * 1000.0, 1)
+    return out
+
+
 FLOW_READ = ("MATCH (a:FlowT)-[r]->(b:FlowT) RETURN a.record_id AS s, type(r) AS t, b.record_id AS e, r.flow_weight AS w")
 
 
@@ -4050,6 +4185,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"))
             except Exception as exc:  # noqa: BLE001
                 evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            try:  # ENC-TSK-T87-0S: the largest real answer of the reader's chunked node read; informative, read only
+                evidence["largest_answer_read"] = largest_answer_evidence(fn, "enceladus")
+            except Exception as exc:  # noqa: BLE001
+                evidence["largest_answer_read"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
         else:
             fn.health()
             import boto3
