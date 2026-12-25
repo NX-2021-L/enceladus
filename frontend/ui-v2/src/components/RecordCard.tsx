@@ -71,15 +71,25 @@ export function RecordCard({
   // ENC-FTR-151 AC-1: a card that is itself a link or button takes the copy control as a nested span[role=button].
   const nested = variant === 'selectable' || variant === 'feed' || Boolean(href || onSelect)
 
+  // Board E2: on phones the row starts with its record type, and the time is short ("12m").
+  const kind = recordType ? recordType.charAt(0).toUpperCase() + recordType.slice(1).toLowerCase() : ''
+  const [, time = timestamp, ago = ''] = timestamp?.match(/^(.*?)( ago)$/) ?? []
+
   const body =
     variant === 'feed' ? (
       <>
         <div className="ev2-rc__feed-top">
           <span className="ev2-rc__feed-ids">
+            {kind ? <span className="ev2-rc__feed-kind">{kind}</span> : null}
             <RecordId id={recordId} nested={nested} />
             {projectLabel ? <span className="ev2-rc__feed-project">{projectLabel}</span> : null}
           </span>
-          {timestamp ? <span className="ev2-rc__feed-time">{timestamp}</span> : null}
+          {time ? (
+            <span className="ev2-rc__feed-time">
+              {time}
+              {ago ? <span className="ev2-rc__feed-ago">{ago}</span> : null}
+            </span>
+          ) : null}
         </div>
         {title ? <div className="ev2-rc__feed-title">{title}</div> : null}
         {status || badges ? (

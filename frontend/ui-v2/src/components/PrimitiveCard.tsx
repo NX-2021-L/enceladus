@@ -2,6 +2,7 @@ import type { ReactNode } from 'react'
 import { RecordId } from './RecordId'
 import { StatusPill } from './StatusPill'
 import { MarkdownContent } from './MarkdownContent'
+import { usePhoneShell } from '../shell/phoneShell'
 
 /**
  * Shared card chrome for every primitive renderer. Void-emergent surface,
@@ -115,6 +116,9 @@ export function MetaRow({ label, children }: { label: string; children: ReactNod
  *  STORY / DESCRIPTION / EVIDENCE are distinct labeled sections in v3, not
  *  unlabeled prose). Dust, uppercase, mono-spaced label above the block. */
 export function SectionHeading({ children }: { children: ReactNode }) {
+  // Board E5: on phones a section starts with a plain heading, drawn by phonePage.css.
+  const phone = usePhoneShell()
+  if (phone) return <h2 className="ev2-pp__h">{children}</h2>
   return (
     <h4
       style={{

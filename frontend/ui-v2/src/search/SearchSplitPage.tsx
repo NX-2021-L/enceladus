@@ -118,6 +118,7 @@ export function SearchSplitPage({ search, actions, secondary, above, single, cla
   }, [phone, phoneOpen, setPageSearch])
   const phoneSearch: PhoneSearch | null = phone
     ? {
+        isOpen: phoneOpen,
         close: () => setPhoneOpen(false),
         rows: search.rows,
         sortOptions: search.sortOptions ?? [],

@@ -28,15 +28,15 @@ export function TaskPrimitive({ record }: { record: Task }) {
       chips={
         <>
           <PriorityChip priority={record.priority} />
-          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} />
+          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} checkedOut={checkedOut} />
           <CheckoutChip
             checkedOut={checkedOut}
             checkedOutBy={record.checked_out_by}
             checkedInBy={record.checked_in_by}
           />
-          <ComponentChips components={record.components} />
         </>
       }
+      tags={<ComponentChips components={record.components} />}
       mutation={{
         projectId: record.project_id,
         recordType: 'task',
@@ -52,6 +52,10 @@ export function TaskPrimitive({ record }: { record: Task }) {
         <>
           <SectionHeading>Description</SectionHeading>
           <Prose projectId={record.project_id}>{record.description}</Prose>
+        </>
+      }
+      details={
+        <>
           <MetaRow label="Assigned">{record.assigned_to ?? 'Unassigned'}</MetaRow>
           <MetaRow label="Checklist">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' }}>
