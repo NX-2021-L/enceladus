@@ -449,6 +449,12 @@ class StatementRunTests(unittest.TestCase):
         p6 = mock.patch.object(ops, "neighbour_cut_checks", lambda fn: [])  # ENC-ISS-A36: test_neighbour_cut_checks_a36.py runs them
         p6.start()
         self.addCleanup(p6.stop)
+        p7 = mock.patch.object(ops, "stamped_flow_weight_checks", lambda fn, forms: [])  # ENC-TSK-T87-0X: test_stamped_flow_weight_checks_t87_0x.py runs them
+        p7.start()
+        self.addCleanup(p7.stop)
+        p8 = mock.patch.object(ops, "stamped_lookup_cost_check", lambda fn, forms: {"name": "y", "ok": True, "required": False})
+        p8.start()
+        self.addCleanup(p8.stop)
 
     watermark_rows = [{"wm": 1234567890123, "lr": 1234567890123}]
     neighbor_tamper = None  # a function rows -> rows, to make the engine answer wrongly

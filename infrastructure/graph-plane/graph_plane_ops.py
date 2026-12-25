@@ -648,6 +648,8 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.extend(neighbour_cut_checks(fn))  # ENC-ISS-A36: the reader's neighbour and vector_search statements, run once for real
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
+        checks.extend(stamped_flow_weight_checks(fn, forms))  # ENC-TSK-T87-0X: the stamped texts that are live on gamma (ENC-TSK-T85-1B)
+        checks.append(stamped_lookup_cost_check(fn, forms))  # ENC-TSK-T87-0X: informative, 100 labelled rows against 25 unlabelled rows
         checks.append(_check(
             "path_search_depth_9", PATH_STATEMENT_DEPTH_9,
             lambda: fn.query(PATH_STATEMENT_DEPTH_9, {"from_id": "A", "to_id": "C", "project_id": "x"}),
@@ -1978,6 +1980,153 @@ def flow_weight_check(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
     try:
         fn.query("MATCH (n:FlowT) DETACH DELETE n")
     except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+# ENC-TSK-T87-0X: the STAMPED flow-weight texts that are live on gamma (ENC-TSK-T85-1B): reinforcement_stamped_cypher(label), belongs_to_stamped_cypher(label)
+# (both also with an empty label) and decay_stamped_cypher(edge_type), taken from falkordb_forms, never copied. On the scratch graph only.
+STAMPED_NODES = (
+    "CREATE (:Task {record_id: 'SCR-TSK-001'}), (:Task {record_id: 'SCR-TSK-002'}), (:Issue {record_id: 'SCR-ISS-001'}), "
+    "(:Misc {record_id: 'ZZZ-OTHER-001'}), (:Project {project_id: 'scr'})")
+STAMPED_EDGES = (
+    "MATCH (t1:Task {record_id: 'SCR-TSK-001'}), (t2:Task {record_id: 'SCR-TSK-002'}), (i1:Issue {record_id: 'SCR-ISS-001'}), "
+    "(u1:Misc {record_id: 'ZZZ-OTHER-001'}), (p:Project {project_id: 'scr'}) "
+    "CREATE (t1)-[:RELATES_TO]->(t2), (i1)-[:RELATES_TO]->(t2), (u1)-[:RELATES_TO]->(t2), (t1)-[:BELONGS_TO]->(p), (i1)-[:BELONGS_TO]->(p)")
+STAMPED_READ = ("MATCH (a)-[r]->(b) RETURN coalesce(a.record_id, a.project_id) AS s, type(r) AS t, coalesce(b.record_id, b.project_id) AS e, "
+                "r.flow_weight AS w, r.flow_cycle AS c")
+STAMPED_PARAMS = {"delta": 0.5, "mu": 0.1, "default": 1.0}
+STAMPED_FLOW = 2.0
+STAMPED_ROWS = (  # (src, rtype, dst, label named by the source id)
+    ("SCR-TSK-001", "RELATES_TO", "SCR-TSK-002"), ("SCR-ISS-001", "RELATES_TO", "SCR-TSK-002"), ("ZZZ-OTHER-001", "RELATES_TO", "SCR-TSK-002"),
+    ("SCR-TSK-001", "BELONGS_TO", "scr"), ("SCR-ISS-001", "BELONGS_TO", "scr"))
+
+
+def _stamped_statements(forms: Any, rows: Any = STAMPED_ROWS) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """The statements the reader sends for these rows, grouped as the reinforcement does: by relationship type (BELONGS_TO has its own text) and by the
+    label the source id names (forms.record_label; '' = the unlabelled text). Every text comes from falkordb_forms."""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for src, rtype, dst in rows:
+        label = forms.record_label(src)
+        groups.setdefault((rtype == "BELONGS_TO", label), []).append({"src": src, "rtype": rtype, "dst": dst, "flow": STAMPED_FLOW})
+    out = []
+    for (belongs, label), grp in sorted(groups.items()):
+        text = forms.belongs_to_stamped_cypher(label) if belongs else forms.reinforcement_stamped_cypher(label)
+        out.append((text, grp))
+    return out
+
+
+def stamped_flow_weight_checks(fn: GraphFunction, forms: Any) -> List[Dict[str, Any]]:
+    """Checks of the stamped texts with a read-back and the counters of the engine: the weight after the first run is the formula
+    default + delta * flow - mu * default and the edge carries the cycle; the SAME cycle again sets 0 properties; decay stamps an unstamped edge and leaves
+    a stamped one alone, and a second decay with the same cycle sets 0 properties."""
+    want = STAMPED_PARAMS["default"] + STAMPED_PARAMS["delta"] * STAMPED_FLOW - STAMPED_PARAMS["mu"] * STAMPED_PARAMS["default"]
+    decayed = STAMPED_PARAMS["default"] * (1 - STAMPED_PARAMS["mu"])
+
+    def run(cypher: str, params: Dict[str, Any]) -> int:
+        body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": cypher, "params": params})
+        return int((body.get("counters") or {}).get("properties_set") or 0)
+
+    def seed() -> None:
+        fn.query("MATCH (n) DETACH DELETE n")
+        fn.query(STAMPED_NODES)
+        fn.query(STAMPED_EDGES)
+
+    def state() -> Dict[str, Any]:
+        return {f"{r['s']}|{r['t']}|{r['e']}": {"w": r["w"], "c": r["c"]} for r in fn.query(STAMPED_READ)}
+
+    def close(a: Any, b: float) -> bool:
+        return isinstance(a, (int, float)) and abs(float(a) - b) < 1e-9
+
+    def reinforce(which: str) -> List[Dict[str, Any]]:
+        seed()
+        stmts = [(t, g) for t, g in _stamped_statements(forms) if (("BELONGS_TO" in t) == (which == "belongs"))]
+        first = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C1")) for t, g in stmts]
+        after_first = state()
+        second = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C1")) for t, g in stmts]
+        third = [run(t, dict(STAMPED_PARAMS, rows=g, cycle="C2")) for t, g in stmts]
+        return [{"statements": len(stmts), "first_properties_set": first, "second_same_cycle_properties_set": second, "next_cycle_properties_set": third,
+                 "weights": after_first}]
+
+    def expect_reinforce(which: str):
+        keys = [f"{s}|{t}|{e}" for s, t, e in STAMPED_ROWS if (t == "BELONGS_TO") == (which == "belongs")]
+
+        def check(rows: List[Dict[str, Any]]) -> bool:
+            r = rows[0]
+            w = r["weights"]
+            return (r["statements"] >= 2 and all(n > 0 for n in r["first_properties_set"])
+                    and all(close((w.get(k) or {}).get("w"), want) and (w.get(k) or {}).get("c") == "C1" for k in keys)
+                    and all(n == 0 for n in r["second_same_cycle_properties_set"])             # the same cycle changes nothing
+                    and all(n > 0 for n in r["next_cycle_properties_set"]))                    # another cycle does
+        return check
+
+    def decay() -> List[Dict[str, Any]]:
+        seed()
+        stmt = next(t for t, g in _stamped_statements(forms) if "BELONGS_TO" not in t and "(a:Task" in t)
+        run(stmt, dict(STAMPED_PARAMS, rows=[{"src": "SCR-TSK-001", "rtype": "RELATES_TO", "dst": "SCR-TSK-002", "flow": STAMPED_FLOW}], cycle="C1"))
+        decay_q = forms.decay_stamped_cypher("RELATES_TO")
+        first = run(decay_q, dict(STAMPED_PARAMS, cycle="C1"))
+        w1 = state()
+        second = run(decay_q, dict(STAMPED_PARAMS, cycle="C1"))
+        return [{"first_properties_set": first, "second_same_cycle_properties_set": second, "weights": w1}]
+
+    def expect_decay(rows: List[Dict[str, Any]]) -> bool:
+        r, w = rows[0], rows[0]["weights"]
+        return (close((w.get("SCR-TSK-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), want)                  # stamped this cycle: left alone
+                and close((w.get("SCR-ISS-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), decayed)           # unstamped: lowered
+                and close((w.get("ZZZ-OTHER-001|RELATES_TO|SCR-TSK-002") or {}).get("w"), decayed)
+                and (w.get("SCR-TSK-001|BELONGS_TO|scr") or {}).get("w") is None                           # another type: untouched
+                and r["first_properties_set"] > 0 and r["second_same_cycle_properties_set"] == 0)
+
+    out = [_check("stamped_reinforcement_by_label_formula_and_repeat_safe", forms.reinforcement_stamped_cypher("Task"),
+                  lambda: reinforce("reinforce"), expect_reinforce("reinforce")),
+           _check("stamped_belongs_to_by_label_formula_and_repeat_safe", forms.belongs_to_stamped_cypher("Task"),
+                  lambda: reinforce("belongs"), expect_reinforce("belongs")),
+           _check("stamped_decay_leaves_the_stamped_edge_and_lowers_the_unstamped_one", forms.decay_stamped_cypher("RELATES_TO"), decay, expect_decay)]
+    try:
+        fn.query("MATCH (n) DETACH DELETE n")
+    except Exception:  # noqa: BLE001 - the statement run's own cleanup deletes the whole scratch graph
+        pass
+    return out
+
+
+STAMPED_LOOKUP_NODES = 3000
+STAMPED_LOOKUP_LABELLED_ROWS = 100
+STAMPED_LOOKUP_UNLABELLED_ROWS = 25
+
+
+def stamped_lookup_cost_check(fn: GraphFunction, forms: Any) -> Dict[str, Any]:
+    """INFORMATIVE (required false): milliseconds per row of the stamped reinforcement text, 100 labelled rows (reinforcement_stamped_cypher('Task')) against
+    25 unlabelled rows (reinforcement_stamped_cypher('')), on a scratch graph of STAMPED_LOOKUP_NODES nodes with an ordinary index on the label's record_id.
+    The graph function has no EXPLAIN operation and gets none, so the plan is not read and nothing here passes or fails: the numbers say whether the unlabelled
+    text scans (about 79 ms a row on the live graph, ENC-TSK-T85-1B) and what the label gains."""
+    def timed(cypher: str, rows: int) -> float:
+        params = dict(STAMPED_PARAMS, rows=[{"src": f"S{i}", "rtype": "RELATES_TO", "dst": f"S{i + 1}", "flow": 1.0} for i in range(1, rows + 1)], cycle="L1")
+        t0 = time.perf_counter()
+        fn.query(cypher, params)
+        return (time.perf_counter() - t0) * 1000.0
+
+    def run() -> List[Dict[str, Any]]:
+        fn.query("MATCH (n:Task) DETACH DELETE n")
+        fn.query(f"UNWIND range(1, {STAMPED_LOOKUP_NODES}) AS i CREATE (:Task {{record_id: 'S' + toString(i)}})")
+        fn.query("UNWIND range(1, 200) AS i MATCH (a:Task {record_id: 'S' + toString(i)}), (b:Task {record_id: 'S' + toString(i + 1)}) CREATE (a)-[:RELATES_TO]->(b)")
+        try:
+            fn.query("CREATE INDEX FOR (n:Task) ON (n.record_id)")
+            index = "created"
+        except Exception as exc:  # noqa: BLE001 - an index that cannot be made is itself the finding
+            index = f"not created: {str(exc)[:120]}"
+        labelled = timed(forms.reinforcement_stamped_cypher("Task"), STAMPED_LOOKUP_LABELLED_ROWS)
+        unlabelled = timed(forms.reinforcement_stamped_cypher(""), STAMPED_LOOKUP_UNLABELLED_ROWS)
+        return [{"nodes": STAMPED_LOOKUP_NODES, "index": index, "plan": "not read: the graph function has no EXPLAIN operation",
+                 "labelled_rows": STAMPED_LOOKUP_LABELLED_ROWS, "labelled_ms": round(labelled, 1),
+                 "per_row_labelled_ms": round(labelled / STAMPED_LOOKUP_LABELLED_ROWS, 2),
+                 "unlabelled_rows": STAMPED_LOOKUP_UNLABELLED_ROWS, "unlabelled_ms": round(unlabelled, 1),
+                 "per_row_unlabelled_ms": round(unlabelled / STAMPED_LOOKUP_UNLABELLED_ROWS, 2)}]
+
+    out = _check("stamped_flow_weight_lookup_cost_informative", forms.reinforcement_stamped_cypher(""), run, lambda rows: bool(rows), required=False)
+    try:
+        fn.query("MATCH (n:Task) DETACH DELETE n")
+    except Exception:  # noqa: BLE001
         pass
     return out
 
