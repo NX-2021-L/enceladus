@@ -1776,7 +1776,11 @@ _REFRESH_MAX_ROWS_CALLS = 4  # 4 x 500 rows; more changes than that and the cont
 # function's limit is 60 s and the gateway in front of it answers at about 30 s (the slowest production request was
 # 29.0 s). Reads stop starting new calls when it is used up; one call already in flight can still take its socket
 # timeouts (connect + read below), and building the entries after the reads takes some CPU, hence the margin.
-_REQUEST_BUDGET_S = _env_number("FEED_CORPUS_REQUEST_BUDGET_S", 15.0)
+# ENC-TSK-V07: nine cold containers building at once (a Home load from an old web app that still asks nine questions) need
+# about 6,000 read units each on one project-type-index key = 54,000 units at 3,000 a second = 18 s of partition time.
+# 20 s covers that; more would break the worst-case rule of the gateway's 30 s (budget + connect 2 + read 4 + 3 s of
+# CPU for the entries must stay under 30, see test_the_worst_case_of_a_request_fits_inside_the_function_and_the_gateway_limit).
+_REQUEST_BUDGET_S = _env_number("FEED_CORPUS_REQUEST_BUDGET_S", 20.0)
 _CONNECT_TIMEOUT_S = 2
 _READ_TIMEOUT_S = 4
 _MAX_CALL_ATTEMPTS = 4  # time-outs, network errors and 5xx answers: tried at most this often (throttling: until the deadline)
