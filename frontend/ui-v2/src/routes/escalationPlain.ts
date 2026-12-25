@@ -32,13 +32,58 @@ export function askedOf(card: GateCard): string {
   return typeof type === 'string' && type !== '' ? `Apply ${words(type)} to ${target}.` : `Decide about ${target}.`
 }
 
+const quoted = (v: string | number | boolean) => (typeof v === 'boolean' ? (v ? 'yes' : 'no') : String(v))
+
+/** What the request itself does, by its kind; `known` are the fields these sentences already say. */
+function requestLines(card: Fields): { lines: string[]; known: string[] } {
+  const p = payloadOf(card)
+  const target = card.subject.record_id
+  const type = card.mutation_type
+  if (type === 'direct_state_override' && scalar(p.target_status)) {
+    return { lines: [`${target} is set to ${words(String(p.target_status))}, without the usual steps before it.`], known: ['target_status'] }
+  }
+  if (type === 'deploy_arc_change' && scalar(p.new_deploy_arc_type)) {
+    return { lines: [`From then on ${target} is closed by the rules of ${p.new_deploy_arc_type}.`], known: ['new_deploy_arc_type', 'current_deploy_arc_type'] }
+  }
+  if (type === 'delivery_lease' && scalar(p.repo)) {
+    const days = typeof p.ttl_days === 'number' ? p.ttl_days : 7
+    return {
+      lines: [
+        `${scalar(p.session_id) ? p.session_id : 'The session'} may deliver to ${p.repo} for at most ${days} ${days === 1 ? 'day' : 'days'}.`,
+        p.merge_when_green === true
+          ? 'It may merge when all checks pass, without asking you each time. Never into production.'
+          : 'It may not merge without asking you.',
+      ],
+      known: ['repo', 'session_id', 'ttl_days', 'merge_when_green'],
+    }
+  }
+  if (type === 'repo_add' && scalar(p.repo)) {
+    return {
+      lines: [
+        `The ${p.private === false ? 'public' : 'private'} repository ${p.repo} is created at GitHub, or taken as it is if it exists.`,
+        p.tied_to_other_people === true ? 'Agents may not read its code.' : 'Agents may read its code.',
+      ],
+      known: ['repo', 'private', 'tied_to_other_people'],
+    }
+  }
+  return { lines: [], known: [] }
+}
+
+/** "tomorrow at 9:00", "on Dec 26 at 9:00". */
+const inSentence = (at: string) => {
+  const [day = '', time = ''] = at.split(', ')
+  return `${/^(Today|Tomorrow|Yesterday)$/.test(day) ? day.toLowerCase() : `on ${day}`} at ${time}`
+}
+
 /** "What will happen", one line each, in the order it matters to the person who decides. */
 export function effectsOf(card: GateCard, now?: number): string[] {
   const out: string[] = []
   const calls = card.proposedCalls ?? []
   for (const c of calls) out.push(`${c.capability} runs once.`)
+  const { lines, known } = requestLines(card)
+  out.push(...lines)
   for (const [key, value] of Object.entries(payloadOf(card))) {
-    if (scalar(value)) out.push(`${words(key)}: ${typeof value === 'boolean' ? (value ? 'yes' : 'no') : value}`)
+    if (scalar(value) && !known.includes(key)) out.push(`The ${words(key)} is set to ${quoted(value)}.`)
   }
   // Never let a short list pass for the whole request.
   if (Object.values(payloadOf(card)).some((v) => v !== null && typeof v === 'object')) out.push('More is listed in the exact request below.')
@@ -48,7 +93,7 @@ export function effectsOf(card: GateCard, now?: number): string[] {
   if (card.state === 'pending' || card.state === 'snoozed') {
     const at = phoneTime(card.expiresAt, now)
     const end = { deny: 'it is denied', regenerate: 'it is asked again', auto_clear: 'it goes away' }[card.onExpire]
-    if (at && end) out.push(`Without an answer ${end}: ${at}.`)
+    if (at && end) out.push(`Without an answer ${end} ${inSentence(at)}.`)
   }
   return out
 }
