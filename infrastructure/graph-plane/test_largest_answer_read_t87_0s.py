@@ -156,10 +156,10 @@ class LargestAnswer(unittest.TestCase):
         self.assertNotEqual(r5[0].get("truncated_by"), "engine_timeout")
         self.assertEqual(r5[1]["truncated_by"], "engine_timeout")
         self.assertIn("walk_ms", r5[1])
-        self.assertEqual(r5[1]["reader_answer"], {"status": 503, "code": "GRAPH_UNAVAILABLE", "retryable": True})
+        self.assertEqual(r5[1]["reader_answer"], {"status": 422, "code": "QUERY_TIME_LIMIT_REACHED", "retryable": False})
         self.assertIn("time limit", r5[2]["skipped"])
         self.assertTrue(ev["depth5_stopped_after_engine_timeout"])
-        self.assertEqual(ev["reader_answer_on_engine_timeout"]["status"], 503)
+        self.assertEqual(ev["reader_answer_on_engine_timeout"]["status"], 422)
 
     def test_a_timeout_in_a_node_chunk_read_is_also_a_result(self):
         fn = FakeFn()
@@ -178,6 +178,30 @@ class LargestAnswer(unittest.TestCase):
         self.assertTrue(all("ids" in r for r in d2))
         self.assertTrue(all("free memory 0.2" in r["skipped"] and r["memory"] == {"used_memory_rss": 8_000, "total_system_memory": 10_000} for r in d5))
         self.assertEqual(sum(1 for c in fn.calls if c[0] == "MEMORY"), 3)                     # read before each depth-5 walk, never before depth 2
+
+    def test_a_timeout_of_the_call_is_an_error_and_not_an_engine_timeout(self):
+        fn = FakeFn()
+        fn.timeout_when = None
+        orig = fn.query
+
+        def slow(cypher, params=None, **kw):
+            if "*1..5]" in cypher:
+                raise RuntimeError("Read timeout on endpoint URL")
+            return orig(cypher, params, **kw)
+        fn.query = slow
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+        r5 = [r for r in ev["reads"] if r["depth"] == 5]
+        self.assertTrue(all("Read timeout" in r["error"] and r.get("truncated_by") != "engine_timeout" for r in r5))
+        self.assertFalse(ev["depth5_stopped_after_engine_timeout"])
+
+    def test_a_memory_number_of_0_is_not_measured_and_skips_the_depth_5_walk(self):
+        for mem in ({"used_memory_rss": 0, "total_system_memory": 10_000}, {"used_memory_rss": 2_000, "total_system_memory": 0}):
+            fn = FakeFn()
+            fn.mem = mem
+            ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+            d5 = [r for r in ev["reads"] if r["depth"] == 5]
+            self.assertTrue(all("not measured" in r["skipped"] for r in d5), mem)
+            self.assertTrue(all("ids" in r for r in ev["reads"] if r["depth"] == 2))
 
     def test_memory_not_readable_skips_the_depth_5_walk(self):
         fn = FakeFn()

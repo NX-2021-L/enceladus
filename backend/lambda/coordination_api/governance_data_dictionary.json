@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.61",
-  "updated_at": "2026-12-25T08:20:00Z",
-  "last_change_summary": "ENC-TSK-T87-0P: graph_query_api traversal and keyword search on the function engine read node ids then nodes in chunks (no embedding in any reply) and mark an answer over its size budget as truncated; a too-large result is answered as 422 RESULT_TOO_LARGE or RESULT_LIMIT_REACHED, retryable false.",
+  "version": "2026-12-24.62",
+  "updated_at": "2026-12-25T09:30:00Z",
+  "last_change_summary": "ENC-TSK-T87-0T: a statement the graph engine ends at its own time limit ('Query timed out', 10 s on gamma) is graph_repo.GraphQueryTimeLimit and graph_query_api answers it as status 422, code QUERY_TIME_LIMIT_REACHED, retryable false (hint: a smaller depth or a narrower filter); a timeout of the function call or of the network and every other function failure stay 503 GRAPH_UNAVAILABLE retryable true.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13520,6 +13520,11 @@
       "version": "2026-12-24.61",
       "date": "2026-12-25",
       "summary": "ENC-TSK-T87-0P: on the function-backed engine graph_query_api traversal and keyword search read node ids first and the nodes in chunks of 200 (a function reply no longer carries 256-float embeddings for every node), build the same nodes as before, read only as far as the answer is built, stop reading after 8 seconds, and mark an answer over 4,500,000 bytes (truncated_by size) or over the reading time (truncated_by time) as truncated. A GraphReplyTooLarge or GraphResultCapReached is answered as status 422 with error_envelope code RESULT_TOO_LARGE or RESULT_LIMIT_REACHED, retryable false, details search_type, cause and a hint to narrow depth or edge type, instead of 503 GRAPH_UNAVAILABLE. Neo4j statements and replies unchanged."
+    },
+    {
+      "version": "2026-12-24.62",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-T87-0T: graph_repo has its own error class, GraphQueryTimeLimit, for a statement the graph engine ends at its own time limit (the engine's text 'Query timed out'; Lambda's task timeout and a read timeout of the call do not count and stay GraphFunctionError). graph_query_api answers it as status 422 with error_envelope code QUERY_TIME_LIMIT_REACHED, retryable false, details search_type and cause and a hint to use a smaller depth or a narrower filter, because the graph is not down and the same request ends the same way each time; every other failure still answers 503 GRAPH_UNAVAILABLE, retryable true. The Neo4j path is unchanged: it sets no query time limit of its own (QUERY_TIMEOUT_SECONDS is defined and unused), so a query that runs too long ends at the server's transaction timeout, if one is set, or at the Lambda or API Gateway limit."
     }
   ]
 }

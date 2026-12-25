@@ -4513,6 +4513,17 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
                            "the same request will fail again.")
+    except _graph_repo.GraphQueryTimeLimit as exc:
+        # ENC-TSK-T87-0T: the engine ended the statement at its own time limit (10 s). The graph is up and the same request ends the same way each time,
+        # so it is not "unavailable, retry": a caller that obeys retry would repeat a long walk on the live graph. Neo4j path today: no time limit of
+        # its own is set here (QUERY_TIMEOUT_SECONDS is defined and unused), so a query that runs too long ends at the server's transaction timeout, if
+        # one is set (a driver error, answered by the generic handler below as 503 GRAPH_UNAVAILABLE), else at the Lambda or API Gateway time limit.
+        logger.warning("[WARNING] Graph query hit the engine's time limit: search_type=%s project_id=%s: %s", search_type, project_id, str(exc)[:200])
+        return _error(422, "The query ran into the engine's time limit: " + str(exc)[:300],
+                      code="QUERY_TIME_LIMIT_REACHED", retryable=False,
+                      search_type=search_type, cause=type(exc).__name__,
+                      hint="Use a smaller depth or a narrower filter (an edge_type or edge_types filter, a record_type, or a more specific query); "
+                           "the same request will end the same way.")
     except Exception:
         logger.exception("[ERROR] Graph query failed: search_type=%s project_id=%s", search_type, project_id)
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",

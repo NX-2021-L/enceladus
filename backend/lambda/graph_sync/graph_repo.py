@@ -787,6 +787,8 @@ class FunctionReadRepository(GraphRepository):
         if isinstance(body, dict) and body.get("error"):  # never an empty list for a refused or oversized read
             if body.get("error") == "reply_too_large":  # "payload size exceeded" is what the export reads to halve its page
                 raise GraphReplyTooLarge(f"graph function reply too large, payload size exceeded ({body.get('bytes')} bytes)")
+            if engine_time_limit(body.get("error")):
+                raise GraphQueryTimeLimit(f"the engine ended the statement at its time limit: {str(body.get('error'))[:200]}")
             raise GraphFunctionError(f"graph function error: {str(body.get('error'))[:300]}")
         header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
         rows = [dict(zip(header, row)) for row in body.get("rows") or []]
@@ -873,6 +875,18 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 class GraphReplyTooLarge(RuntimeError):
     """A function reply passed the size limit (the function says so, or Lambda refused the payload). Never a cut result."""
+
+
+class GraphQueryTimeLimit(RuntimeError):
+    """The ENGINE ended a statement at its own time limit (FalkorDB 'Query timed out', TIMEOUT_DEFAULT 10 s on gamma). Not a failure of the function or of
+    the network (those stay GraphFunctionError): the graph is up and the same statement ends the same way each time, so it is not retryable."""
+
+
+ENGINE_TIME_LIMIT_TEXT = "query timed out"      # the engine's own refusal; Lambda's "Task timed out after N seconds" and a botocore read timeout do not contain it
+
+
+def engine_time_limit(text: Any) -> bool:
+    return ENGINE_TIME_LIMIT_TEXT in str(text).lower()
 
 
 class GraphFunctionError(RuntimeError):
@@ -1027,11 +1041,15 @@ class FunctionEngine:
             text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
             if "payload size exceeded" in text.lower() or "response size" in text.lower():  # Lambda's own limit, not a name of ours
                 raise GraphReplyTooLarge(f"graph function reply passed the invoke limit: {text[:200]}")
+            if engine_time_limit(text):
+                raise GraphQueryTimeLimit(f"the engine ended the statement at its time limit: {text[:200]}")
             raise GraphFunctionError(f"graph function error: {text[:300]}")
         body = json.loads(raw)
         if isinstance(body, dict) and body.get("error"):
             if body.get("error") == "reply_too_large":
                 raise GraphReplyTooLarge(f"graph function reply too large ({body.get('bytes')} bytes); use a smaller page")
+            if engine_time_limit(body.get("error")):
+                raise GraphQueryTimeLimit(f"the engine ended the statement at its time limit: {str(body.get('error'))[:200]}")
             raise GraphFunctionError(f"graph function error: {str(body.get('error'))[:300]} "
                                      f"(statement {body.get('failed_index')})" if "failed_index" in body else
                                      f"graph function error: {str(body.get('error'))[:300]}")

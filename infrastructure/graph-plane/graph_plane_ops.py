@@ -1447,9 +1447,9 @@ LARGEST_DEPTHS = (2, 5)                 # the reader's default depth (params.get
 LARGEST_TOTAL_SECONDS = 900.0           # the whole check: later reads are skipped (and said so) after this
 LARGEST_PAUSE_SECONDS = 3.0             # between two walks: the graph is LIVE, a waiting write must get through (the dual-write sink gives up after about 2 s)
 LARGEST_MIN_FREE_SHARE = 0.30           # before a depth-5 walk: below this free share of the function's memory the walk is skipped, with the numbers
-# What the reader answers today when the engine ends a statement after its 10 s (TIMEOUT_DEFAULT): the function replies with an error, graph_repo raises
-# GraphFunctionError, _handle_search's generic handler answers 503 GRAPH_UNAVAILABLE retryable true (only GraphReplyTooLarge and GraphResultCapReached are 422).
-LARGEST_READER_ON_ENGINE_TIMEOUT = {"status": 503, "code": "GRAPH_UNAVAILABLE", "retryable": True}
+# What the reader answers when the engine ends a statement after its 10 s (TIMEOUT_DEFAULT): the function replies with the engine's "Query timed out",
+# graph_repo raises GraphQueryTimeLimit (ENC-TSK-T87-0T) and _handle_search answers 422 QUERY_TIME_LIMIT_REACHED, retryable false.
+LARGEST_READER_ON_ENGINE_TIMEOUT = {"status": 422, "code": "QUERY_TIME_LIMIT_REACHED", "retryable": False}
 LARGEST_DEGREE_READ = ("MATCH (n)-[r]-() WHERE n.project_id = $pid RETURN id(n) AS nid, n.record_id AS rid, count(r) AS deg")
 LARGEST_NODE_PAGE = "MATCH (n) WHERE n.project_id = $pid AND id(n) >= $after RETURN id(n) AS nid, n ORDER BY nid LIMIT $page"
 LARGEST_EDGE_TYPES = "MATCH (n)-[r]-() WHERE id(n) = $nid RETURN type(r) AS t, count(r) AS c ORDER BY c DESC"
@@ -1465,9 +1465,9 @@ def largest_traversal_statement(edge_type: str, depth: int) -> str:
 
 
 def _is_engine_timeout(exc: BaseException) -> bool:
-    """The engine ended a statement at its own time limit (FalkorDB: 'Query timed out'; the function passes the text on)."""
-    text = str(exc).lower()
-    return "timed out" in text or "timeout" in text
+    """The engine ended a statement at its own time limit (FalkorDB: 'Query timed out'; the function passes the text on). A timeout of the call
+    or of the network is not one: it stays an error."""
+    return "query timed out" in str(exc).lower()          # the engine's own text, as graph_repo.engine_time_limit reads it
 
 
 def _node_answer_bytes(cell: Any) -> int:
@@ -1604,13 +1604,18 @@ def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Calla
                     continue
                 try:
                     mem = fn.memory()
-                    free = 1.0 - (mem["used_memory_rss"] / mem["total_system_memory"]) if mem.get("total_system_memory") else None
+                    # GraphFunction.memory turns a number the engine did not give into 0: 0 is "not measured", never "100 percent free"
+                    free = (1.0 - (mem["used_memory_rss"] / mem["total_system_memory"])
+                            if mem.get("total_system_memory") and mem.get("used_memory_rss") else None)
                 except Exception as exc:  # noqa: BLE001 - without the number the walk is not started
                     row["skipped"] = f"memory not read: {type(exc).__name__}: {str(exc)[:150]}"
                     continue
                 row["memory"] = {k: mem.get(k) for k in ("used_memory_rss", "total_system_memory")}
-                if free is None or free < LARGEST_MIN_FREE_SHARE:
-                    row["skipped"] = f"free memory {None if free is None else round(free, 4)} below {LARGEST_MIN_FREE_SHARE}"
+                if free is None:
+                    row["skipped"] = "memory not measured (used_memory_rss or total_system_memory reads 0)"
+                    continue
+                if free < LARGEST_MIN_FREE_SHARE:
+                    row["skipped"] = f"free memory {round(free, 4)} below {LARGEST_MIN_FREE_SHARE}"
                     continue
             if walked and pause > 0:
                 sleep(pause)
