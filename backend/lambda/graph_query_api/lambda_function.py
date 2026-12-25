@@ -608,6 +608,93 @@ def _has_enceladus_id_token(event: Dict) -> bool:
     return any(part.startswith("enceladus_id_token=") for part in cookie_parts)
 
 
+def _cookie_token(event: Dict) -> str:
+    """The enceladus_id_token cookie value (header or APIGW v2 array), or ''."""
+    headers = event.get("headers") or {}
+    parts = [p.strip() for p in (headers.get("cookie") or headers.get("Cookie") or "").split(";") if p.strip()]
+    event_cookies = event.get("cookies") or []
+    if isinstance(event_cookies, list):
+        parts.extend(p.strip() for p in event_cookies if isinstance(p, str) and p.strip())
+    elif isinstance(event_cookies, str) and event_cookies.strip():
+        parts.append(event_cookies.strip())
+    for part in parts:
+        if part.startswith("enceladus_id_token="):
+            return part[len("enceladus_id_token="):].strip()
+    return ""
+
+
+def _verify_cognito_token(token: str) -> Dict[str, Any]:
+    """Claims of a sign-in token that _decode_pool_token accepts and whose issuer is this user pool, or ValueError."""
+    claims = _decode_pool_token(token)
+    from enceladus_shared import auth as _shared_auth  # importable: _decode_pool_token has just used it
+
+    pool = _shared_auth.COGNITO_USER_POOL_ID
+    if claims.get("iss") != "https://cognito-idp.%s.amazonaws.com/%s" % (pool.split("_", 1)[0], pool):
+        raise ValueError("token issuer is not this user pool")
+    return claims
+
+
+def _decode_pool_token(token: str) -> Dict[str, Any]:
+    """Verify a sign-in token against the user pool's published keys and return its claims, or raise ValueError.
+
+    Two token kinds are accepted, both signed by this pool's keys and unexpired: the ID token the web app sends in the
+    enceladus_id_token cookie (audience = this app client, the check the feed function and the shared layer make), and an
+    access token issued to this same app client (token_use access, client_id = this app client). Anything else is refused,
+    and so is every request when the pool settings are missing or the key set cannot be fetched (the answer is 401)."""
+    if not token:
+        raise ValueError("no token")
+    try:
+        from enceladus_shared import auth as _shared_auth
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("token check unavailable") from exc
+    if not (_shared_auth.COGNITO_USER_POOL_ID and _shared_auth.COGNITO_CLIENT_ID):
+        raise ValueError("token check not configured")
+    try:
+        claims = _shared_auth._verify_token(token)
+        if "exp" not in claims:
+            raise ValueError("token has no expiry")
+        return claims
+    except ValueError as id_token_error:
+        # an access token carries no audience: same keys, same signature and expiry checks, then the client must be ours
+        try:
+            import jwt as _jwt  # PyJWT from this function's requirements; _verify_token above already refused if it is missing
+
+            header = _jwt.get_unverified_header(token)
+            if header.get("alg") != "RS256":
+                raise ValueError("unexpected token algorithm")
+            key = _shared_auth._get_jwks().get(header.get("kid"))
+            if key is None:
+                raise ValueError("unknown key id")
+            claims = _jwt.decode(token, key, algorithms=["RS256"], options={"verify_exp": True, "verify_aud": False, "require": ["exp"]})
+        except Exception:  # noqa: BLE001 - network, key or signature failure: refuse, with the first reason
+            raise id_token_error
+        if claims.get("token_use") == "access" and claims.get("client_id") == _shared_auth.COGNITO_CLIENT_ID:
+            return claims
+        raise id_token_error
+    except Exception as exc:  # noqa: BLE001 - e.g. the key set could not be fetched (network error)
+        raise ValueError("token check failed: %s" % type(exc).__name__) from exc
+
+
+def _verified_claims(event: Dict) -> Optional[Dict[str, Any]]:
+    """Verified claims of the request's cookie or bearer token, or None. Never raises."""
+    candidates = []
+    cookie = _cookie_token(event)
+    if cookie:
+        candidates.append(cookie)
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    auth_header = headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        candidates.append(auth_header[len("Bearer "):].strip())
+    for token in candidates:
+        try:
+            return _verify_cognito_token(token)
+        except ValueError as exc:
+            logger.warning("[WARNING] sign-in token refused: %s", str(exc)[:120])
+        except Exception:  # noqa: BLE001
+            logger.warning("[WARNING] sign-in token refused: check failed", exc_info=True)
+    return None
+
+
 def _authenticate(event: Dict) -> Optional[str]:
     """Validate auth. Returns error message or None if authenticated."""
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
@@ -621,13 +708,9 @@ def _authenticate(event: Dict) -> Optional[str]:
         if internal_key.strip() in valid_keys:
             return None
 
-    # Cognito session cookie — APIGW HTTP API v2 may pass cookies via event.cookies[].
-    if _has_enceladus_id_token(event):
-        return None
-
-    # Check Authorization header
-    auth_header = headers.get("authorization", "")
-    if auth_header.startswith("Bearer "):
+    # Cognito token: the enceladus_id_token cookie (APIGW HTTP API v2 may pass it via event.cookies[]) or a bearer token,
+    # verified against the user pool's keys (ENC-TSK-U99).
+    if _verified_claims(event) is not None:
         return None
 
     return "Authentication required"
@@ -4066,30 +4149,6 @@ def _extract_egress_token(headers: Dict[str, str]) -> str:
     return ""
 
 
-def _decode_jwt_claims(token: str) -> Dict[str, Any]:
-    """Best-effort decode of a JWT payload segment.
-
-    Signature verification is delegated to the API Gateway JWT authorizer
-    (ENC-FTR-074 Ph2 / ENC-TSK-I80) — this only reads the governed tier claim
-    for egress gating on the gamma research plane, mirroring the existing
-    in-Lambda auth posture where cryptographic validation is performed at the
-    edge. Returns an empty dict on any malformed input.
-    """
-    try:
-        segments = token.split(".")
-        if len(segments) < 2:
-            return {}
-        import base64
-
-        payload = segments[1]
-        payload += "=" * (-len(payload) % 4)
-        decoded = base64.urlsafe_b64decode(payload.encode("utf-8"))
-        claims = json.loads(decoded.decode("utf-8"))
-        return claims if isinstance(claims, dict) else {}
-    except Exception:
-        return {}
-
-
 def _egress_jwt_claims(event: Dict) -> Dict[str, Any]:
     """Resolve verified JWT claims, preferring authorizer-injected context."""
     request_context = event.get("requestContext") or {}
@@ -4099,10 +4158,13 @@ def _egress_jwt_claims(event: Dict) -> Dict[str, Any]:
     if isinstance(claims, dict) and claims:
         return claims
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    token = _extract_egress_token(headers)
+    token = _extract_egress_token(headers) or _cookie_token(event)
     if not token:
         return {}
-    return _decode_jwt_claims(token)
+    try:
+        return _verify_cognito_token(token)  # ENC-TSK-U99: claims come from the verified token
+    except ValueError:
+        return {}
 
 
 def _authorize_embedding_egress(event: Dict) -> Optional[str]:

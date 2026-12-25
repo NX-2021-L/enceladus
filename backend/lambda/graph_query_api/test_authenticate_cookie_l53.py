@@ -13,6 +13,14 @@ import lambda_function as lf  # noqa: E402
 
 
 class TestAuthenticateCookieParity(unittest.TestCase):
+    """The cookie and bearer forms are parsed here; the token inside is verified (ENC-TSK-U99), so the verifier is stubbed
+    in this class (the signature checks are in test_authenticate_verified_u99)."""
+
+    def setUp(self):
+        p = patch.object(lf, "_verify_cognito_token", lambda t: {"sub": "u"} if t == "abc123" else (_ for _ in ()).throw(ValueError("bad")))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_event_cookies_array_authenticates(self):
         event = {
             "headers": {},
