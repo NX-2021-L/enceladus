@@ -171,6 +171,12 @@
 .ev2-bubble__pill--long .ev2-bubble__pilltext {
   max-width: none;
 }
+/* ENC-TSK-U98: below 375px the search button would otherwise touch the bubble's edge. */
+@media (max-width: 23.4rem) {
+  .ev2-bubble__slot .ev2-bubble__pill--long {
+    padding-inline: var(--space-2);
+  }
+}
 /* Back keeps its word while there is room: a word that does not fit wraps below the button's own height. */
 .ev2-bubble__back {
   flex: 0 1 auto;
