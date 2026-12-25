@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.45",
-  "updated_at": "2026-12-24T23:59:00Z",
-  "last_change_summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours. ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default.",
+  "version": "2026-12-24.48",
+  "updated_at": "2026-12-25T00:51:00Z",
+  "last_change_summary": "ENC-TSK-T87-0H (ENC-PLN-111 W2.5): neo4j_backup gains a read_compare mode (event keys mode, event_time and optional statements; gamma only, refused before any connection elsewhere, always reads Neo4j in read transactions, statements by id from the shipped list, never text from the event): it writes a digest document, never rows, under <backup prefix>read-compare/<run id>/neo4j.json (run id = first 32 hex of the sha256 of event_time) and then read-compare/latest.json. A second target on the existing gamma rule Neo4jBackupSecondSchedule starts it with the rule's firing time (input transformer; no new permission). graph_plane_ops gains the command read-compare: it reads those two objects from S3 (size and sha256 checked, refused when older than 30 hours), runs the same statements on FalkorDB through the graph function, read only, and compares by one canonical form; the evidence names only record keys and field names.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3716,7 +3716,7 @@
         "required_checks": {
           "type": "array",
           "item_type": "string",
-          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it.",
+          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it. An agent may name the list in component.propose, also on a manifest create change; a set_claims change refuses it (ENC-TSK-U84).",
           "usage_guidance": "Set it only where the repository has the workflow, and run that workflow on every pull request (no path filter), or tasks of the component cannot advance once the check enforces.",
           "example": [
             "NX-2021-L/intelligence:.github/workflows/design-fidelity.yml"
@@ -13450,6 +13450,16 @@
       "version": "2026-12-24.45",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours. ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default."
+    },
+    {
+      "version": "2026-12-24.47",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U84 (ENC-ISS-A22): component.propose lists and forwards required_checks; a manifest create change keeps it, checked like a single proposal; a set_claims change that carries it is refused by name; the proposal review page and the queue show the list."
+    },
+    {
+      "version": "2026-12-24.48",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0H (ENC-PLN-111 W2.5): neo4j_backup gains a read_compare mode (event keys mode, event_time and optional statements; gamma only, refused before any connection elsewhere, always reads Neo4j in read transactions, statements by id from the shipped list, never text from the event): it writes a digest document, never rows, under <backup prefix>read-compare/<run id>/neo4j.json (run id = first 32 hex of the sha256 of event_time) and then read-compare/latest.json. A second target on the existing gamma rule Neo4jBackupSecondSchedule starts it with the rule's firing time (input transformer; no new permission). graph_plane_ops gains the command read-compare: it reads those two objects from S3 (size and sha256 checked, refused when older than 30 hours), runs the same statements on FalkorDB through the graph function, read only, and compares by one canonical form; the evidence names only record keys and field names."
     }
   ]
 }

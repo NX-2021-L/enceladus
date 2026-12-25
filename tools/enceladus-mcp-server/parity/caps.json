@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T20:10:20Z",
+  "generatedAt": "2026-12-24T23:15:07Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -1188,6 +1188,13 @@
               "type": "string"
             },
             "description": "Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."
+          },
+          "required_checks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Each is owner/repo:.github/workflows/name.yml, at most 10. io's approval decides the list."
           },
           "proposal_type": {
             "type": "string",

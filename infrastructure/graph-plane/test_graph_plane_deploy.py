@@ -673,7 +673,7 @@ class OpsPartRoutingTests(unittest.TestCase):
             self.assertIn(name, self.inputs)
             self.assertFalse(self.inputs[name]["required"], name)
         self.assertIn("ops", self.inputs["part"]["options"])
-        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export"])
+        self.assertEqual(self.inputs["command"]["options"], ["probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare"])
         self.assertEqual(self.inputs["confirm_graph"]["default"], "")
         self.assertIs(self.inputs["trial"]["default"], False)
         self.assertEqual(self.inputs["trial"]["type"], "boolean")
