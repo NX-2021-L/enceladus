@@ -190,6 +190,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
       const full = total > 0 && closed === total
       expect(pie.getAttribute('data-complete')).toBe(full ? 'true' : null)
       if (closed === 0) expect(wedge).toBeNull()
+      else if (full) expect(wedge?.hasAttribute('stroke-dasharray')).toBe(false)
       else {
         expect(wedge?.getAttribute('pathLength')).toBe('100')
         const [dash, rest] = (wedge?.getAttribute('stroke-dasharray') as string).split(' ').map(Number) as [number, number]

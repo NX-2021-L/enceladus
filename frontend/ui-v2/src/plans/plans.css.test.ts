@@ -201,6 +201,10 @@ describe('plans.css row weight (DOC-EF1B4457188F P-1, P-2, P-3, section 7)', () 
     expect(widthRule('.pl-wave .pl-toggle', 'flex', 559)).toBe('0 1 auto')
     expect(widthRule('.pl-wave .pl-toggle', 'flex', 560)).toBe('none')
     expect(rule('.pl-wave .pl-wtag')['text-overflow']).toBe('ellipsis')
+    // widthRule reads the base rules first, whatever their place; the browser goes by place. So the narrow rule must stand first.
+    const places = [...stripped.matchAll(/\.pl-wave \.pl-toggle \{ flex: ([^;}]+)/g)]
+    expect(places.map((m) => (m[1] as string).trim())).toEqual(['0 1 auto', 'none'])
+    expect((places[0] as RegExpMatchArray).index).toBeLessThan(stripped.indexOf('@container (min-width: 560px)'))
   })
 
   it('keeps the dashed wait line for a task not yet checked out (io: "keep dotted line for not started")', () => {
