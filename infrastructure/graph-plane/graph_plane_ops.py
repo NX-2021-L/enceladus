@@ -1445,6 +1445,11 @@ LARGEST_ANSWER_MAX_BYTES = 4_500_000    # lambda_function.NODE_ANSWER_MAX_BYTES
 LARGEST_READ_MAX_SECONDS = 8.0          # lambda_function.NODE_READ_MAX_SECONDS
 LARGEST_DEPTHS = (2, 5)                 # the reader's default depth (params.get("depth", 2)) and its MAX_DEPTH
 LARGEST_TOTAL_SECONDS = 900.0           # the whole check: later reads are skipped (and said so) after this
+LARGEST_PAUSE_SECONDS = 3.0             # between two walks: the graph is LIVE, a waiting write must get through (the dual-write sink gives up after about 2 s)
+LARGEST_MIN_FREE_SHARE = 0.30           # before a depth-5 walk: below this free share of the function's memory the walk is skipped, with the numbers
+# What the reader answers today when the engine ends a statement after its 10 s (TIMEOUT_DEFAULT): the function replies with an error, graph_repo raises
+# GraphFunctionError, _handle_search's generic handler answers 503 GRAPH_UNAVAILABLE retryable true (only GraphReplyTooLarge and GraphResultCapReached are 422).
+LARGEST_READER_ON_ENGINE_TIMEOUT = {"status": 503, "code": "GRAPH_UNAVAILABLE", "retryable": True}
 LARGEST_DEGREE_READ = ("MATCH (n)-[r]-() WHERE n.project_id = $pid RETURN id(n) AS nid, n.record_id AS rid, count(r) AS deg")
 LARGEST_NODE_PAGE = "MATCH (n) WHERE n.project_id = $pid AND id(n) >= $after RETURN id(n) AS nid, n ORDER BY nid LIMIT $page"
 LARGEST_EDGE_TYPES = "MATCH (n)-[r]-() WHERE id(n) = $nid RETURN type(r) AS t, count(r) AS c ORDER BY c DESC"
@@ -1457,6 +1462,12 @@ def largest_traversal_statement(edge_type: str, depth: int) -> str:
     return (f"MATCH path = (start)-[:{edge_type}*1..{int(depth)}]-(related) "
             "WHERE start.record_id = $record_id AND start.project_id = $project_id "
             "UNWIND nodes(path) AS n RETURN DISTINCT n")
+
+
+def _is_engine_timeout(exc: BaseException) -> bool:
+    """The engine ended a statement at its own time limit (FalkorDB: 'Query timed out'; the function passes the text on)."""
+    text = str(exc).lower()
+    return "timed out" in text or "timeout" in text
 
 
 def _node_answer_bytes(cell: Any) -> int:
@@ -1507,7 +1518,14 @@ def largest_answer_read(fn: Any, project_id: str, nid: int, rid: str, forms: Any
     t0 = clock()
     out: Dict[str, Any] = {"record_id": rid, "depth": depth, "edge_type": edge_type}
     stmt = forms.traversal_ids_cypher(largest_traversal_statement(edge_type, depth), limited=True)
-    ids = list(dict.fromkeys(r["nid"] for r in fn.query(stmt, {"record_id": rid, "project_id": project_id, "limit": limit})))
+    try:
+        ids = list(dict.fromkeys(r["nid"] for r in fn.query(stmt, {"record_id": rid, "project_id": project_id, "limit": limit})))
+    except Exception as exc:  # noqa: BLE001
+        if not _is_engine_timeout(exc):
+            raise
+        out.update(truncated_by="engine_timeout", walk_ms=round((clock() - t0) * 1000.0, 1), total_ms=round((clock() - t0) * 1000.0, 1),
+                   error=f"{type(exc).__name__}: {str(exc)[:200]}", reader_answer=dict(LARGEST_READER_ON_ENGINE_TIMEOUT))
+        return out
     walk_ms = round((clock() - t0) * 1000.0, 1)
     out.update(ids=len(ids), walk_ms=walk_ms, limit=limit, limit_reached=len(ids) >= limit)
     deadline = clock() + LARGEST_READ_MAX_SECONDS
@@ -1521,7 +1539,15 @@ def largest_answer_read(fn: Any, project_id: str, nid: int, rid: str, forms: Any
         chunk = ids[pos:pos + LARGEST_NODE_FETCH_CHUNK]
         pos += len(chunk)
         chunks += 1
-        rows = fn.query(forms.NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk})
+        try:
+            rows = fn.query(forms.NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk})
+        except Exception as exc:  # noqa: BLE001
+            if not _is_engine_timeout(exc):
+                raise
+            truncated = "engine_timeout"
+            out["reader_answer"] = dict(LARGEST_READER_ON_ENGINE_TIMEOUT)
+            out["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            break
         max_reply = max(max_reply, len(_json.dumps(rows, default=str)))      # the function reply, the vector included
         for r in rows:
             b = _node_answer_bytes(r["n"])
@@ -1535,32 +1561,72 @@ def largest_answer_read(fn: Any, project_id: str, nid: int, rid: str, forms: Any
     return out
 
 
-def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
-    """The three nodes, each at the reader's default depth and at its maximum depth, with the node's most common edge type."""
+def largest_answer_evidence(fn: Any, project_id: str = "enceladus", clock: Callable[[], float] = time.monotonic,
+                            sleep: Callable[[float], None] = time.sleep, pause_s: Optional[float] = None,
+                            now: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+    """The three nodes at the reader's default depth first, then at its maximum depth, the median node first and the best connected last (the walks run
+    on the LIVE graph: a long read holds it and a write may have to wait). A pause between two walks; before each depth-5 walk the function's memory is
+    read and below 30 percent free the walk is skipped with the numbers; after the first walk that hits the engine's time limit the remaining depth-5
+    walks are skipped and it is said. The evidence carries the start and the end time of the whole check (UTC) so the dual-write failure lines and the
+    errors of graph sync can be counted for exactly that window."""
+    import datetime as _dt
+
     graph_repo = _seam_modules()[0]
     forms = _falkordb_forms()
+    now = now or (lambda: _dt.datetime.now(_dt.timezone.utc))
+    pause = LARGEST_PAUSE_SECONDS if pause_s is None else pause_s
+    started = now()
     t0 = clock()
     limit = int(graph_repo.DEFAULT_RESULT_CAP) - 1                       # the reader's limit one row below the engine's cap
     picked = largest_answer_pick(fn, project_id)
+    order = {"median_degree": 0, "most_property_bytes": 1, "best_connected": 2}
+    picks = sorted(picked["picks"], key=lambda p: order.get(p["why"], 1))
     out: Dict[str, Any] = {"project_id": project_id, "chunk": LARGEST_NODE_FETCH_CHUNK, "max_bytes": LARGEST_ANSWER_MAX_BYTES,
                            "max_read_seconds": LARGEST_READ_MAX_SECONDS, "nodes_with_edges": picked["nodes_with_edges"],
-                           "node_pages_read": picked["node_pages_read"], "reads": []}
-    for pick in picked["picks"]:
-        edge_types = [str(r["t"]) for r in fn.query(LARGEST_EDGE_TYPES, {"nid": pick["nid"]})]
-        edge_type = edge_types[0] if edge_types else "CHILD_OF"
-        for depth in LARGEST_DEPTHS:
-            row = {"why": pick["why"], "degree": pick["degree"]}
+                           "node_pages_read": picked["node_pages_read"], "pause_s": pause, "min_free_memory_share": LARGEST_MIN_FREE_SHARE,
+                           "reader_answer_on_engine_timeout": dict(LARGEST_READER_ON_ENGINE_TIMEOUT),
+                           "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "reads": []}
+    edge_of: Dict[int, str] = {}
+    timed_out_at_depth5 = False
+    walked = 0
+    for depth in LARGEST_DEPTHS:
+        for pick in picks:
+            row: Dict[str, Any] = {"why": pick["why"], "degree": pick["degree"], "record_id": pick["rid"], "depth": depth}
             if pick.get("node_bytes") is not None:
                 row["node_bytes"] = pick["node_bytes"]
-            if clock() - t0 > LARGEST_TOTAL_SECONDS:
-                row.update(record_id=pick["rid"], depth=depth, skipped=f"the check passed {LARGEST_TOTAL_SECONDS} s")
-            else:
-                try:
-                    row.update(largest_answer_read(fn, project_id, pick["nid"], pick["rid"], forms, depth, edge_type, limit, clock))
-                except Exception as exc:  # noqa: BLE001 - recorded, never decides passed
-                    row.update(record_id=pick["rid"], depth=depth, edge_type=edge_type, error=f"{type(exc).__name__}: {str(exc)[:200]}")
             out["reads"].append(row)
+            if clock() - t0 > LARGEST_TOTAL_SECONDS:
+                row["skipped"] = f"the check passed {LARGEST_TOTAL_SECONDS} s"
+                continue
+            if depth == max(LARGEST_DEPTHS):
+                if timed_out_at_depth5:
+                    row["skipped"] = "an earlier depth-5 walk hit the engine's time limit"
+                    continue
+                try:
+                    mem = fn.memory()
+                    free = 1.0 - (mem["used_memory_rss"] / mem["total_system_memory"]) if mem.get("total_system_memory") else None
+                except Exception as exc:  # noqa: BLE001 - without the number the walk is not started
+                    row["skipped"] = f"memory not read: {type(exc).__name__}: {str(exc)[:150]}"
+                    continue
+                row["memory"] = {k: mem.get(k) for k in ("used_memory_rss", "total_system_memory")}
+                if free is None or free < LARGEST_MIN_FREE_SHARE:
+                    row["skipped"] = f"free memory {None if free is None else round(free, 4)} below {LARGEST_MIN_FREE_SHARE}"
+                    continue
+            if walked and pause > 0:
+                sleep(pause)
+            walked += 1
+            try:
+                if pick["nid"] not in edge_of:
+                    types = [str(r["t"]) for r in fn.query(LARGEST_EDGE_TYPES, {"nid": pick["nid"]})]
+                    edge_of[pick["nid"]] = types[0] if types else "CHILD_OF"
+                row.update(largest_answer_read(fn, project_id, pick["nid"], pick["rid"], forms, depth, edge_of[pick["nid"]], limit, clock))
+            except Exception as exc:  # noqa: BLE001 - recorded, never decides passed
+                row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            if depth == max(LARGEST_DEPTHS) and row.get("truncated_by") == "engine_timeout":
+                timed_out_at_depth5 = True
+    out["depth5_stopped_after_engine_timeout"] = timed_out_at_depth5
     out["total_ms"] = round((clock() - t0) * 1000.0, 1)
+    out["ended_at"] = now().strftime("%Y-%m-%dT%H:%M:%SZ")
     return out
 
 

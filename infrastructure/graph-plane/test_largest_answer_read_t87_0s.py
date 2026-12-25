@@ -22,12 +22,20 @@ class FakeFn:
         self.deg[1] = n - 1
         self.deg[3] = 5
         self.calls, self.max_rows, self.fail_on = [], 0, None
+        self.mem = {"used_memory_rss": 2_000, "total_system_memory": 10_000}
+        self.timeout_when = None            # a function(cypher, params) -> bool: that statement times out
+
+    def memory(self):
+        self.calls.append(("MEMORY", {}))
+        return dict(self.mem)
 
     def query(self, cypher, params=None, **kw):
         params = dict(params or {})
         self.calls.append((cypher, params))
         if self.fail_on and self.fail_on in cypher:
             raise RuntimeError("engine said no")
+        if self.timeout_when and self.timeout_when(cypher, params):
+            raise RuntimeError("graph function error: Query timed out")
         if cypher == ops.LARGEST_DEGREE_READ:
             rows = [{"nid": i, "rid": n["properties"]["record_id"], "deg": self.deg[i]} for i, n in self.nodes.items()]
         elif cypher == ops.LARGEST_NODE_PAGE:
@@ -56,7 +64,7 @@ class LargestAnswer(unittest.TestCase):
 
     def test_the_answer_is_read_in_chunks_of_the_readers_size_and_counts_bytes_without_the_vector(self):
         fn = FakeFn()
-        ev = ops.largest_answer_evidence(fn)
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
         r = next(x for x in ev["reads"] if x["why"] == "best_connected" and x["depth"] == 2)
         self.assertEqual((r["ids"], r["chunks"], r["nodes_read"], r["truncated_by"], r["edge_type"]), (450, 3, 450, "none", "RELATES_TO"))
         self.assertLess(r["answer_bytes"], 450 * 300 + 5100)                                  # a vector would be 256 numbers a node
@@ -68,7 +76,7 @@ class LargestAnswer(unittest.TestCase):
     def test_a_walk_at_the_limit_is_reported_and_the_size_budget_cuts_the_answer(self):
         fn = FakeFn()
         with mock.patch.object(ops, "LARGEST_ANSWER_MAX_BYTES", 20_000):
-            ev = ops.largest_answer_evidence(fn)
+            ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
         r = next(x for x in ev["reads"] if x["why"] == "best_connected")
         self.assertEqual(r["truncated_by"], "size")
         self.assertLess(r["nodes_read"], 450)
@@ -87,7 +95,7 @@ class LargestAnswer(unittest.TestCase):
 
     def test_the_limit_is_one_below_the_engines_cap(self):
         fn = FakeFn()
-        ops.largest_answer_evidence(fn)
+        ops.largest_answer_evidence(fn, sleep=lambda s: None)
         walk = [c for c in fn.calls if "RETURN DISTINCT id(n) AS nid LIMIT $limit" in c[0]]
         self.assertEqual({c[1]["limit"] for c in walk}, {9999})
         self.assertIn("-[:RELATES_TO*1..5]-(related)", walk[-1][0])
@@ -104,13 +112,13 @@ class LargestAnswer(unittest.TestCase):
                     raise RuntimeError("timeout 10 s")
             return orig(cypher, params, **kw)
         fn.query = flaky
-        ev = ops.largest_answer_evidence(fn)
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
         self.assertIn("error", ev["reads"][0])
         self.assertIn("ids", ev["reads"][1])
 
     def test_no_node_text_and_no_vector_is_in_the_evidence_and_every_reply_stays_small(self):
         fn = FakeFn()
-        ev = ops.largest_answer_evidence(fn)
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
         dump = json.dumps(ev)
         self.assertNotIn("embedding", dump)
         self.assertNotIn("xxxxxxxx", dump)
@@ -123,13 +131,73 @@ class LargestAnswer(unittest.TestCase):
         self.assertIn('evidence["largest_answer_read"] = largest_answer_evidence(', src)
         self.assertIn('evidence["largest_answer_read"] = {"error"', src)
 
+    def _order(self, ev):
+        return [(r["depth"], r["why"]) for r in ev["reads"]]
+
+    def test_depth_2_runs_first_for_all_three_nodes_then_depth_5_median_first_and_best_connected_last(self):
+        ev = ops.largest_answer_evidence(FakeFn(), sleep=lambda s: None)
+        self.assertEqual(self._order(ev), [(2, "median_degree"), (2, "most_property_bytes"), (2, "best_connected"),
+                                           (5, "median_degree"), (5, "most_property_bytes"), (5, "best_connected")])
+
+    def test_a_pause_of_the_given_length_comes_between_two_walks_and_not_before_the_first(self):
+        slept = []
+        ops.largest_answer_evidence(FakeFn(), sleep=slept.append)
+        self.assertEqual(slept, [3.0] * 5)                                                   # six walks, five gaps
+        slept2 = []
+        ops.largest_answer_evidence(FakeFn(), sleep=slept2.append, pause_s=0.5)
+        self.assertEqual(slept2, [0.5] * 5)
+
+    def test_an_engine_timeout_is_a_result_with_the_readers_answer_and_stops_the_remaining_depth_5_walks(self):
+        fn = FakeFn()
+        fn.timeout_when = lambda c, p: "*1..5]" in c and p.get("record_id") == "T002"        # the second depth-5 walk (most property bytes)
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+        r5 = [r for r in ev["reads"] if r["depth"] == 5]
+        self.assertEqual(r5[0]["why"], "median_degree")
+        self.assertNotEqual(r5[0].get("truncated_by"), "engine_timeout")
+        self.assertEqual(r5[1]["truncated_by"], "engine_timeout")
+        self.assertIn("walk_ms", r5[1])
+        self.assertEqual(r5[1]["reader_answer"], {"status": 503, "code": "GRAPH_UNAVAILABLE", "retryable": True})
+        self.assertIn("time limit", r5[2]["skipped"])
+        self.assertTrue(ev["depth5_stopped_after_engine_timeout"])
+        self.assertEqual(ev["reader_answer_on_engine_timeout"]["status"], 503)
+
+    def test_a_timeout_in_a_node_chunk_read_is_also_a_result(self):
+        fn = FakeFn()
+        fn.timeout_when = lambda c, p: "id(n) IN $ids" in c
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+        self.assertEqual(ev["reads"][0]["truncated_by"], "engine_timeout")
+        self.assertEqual(ev["reads"][0]["chunks"], 1)
+        self.assertFalse(any("error" in r and "truncated_by" not in r for r in ev["reads"]))
+
+    def test_below_30_percent_free_memory_the_depth_5_walks_are_skipped_with_the_numbers_and_depth_2_still_ran(self):
+        fn = FakeFn()
+        fn.mem = {"used_memory_rss": 8_000, "total_system_memory": 10_000}
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+        d2 = [r for r in ev["reads"] if r["depth"] == 2]
+        d5 = [r for r in ev["reads"] if r["depth"] == 5]
+        self.assertTrue(all("ids" in r for r in d2))
+        self.assertTrue(all("free memory 0.2" in r["skipped"] and r["memory"] == {"used_memory_rss": 8_000, "total_system_memory": 10_000} for r in d5))
+        self.assertEqual(sum(1 for c in fn.calls if c[0] == "MEMORY"), 3)                     # read before each depth-5 walk, never before depth 2
+
+    def test_memory_not_readable_skips_the_depth_5_walk(self):
+        fn = FakeFn()
+        fn.memory = lambda: (_ for _ in ()).throw(RuntimeError("no memory op"))
+        ev = ops.largest_answer_evidence(fn, sleep=lambda s: None)
+        self.assertTrue(all("memory not read" in r["skipped"] for r in ev["reads"] if r["depth"] == 5))
+
+    def test_the_evidence_carries_the_start_and_the_end_time_of_the_whole_check(self):
+        import datetime as dt
+        times = iter([dt.datetime(2026, 12, 25, 9, 40, 0, tzinfo=dt.timezone.utc), dt.datetime(2026, 12, 25, 9, 47, 30, tzinfo=dt.timezone.utc)])
+        ev = ops.largest_answer_evidence(FakeFn(), sleep=lambda s: None, now=lambda: next(times))
+        self.assertEqual((ev["started_at"], ev["ended_at"]), ("2026-12-25T09:40:00Z", "2026-12-25T09:47:30Z"))
+
     def test_the_size_limited_part_is_skipped_and_said_after_the_total_time(self):
         t = [0.0]
 
         def clock():
             t[0] += 400.0
             return t[0]
-        ev = ops.largest_answer_evidence(FakeFn(), clock=clock)
+        ev = ops.largest_answer_evidence(FakeFn(), clock=clock, sleep=lambda s: None)
         self.assertTrue(any("skipped" in r for r in ev["reads"]))
 
 

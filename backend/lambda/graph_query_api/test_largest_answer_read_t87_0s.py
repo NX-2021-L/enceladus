@@ -64,3 +64,16 @@ def test_the_node_bytes_are_those_of_the_readers_node_to_dict():
     reader = len(json.dumps(lf._node_to_dict(_N(props)), default=str))
     cell = {"properties": props, "labels": ["Task", "Issue"]}
     assert ops._node_answer_bytes(cell) == reader
+
+
+def test_the_reader_answers_an_engine_timeout_as_503_unavailable_retryable_as_the_plane_reports():
+    import json
+    from unittest import mock
+    ops = _ops()
+
+    def boom(*a):
+        raise lf._graph_repo.GraphFunctionError("graph function error: Query timed out")
+    with mock.patch.object(lf, "_get_neo4j_driver", return_value=object()), mock.patch.dict(lf.SEARCH_HANDLERS, {"traversal": boom}):
+        resp = lf._handle_search({"queryStringParameters": {"search_type": "traversal", "project_id": "enceladus", "record_id": "A", "depth": "5"}})
+    env = json.loads(resp["body"])["error_envelope"]
+    assert {"status": resp["statusCode"], "code": env["code"], "retryable": env["retryable"]} == ops.LARGEST_READER_ON_ENGINE_TIMEOUT
