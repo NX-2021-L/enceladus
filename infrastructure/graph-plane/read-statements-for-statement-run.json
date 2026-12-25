@@ -68,7 +68,7 @@
    "params": [
     "project_id"
    ],
-   "statement": "MATCH (n)-[]-(m) WHERE n.project_id = $project_id AND m.project_id = $project_id AND coalesce(n.is_placeholder, false) = false AND coalesce(m.is_placeholder, false) = false RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1",
+   "statement": "MATCH (n)-[]-(m) WHERE n.project_id = $project_id AND m.project_id = $project_id AND coalesce(n.is_placeholder, false) = false AND coalesce(m.is_placeholder, false) = false AND n.record_id IS NOT NULL RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1",
    "rule": "ids"
   },
   {

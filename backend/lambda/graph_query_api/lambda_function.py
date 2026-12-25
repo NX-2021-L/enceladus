@@ -1174,6 +1174,7 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "WHERE n.project_id = $project_id AND m.project_id = $project_id "
         "AND coalesce(n.is_placeholder, false) = false "
         "AND coalesce(m.is_placeholder, false) = false "
+        "AND n.record_id IS NOT NULL "  # ENC-TSK-T85-0D: a node without one (Project) cannot seed the walk
         "RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1"
     )
     hop_cypher = (
