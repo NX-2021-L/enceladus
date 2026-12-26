@@ -569,10 +569,7 @@ class Template(unittest.TestCase):
 
     def test_the_function_names_the_registry_of_its_own_plane(self):
         variables = self.resources["TrackerMutationFunction"]["Properties"]["Environment"]["Variables"]
-        # Production (ENC-TSK-U27-0O): not set there; the default in the code is production's own table.
-        self.assertNotIn("COMPONENTS_TABLE", variables)
-        with open(os.path.join(_HERE, "lambda_function.py"), encoding="utf-8") as handle:
-            self.assertIn('os.environ.get("COMPONENTS_TABLE", "component-registry")', handle.read())
+        self.assertEqual(variables["COMPONENTS_TABLE"], {"Sub": "component-registry${EnvironmentSuffix}"})
 
     def test_the_role_reads_items_of_that_table_and_nothing_more(self):
         policies = self.resources["TrackerMutationRole"]["Properties"]["Policies"]

@@ -639,6 +639,7 @@ def test_vendored_modules_are_declared():
     assert lines == [
         "backend/lambda/shared_layer/python/enceladus_shared/code_repos.py",
         "backend/lambda/github_integration/desk_reads.py",
+        "backend/lambda/coordination_api/cookie_write_guard.py",  # ENC-TSK-U19
         "backend/lambda/coordination_api/component_ownership.py",  # ENC-TSK-U27
     ]
     root = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -850,7 +851,8 @@ def test_an_unexpected_error_after_the_checks_is_a_typed_500_that_says_the_write
         raise RuntimeError(SECRET_TEXT)
 
     env.gh = boom
-    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body())
+    extra = {"label": "cost-approved", "io_word": True, "head_sha": SHA} if verb == "pr_label" else {}  # ENC-TSK-U07: the label verb is always on io's word
+    st, out = dw.run(verb, env.deps(), PROJECT, TASK, body(**extra))
     assert st == 500 and out["code"] == "DESK_INTERNAL" and "may or may not have changed GitHub" in out["message"]
     assert SECRET_TEXT not in json.dumps(out) and out["error_type"] == "RuntimeError"
     env.gh = real
@@ -892,6 +894,78 @@ def test_the_tables_the_desk_reads_are_set_explicitly_never_left_to_the_code_def
     for needed in ("PROJECTS_TABLE", "AGENT_SESSIONS_TABLE", "CHECKOUT_TOKENS_TABLE"):
         assert needed in variables, f"{needed} falls back to the production default in the code"
     assert variables["PROJECTS_TABLE"] == {"Sub": "projects${EnvironmentSuffix}"}  # production resolves to \"projects\"
+
+
+def test_every_table_the_code_reads_from_a_setting_has_that_setting_in_the_template():
+    """ENC-TSK-U27-0N: the two tests above cannot see an absent setting. This one starts from the code: every
+    `os.environ.get("..._TABLE", ...)` of the function's own modules needs a suffixed setting, or gamma silently
+    asks for production's table.
+
+    COMPONENTS_TABLE is the one known gap and stays open on purpose. With it, gamma's older component gates would
+    refuse every checkout that names one of 27 incomplete gamma rows (ENC-ISS-947, decided in ENC-TSK-T66-0U).
+    Whoever closes that issue sets the variable and takes the name out of `left_open`.
+    """
+    left_open = {"COMPONENTS_TABLE"}
+    names = set()
+    for name in sorted(os.listdir(HERE)):
+        if name.endswith(".py") and not name.startswith("test_"):
+            with open(os.path.join(HERE, name)) as f:
+                names |= set(re.findall(r"""environ(?:\.get\(|\[)\s*["']([A-Z0-9_]*_TABLE)["']""", f.read()))
+    assert {"PROJECTS_TABLE", "COMPONENTS_TABLE"} <= names, names  # the search itself works
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    for name in sorted(names - left_open):
+        value = variables.get(name)
+        assert value, f"{name} is read by the code but not set: gamma would ask for production's table"
+        assert "${EnvironmentSuffix}" in value["Sub"], (name, value)
+
+
+def test_the_older_component_gates_stay_without_a_table_setting_until_enc_iss_947_is_closed():
+    """The scope check has SCOPE_REGISTRY_TABLE; COMPONENTS_TABLE, which the older gates read, is not set.
+
+    Why: 27 rows of component-registry-gamma have no required_transition_type (ENC-ISS-947). A gate that can read
+    them refuses every checkout and advance that names one. Fill the rows first, then set the variable.
+    """
+    variables = _compute_template()["Resources"]["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    assert "SCOPE_REGISTRY_TABLE" in variables
+    assert "COMPONENTS_TABLE" not in variables, "ENC-ISS-947 comes first: see the docstring"
+
+
+def test_the_new_read_right_does_not_wake_an_older_gate_on_gamma():
+    """The older gates ask for the unsuffixed table. No statement that this template gives gamma's checkout role
+    reaches it, not through a wildcard either, so they stay denied exactly as before."""
+    from fnmatch import fnmatchcase
+
+    def on_gamma(value):
+        text = value["Sub"] if isinstance(value, dict) and "Sub" in value else json.dumps(value) if isinstance(value, dict) else value
+        for name, real in (("${EnvironmentSuffix}", "-gamma"), ("${AWS::Region}", "us-west-2"), ("${AWS::AccountId}", "111122223333")):
+            text = text.replace(name, real)
+        return text
+
+    asked = "arn:aws:dynamodb:us-west-2:111122223333:table/component-registry"  # the code default of COMPONENTS_TABLE
+    seen = []
+    for name, res in _compute_template()["Resources"].items():
+        if res.get("Type") not in ("AWS::IAM::Policy", "AWS::IAM::ManagedPolicy") or res.get("Condition") == "IsProduction":
+            continue
+        props = res["Properties"]
+        if "enceladus-checkout-service-role-gamma" not in [on_gamma(r) for r in props.get("Roles") or []]:
+            continue
+        for st in props["PolicyDocument"]["Statement"]:
+            resources = st["Resource"] if isinstance(st["Resource"], list) else [st["Resource"]]
+            seen += [(name, on_gamma(r)) for r in resources]
+    assert ("CheckoutServiceRoleAgentSessionsGammaAccess", asked + "-gamma") in seen  # the search sees the new right
+    assert [x for x in seen if fnmatchcase(asked, x[1])] == []
+
+
+def test_the_scope_check_has_its_own_table_setting_and_gamma_may_read_it_by_key_only():
+    resources = _compute_template()["Resources"]
+    variables = resources["CheckoutServiceFunction"]["Properties"]["Environment"]["Variables"]
+    assert variables["SCOPE_REGISTRY_TABLE"] == {"Sub": "component-registry${EnvironmentSuffix}"}
+    gamma = resources["CheckoutServiceRoleAgentSessionsGammaAccess"]
+    assert gamma["Condition"] == "IsGamma"
+    st = [x for x in gamma["Properties"]["PolicyDocument"]["Statement"] if "component-registry" in json.dumps(x["Resource"])]
+    assert len(st) == 1 and st[0]["Effect"] == "Allow" and st[0]["Action"] == ["dynamodb:GetItem"]
+    assert st[0]["Resource"] == {
+        "Sub": "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"}
 
 
 def test_gamma_reads_its_own_projects_table_and_nothing_wider_and_production_gains_no_iam():

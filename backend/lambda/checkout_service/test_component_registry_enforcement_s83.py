@@ -11,6 +11,8 @@ import json
 import os
 import sys
 import unittest
+
+import pytest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -63,6 +65,7 @@ class ModeResolutionTests(unittest.TestCase):
         self.assertEqual(cl.COMPONENT_ENFORCEMENT_EPOCH, "2026-11-15T06:00:00Z")
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-ins, no live tracker or AWS
 class CheckoutTaskTests(unittest.TestCase):
     def _run(self, mode, components, registry):
         task = {"task_id": "ENC-TSK-TEST", "status": "open",
@@ -123,6 +126,7 @@ class CheckoutTaskTests(unittest.TestCase):
             self.assertNotIn("COMPONENT_NOT_REGISTERED", resp["body"])
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-ins, no live tracker or AWS
 class AdvanceTests(unittest.TestCase):
     def _run(self, mode, components, registry):
         task = {"record_id": "ENC-TSK-TEST", "components": components,
@@ -184,6 +188,7 @@ class AdvanceTests(unittest.TestCase):
             self.assertNotIn("COMPONENT_NOT_REGISTERED", resp["body"])
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-ins, no live tracker or AWS
 class EpochTests(unittest.TestCase):
     def _checkout(self, created_at, components, registry=None, mode="enforce"):
         task = {"task_id": "ENC-TSK-TEST", "status": "open",

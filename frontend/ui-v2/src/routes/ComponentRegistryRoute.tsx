@@ -19,8 +19,10 @@ import {
   type RegistrySegment, type SortField,
 } from './componentRegistry'
 import { RequiresIoQueue } from './RequiresIoQueue'
+import { ScopeCheckCard } from './ScopeCheckCard'
 import { ComponentActions, EdgeList, LifecycleTrack, RegisterComponent } from './ComponentActions'
 import './componentRegistry.css'
+import { RequiredChecksSection } from './RequiredChecksSection'
 import { RecordId } from '../components/RecordId'
 
 const PAGE = 25
@@ -97,6 +99,7 @@ export function ComponentRegistryRoute() {
         </Alert>
       )}
       <RequiresIoQueue />
+      <ScopeCheckCard />
       <input
         className="ev2-reg__search" type="search" value={q} aria-label="Search components"
         placeholder="Search by name, ID or project"
@@ -178,6 +181,7 @@ export function ComponentDetailRoute() {
       </div>
       <LifecycleTrack status={c.lifecycle_status} />
       <ComponentActions c={c} />
+      <RequiredChecksSection key={c.component_id} c={c} />
       <EdgeList edges={c.edges} />
       <section className="ev2-reg__section">
         <h2 className="ev2-reg__h2">Floor ladder</h2>

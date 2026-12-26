@@ -62,7 +62,7 @@ def get_neo4j_driver(creds: Dict[str, str]):
     if _gs not in _sys.path:
         _sys.path.insert(0, _gs)
     import graph_repo  # ENC-TSK-T83-0A: the one graph adapter factory
-    return graph_repo.open_repository(creds).driver
+    return graph_repo.open_repository(creds)
 
 
 def scan_table(region: str, table_name: str):

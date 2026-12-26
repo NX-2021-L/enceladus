@@ -41,6 +41,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+import graph_repo as _graph_repo  # ENC-TSK-T83-0F: repository seam
+
 # --- Convergence constants (DOC-DF651F07D5C2 §2/§10) -----------------------
 
 #: Self-retrieval precision@1 measured on the gamma near-duplicate eval before
@@ -245,6 +247,26 @@ def count_new_pairs(
 
 # All embedded, non-superseded records of one label in a project. Defines the
 # percolation node set (so isolated records are size-1 components).
+# ENC-TSK-T87-0O: the node set of a label on the function-backed engine, a page of distinct record ids at a time (keyset on the id:
+# the DISTINCT values are unique, and the caller keeps a set, so two nodes with one id change nothing).
+_NODES_PAGE_CYPHER = (
+    "MATCH (n:`{label}`) "
+    "WHERE n.project_id = $project_id "
+    "AND n.superseded_by IS NULL "
+    "AND n.embedding IS NOT NULL AND n.record_id > $after "
+    "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $page"
+)
+NODES_PAGE_ROWS = 2000
+
+
+def _node_rows_paged(engine: Any, label: str, project_id: str) -> Iterable[Dict[str, Any]]:
+    cap = engine.result_cap()
+    page = min(NODES_PAGE_ROWS, cap - 1) if cap else NODES_PAGE_ROWS
+    for batch in _graph_repo.paged_rows(engine, _NODES_PAGE_CYPHER.format(label=label), {"project_id": project_id, "page": page},
+                                        cursor_param="after", cursor_column="rid", page_size=page, start=""):
+        yield from batch
+
+
 _NODES_CYPHER = (
     "MATCH (n:`{label}`) "
     "WHERE n.project_id = $project_id "
@@ -312,38 +334,43 @@ def compute_graph_signals(
         # Node set for this label.
         node_cypher = _NODES_CYPHER.format(label=label)
         label_nodes: Set[str] = set()
-        with driver.session() as session:
-            for row in session.run(node_cypher, project_id=project_id):
-                rid = row.get("rid") if hasattr(row, "get") else row["rid"]
+        _repo = _graph_repo.as_repository(driver)
+        _fe = _graph_repo.function_engine_of(_repo)
+        if _fe is not None:  # ENC-TSK-T87-0O: pages of distinct ids, below the engine's row limit; Neo4j keeps the statement above
+            node_rows: Any = _node_rows_paged(_fe, label, project_id)
+            for row in node_rows:
+                rid = row.get("rid")
                 if rid:
                     rid_u = str(rid).strip().upper()
                     label_nodes.add(rid_u)
                     all_nodes.add(rid_u)
+        else:
+            with _repo.session() as session:
+                for row in session.run(node_cypher, project_id=project_id):
+                    rid = row.get("rid") if hasattr(row, "get") else row["rid"]
+                    if rid:
+                        rid_u = str(rid).strip().upper()
+                        label_nodes.add(rid_u)
+                        all_nodes.add(rid_u)
         nodes_by_type[label] = len(label_nodes)
         if not label_nodes:
             continue
 
         # Near-duplicate pairs for this label.
-        pair_cypher = _PAIRS_CYPHER.format(label=label)
-        with driver.session() as session:
-            rows = session.run(
-                pair_cypher,
-                project_id=project_id,
-                index_name=index_name,
-                k=int(vector_top_k),
-                threshold=float(cosine_threshold),
-            )
-            for row in rows:
-                get = row.get if hasattr(row, "get") else row.__getitem__
-                a, b = get("a"), get("b")
-                if not a or not b:
-                    continue
-                key = normalize_pair(a, b)
-                score = float(get("score") or 0.0)
-                if key not in pair_score or score > pair_score[key]:
-                    pair_score[key] = score
-                    pair_newest[key] = _newest_ts(get("a_ts"), get("b_ts"))
-                    pair_label[key] = label
+        # ENC-TSK-T83 amendment A3: the repository owns the vector index (label + property).
+        for row in _graph_repo.as_repository(driver).vector_neighbors(
+            label, "embedding", int(vector_top_k), float(cosine_threshold), project_id=project_id,
+        ):
+            get = row.get if hasattr(row, "get") else row.__getitem__
+            a, b = get("a"), get("b")
+            if not a or not b:
+                continue
+            key = normalize_pair(a, b)
+            score = float(get("score") or 0.0)
+            if key not in pair_score or score > pair_score[key]:
+                pair_score[key] = score
+                pair_newest[key] = _newest_ts(get("a_ts"), get("b_ts"))
+                pair_label[key] = label
 
     pairs = list(pair_score.keys())
     duplicate_nodes: Set[str] = set()

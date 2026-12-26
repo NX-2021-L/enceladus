@@ -89,6 +89,12 @@ function Claims({ claims, label = 'Claims' }: { claims: string[]; label?: string
   return <ul className="ev2-own__paths" aria-label={label}>{claims.map((c) => <li key={c}>{c}</li>)}</ul>
 }
 
+/** The list is shown, not edited: approval stores what the proposal holds (ENC-TSK-U84). */
+function RequiredChecks({ checks }: { checks: string[] }) {
+  if (checks.length === 0) return <p className="ev2-queue__sug">No required checks.</p>
+  return <ul className="ev2-own__paths" aria-label="Required checks">{checks.map((c) => <li key={c}>{c}</li>)}</ul>
+}
+
 /** Lost first, then gained, then kept, each named in words. */
 function ClaimChanges({ diff }: { diff: ReturnType<typeof claimDiff> }) {
   const groups = [['Loses', diff.lost], ['Gains', diff.gained], ['Keeps', diff.kept]] as const
@@ -147,6 +153,7 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
           {change.display_name && <p>{change.display_name}</p>}
           {replaces && !before && <p className="ev2-queue__sug">The current claims were not sent, so what is lost cannot be shown.</p>}
           {diff ? <ClaimChanges diff={diff} /> : <Claims claims={claims} />}
+          {change.required_checks?.length ? <><h3 className="ev2-own__h3">Required checks</h3><RequiredChecks checks={change.required_checks} /></> : null}
           {files !== undefined && <FileList proposalRef={p.component_id} componentId={change.component_id} count={files} />}
         </div>
       )}
@@ -166,6 +173,8 @@ export function OwnershipSummary({ p }: { p: ComponentProposal }) {
         <FilesReadNote read={read} />
         {counted && <Counts items={[['Newly owned files', counted.newly_owned_count], ['Released files', counted.released_count]]} />}
         {counted && <FileList proposalRef={p.component_id} count={counted.newly_owned_count ?? 0} />}
+        <h2 className="ev2-reg__h2 ev2-own__checkshead">Required checks</h2>
+        <RequiredChecks checks={p.required_checks ?? []} />
       </section>
     )
   }

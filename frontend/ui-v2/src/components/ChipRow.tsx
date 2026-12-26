@@ -12,6 +12,7 @@
  */
 import { TextWithIds } from './TextWithIds'
 import { OpChip, Tag, UrgencyBadge } from './Pill'
+import { usePhoneShell } from '../shell/phoneShell'
 
 export function PriorityChip({ priority }: { priority?: string | null }) {
   return <UrgencyBadge value={priority} />
@@ -44,8 +45,10 @@ export function ComponentChips({ components }: { components?: string[] | string 
   )
 }
 
-export function ActiveSessionChip({ active, sessionId }: { active?: boolean; sessionId?: string | null }) {
-  if (!active) return null
+export function ActiveSessionChip({ active, sessionId, checkedOut }: { active?: boolean; sessionId?: string | null; checkedOut?: boolean }) {
+  // Board E5: on phones "Checked out" says it, and the facts name the session.
+  const phone = usePhoneShell()
+  if (!active || (phone && checkedOut)) return null
   return (
     <OpChip op="session" title={sessionId ? `Active session: ${sessionId}` : 'Active agent session'}>
       Active
@@ -62,6 +65,7 @@ export function CheckoutChip({
   checkedOutBy?: string | null
   checkedInBy?: string | null
 }) {
+  const phone = usePhoneShell()
   const title = checkedOut
     ? checkedOutBy
       ? `Checked out by ${checkedOutBy}`
@@ -71,7 +75,7 @@ export function CheckoutChip({
       : undefined
   return (
     <OpChip op={checkedOut ? 'held' : 'free'} title={title}>
-      {checkedOut ? 'Checked Out' : 'Checked In'}
+      {phone ? (checkedOut ? 'Checked out' : 'Checked in') : checkedOut ? 'Checked Out' : 'Checked In'}
     </OpChip>
   )
 }

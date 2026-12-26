@@ -2,7 +2,7 @@ import { ListChecks } from 'lucide-react'
 import type { Task } from '../types/records'
 import { ContextNodeBadges } from '../components/ContextNodeBadges'
 import { ActiveSessionChip, CheckoutChip, ComponentChips, PriorityChip } from '../components/ChipRow'
-import { MetaRow, Metric, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, Metric, DescriptionSection } from '../components/PrimitiveCard'
 import { EvidenceTab, CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
 
@@ -28,15 +28,15 @@ export function TaskPrimitive({ record }: { record: Task }) {
       chips={
         <>
           <PriorityChip priority={record.priority} />
-          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} />
+          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} checkedOut={checkedOut} />
           <CheckoutChip
             checkedOut={checkedOut}
             checkedOutBy={record.checked_out_by}
             checkedInBy={record.checked_in_by}
           />
-          <ComponentChips components={record.components} />
         </>
       }
+      tags={<ComponentChips components={record.components} />}
       mutation={{
         projectId: record.project_id,
         recordType: 'task',
@@ -50,8 +50,11 @@ export function TaskPrimitive({ record }: { record: Task }) {
       actions={record.github_issue_url ? [{ label: 'GitHub ↗', href: record.github_issue_url }] : []}
       overview={
         <>
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={record.description} />
+        </>
+      }
+      details={
+        <>
           <MetaRow label="Assigned">{record.assigned_to ?? 'Unassigned'}</MetaRow>
           <MetaRow label="Checklist">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' }}>

@@ -7,6 +7,23 @@
   ],
   "backward_compatibility_policy": "Additive changes are preferred. Removing enum values or required fields requires explicit migration notes and coordinated rollout.",
   "entities": {
+    "auth.cookie_write_guard": {
+      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake, auth_refresh, tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api by .build_extras; graph_query_api, reference_search, changelog_api and coordination_monitor_api accept no cookie-authenticated write and are not guarded). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
+      "fields": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "content_type_required",
+            "origin_not_allowed"
+          ],
+          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
+        },
+        "allowed_origins": {
+          "type": "array",
+          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration (the guard names no address; a function's own CORS_ORIGIN value, default included, counts); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
+        }
+      }
+    },
     "notifications.v2": {
       "description": "ENC-TSK-Q83 (contracts/notify/v2/notify.schema.json): per-device escalation web push. Approver-only routes under /api/v1/coordination/notifications: GET vapid-public-key; POST subscribe {device_id,label,platform,subscription}; GET devices; GET|PUT devices/{device_id}/preferences; PATCH devices/{device_id} {label}; DELETE devices/{device_id} (204); POST devices/{device_id}/test (one generic push to that device only -> {sent,status_code}). Removed (410 Gone): GET|PUT preferences and DELETE subscribe. Storage in enceladus-push-subscriptions: pk PUSHDEV#<principal>, sk <device_id>, attributes device_id,label,platform,endpoint,keys{p256dh,auth},endpoint_hash,created_at,last_sent_at,prefs (JSON {types:{<kind>:{enabled,min_risk,detail?}},detail}; v2.1 ES-R6: types.<kind>.detail (detailed|generic) overrides the device detail for that type). New devices have no enabled type (ES-R1: all off); re-subscribe of the same device_id replaces endpoint/keys and keeps prefs/label; subscribe keeps the principal's existing same-endpoint_hash row as canonical (its device_id is returned, which may differ from the requested one), refreshes its endpoint/keys, and deletes other same-endpoint rows (ENC-TSK-Q94). Sender: for each approver, each PUSHDEV device is pushed once (and at most once per endpoint_hash) iff prefs.types[escalation.kind].enabled and escalation.risk >= min_risk; detail=detailed sends title+summary, generic sends 'New escalation awaiting your decision'; 404/410 prunes the device row; success updates last_sent_at; failures log a device-id hash only. Legacy PUSHSUB#/PUSHPREF# rows are ignored and purged lazily (_purge_legacy_push_rows) on the principal's first v2 subscribe.",
       "fields": {
@@ -1744,7 +1761,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B). At most 5 pages of request# rows are read for them; the answer then carries recorded_only_page_cap_hit=true (ENC-TSK-T84-1H)."
         }
       }
     },
@@ -2337,16 +2354,16 @@
           ],
           "usage_guidance": "Advertised in /.well-known/oauth-authorization-server metadata. authorization_code (with PKCE/S256) is the primary flow for Claude.ai connectors. refresh_token enables silent renewal without user interaction. client_credentials is available for programmatic access."
         },
+        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
+          "type": "boolean",
+          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
+        },
         "ENCELADUS_MCP_TOKEN_TTL": {
           "type": "number",
           "constraints": {
             "min": 300
           },
           "usage_guidance": "Lambda env var controlling access token lifetime in seconds. Default 28800 (8h). Set to shorter values for higher-security environments. Do not set below 300s -- shorter values increase re-auth noise without meaningful security benefit."
-        },
-        "ENCELADUS_LEGACY_OAUTH_ENABLED": {
-          "type": "boolean",
-          "definition": "ENC-TSK-U16 / ENC-ISS-971. Env var, default off; on only for '1' or 'true' (any case). Applies when Cognito mode is not active: while off, GET /.well-known/oauth-authorization-server (and /mcp), GET /authorize, POST /oauth/token and POST /oauth/register answer 404 {\"error\":\"not_found\"} with cache-control no-store, and /.well-known/oauth-protected-resource omits authorization_servers. The /mcp bearer check is unaffected."
         }
       }
     },
@@ -3695,6 +3712,98 @@
         "ownership_claims_updated_by": {
           "type": "string",
           "definition": "The human decider who last wrote ownership_claims; server set."
+        },
+        "required_checks": {
+          "type": "array",
+          "item_type": "string",
+          "definition": "Workflow files, each as 'owner/repo:.github/workflows/name.yml', that must have a successful pull_request run on the head commit of the merged pull request before a task of the component moves to merged-main (ENC-TSK-U76). Only entries of the pull request's repository count. Empty or absent means no check. Every file must exist at the repository's default ref when written. component.propose may name it; on an existing component only io's sign-in writes it. An agent may name the list in component.propose, also on a manifest create change; a set_claims change refuses it (ENC-TSK-U84).",
+          "usage_guidance": "Set it only where the repository has the workflow, and run that workflow on every pull request (no path filter), or tasks of the component cannot advance once the check enforces.",
+          "example": [
+            "NX-2021-L/intelligence:.github/workflows/design-fidelity.yml"
+          ]
+        }
+      }
+    },
+    "component_registry.ownership": {
+      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. The scope check of a task (stage S3, ENC-TSK-U27, contract DOC-BAB9E188BDBD) reads the manifest, the companion list and the scope mode; it refuses only where the scope mode says enforce.",
+      "fields": {
+        "claim": {
+          "type": "string",
+          "definition": "One claim, naming its repository. owner/repo:dir/** is every file under dir at any depth (owner/repo:** the whole repository); owner/repo:dir/* only the files directly in dir (owner/repo:* the root files); owner/repo:path/file one exact file. Two components' claims never overlap and there is no precedence rule.",
+          "example": "NX-2021-L/enceladus:backend/lambda/checkout_service/**"
+        },
+        "ownership_manifest": {
+          "type": "object",
+          "definition": "Row ownership-manifest#{owner/repo in lower case}, record_kind ownership_manifest: the compiled ownership of one repository and the lock of every claim write. Fields: repo; claims [{claim, component_id}]; companions [path]; manifest_hash; compiled_at (absent on a manifest that was compiled for a read and never stored)."
+        },
+        "companion_list": {
+          "type": "object",
+          "definition": "Row ownership-companions#{owner/repo in lower case}, record_kind companion_list: files another file's change forces, so any task of the repository may carry them. Fields: repo; version (If-Match); entries [{path (one exact file), rule (what forces it, required), added_by, added_at}]. Written only by PATCH /api/v1/coordination/components/companion-list with the human decider guard."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "CLAIM_SYNTAX",
+            "CLAIM_REPO_UNKNOWN",
+            "CLAIM_SELF_OVERLAP",
+            "CLAIM_OVERLAP",
+            "CLAIM_PATH_NOT_FOUND",
+            "CLAIMS_REQUIRED",
+            "DOCUMENTATION_CLAIM",
+            "DOCUMENTATION_DUPLICATE",
+            "OWNERSHIP_TREE_UNAVAILABLE",
+            "OWNERSHIP_CHANGED",
+            "MANIFEST_TOO_LARGE"
+          ],
+          "definition": "Refusals of an ownership write. 400: CLAIM_SYNTAX (not one of the three forms, or a manifest change naming another repository). 422: CLAIM_REPO_UNKNOWN (not in the code registry), CLAIM_SELF_OVERLAP (two claims of one component overlap), CLAIM_PATH_NOT_FOUND (matches no tracked file), CLAIMS_REQUIRED (a code component without a claim), DOCUMENTATION_CLAIM (a documentation component with one), MANIFEST_TOO_LARGE (over 95 component changes, or over the item limit). 409: CLAIM_OVERLAP (another component holds the files), DOCUMENTATION_DUPLICATE (a second documentation component in one project), OWNERSHIP_CHANGED (the registry moved during the write; read again and retry). 503: OWNERSHIP_TREE_UNAVAILABLE (the repository's file list could not be read; fails closed)."
+        },
+        "warning_code": {
+          "type": "string",
+          "enum": [
+            "REPO_DIR_UNCLAIMED",
+            "EXISTENCE_NOT_CHECKED"
+          ],
+          "definition": "Returned in warnings[] of an accepted write or in review.warnings. REPO_DIR_UNCLAIMED: component_repo_dir lies outside the component's claims. EXISTENCE_NOT_CHECKED: the repository's read_class is excluded, so its files were never read; syntax and overlap were checked (ruled by io 2026-12-23)."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "component_id_taken",
+            "component_not_found",
+            "companion_list_changed"
+          ],
+          "definition": "Reason on refusals without an ownership code: a create names an id in use (409); set_claims names a component that does not exist (422); the companion list has another version than If-Match (412)."
+        },
+        "read_route": {
+          "type": "string",
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
+        },
+        "scope_mode": {
+          "type": "object",
+          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
+          "properties": {
+            "mode": {
+              "type": "enum",
+              "enum": [
+                "off",
+                "observe",
+                "enforce"
+              ],
+              "definition": "off: nothing is checked. observe (the default): the check runs, logs one [SCOPE] line and refuses nothing. enforce: a failing check refuses."
+            },
+            "stage": {
+              "type": "enum",
+              "enum": [
+                "A",
+                "B"
+              ],
+              "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
+            }
+          }
+        },
+        "scope_mode_route": {
+          "type": "string",
+          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
         }
       }
     },
@@ -11122,11 +11231,11 @@
       "fields": {
         "route": {
           "type": "string",
-          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (sent together: merge, see merge_on_io_word; open and pr_update, see production_text_on_io_word)."
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/pr_open | pr_merge | pr_update_branch | pr_update | pr_close | pr_reopen | pr_ready | pr_label. Body: provider (an ENC-SES id), sci, governance_hash (open), pr_number (merge and update_branch), draft? title? description? (open), title? description? (pr_update), io_word? and head_sha? (sent together: merge, see merge_on_io_word; open and pr_update, see production_text_on_io_word; ready and label)."
         },
         "caller_checks": {
           "type": "array",
-          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo, else the project's one writable entry, else (several writable entries) the one the project record's repo field names, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease, EXCEPT for pr_open and pr_update of the calling task's own pull request into the working branch, which need no lease and do not read the route (ENC-TSK-U07-0O, G7; the production-base refusal below still applies to both) (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; open and pr_update of the task's own pull request pass on io's stated word, see production_text_on_io_word; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
+          "definition": "In order: provider is an ENC-SES id (403 CALLER_NOT_A_SESSION); a valid Session Claim ID for a live session, with no pass for sessions older than the SCI epoch (403 SCI_REQUIRED, sci_failure_mode names why); the session holds the active checkout (403 CHECKOUT_REQUIRED); the repo is the task's github_repo, else the project's one writable entry, else (several writable entries) the one the project record's repo field names, registered (404 REPO_NOT_REGISTERED, 422 REPO_AMBIGUOUS) and carrying the write flag (403 REPO_NOT_WRITABLE); on repos in DELIVERY_LEASE_REPOS the lease route says this session holds a live lease, EXCEPT for pr_open, pr_update and pr_ready of the calling task's own pull request into the working branch, which need no lease and do not read the route (ENC-TSK-U07-0N, G7; the production-base refusal below still applies to both) (403 WRITE_VERB_NOT_ALLOWED; a failed or slow route is 503 LEASE_CHECK_FAILED and the verb is refused); a pull request whose actual base is the production branch is refused (403 PRODUCTION_IS_IOS; open and pr_update of the task's own pull request pass on io's stated word, see production_text_on_io_word; for a merge this includes the default branch of an io-word repo that has no separate working branch, see pr_merge). Before all of these, if DELIVERY_LEASE_REPOS or DELIVERY_LEASE_API_BASE is missing or empty, every verb answers 503 DESK_NOT_CONFIGURED and does nothing (no claim check, no GitHub call): there is no fallback to COORDINATION_API_BASE, whose code default is the production host."
         },
         "pr_open": {
           "type": "object",
@@ -11164,18 +11273,26 @@
           "type": "object",
           "definition": "ENC-TSK-T66-0Q. Reopens the task's own closed pull request (PATCH state open). Refused 409 NOT_REOPENABLE for a merged pull request, or when GitHub will not reopen it (the head branch is gone, 422); an open one is 409 NOT_CLOSED. Same caller checks and CCI match as pr_update. If the head branch tip is no longer the task's validated commit the pull request is reopened anyway and the answer carries head_moved_since_validation true with head_sha and validated_commit (the merge gates read the live head). An older CCI matches only when the checkout service's token record says it was issued to this project and task (a history line, even one copying the service's sentence, never counts)."
         },
+        "pr_ready": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G1). Takes a draft pull request out of draft with the GraphQL mutation markPullRequestReadyForReview (GitHub has no REST call for it), through a token with pull_requests write and nothing else (READY_PERMISSIONS). On the task's own pull request (matched by the task's CCI) into the working branch it needs no word from io; on any other pull request, or one whose base is the production branch, it needs io_word true with a 40-hex head_sha that equals the live head (HEAD_MOVED otherwise), and then writes the audit line '[IO-WORD-READY] ...' on the caller's task BEFORE the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Without the word the refusals are PR_NOT_THIS_TASKS or PRODUCTION_IS_IOS with the hint to send io_word. Not open is 409 NOT_OPEN; a pull request that is not a draft is a quiet 200 with already_ready true and no write. Answers carry numbers, state and head sha only; no title or body."
+        },
+        "pr_label": {
+          "type": "object",
+          "definition": "ENC-TSK-U07 (DOC-0084FDA399CA G2). Adds (default) or removes (remove true) exactly one of the labels in ALLOWED_LABELS, cost-approved and cost-approved-prod, on an open pull request of the caller's repo, through a token with pull_requests write and nothing else (LABEL_PERMISSIONS). Any other label name is refused 403 LABEL_NOT_ALLOWED before any call; the call is refused 403 LABEL_NEEDS_IO_WORD unless io_word true with a head_sha equal to the live head is sent (always, also on the task's own pull request); the audit line '[IO-WORD-LABEL] ...' is written on the caller's task before the GitHub call (refused 503 AUDIT_WRITE_FAILED if it cannot be written). Removing a label that is not there is a quiet success (already_absent true). The answer names only allow-listed labels."
+        },
         "production_text_on_io_word": {
           "type": "behavior",
           "definition": "ENC-TSK-U07-0S (ENC-ISS-A16). pr_open and pr_update with io_word true and head_sha (40 hex, the head the caller read) reach the production branch, for the calling task's own pull request and nothing else: deploy_target prod (403 PRODUCTION_IS_IOS otherwise), the task's own agent branch, agent/<task id lower case> or that plus -<slug>, in the task's repo and not one of a child task (403 PR_NOT_THIS_TASKS), the task's validated commit equal to head_sha and to the live head (409 HEAD_MOVED), and, for a pull request that exists, a CCI issued to this task (403 PR_NOT_THIS_TASKS, 409 PR_EXISTS on open). The caller states that io, or the session coordinating it, said so; the desk cannot verify that and records that it was stated, never io's words. A half-formed pair is 400 INVALID_INPUT before any read. Right before the write to GitHub, one worklog line '[INFO] [IO-WORD-OPEN] ...' or '[INFO] [IO-WORD-UPDATE] ...' goes on the caller's task; if it cannot be written nothing is sent (503 AUDIT_WRITE_FAILED). A call that changes nothing on GitHub writes no line. The token is the usual one, pull_requests write and contents write, never workflows, also when the pull request changes a file under .github/workflows. The answer carries on_io_word true. It gives no right to merge, close, reopen, update the branch, commit or dispatch: those stay as they are. A change the surgical path can carry goes that way; this way is for what it refuses, such as a workflow file. The takeover of a release bot's pull request (ENC-ISS-A13) never reaches the production branch, with or without io_word, because that head branch is not the task's own. On open, only pull requests into the same kind of base (production or not) are looked at for a resume, so a call without the word never resumes or rewrites one into production. A head_sha that is not the live head is refused HEAD_MOVED on any base; io_word changes nothing else outside the production branch."
         },
         "no_lease_own_pr": {
           "type": "behavior",
-          "definition": "ENC-TSK-U07-0O (production leg of G7, DOC-0084FDA399CA). github.pr.open and github.pr.update act without a delivery lease when the pull request is the calling task's own (validated commit and CCI; the pull request carries a CCI the task held) and its base is the repo's working branch. The lease stays required for pr_update_branch, pr_close, pr_reopen and a merge without io_word. Unchanged for open and update: the session claim, the active checkout, the registry write flag, and the refusal of a production base (PRODUCTION_IS_IOS), which only io_word with head_sha lifts (production_text_on_io_word)."
+          "definition": "ENC-TSK-U07-0N (G7 of DOC-0084FDA399CA). github.pr.open, github.pr.update and github.pr.ready act without a delivery lease when the pull request is the calling task's own (validated commit and CCI; the pull request carries a CCI the task held) and its base is the repo's working branch. The lease stays required for pr_update_branch, pr_close, pr_reopen, pr_label and a merge without io_word. Unchanged for open and update: the session claim, the active checkout, the registry write flag, and the refusal of a production base (PRODUCTION_IS_IOS), which only io_word with head_sha lifts (production_text_on_io_word)."
         }
       }
     },
     "mcp_server.desk_write_actions": {
-      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind.",
+      "description": "ENC-FTR-156 / ENC-TSK-T66-0C (BRD DOC-DAA271DB76AF 5.5, 5.8): code-mode MCP surface for the pull request desk writes. Six actions under the execute tool (ENC-TSK-T66-0Q added update, close and reopen) (governance_hash required, validated before any call, because the route advances the task after it opens the pull request). Each is one POST on checkout_service (CHECKOUT_SERVICE_API_BASE + /api/v1/checkout/{project}/task/{id}/pr_open, /pr_merge, /pr_update_branch) with the internal key the server holds; mcp_server/desk_write.py is the client. It is a thin client: the route judges the session, the checkout, the repo and, on a repo in DELIVERY_LEASE_REPOS (enceladus today), the delivery lease, and its refusals are returned unchanged in code and message with the rule, the owner of the next step and the next step added. No title, body or token is in any response or error (keys title, body, pr_title, pr_body, token, authorization and error_envelope are dropped at any depth, and every string is scrubbed of token-shaped text). github.commit.create (ENC-TSK-T66-0O) is a further execute action of the same kind. ENC-TSK-U07 added github.pr.ready (out of draft) and github.pr.label (cost-approved, cost-approved-prod; io's word always); both route to checkout_service /pr_ready and /pr_label.",
       "fields": {
         "github.pr.open": {
           "type": "execute_action",
@@ -11216,6 +11333,14 @@
         "github.commit.create": {
           "type": "execute_action",
           "definition": "execute(github.commit.create, {record_id, provider, sci, governance_hash, branch, base_sha, message, files | revert_of}) -> commit_sha and the fields of checkout_service.desk_commit.result. One POST on /commit_create (27 s timeout), never retried: no answer is WRITE_OUTCOME_UNKNOWN. Needs the task at coding-complete or later. Unknown arguments are refused with a hint (sha, base, parent -> base_sha; ref -> branch; msg -> message; content, changes -> files; revert -> revert_of). The limits (50 files, 512 KiB a file, 2 MiB in all, 200 revert paths) are in the action's schema description and in every size refusal; the client refuses a request over 5 MiB before sending it."
+        },
+        "github.pr.ready": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.ready, {record_id, pr_number, provider, sci, governance_hash, io_word?, head_sha?}) -> repo, pr_number, ready, already_ready, head_sha. Takes a draft pull request out of draft. The task's own pull request into the working branch needs no word; any other pull request, or one into main, needs io_word true with the head_sha you read (the desk cannot verify io's word, it records that you stated it)."
+        },
+        "github.pr.label": {
+          "type": "execute_action",
+          "definition": "execute(github.pr.label, {record_id, pr_number, label, provider, sci, governance_hash, io_word, head_sha, remove?}) -> repo, pr_number, label, added|removed, head_sha. label is exactly cost-approved or cost-approved-prod; nothing else can be labelled or unlabelled (LABEL_NOT_ALLOWED). io_word true with head_sha is required every time (LABEL_NEEDS_IO_WORD); the desk writes an audit line first."
         }
       }
     },
@@ -11536,106 +11661,6 @@
         }
       }
     },
-    "auth.cookie_write_guard": {
-      "description": "ENC-TSK-U15 / ENC-ISS-963: one request guard for cookie-authenticated writes (backend/lambda/coordination_api/cookie_write_guard.py, vendored to deploy_decide, deploy_intake, auth_refresh, tracker_mutation, document_api, project_service, github_integration and feed_query by .build_extras). Applies only when the method is not GET/HEAD/OPTIONS and the request was authenticated from a session cookie; Bearer, HubExchange and internal-key requests are exempt. The session cookies enceladus_id_token, enceladus_refresh_token and enceladus_session_at are SameSite=Lax. The escalation approve/deny routes keep their stricter rule coordination.escalations decide_request_guard.",
-      "fields": {
-        "reason": {
-          "type": "string",
-          "enum": [
-            "content_type_required",
-            "origin_not_allowed"
-          ],
-          "definition": "Refusal reason in the response body. content_type_required (415): neither Content-Type application/json (parameters ignored) nor a non-empty X-Requested-With header. origin_not_allowed (403): unless Sec-Fetch-Site is same-origin, an Origin header outside the allowed set (including 'null'), or Sec-Fetch-Site cross-site with no Origin. An absent Origin and Sec-Fetch-Site is allowed (native clients)."
-        },
-        "allowed_origins": {
-          "type": "array",
-          "definition": "https origins of CORS_ORIGIN, APP_BASE_URL and HUB_SHELL_ORIGINS, from configuration (the guard names no address; a function's own CORS_ORIGIN value, default included, counts); auth_refresh also AUTH_ALLOWED_ORIGINS and the WEBUI_OAUTH_REDIRECT_URI origin. A same-origin page needs no entry: its browser sends Sec-Fetch-Site: same-origin, which both planes' distributions forward."
-        }
-      }
-    },
-    "component_registry.ownership": {
-      "description": "ENC-PLN-116 stage S1 (ENC-TSK-U25-0A to 0H, BRD DOC-1CF837073748 5.1, 5.2, 5.4; contract DOC-55C8B13918F7): every tracked file of a repository can have one owning component. Code: backend/lambda/coordination_api/component_ownership.py (rules, pure), component_ownership_store.py (rows, file list), component_ownership_api.py (writes and reads). The two row kinds live in the component registry table under keys containing '#', carry neither project_id nor category, and are never listed as components. Every write of a judged field (ownership_claims, component_class, component_address_class, transition_type, required_transition_type, project_id, lifecycle_status, status) is judged against all standing claims and sent as one transaction conditioned on the manifests it read; an unreadable registry, file list or manifest refuses it. The scope check of a task (stage S3, ENC-TSK-U27, contract DOC-BAB9E188BDBD) reads the manifest, the companion list and the scope mode; it refuses only where the scope mode says enforce.",
-      "fields": {
-        "claim": {
-          "type": "string",
-          "definition": "One claim, naming its repository. owner/repo:dir/** is every file under dir at any depth (owner/repo:** the whole repository); owner/repo:dir/* only the files directly in dir (owner/repo:* the root files); owner/repo:path/file one exact file. Two components' claims never overlap and there is no precedence rule.",
-          "example": "NX-2021-L/enceladus:backend/lambda/checkout_service/**"
-        },
-        "ownership_manifest": {
-          "type": "object",
-          "definition": "Row ownership-manifest#{owner/repo in lower case}, record_kind ownership_manifest: the compiled ownership of one repository and the lock of every claim write. Fields: repo; claims [{claim, component_id}]; companions [path]; manifest_hash; compiled_at (absent on a manifest that was compiled for a read and never stored)."
-        },
-        "companion_list": {
-          "type": "object",
-          "definition": "Row ownership-companions#{owner/repo in lower case}, record_kind companion_list: files another file's change forces, so any task of the repository may carry them. Fields: repo; version (If-Match); entries [{path (one exact file), rule (what forces it, required), added_by, added_at}]. Written only by PATCH /api/v1/coordination/components/companion-list with the human decider guard."
-        },
-        "error_code": {
-          "type": "string",
-          "enum": [
-            "CLAIM_SYNTAX",
-            "CLAIM_REPO_UNKNOWN",
-            "CLAIM_SELF_OVERLAP",
-            "CLAIM_OVERLAP",
-            "CLAIM_PATH_NOT_FOUND",
-            "CLAIMS_REQUIRED",
-            "DOCUMENTATION_CLAIM",
-            "DOCUMENTATION_DUPLICATE",
-            "OWNERSHIP_TREE_UNAVAILABLE",
-            "OWNERSHIP_CHANGED",
-            "MANIFEST_TOO_LARGE"
-          ],
-          "definition": "Refusals of an ownership write. 400: CLAIM_SYNTAX (not one of the three forms, or a manifest change naming another repository). 422: CLAIM_REPO_UNKNOWN (not in the code registry), CLAIM_SELF_OVERLAP (two claims of one component overlap), CLAIM_PATH_NOT_FOUND (matches no tracked file), CLAIMS_REQUIRED (a code component without a claim), DOCUMENTATION_CLAIM (a documentation component with one), MANIFEST_TOO_LARGE (over 95 component changes, or over the item limit). 409: CLAIM_OVERLAP (another component holds the files), DOCUMENTATION_DUPLICATE (a second documentation component in one project), OWNERSHIP_CHANGED (the registry moved during the write; read again and retry). 503: OWNERSHIP_TREE_UNAVAILABLE (the repository's file list could not be read; fails closed)."
-        },
-        "warning_code": {
-          "type": "string",
-          "enum": [
-            "REPO_DIR_UNCLAIMED",
-            "EXISTENCE_NOT_CHECKED"
-          ],
-          "definition": "Returned in warnings[] of an accepted write or in review.warnings. REPO_DIR_UNCLAIMED: component_repo_dir lies outside the component's claims. EXISTENCE_NOT_CHECKED: the repository's read_class is excluded, so its files were never read; syntax and overlap were checked (ruled by io 2026-12-23)."
-        },
-        "reason": {
-          "type": "string",
-          "enum": [
-            "component_id_taken",
-            "component_not_found",
-            "companion_list_changed"
-          ],
-          "definition": "Reason on refusals without an ownership code: a create names an id in use (409); set_claims names a component that does not exist (422); the companion list has another version than If-Match (412)."
-        },
-        "read_route": {
-          "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
-        },
-        "scope_mode": {
-          "type": "object",
-          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
-          "properties": {
-            "mode": {
-              "type": "enum",
-              "enum": [
-                "off",
-                "observe",
-                "enforce"
-              ],
-              "definition": "off: nothing is checked. observe (the default): the check runs, logs one [SCOPE] line and refuses nothing. enforce: a failing check refuses."
-            },
-            "stage": {
-              "type": "enum",
-              "enum": [
-                "A",
-                "B"
-              ],
-              "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
-            }
-          }
-        },
-        "scope_mode_route": {
-          "type": "string",
-          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
-        }
-      }
-    },
     "tracker_mutation.component_scope": {
       "description": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD sections 6, 7, 8, 10): the tracker's side of the component scope check, in tracker_mutation/component_scope.py. It reads component rows and scope mode rows of the component registry table and writes neither. In observe and off nothing that depends on the mode refuses, and a failed read never refuses.",
       "fields": {
@@ -11719,9 +11744,44 @@
           "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
         }
       }
+    },
+    "checkout_service.required_checks": {
+      "description": "The required workflow checks of a task's components at merged-main (ENC-TSK-U76, required_checks.py).",
+      "fields": {
+        "REQUIRED_CHECKS_MODE": {
+          "type": "string",
+          "definition": "Environment variable of the checkout service: off, observe or enforce. Unset or unknown is observe. It does not follow the scope check's mode row. Precondition for enforce: the scope check produces a verdict for every code task. Nobody sets enforce without io's word.",
+          "enum": [
+            "off",
+            "observe",
+            "enforce"
+          ]
+        },
+        "components": {
+          "type": "string",
+          "definition": "The pinned checkout_components plus the owners the scope verdict names for the changed files. The task's current components do not count. With no verdict, every component holding a claim in the repository's stored manifest stands in for the owners; an unreadable manifest or row is REQUIRED_CHECKS_UNREADABLE."
+        },
+        "run": {
+          "type": "string",
+          "definition": "The newest pull_request run of the workflow file on the head commit must have concluded success. Missing, skipped, neutral, unfinished and unreadable do not pass."
+        },
+        "error_code": {
+          "type": "string",
+          "definition": "409 REQUIRED_CHECKS_NOT_PASSED, 409 REQUIRED_CHECKS_NO_CODE (a no_code task on a component that lists required_checks, whatever its required_transition_type; at checkout and every advance), 503 REQUIRED_CHECKS_UNREADABLE (retry). Only in enforce.",
+          "enum": [
+            "REQUIRED_CHECKS_NOT_PASSED",
+            "REQUIRED_CHECKS_NO_CODE",
+            "REQUIRED_CHECKS_UNREADABLE"
+          ]
+        },
+        "record": {
+          "type": "string",
+          "definition": "The advance answer carries required_checks (mode, head commit, each workflow's result and run URL) and a [REQUIRED-CHECKS] worklog line keeps it on the task."
+        }
+      }
     }
   },
-  "change_summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server.",
+  "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
   "change_log": [
     {
       "version": "2026-04-22.01",
@@ -13172,9 +13232,54 @@
       "summary": "ENC-TSK-U13 (ENC-ISS-961): the escalation approve/deny routes refuse requests that are not application/json (content_type_required) or come from a foreign origin (origin_not_allowed)."
     },
     {
+      "version": "2026-12-23.47",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0C (ENC-PLN-111 W2.1): graph_query_api's hybrid-retrieval reads (anchor embedding, vector ranks, anchor degree, Cypher-fallback graph ranks, keyword ranks, bulk node fetch, pathway edge reconstruction) run through the repository: graph_repo.GraphRepository gains query() and query_one() (auto-commit reads, same access mode as before) and as_repository(handle). Scores come back on Neo4j's scale (scores_on_neo4j_scale); an engine with another native scale converts inside its adapter. No query text changed; behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.48",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0D (ENC-PLN-111 W2.1): relational reads and path statements behind the repository. graph_repo gains engine_name, supports_gds, require_gds(), UnsupportedOnEngine, write() (counters dict) and falkordb delegation in open/bind/as_repository (interface contract DOC-6D90798EF35E). graph_query_api: _query_traversal, _query_neighbors, _query_path, _query_keyword, _handle_embeddings_for, _handle_health read through repo.session(). With the engine at neo4j every statement is byte-identical to the pre-seam text (proof: test_neo4j_noop_snapshot_t83, golden from v4/main 8b76abc4); the pathway-edge walk and _query_path keep their pre-seam Neo4j statements and elementId edge ids. Only other engines get the WITH-bound shortestPath pathway walk with stable triple ids and the Project-free relationship allowlist path search. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.49",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0E (ENC-PLN-111 W2.1): graph data science kept on Neo4j and refused elsewhere. graph_query_api _check_gds_available, _hybrid_graph_ranks_gds, _hybrid_graph_ranks_gds_warm, _refresh_standing_projection and _standing_projection_status resolve a repository through _gds_repo(), which calls repo.require_gds(); an engine without GDS (FalkorDB) makes them degrade exactly as when the plugin is absent (False, [], or reason UNSUPPORTED_ON_ENGINE) without sending any statement. probe_standing_projection opens through the repository and requires GDS. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.50",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0F (ENC-PLN-111 W2.1): structural, dedup and flow-weight reads behind the repository, plus contract amendments A3 and A4 (DOC-6D90798EF35E). graph_repo gains vector_search(label, prop, embedding, k, project_id, exclude_superseded), vector_neighbors(label, prop, k, threshold, project_id) and the single VECTOR_INDEXES mapping (a unit test parses migration 001 and fails on drift); statements are textually unchanged on Neo4j. _query_adjacency, _query_sheaf_cohomology, the laplacian reads, dedup_convergence, inproc_ppr and the flow_weight_refresh watermark read through repo.session(). flow_weight_refresh keeps its pre-seam reinforcement and decay statements byte for byte on Neo4j (elementId edge ids); only other engines match the stable triple source|TYPE|target. _query_path reads the relationship type as r.type (same value as the class name). Behaviour on Aura unchanged (test_neo4j_noop_snapshot_t83)."
+    },
+    {
+      "version": "2026-12-23.51",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0G (ENC-PLN-111 W2.1): batch and offline graph access behind the repository. The openers of graph_health_metrics, prod_health_monitor, titan_embedding_backfill, neo4j_backup and tools/backfill_graph.py now return the repository from graph_repo.open_repository (not the raw driver), so every session, verify_connectivity and close call in those functions goes through it; a unit test fails if GraphDatabase.driver( appears outside graph_repo.py. neo4j_backup keeps its Neo4j-specific export statements (SHOW INDEXES, dbms.components, elementId paging): an offline Neo4j export, not an engine-neutral read. Behaviour on Aura unchanged."
+    },
+    {
+      "version": "2026-12-23.52",
+      "date": "2026-12-23",
+      "summary": "ENC-TSK-T83-0I (ENC-PLN-111 W2.1): keyword ranking on our side for engines without a native fulltext index. graph_query_api gains keyword_scorer.py, a pure-stdlib Lucene-faithful BM25F (k1 1.2, b 0.75, boosts title 3 / intent 2 / description 1, per-field idf and average length, byte4 length norm, UAX29-like tokens; query pieces are OR-ed terms, no phrase path, as in the reference bm25f_ref.py; one row per record id, the node with the newer updated_at wins) per run report DOC-137DC2ABDA6F. _hybrid_keyword_ranks keeps db.index.fulltext.queryNodes on Neo4j (Aura) and, when the repository engine_name is not neo4j, ranks from an in-memory term index built at cold start from one read of Task/Issue/Feature/Plan/Lesson/Document/Recipe/RecipeRun text and refreshed at most every KEYWORD_INDEX_REFRESH_S (default 300, minimum 60) seconds from nodes with a newer updated_at. No table, bucket, index service or schedule is added. Behaviour on Aura unchanged."
+    },
+    {
       "version": "2026-12-24.01",
       "date": "2026-12-24",
       "summary": "ENC-TSK-T75-0J (ENC-PLN-110 E-B4, production leg of ENC-TSK-T75-0A to 0D): feed_publisher, graph_sync and the MCP server no longer emit the Enceladus/WritePath EMF series, and graph_health_metrics publishes only AutoMergeCount and WalkBackCount of the DedupConvergence names; every value stays a field of its log line. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.02",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0B (ENC-PLN-110 E-B4): graph_sync no longer emits the Enceladus/WritePath governed_lag_ms EMF series (dimension tool). governed_lag_ms and tool remain fields of the [WRITE-AUDIT] consumer line; no alarm or dashboard read the series. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.03",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0C (ENC-PLN-110 E-B4): the MCP server no longer emits the Enceladus/WritePath EMF envelope (server_total_ms, cold_start; dimension tool), so gamma no longer writes into production's series. server_total_ms and cold_start remain fields of the [WRITE-AUDIT] line. With ENC-TSK-T75-0A/0B the whole Enceladus/WritePath namespace is gone; descriptions of write_audit_line, tool, server_total_ms, cold_start and governed_lag_ms updated to say so. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.04",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T75-0D (ENC-PLN-110 E-B4): graph_health_metrics publishes only AutoMergeCount and WalkBackCount to Enceladus/DedupConvergence (the two series _read_walk_back_counts reads back); the other eleven dedup-convergence signals are fields of one [DEDUP-SIGNALS] JSON log line per run. No alarm or dashboard read the eleven; no field added, renamed or removed."
     },
     {
       "version": "2026-12-24.05",
@@ -13187,9 +13292,39 @@
       "summary": "ENC-TSK-U16 (ENC-ISS-971): outside Cognito mode the MCP server's pre-Cognito sign-in routes answer 404 not_found unless ENCELADUS_LEGACY_OAUTH_ENABLED is 1 or true, and the protected-resource document then names no authorization server."
     },
     {
+      "version": "2026-12-24.07",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 b and c): the auto-checkout sweep (enceladus-checkout-service-auto) now sends type=task, the list filter tracker_mutation reads (it sent record_type, which the handler ignores, so each run listed every record type), and SHIPS SWITCHED OFF: it does nothing unless env AUTO_CHECKOUT_SWEEP_ENABLED is true, because it cannot tell tasks of an unstarted plan from others (the plan's rule); the sweep has checked out nothing since the 405 regression, so no working behavior stops. Session retirement (agent_id_alloc._checked_out_tasks_for_session) reads tasks with one key-condition Query per project (project_id = :pid AND begins_with(record_id, 'task#')) in place of a filtered tracker-table Scan; a session-keyed index remains a follow-up. No field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.08",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.10",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-24.11",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T76 (ENC-PLN-110 E-B3 part a): arc_walk_metrics no longer scans the whole tracker table every hour. It keeps a one-row state in enceladus-feed-publish-state (project_id __arc_walk_metrics__), seeds it from one legacy scan, then reads only records changed since the last run (type-updated-index + BatchGetItem). The six published figures are unchanged. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
       "version": "2026-12-24.12",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U31 (production leg of ENC-TSK-U19, ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration and feed_query: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed)."
+    },
+    {
+      "version": "2026-12-24.13",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0C (ENC-PLN-111 W2.3, BRD V5-FR-2): graph_sync can dual-write, SHIPS OFF. With env GRAPH_DUAL_WRITE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH (and optional GRAPH_DUAL_WRITE_WAIT_S, default 2.0) the repository replays each committed record's statements on the secondary engine after the primary commit, inside a bounded wait; a secondary failure never raises or changes the primary result. The source item gains three consumer-owned marker attributes, secondary_projection_status (projected or failed), secondary_projected_version_seq and t_secondary_projected, plus secondary_projection_error on failure; they are projection-only attributes (the loop guard ignores them). Direct-session writes (typed relationship records and their archive deletes, recipe records, agent nodes, the unbatched path) replay after each committed write; one time budget covers every secondary call of an invocation. The compute template's GraphEngineStage is written into GRAPH_ENGINE as is: at the stage dual-write Neo4j stays the primary engine (every read and write unchanged) and the replay turns on, with the function taken from FALKORDB_FUNCTION_NAME and the graph from GRAPH_DUAL_WRITE_GRAPH; GRAPH_DUAL_WRITE=on does the same by hand. The secondary wait is bounded: one budget (GRAPH_DUAL_WRITE_WAIT_S, default 2.0) per invocation, the sink never retries, stops before the next statement once the budget is used up, marks a record cut off midway failed, and its read timeout equals the wait, so the worst case added is the wait plus one statement call. The four secondary_* marker names are also listed as projection-only in governance_audit, convergence_telemetry and opensearch_indexer, which have no write_kind event-source filter (graph_sync, feed_publisher and appsync_feed_publisher are shielded by theirs). Off, nothing changes."
+    },
+    {
+      "version": "2026-12-24.14",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D (ENC-PLN-111 W2.3, BRD V5-FR-6): graph_health_metrics can compute its structural statistics (node count, relationship count, isolated-node count, as exact integers) on both engines and compare them, SHIPS OFF. With env GRAPH_STATS_COMPARE=on plus GRAPH_DUAL_WRITE_FUNCTION and GRAPH_DUAL_WRITE_GRAPH, the response body gains two_engine_statistics {agree, primary, secondary, differences} and one log line carries the same; no CloudWatch metric is added, so no new monthly cost. A failed statement on either engine counts as disagreement. Off, the response is unchanged."
     },
     {
       "version": "2026-12-24.15",
@@ -13197,14 +13332,29 @@
       "summary": "ENC-TSK-U30 (ENC-ISS-977): the checkout service no longer reads user_initiated from the request body of an advance. A task with no components, and a task whose component is proposed, rejected or not registered, is refused whatever the body says. A signed-in person's advance in the PWA is unchanged: it runs in tracker_mutation, which checks for the person. checkout_service rules no_components_block, lifecycle_status_gate and registry_enforcement_mode say so."
     },
     {
+      "version": "2026-12-24.17",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U25-0A to 0H (ENC-PLN-116 stage S1, BRD DOC-1CF837073748): registry model for path ownership. New entity component_registry.ownership (claim forms, the ownership_manifest and companion_list rows, refusal and warning codes, read route). component_registry.component gains ownership_claims, ownership_claims_updated_at and ownership_claims_updated_by, and its identity and ownership fields need the human decider. component_registry.propose_contract gains proposal_type (component, manifest), ownership_claims, repo, changes, review and base_claims. A new or approved code component needs a claim; stored components without one are unchanged until a judged field is written. No task gate in this stage, no new table, index, function or schedule."
+    },
+    {
       "version": "2026-12-24.18",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U34 (asked by io 2026-12-23): agents can ask for a new repository. New escalation mutation_type repo_add, filed against the task that needs it; payload {repo, private?, description?, tied_to_other_people?}. io's approval in his queue is the only thing that creates or registers one: the apply creates it in the App's organization (private unless the card says public), or adopts one that exists without changing it, and adds its entry to the project's code_repos with no merge mark, so merges need io's word. PUT projects/{id}/code-repos also accepts {escalation_id} from the internal key, and only for a card that io approved, unchanged since, while it is being applied. The create token carries exactly metadata read and repository_creation write (CREATE_REPOSITORY_SCOPE, one call site); the App must be granted Repository creation before the first use. No delete, visibility or settings call exists. A new repository starts with one commit (a README), without branch rules or a deploy gate. A missing App permission is answered with one plain sentence that names it."
     },
     {
+      "version": "2026-12-24.19",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0G (ENC-PLN-111 W2.3): the two-engine comparison in graph_health_metrics is time-bounded. The secondary read client (graph_repo.FunctionReadRepository) never retries (total_max_attempts 1; max_attempts counted retries, so a timed-out read ran twice), reads time out after 8 s (GRAPH_STATS_COMPARE_READ_TIMEOUT_S) and one 20 s budget (GRAPH_STATS_COMPARE_BUDGET_S) counted from the first read covers the whole comparison; a read that would start after it fails with a budget error, which counts as disagreement (agree false). Worst case added to the function: the budget plus one read. Both settings are optional; the comparison itself stays off unless the stage is dual-write or GRAPH_STATS_COMPARE=on."
+    },
+    {
       "version": "2026-12-24.20",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U43: with several writable repos on a project, a desk call by a task without github_repo uses the repo the project record's own repo field names, when that is one of the project's writable repos. REPO_AMBIGUOUS stays when the field is absent, unclear or names a repo that is not one of them; an unread project record answers 503 REGISTRY_UNAVAILABLE. The task's github_repo still wins; one writable repo behaves as before. No new field or grant."
+    },
+    {
+      "version": "2026-12-24.21",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0L and ENC-TSK-T85-0I (ENC-PLN-111 W2.3): two FalkorDB forms in graph_query_api, both behind the seam and only for an engine other than neo4j; with the engine at neo4j the statements are the pre-seam ones byte for byte. (1) The neighbours query (_query_neighbors) names its path (MATCH p = ..., relationships(p), min(length(p))) because FalkorDB rejected the pre-seam form (a path value inside collect); same rows, same nearest-first order, same cap of 8 path variants, same direction, type and weight filters. (2) The flow-weight watermark write (flow_weight_refresh._set_watermark) stores the epoch-ms it already holds instead of datetime(), which FalkorDB does not know. New stdlib module falkordb_forms.py holds both texts so the plane script runs the same text against gamma. No new action, no setting, no response field changes."
     },
     {
       "version": "2026-12-24.22",
@@ -13217,9 +13367,59 @@
       "summary": "ENC-TSK-U25-0K (ENC-PLN-116 stage S1, BRD DOC-1CF837073748), production leg, connector and review screen half: component.list, component.owner and component.manifest read the ownership routes, and component.propose passes proposal_type, ownership_claims, repo and changes to the server. No entity changes: they came with ENC-TSK-U25-0J."
     },
     {
+      "version": "2026-12-24.24",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0R (ENC-PLN-111 W2.3): graph_sync dual-write time guard: before each call to the second engine the repository compares the time the invocation has left (context.get_remaining_time_in_millis) with 2 x the wait + 2 s connect + 3 s margin (15 s at a wait of 5.0 s); with less left the second engine is skipped and the record carries the failed secondary marker with the reason 'skipped, no time left' (secondary_projection_error). The primary outcome and the Neo4j statements are unchanged; a context without a clock changes nothing. No new action, setting or field."
+    },
+    {
+      "version": "2026-12-24.25",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0K and ENC-TSK-T85-0J (ENC-PLN-111 W2.3): graph_query_api: on an engine without graph data science (FalkorDB) the hybrid answer says the GDS arms were skipped (summary suffix 'gds=skipped: gds_unsupported_on_engine', a graph_gds field, health graph_mode reason gds_unsupported_on_engine); with Neo4j, including dual-write, answers are unchanged. The FalkorDB flow-weight statements (reinforcement by triple, decay of untouched edges) now live in falkordb_forms.py. Environment: GRAPH_SIGNAL_MODE=cypher_fallback on the GAMMA query function only (production unset, its code default is already cypher_fallback). neo4j_backup: can export the FalkorDB graph: the engine comes from the invocation (event source_engine=falkordb, accepted only where FALKORDB_FUNCTION_NAME is set) or from the stage falkordb; pages by id(), sized by the answer size (halved near 6 MB, a refused page repeated with half the rows, a single row too large fails loudly); counts before and after, distinct ids, relationship end keys against the node file; a failed consistency check is repeated once; written under neo4j-backups/<env>/falkordb/ with its own latest.json; manifest gains source.engine, consistency and resources (FalkorDB exports only). The Neo4j export (keys, statements, manifest, metric) is unchanged. Environment: GRAPH_DUAL_WRITE_GRAPH on the backup function, only where the stage is not neo4j. The freshness metric (EnceladusBackup/Neo4jSnapshotSucceeded, dimension Env, the existing alarm) is now sent only by the nightly of the stage's own primary engine, for an event that does not name source_engine; an invocation that names source_engine never sends it, for either engine. Gamma, only while the graph stage is not neo4j: a second EventBridge rule (enceladus-neo4j-backup-second-gamma, 04:20 UTC, one hour after the primary's 03:20) invokes the backup function with a fixed input for the engine that is NOT the primary (falkordb at dual-write, neo4j at falkordb), and one Lambda permission for exactly that rule. Production and gamma at stage neo4j render no new resource."
+    },
+    {
+      "version": "2026-12-24.26",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0S: the FalkorDB export pages by id with a parameter named min_id and never sends a negative id (the first page starts at id >= 0 and resumes at the last id + 1): statement run 51592622819 showed the engine matching nothing for id(n) > -1, so the node file would have been empty. neo4j_backup function code only; no new environment key, no schema or response change. The Neo4j statements and the export manifest are unchanged."
+    },
+    {
+      "version": "2026-12-24.27",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0B (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the registry and tracker side of the component scope check, in observe mode unless io sets another. New: the scope mode row of a repository and its route, scope_mode in the ownership read, the four task fields only the checkout service writes, the components check at create and set, and the latch refusal of tracker.set. With no mode row nothing is refused except a write of the four new fields."
+    },
+    {
+      "version": "2026-12-24.28",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0P (ENC-PLN-111 W2.3): graph_sync's relationship edge upsert and delete name the node label of each end when _infer_label_from_id knows it (MATCH (s:Task {record_id: $source_id}), (t:Issue {record_id: $target_id})), so the lookup can use an index instead of scanning every node; an end whose label is not known keeps the label-less match. This changes the live Neo4j statement text of those two statements (the no-op snapshot test names exactly these two as intentional). An id carried by a node of a foreign label no longer receives the edge: only the inferred-label node does (before: every node with that record_id)."
+    },
+    {
+      "version": "2026-12-24.29",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748): the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer. With ENC-TSK-U27-0F, a later change, the workflow pr-commit-gate.yml will pass repo, head and base to the validate route and print the verdict."
+    },
+    {
       "version": "2026-12-24.30",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U70 (ENC-ISS-A13): github.pr.open takes over the pull request a release bot opened (author github-actions[bot], branch changeset-release/<base>, same repo and base, no CCI in the body, head equal to the task's validated commit), so a kit release no longer needs a person to paste the CCI. No other verb and no permission changes. checkout_service code and connector wording only; no new environment key."
+    },
+    {
+      "version": "2026-12-24.31",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
+    },
+    {
+      "version": "2026-12-24.32",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0F (ENC-PLN-111 W2.5): the six graph callers (graph_sync, graph_query_api, graph_health_metrics, prod_health_monitor, titan_embedding_backfill; neo4j_backup unchanged) gain a function-backed engine in the shared graph seam, selected only when GRAPH_ENGINE=falkordb AND FALKORDB_FUNCTION_NAME are both set (plus the graph key GRAPH_DUAL_WRITE_GRAPH or FALKORDB_GRAPH); optional settings GRAPH_FUNCTION_CALL_TIMEOUT_S (15), GRAPH_FUNCTION_PAGE_SIZE (200), GRAPH_FUNCTION_RESULT_CAP. At every other stage (neo4j, dual-write) nothing changes: the Neo4j statements and the statements dual-write sends to the second engine are unchanged. At the stage falkordb graph_query_api opens no Neo4j driver or secret, pages the projection edge load by engine edge id, and reads the sheaf node embedding dimension as a parameter. Ships with every setting at its default."
+    },
+    {
+      "version": "2026-12-24.33",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U28-0G (ENC-PLN-116 stage S4, BRD DOC-1CF837073748): the read behind io's switch card. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes."
+    },
+    {
+      "version": "2026-12-24.35",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U76 (ENC-ISS-A17, DOC-5D3F3FBF2647): component_registry.component.required_checks lists workflow files that must have passed on a pull request's head commit before a task of the component moves to merged-main. Only io's sign-in changes it on a component. The check has its own switch, REQUIRED_CHECKS_MODE; observe, the default, only logs."
     },
     {
       "version": "2026-12-24.38",
@@ -13242,14 +13442,89 @@
       "summary": "ENC-TSK-U07-0S (ENC-ISS-A16, ENC-PLN-114): github.pr.open and github.pr.update accept io_word true with head_sha for a base that is the production branch, for the calling task's own pull request only (deploy_target prod, own agent branch, own commit-complete id, validated commit equal to head_sha), with an audit line on the task before the GitHub write and no workflows permission. Without the word they answer PRODUCTION_IS_IOS as before, now with a hint. update_branch, commit, close and reopen on the production branch stay refused. An open gives no merge and no dispatch. New field checkout_service.desk_writes production_text_on_io_word."
     },
     {
+      "version": "2026-12-24.44",
+      "date": "2026-12-24",
+      "summary": "ENC-PLN-110 cost bundle (ENC-TSK-T77, ENC-TSK-T75-0E, ENC-TSK-T75-0G, ENC-TSK-T80): the AppConfig extension layer is attached only to functions that read flags; the cost guard scans metric dimensions against an allow-list; four alarms that had no action notify coordination-dead-letter; a read-only Aura capture tool is added. No dictionary definition changes."
+    },
+    {
+      "version": "2026-12-24.45",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0K (ENC-PLN-111 W2.5): graph_query_api flow-weight refresh is repeat-safe (cycle stamp) and replayed to the second engine at dual-write; graph_query_api carries GRAPH_DUAL_WRITE_GRAPH and GRAPH_DUAL_WRITE_WAIT_S 15 with the stage; gamma refresh schedule every 3 hours. ENC-TSK-T84-1H: deploy history reads at most 5 pages of request rows for record-only deploys, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. ENC-TSK-U87 (with ENC-TSK-U76): no_code is refused on a component with required_checks under REQUIRED_CHECKS_MODE; with no scope verdict the manifest's claimants stand in for the owners, so REQUIRED_CHECKS_NO_SCOPE_VERDICT is gone. Observe stays the default."
+    },
+    {
+      "version": "2026-12-24.47",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U84 (ENC-ISS-A22): component.propose lists and forwards required_checks; a manifest create change keeps it, checked like a single proposal; a set_claims change that carries it is refused by name; the proposal review page and the queue show the list."
+    },
+    {
+      "version": "2026-12-24.48",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0H (ENC-PLN-111 W2.5): neo4j_backup gains a read_compare mode (event keys mode, event_time and optional statements; gamma only, refused before any connection elsewhere, always reads Neo4j in read transactions, statements by id from the shipped list, never text from the event): it writes a digest document, never rows, under <backup prefix>read-compare/<run id>/neo4j.json (run id = first 32 hex of the sha256 of event_time) and then read-compare/latest.json. A second target on the existing gamma rule Neo4jBackupSecondSchedule starts it with the rule's firing time (input transformer; no new permission). graph_plane_ops gains the command read-compare: it reads those two objects from S3 (size and sha256 checked, refused when older than 30 hours), runs the same statements on FalkorDB through the graph function, read only, and compares by one canonical form; the evidence names only record keys and field names."
+    },
+    {
+      "version": "2026-12-24.49",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D criterion 1 (ENC-PLN-111 W2.3): the Fiedler value is a structural statistic and is now computed on both engines and compared exactly. graph_query_api's publish_graph_health, when the stage is dual-write (or GRAPH_STATS_COMPARE=on), computes lambda2 a second time on the graph function with the same code and statements (breadth-first giant-component sample, fixed eigensolver start vector), compares with == and attaches comparison {agree, primary, secondary, n, difference} to the project result; the published FiedlerValue metric is unchanged. The comparison has its own budget FIEDLER_COMPARE_BUDGET_S (default 25 s; every read still times out after 8 s, never retried), and graph_health_metrics now invokes graph_query_api once with a 75 s read timeout and no retry, inside its own 120 s limit. Neither comparison runs when the function's own engine is already FalkorDB (GRAPH_ENGINE=falkordb, also with GRAPH_STATS_COMPARE=on): no comparison is made, none can read as agreement, and the reason is logged. graph_health_metrics adds fiedler to the two-engine statistics: agree is false when the Fiedler comparison differs, failed or was not made. No new env var in the template, no schema change, Neo4j statements unchanged."
+    },
+    {
+      "version": "2026-12-24.50",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0H criterion 4 (ENC-PLN-111 W2.5): the morning-after gap report. On gamma, at stage dual-write, the PRIMARY Neo4j nightly of neo4j_backup keeps each exported record's id and a property digest while it streams, and after the manifest and latest.json are written it reads the graph function's FalkorDB once the way the FalkorDB export does (the invoke right the function already holds; time budget min(BACKUP_READ_BUDGET_S, time left - 90 s); skipped with a stated reason when under 240 s are left) and writes <run prefix>gap-report.json under the gamma backup prefix: every node and relationship MISSING or DIFFERENT on FalkorDB, by id (at most 200 per class, with totals), leaving out records changed after the export started (nodes by updated_at on either side, relationships by created_at or an end node that changed), plus counts (equal, extra on FalkorDB, Neo4j-only by design, duplicate keys, no stable key) and no property contents; one [GAP-REPORT] log line. The digest rule is graph_plane_ops.property_digest (a test pins the copy in gap_report.py to it). A failed or skipped comparison is a status in the document and the log, never a failed export. No new resource, right or invoke; no template change; Neo4j statements unchanged."
+    },
+    {
+      "version": "2026-12-24.51",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0H: the gap report's collection inside the neo4j_backup export can no longer fail or stop the export. The first error switches collecting off for the run; gap-report.json and the [GAP-REPORT] line say status=failed with the error type only."
+    },
+    {
+      "version": "2026-12-24.52",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0D: the lambda2 sample's seed query takes only a node that has a record_id (same statement on both engines)."
+    },
+    {
+      "version": "2026-12-24.54",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T87-0L (ENC-PLN-111 W2.5): the read comparison refuses a stale statement text. The Neo4j digest that neo4j_backup's read_compare mode writes now carries, per statement, text_sha256 (the sha256 of the statement text it was run with); the ops read-compare command refuses the run, naming the ids, when a statement's hash is missing (a digest of the old shape) or differs from the checkout's list, and never answers equal or differs for it. The read_compare mode logs its own '[READ-COMPARE] start' line (run id, event time) and one '[READ-COMPARE] success' line (run id, event time, the digest key, latest.json key, statement count; no row content); neither line can fail the invocation, and the response now also names latest_key. The gap report's [GAP-REPORT] line prints changed_after_export=0 when the comparison ran and counted none (unknown when it did not run), never None. No new resource, right, invoke or environment variable; gamma only."
+    },
+    {
       "version": "2026-12-24.55",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U99: graph_query_api checks sign-in tokens with the shared layer's check."
     },
     {
+      "version": "2026-12-24.56",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-U99: graph_query_api packages the sign-in token libraries in its own requirements."
+    },
+    {
+      "version": "2026-12-24.57",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-0Z: pathway telemetry edge_participation entries carry edge_key source|TYPE|target beside edge_id; the flow-weight refresh matches by it where it matches by triple and reports submitted, matched and skipped."
+    },
+    {
       "version": "2026-12-24.58",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U99: graph_query_api also compares a sign-in token's issuer with this user pool."
+    },
+    {
+      "version": "2026-12-24.59",
+      "date": "2026-12-24",
+      "summary": "ENC-TSK-T85-1A: flow-weight refresh reinforces BELONGS_TO edges that end at a Project node; pathway telemetry keys such an end by project_id."
+    },
+    {
+      "version": "2026-12-24.60",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-T87-0O: on the function-backed engine graph_query_api reads stay under the engine's 10,000-row limit: the flow-weight entropy read, the keyword index load, the giant-component hop and the dedup node sets are paged; traversal has a limit and a truncated mark; an adjacency page at the limit is one row below it and the reply shows limit_requested and page_clamped; the adjacency reply names why the entropy fields are missing (flow_weight_entropy_unavailable). Neo4j statements and replies unchanged."
+    },
+    {
+      "version": "2026-12-24.61",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-T87-0P: on the function-backed engine graph_query_api traversal and keyword search read node ids first and the nodes in chunks of 200 (a function reply no longer carries 256-float embeddings for every node), build the same nodes as before, read only as far as the answer is built, stop reading after 8 seconds, and mark an answer over 4,500,000 bytes (truncated_by size) or over the reading time (truncated_by time) as truncated. A GraphReplyTooLarge or GraphResultCapReached is answered as status 422 with error_envelope code RESULT_TOO_LARGE or RESULT_LIMIT_REACHED, retryable false, details search_type, cause and a hint to narrow depth or edge type, instead of 503 GRAPH_UNAVAILABLE. Neo4j statements and replies unchanged."
+    },
+    {
+      "version": "2026-12-24.62",
+      "date": "2026-12-25",
+      "summary": "ENC-TSK-T87-0T: graph_repo has its own error class, GraphQueryTimeLimit, for a statement the graph engine ends at its own time limit (the engine's text 'Query timed out'; Lambda's task timeout and a read timeout of the call do not count and stay GraphFunctionError). graph_query_api answers it as status 422 with error_envelope code QUERY_TIME_LIMIT_REACHED, retryable false, details search_type and cause and a hint to use a smaller depth or a narrower filter, because the graph is not down and the same request ends the same way each time; every other failure still answers 503 GRAPH_UNAVAILABLE, retryable true. The Neo4j path is unchanged: it sets no query time limit of its own (QUERY_TIMEOUT_SECONDS is defined and unused), so a query that runs too long ends at the server's transaction timeout, if one is set, or at the Lambda or API Gateway limit."
     },
     {
       "version": "2026-12-24.63",

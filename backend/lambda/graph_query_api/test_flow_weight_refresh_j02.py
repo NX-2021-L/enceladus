@@ -317,3 +317,34 @@ class TestLambdaHandlerDispatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOtherEngineTriples(unittest.TestCase):
+    def _repo(self):
+        import graph_repo as _gr
+        fake = _FakeDriver()
+
+        class _Repo(_gr.GraphRepository):
+            engine_name = "falkordb"
+
+            def session(self, **kw):
+                return fake.session()
+
+        return _Repo(), fake
+
+    def test_reinforcement_matches_triples_only(self):
+        repo, fake = self._repo()
+        out = fwr._apply_reinforcement(repo, {"S1|RELATED_TO|D1": 2, "4:abc:7": 3}, delta=0.2, mu=0.2)
+        stmts = [c[0] for c in fake.calls if "UNWIND $rows" in c[0]]
+        self.assertEqual(len(stmts), 1)
+        self.assertIn("type(r) = row.rtype", stmts[0])
+        self.assertNotIn("elementId", stmts[0])
+        self.assertEqual(set(out), {"S1|RELATED_TO|D1", "4:abc:7"})
+
+    def test_decay_matches_triples(self):
+        repo, fake = self._repo()
+        fwr._apply_decay(repo, ["S1|RELATED_TO|D1"], mu=0.2, edge_types=["RELATED_TO"])
+        q = fake.calls[0][0]
+        # ENC-TSK-T85-0K: the non-Neo4j form is the repeat-safe stamped one (no touched list; the stamp excludes reinforced edges)
+        self.assertIn("coalesce(r.flow_cycle, '') <> $cycle", q)
+        self.assertNotIn("elementId", q)

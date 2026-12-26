@@ -14,6 +14,7 @@ Run: python3 -m pytest test_mcp_lifecycle_gaps_t66_0p.py -q
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import os
 import sys
@@ -577,6 +578,7 @@ class RecommitTests(_Base):
         self.assertEqual(resp["statusCode"], 200, resp["body"])
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class StaleGateTests(_Base):
     def _history(self, reset_at):
         return [{"status": "worklog", "timestamp": _z(reset_at), "description": f"{gaps.RESET_MARKER} went back"}]

@@ -86,6 +86,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 
@@ -104,6 +105,12 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+try:  # ENC-TSK-U19: vendored to the function root by .build_extras
+    import cookie_write_guard
+except ImportError:  # repo checkout: the one source lives beside coordination_api
+    sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
+    import cookie_write_guard
+
 from enceladus_shared.github_app_auth import (
     GitHubAppConfig,
     generate_app_jwt as _shared_generate_app_jwt,
@@ -114,6 +121,7 @@ from enceladus_shared.github_app_auth import (
 import desk_writes as _desk_writes  # ENC-TSK-T66-0B: the pull request desk writes (BRD 5.5)
 import mcp_lifecycle_gaps as _gaps  # ENC-TSK-T66-0P: re-entry, reverts and the code_only base branch (lane D)
 import web_verify as _web_verify  # ENC-TSK-T66-0S: web.verify (lane D, G2)
+import required_checks as _required_checks  # ENC-TSK-U76: components' required workflow runs at merged-main
 import merge_commit_rule as _merge_rule  # ENC-TSK-T66-0W: merged-main only on the task's own commit (lane D)
 import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
@@ -641,15 +649,40 @@ def _extract_jwt_cookie(headers: dict) -> Optional[str]:
     return None
 
 
-def _is_authenticated(event: dict) -> bool:
-    """Return True if request carries valid JWT cookie or valid internal key."""
-    headers = event.get("headers") or {}
-
-    # Internal service key (multi-key)
+def _has_internal_key(headers: dict) -> bool:
+    """A valid internal service key (multi-key)."""
     for header_name in ("x-coordination-internal-key", "X-Coordination-Internal-Key"):
         presented = headers.get(header_name, "")
         if presented and _INTERNAL_API_KEYS and presented in _INTERNAL_API_KEYS:
             return True
+    return False
+
+
+def _write_origins() -> set:
+    """Origins that may write on a cookie session (ENC-TSK-U19)."""
+    return cookie_write_guard.allowed_origins(
+        CORS_ORIGIN, os.environ.get("CORS_ORIGIN"), os.environ.get("APP_BASE_URL"),
+        os.environ.get("HUB_SHELL_ORIGINS"))
+
+
+def _cookie_write_refusal(event: dict, method: str) -> Optional[dict]:
+    """ENC-TSK-U19 / ENC-ISS-963: refuse a cross-site forged write on the session cookie, or None.
+    A request without a valid internal key got in on the cookie."""
+    refused = cookie_write_guard.check(
+        method, event.get("headers"), _write_origins(), not _has_internal_key(event.get("headers") or {}))
+    if refused is None:
+        return None
+    status, reason, message = refused
+    logger.warning("cookie write refused method=%s reason=%s", method, reason)
+    return _error(status, message, code="INVALID_INPUT" if status == 415 else "PERMISSION_DENIED", details={"reason": reason})
+
+
+def _is_authenticated(event: dict) -> bool:
+    """Return True if request carries valid JWT cookie or valid internal key."""
+    headers = event.get("headers") or {}
+
+    if _has_internal_key(headers):
+        return True
 
     # JWT cookie
     token = _extract_jwt_cookie(headers)
@@ -1973,6 +2006,92 @@ def _scope_call(hook: str, *args: Any, **kwargs: Any) -> Any:
         return None
 
 
+# ---------------------------------------------------------------------------
+# ENC-TSK-U76: required checks of components at merged-main (rules in required_checks.py)
+# ---------------------------------------------------------------------------
+
+def _required_checks_deps() -> "_required_checks.Deps":
+    # The service's own client, as the older component gates use: required_checks bounds how long it waits, and a
+    # second client built here reached DynamoDB from tests that fake this one (ENC-TSK-U46 live-request guard).
+    ddb = _ddb
+    table = _scope_registry_table()
+
+    def component(component_id: str) -> Optional[Dict[str, Any]]:
+        item = ddb.get_item(TableName=table, Key={"component_id": {"S": component_id}}).get("Item")
+        if not item:
+            return None
+        found = item.get(_required_checks.FIELD)
+        if found is None:
+            return {}
+        values = [v.get("S") for v in found["L"]] if "L" in found else found.get("SS")
+        return {_required_checks.FIELD: values if values is not None else found}
+
+    def github(repo: str, path: str, timeout: float) -> Tuple[int, Any]:
+        if not GITHUB_APP_ID or not GITHUB_INSTALLATION_ID:
+            raise _required_checks.Unreadable("the GitHub App is not configured")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, "GET", path, timeout=timeout, extra_headers={"User-Agent": "checkout-service/1.0"},
+            repo=repo,
+            scope={"repositories": [repo.split("/", 1)[1]], "permissions": {"actions": "read", "pull_requests": "read"}},
+        )
+
+    def manifest(repo: str) -> List[str]:
+        import scope_store  # noqa: PLC0415 - a failed import is an unreadable manifest, not a dead service
+
+        claims = scope_store.load_manifest(ddb, table, repo)["claims"]
+        return sorted({str(c.get("component_id") or "") for c in claims} - {""})
+
+    started = _WA.get("t0")
+    return _required_checks.Deps(
+        component=component, github=github, manifest=manifest,
+        time_left=lambda: _FUNCTION_SECONDS - (time.perf_counter() - started if started else 0.0),
+    )
+
+
+def _required_checks_call(task: dict, scope_state: Any, repo: str, pr_id: int) -> Tuple[Optional[dict], Optional[dict]]:
+    """(refusal, record). Outside enforce nothing that goes wrong here refuses; in enforce it does."""
+    mode = _required_checks.mode()
+    if mode == _required_checks.OFF:
+        return None, None
+    try:
+        return _required_checks.judge(
+            _required_checks_deps(), task, getattr(scope_state, "result", None), repo, pr_id,
+        )
+    except BaseException as exc:  # noqa: BLE001 - as the scope check: nothing a dependency raises stops observe
+        logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
+        if mode != _required_checks.ENFORCE:
+            return None, None
+        return {
+            "status": 503, "code": _required_checks.UNREADABLE, "details": {},
+            "message": f"merged-main refused: the required checks could not be judged ({type(exc).__name__}). "
+                       "Nothing was written.",
+        }, None
+
+
+def _required_checks_no_code(components: list) -> Optional[dict]:
+    """ENC-TSK-U76: the answer that refuses a no_code task on a component with required_checks, or None."""
+    mode = _required_checks.mode()
+    if mode == _required_checks.OFF:
+        return None
+    try:
+        refusal = _required_checks.judge_no_code(_required_checks_deps(), components)
+    except BaseException as exc:  # noqa: BLE001 - as in _required_checks_call
+        logger.warning("[REQUIRED-CHECKS] error=%s", type(exc).__name__)
+        if mode != _required_checks.ENFORCE:
+            return None
+        refusal = {
+            "status": 503, "code": _required_checks.UNREADABLE, "details": {},
+            "message": f"no_code refused: the required checks could not be judged ({type(exc).__name__}). "
+                       "Nothing was written.",
+        }
+    if not refusal:
+        return None
+    return _error(
+        refusal["status"], refusal["message"], code=refusal["code"], retryable=refusal["status"] == 503,
+        details=refusal["details"],
+    )
+
+
 def _scope_error(refusal: Dict[str, Any]) -> dict:
     return _error(
         refusal["status"], refusal["message"], code=refusal["code"], details=refusal["details"],
@@ -2070,6 +2189,11 @@ def _handle_checkout(
         )
         if unknown_err:
             return unknown_err
+
+    if pre_components and (pre_task.get("transition_type") or "").strip().lower() == "no_code":
+        no_code_refusal = _required_checks_no_code(pre_components)  # ENC-TSK-U76
+        if no_code_refusal:
+            return no_code_refusal
 
     if pre_components:
         pre_transition_type = (pre_task.get("transition_type") or "github_pr_deploy").strip().lower()
@@ -4002,6 +4126,14 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
 
     uses_github_pr = transition_type in _GITHUB_PR_TYPES
 
+    # ENC-TSK-U76: no_code never reaches merged-main, where the required checks are judged.
+    if transition_type == "no_code":
+        no_code_refusal = _required_checks_no_code(
+            list(_task_components(task)) + list(task.get("checkout_components") or [])
+        )
+        if no_code_refusal:
+            return no_code_refusal
+
     # --- ENC-FTR-041: Component registry enforcement ---
     # A task with no components cannot advance here. A person closes a legacy task through
     # tracker_mutation, which checks for a signed-in person; no field of this request's body
@@ -4159,6 +4291,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
     response_extras: dict = {}
     recommit_pending: Optional[Tuple[str, str]] = None  # (new CCI, old CCI) until the tracker accepts the move
     scope_state = None  # ENC-TSK-U27: the scope verdict of this move, stored once the tracker accepts it
+    checks_record = None  # ENC-TSK-U76: the required checks of a move to merged-main
 
     if nonforward is not None:
         # ENC-TSK-T66-0P (lane D, G4). Same caller checks as every other advance (the SCI gate, the component
@@ -4488,6 +4621,17 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         )
         if scope_state and scope_state.refusal:
             return _scope_error(scope_state.refusal)
+        # ENC-TSK-U76: every workflow a component of this change requires has passed on the pull request's head
+        checks_refusal, checks_record = _required_checks_call(task, scope_state, f"{owner}/{repo}", int(pr_id))
+        if checks_refusal is not None:
+            return _error(
+                checks_refusal["status"], checks_refusal["message"], code=checks_refusal["code"],
+                retryable=checks_refusal["status"] == 503, details=checks_refusal["details"],
+                next_actions=[
+                    "Read the runs of the pull request's head commit (github.run.list). A required workflow must have "
+                    "concluded success there; if the change needs rework, move the task back and open it again.",
+                ],
+            )
         transition_evidence["pr_id"] = pr_id
         transition_evidence["merged_at"] = merged_at
 
@@ -4808,6 +4952,13 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             response_extras["commit_complete_id_superseded"] = old_cci
             if not _supersede_token(old_cci, provider or session_id):
                 response_extras["supersede_warning"] = f"{old_cci} could not be marked superseded"
+
+    # --- ENC-TSK-U76: keep the runs on the task ---
+    if checks_record:
+        response_extras["required_checks"] = checks_record
+        log_status, _ = _log_task(project_id, task_id, _required_checks.note(checks_record), provider=provider)
+        if log_status not in (200, 201):
+            logger.warning("[REQUIRED-CHECKS] note not written to %s (HTTP %s)", task_id, log_status)
 
     # --- ENC-TSK-U27: store the scope verdict of the accepted move ---
     scope = _scope_call("settle_advance", scope_state, project_id, task_id, task, provider) if scope_state else None
@@ -5447,6 +5598,18 @@ def _desk_lease(repo: str, session_id: str) -> Dict[str, Any]:
 
 def _desk_gh(method: str, path: str, perms: Dict[str, str], body: Optional[Dict[str, Any]]) -> Tuple[int, Any]:
     """One GitHub call with a token minted for this one repo and exactly ``perms``."""
+    if path == _desk_writes.GRAPHQL_PATH and isinstance(body, dict):
+        # ENC-TSK-U07: the one GraphQL call (take a pull request out of draft). The repo travels in the body, is removed
+        # before the call, and scopes the token exactly like a REST path would.
+        body = dict(body)
+        repo_full = str(body.pop(_desk_writes.GRAPHQL_REPO_KEY, ""))
+        owner_name = repo_full.split("/", 1)
+        if len(owner_name) != 2 or not all(owner_name):
+            raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
+        return _shared_github_request(
+            _GITHUB_APP_CONFIG, method, path, body=body, timeout=10, extra_headers={"User-Agent": _DESK_UA},
+            repo=repo_full, scope={"repositories": [owner_name[1]], "permissions": dict(perms)},
+        )
     m = _DESK_REPO_PATH_RE.match(path)
     if not m:
         raise _desk_writes.DeskWriteError(500, "DESK_INTERNAL", "a desk call named no repo")
@@ -5646,6 +5809,9 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
     # Auth check
     if not _is_authenticated(event):
         return _error(401, "Unauthorized: valid session or internal key required")
+    refused = _cookie_write_refusal(event, method)
+    if refused:
+        return refused
 
     # Parse body
     body: dict = {}

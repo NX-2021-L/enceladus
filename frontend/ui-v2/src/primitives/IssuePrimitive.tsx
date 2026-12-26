@@ -9,7 +9,7 @@ import {
   PriorityChip,
   SeverityChip,
 } from '../components/ChipRow'
-import { MetaRow, Prose, SectionHeading } from '../components/PrimitiveCard'
+import { MetaRow, DescriptionSection } from '../components/PrimitiveCard'
 import { IssueEvidenceTab, CheckoutVitalValue, NeighborsTab, RecordDetailHub, WorklogTab } from '../components/RecordDetailHub'
 import { isCheckedOut } from '../utils/transitionArcs'
 
@@ -37,16 +37,16 @@ export function IssuePrimitive({ record }: { record: Issue }) {
         <>
           <PriorityChip priority={record.priority} />
           <SeverityChip severity={record.severity} />
-          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} />
+          <ActiveSessionChip active={record.active_agent_session} sessionId={record.active_agent_session_id} checkedOut={checkedOut} />
           <CheckoutChip
             checkedOut={checkedOut}
             checkedOutBy={record.checked_out_by}
             checkedInBy={record.checked_in_by}
           />
           <CategoryChip category={record.category} />
-          <ComponentChips components={record.components} />
         </>
       }
+      tags={<ComponentChips components={record.components} />}
       mutation={{
         projectId: record.project_id,
         recordType: 'issue',
@@ -59,8 +59,11 @@ export function IssuePrimitive({ record }: { record: Issue }) {
       actions={record.github_issue_url ? [{ label: 'GitHub ↗', href: record.github_issue_url }] : []}
       overview={
         <>
-          <SectionHeading>Description</SectionHeading>
-          <Prose projectId={record.project_id}>{record.description}</Prose>
+          <DescriptionSection projectId={record.project_id} text={record.description} />
+        </>
+      }
+      details={
+        <>
           <MetaRow label="Severity">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--space-2)' }}>
               <AlertTriangle

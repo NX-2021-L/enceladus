@@ -21,6 +21,7 @@ import { toEscalationRows } from './escalationRows'
 import { ESCALATION_ROUTE_PATH } from './recordLink'
 import './escalations.css'
 import { RecordId } from '../components/RecordId'
+import { TextWithIds } from '../components/TextWithIds'
 
 const noCandidate = () => {}
 
@@ -57,7 +58,7 @@ export function EscalationPane({ projectId, escalationId }: { projectId: string;
           <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag>{' '}
           <UrgencyBadge value={row.risk} title="Gate risk" /> <StatusPill status={row.status} kind="escalation" />
         </div>
-        <div className="ev2-esc__prose">{row.title}</div>
+        <div className="ev2-esc__prose"><TextWithIds text={row.title} /></div>
         <PageLink id={row.id} label={row.bucket === 'pending' ? 'Open to approve or deny' : 'Open its page'} />
       </div>
       <EscalationDetail row={row} candidateId={undefined} onCandidate={noCandidate} disabled />

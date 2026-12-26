@@ -411,6 +411,15 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: Gamma search indexing and keyword arm (feeders, search Lambdas, graph query VPC attachment).
+  # ENC-TSK-T73 E-B1 Part B1 (DOC-B9467D8033FB): EnableSearchSubnetRoute governs ONLY the route table association
+  # of subnet-0a27ee72. "false" removes the association, so the subnet returns to the VPC main route table (default
+  # route: the internet gateway), BEFORE the NAT and its route go in Part B2. Undo: set "true" (re-creates the
+  # association with rtb-05e5e0eba89728305), or aws ec2 associate-route-table by hand.
+  EnableSearchSubnetRoute:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Route table association of the search subnet (io-graph's render tasks run there).
   EnableSearchNetwork:
     Type: String
     Default: "true"
@@ -418,6 +427,62 @@ Parameters:
     Description: >-
       Gamma search network switch (NAT, address, routes, security group, search Lambdas and
       feeders). Only ever meaningful in a gamma stack; production never creates these.
+  # ENC-TSK-T73 E-B1 Part B3 (DOC-B9467D8033FB): EnableSearchNetworkV2 REPLACES EnableSearchNetwork as the switch
+  # of the shared search network. EnableSearchNetwork has a STORED value "true" in the gamma stack and the compute
+  # workflow reuses stored values, so changing its Default would move nothing; a NEW parameter takes its Default
+  # on the next deploy (the same pattern as EnableSearchSubnetRoute in Part B1). "false" removes NAT, NAT route,
+  # route table, security group and its self-ingress rule on gamma. The NAT address keeps DeletionPolicy Retain: it
+  # stays allocated (idle once the NAT is gone; releasing it is io's word only). Undo: set "true" (a NEW NAT,
+  # address, route table and security group with new ids; the retained address is orphaned from the stack).
+  # EnableSearchNetwork is kept (unreferenced) so the stored value does not break the stack.
+  EnableSearchNetworkV2:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Gamma search network switch, step 3 (NAT, route, route table, security group). Production never creates these.
+  # ENC-TSK-T84-0U (ENC-PLN-111, DOC-3E8A49AA7305 section 2): the stage a gamma plane runs the graph callers at. It is
+  # NOT the switch: it only counts where the plane-keyed condition FalkorDBStageOn is true, so on production it is
+  # inert whatever it holds. Default neo4j renders no engine site at all (a plane at neo4j is a no-op). The
+  # engine selection itself is the plane expression in Conditions, never a Parameter.
+  GraphEngineStage:
+    Type: String
+    Default: "neo4j"
+    AllowedValues: ["neo4j", "dual-write", "falkordb"]
+    Description: >-
+      Graph engine stage for the gamma graph callers (neo4j, dual-write, falkordb). Ignored on production.
+  # ENC-TSK-T84-1G (ENC-PLN-111): the graph key the dual-write replay targets on the FalkorDB side (the --graph of the export load). It is
+  # read from envs/gamma.yaml (graph_dual_write_graph) by the compute workflow, never a literal here, and it renders only where
+  # FalkorDBStageOn is true, so production and a gamma plane at stage neo4j render exactly as before.
+  GraphDualWriteGraph:
+    Type: String
+    Default: ""
+    AllowedPattern: '^([A-Za-z][A-Za-z0-9_-]{0,63})?$'
+    Description: >-
+      FalkorDB graph key for the dual-write replay (GraphSyncFunction, GraphHealthMetricsFunction). Empty is valid only at stage neo4j.
+  GraphQueryApiReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  GraphHealthMetricsReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  ProdHealthMonitorReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
+  Neo4jBackupReadEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "falkordb"]
+    Description: >-
+      ENC-TSK-T87-0G: "falkordb" moves only this reader to FalkorDB (through the in-network graph function); empty = the plane stage as before. Counts only where FalkorDBStageOn is true (never on production, never at stage neo4j). Read from infrastructure/graph-plane/reader-engines.gamma.yaml by the compute workflow.
   OpenSearchNatGatewaySubnetId:
     Type: AWS::EC2::Subnet::Id
     Default: subnet-21fa106b
@@ -447,13 +512,47 @@ Conditions:
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # ENC-TSK-T76-0B: the production plane only (empty suffix); gamma carries no arc-walk schedule.
+  NotGamma: !Equals [!Ref EnvironmentSuffix, ""]
+  # ENC-TSK-T84-0U (DOC-3E8A49AA7305 section 2): graph engine. A duplicated plane expression, deliberately: never a
+  # Parameter (a new parameter takes its Default on the first deploy and could cut production over by accident),
+  # never !Condition IsGamma (the env resolver rejects it). The production cutover flips THIS definition.
+  IsFalkorDB: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # The engine sites ride this: the plane expression ANDed with a stage other than neo4j (as SearchNetworkOn is
+  # ANDed with the plane). On production it is false whatever GraphEngineStage holds.
+  FalkorDBStageOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+  # ENC-TSK-T87-0G: one reader moves to FalkorDB alone. Each is the plane-and-stage condition ANDed with the reader's own setting.
+  ReadFlipGraphQueryApi: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref GraphQueryApiReadEngine, "falkordb"]
+  ReadFlipGraphHealthMetrics: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref GraphHealthMetricsReadEngine, "falkordb"]
+  ReadFlipProdHealthMonitor: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref ProdHealthMonitorReadEngine, "falkordb"]
+  ReadFlipNeo4jBackup: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Not [!Equals [!Ref GraphEngineStage, "neo4j"]]
+    - !Equals [!Ref Neo4jBackupReadEngine, "falkordb"]
+  # ENC-TSK-T85-0J: the stage is falkordb (FalkorDB is the primary): the second nightly export is then Neo4j's.
+  FalkorDBStageIsPrimary: !Equals [!Ref GraphEngineStage, "falkordb"]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
   SearchIndexingOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
     - !Equals [!Ref EnableSearchIndexing, "true"]
+  SearchSubnetRouteOn: !And
+    - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+    - !Equals [!Ref EnableSearchNetworkV2, "true"]
+    - !Equals [!Ref EnableSearchSubnetRoute, "true"]
   SearchNetworkOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
-    - !Equals [!Ref EnableSearchNetwork, "true"]
+    - !Equals [!Ref EnableSearchNetworkV2, "true"]
   ResponderEnabled: !Equals [!Ref ResponderEnabled, "true"]
   HasCorsOrigin: !Not [!Equals [!Ref CorsOrigin, ""]]
   # ENC-TSK-R26: effective feed-publisher flags. ENC-TSK-R48 / ruling P100-R30 (io directive
@@ -776,6 +875,8 @@ Resources:
           # names the code defaults already give ("agent-sessions", "enceladus-checkout-tokens").
           AGENT_SESSIONS_TABLE: !Sub "agent-sessions${EnvironmentSuffix}"
           CHECKOUT_TOKENS_TABLE: !Sub "enceladus-checkout-tokens${EnvironmentSuffix}"
+          # ENC-TSK-U27-0B: the component registry (component ids at create and set, ownership-mode rows). Read only.
+          COMPONENTS_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "45"  # ENC-TSK-R36 (ruling A5): tracker_mutation is the sole kill-switch consumer -- keeps 45s
           # ENC-TSK-T77-0F: flags are fixed settings; switching one takes a release. These three are gamma only.
           ENABLE_ID_SERVICE: !If [IsGamma, "true", !Ref "AWS::NoValue"]
@@ -1021,6 +1122,11 @@ Resources:
           # a bare 500 (live, 2026-12-23 08:22:54Z). Same suffix rule as its siblings above; production resolves
           # to "projects" exactly as before (EnvironmentSuffix is empty there).
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: the table of the component scope check (ENC-PLN-116), its own setting. COMPONENTS_TABLE stays
+          # unset on purpose: with it, gamma's older component gates would start to refuse checkouts, because 27 rows of
+          # component-registry-gamma have no required_transition_type (ENC-ISS-947; decided in ENC-TSK-T66-0U).
+          # Production resolves to "component-registry", the table its gates read already.
+          SCOPE_REGISTRY_TABLE: !Sub "component-registry${EnvironmentSuffix}"
           # ENC-TSK-O43 AC-5: multi-key accept-list, live-only on gamma and byte-equal to the
           # singular key above. Codified from the SAME parameter -- no new secret.
           COORDINATION_INTERNAL_API_KEYS: !Ref CoordinationInternalApiKey
@@ -1100,6 +1206,27 @@ Resources:
   # AgentSessionsGammaAccess is now REDUNDANT drift: io can delete it at any time, with zero
   # access risk, because this CFN-managed policy already grants the same actions on the same
   # resource. Deleting it is the step that actually retires the drift; until then both exist.
+  # ENC-TSK-T84-0U: permission to invoke the in-network graph function, on the five graph callers' roles. Condition
+  # FalkorDBStageOn: absent on production and on gamma at stage neo4j.
+  GraphCallersInvokeGraphFunction:
+    Type: AWS::IAM::Policy
+    Condition: FalkorDBStageOn
+    Properties:
+      PolicyName: GraphCallersInvokeGraphFunction
+      Roles:
+        - !Sub "devops-graph-sync-lambda-role${EnvironmentSuffix}"
+        - !Sub "devops-graph-query-api-lambda-role${EnvironmentSuffix}"
+        - !Sub "enceladus-prod-health-monitor-role${EnvironmentSuffix}"
+        - !Sub "enceladus-graph-health-metrics-role${EnvironmentSuffix}"
+        - !Sub "enceladus-neo4j-backup-lambda-role${EnvironmentSuffix}"
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: InvokeGraphFunction
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:enceladus-graph${EnvironmentSuffix}-fn"
+
   CheckoutServiceRoleAgentSessionsGammaAccess:
     Type: AWS::IAM::Policy
     Condition: IsGamma
@@ -1129,6 +1256,14 @@ Resources:
               - dynamodb:GetItem
               - dynamodb:Scan
             Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+          # ENC-TSK-U27-0N: the scope check reads one registry row by its key. Base table only, gamma's own table; no
+          # Query, no Scan, no write. Only SCOPE_REGISTRY_TABLE points here; the older gates still ask for production's
+          # table, which this role cannot read (ENC-ISS-947). Production's role reads its table already.
+          - Sid: ScopeRegistryRead
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
           # ENC-TSK-S39-0A (W3b.1): checkout_service reaches tracker_mutation by direct invoke of the
           # QUALIFIED `live` alias (no API Gateway hop). Qualified ARN ONLY -- no `:*`, nothing on $LATEST
           # or the unqualified function ARN. Gamma-only like this whole policy; prod has the same
@@ -1626,9 +1761,9 @@ Resources:
       Role: !GetAtt AuthRefreshRole.Arn
       # ENC-TSK-T63-0F: auth_refresh mints no GitHub credential (ENC-TSK-T62 removed
       # the browser token route) and imports nothing from enceladus_shared, so the
-      # shared layer, the GITHUB_* variables and the App-key grant are gone.
-      # It reads no flag (ENC-TSK-T77-0B): the list is empty on purpose, so an update detaches
-      # the live layer; CloudFormation refuses a key without a value.
+      # shared layer, the GITHUB_* variables and the App-key grant are gone. It reads
+      # no flag either (ENC-TSK-T77-0B): the list is empty on purpose, so an update
+      # detaches the live layer; CloudFormation refuses a key without a value.
       Layers: []
       Environment:
         Variables:
@@ -2366,9 +2501,17 @@ Resources:
       Role: !GetAtt GraphSyncRole.Arn
       Layers:
         - !Ref SharedLayerArn
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          GRAPH_ENGINE: !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           # ENC-TSK-L06 / B63 Phase 2 AC-6 AC-2: read-only access to the ID Service's HMAC
           # secret so graph_sync can recompute + verify item_id_provenance before MERGE
@@ -2504,9 +2647,22 @@ Resources:
         - !Ref SharedLayerArn
         # ENC-TSK-T77: no AppConfig extension layer. energy_function.py and corroboration.py read localhost:2772 only when
         # *_FUNCTION_APPCONFIG_CONFIGURATION is set (it is set on neither plane) and fall back to {} otherwise; re-attach with that setting.
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: GraphQueryApiReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipGraphQueryApi, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          # ENC-TSK-T85-0K: the flow-weight refresh writes are repeat-safe and replayed, so the graph key now arrives with the stage (dual-write replay);
+          # the wait covers the refresh's statements (one per edge type, reinforcement chunks, watermark) inside one invocation.
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_WAIT_S: !If [FalkorDBStageOn, "15", !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref CognitoUserPoolId
           COGNITO_CLIENT_ID: !Ref CognitoClientId
@@ -2536,6 +2692,10 @@ Resources:
           # OR per-query gds.graph.project) is ever created; graph signal uses cypher_fallback.
           GDS_STANDING_PROJECTION_PREFIX: !Ref "AWS::NoValue"
           GDS_HARD_DISABLED: "1"
+          # ENC-TSK-T85-0K (lead's decision A): during the v5 substrate comparison gamma answers with the graph signal production uses
+          # today (the Cypher fallback), not the in-process PageRank experiment (ENC-TSK-S13/S55). Gamma only: production leaves it unset
+          # (its code default is already cypher_fallback), so its answers cannot change through this line. Remove it to return gamma to inproc_ppr.
+          GRAPH_SIGNAL_MODE: !If [IsGamma, cypher_fallback, !Ref "AWS::NoValue"]
           # ENC-FTR-087 Phase 1 (ENC-TSK-I85): wave-close drift telemetry sink.
           # Codified here so a compute deploy never strips it (ENC-LSN-053 class).
           DRIFT_TELEMETRY_TABLE: !Sub "enceladus-drift-telemetry${EnvironmentSuffix}"
@@ -2673,9 +2833,21 @@ Resources:
       Role: !GetAtt Neo4jBackupRole.Arn
       Layers:
         - !Ref SharedLayerArn
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: Neo4jBackupReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipNeo4jBackup, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          # ENC-TSK-T85-0J: the graph key the FalkorDB export reads (same form as the two other sites). Absent on production and on gamma at
+          # stage neo4j, so the backup function renders exactly as before there.
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           # ENC-TSK-Q61: gamma and prod share the bucket and are separated by the
           # <env> path segment (neo4j-backups/<env>/...), not by S3EnvPrefix.
           BACKUP_BUCKET: !Ref Neo4jBackupBucket
@@ -3534,11 +3706,21 @@ Resources:
       Role: !GetAtt ProdHealthMonitorRole.Arn
       Layers:
         - !Ref SharedLayerArn
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           FUNCTION_NAMES: "[]"
           DYNAMODB_TABLE_NAME: !Sub "devops-project-tracker${EnvironmentSuffix}"
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: ProdHealthMonitorReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipProdHealthMonitor, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [ReadFlipProdHealthMonitor, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           S3_HEALTH_BUCKET: !Ref S3Bucket
           GRAPH_SYNC_QUEUE_URL: !ImportValue
             Fn::Sub: ${DataStackName}-GraphSyncQueueUrl
@@ -3654,9 +3836,19 @@ Resources:
       Role: !GetAtt GraphHealthMetricsRole.Arn
       Layers:
         - !Ref SharedLayerArn
+        - !If
+          - FalkorDBStageOn
+          - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:io-kit-graph:7"
+          - !Ref AWS::NoValue
       Environment:
         Variables:
           NEO4J_SECRET_NAME: !Sub "enceladus/neo4j/auradb-credentials${EnvironmentSuffix}"
+          # ENC-TSK-T84-0U: engine sites, all on FalkorDBStageOn (absent on production and on gamma at stage neo4j).
+          # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: GraphHealthMetricsReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
+          # gamma only; production always passes ""). Default: the plane stage as before.
+          GRAPH_ENGINE: !If [ReadFlipGraphHealthMetrics, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
+          FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
+          GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           CLOUDWATCH_NAMESPACE: Enceladus/GraphHealth
           PROJECT_ID: enceladus
           # ENC-TSK-N23: bucket for the rhythm heavy-beat completion stanza.
@@ -4082,18 +4274,27 @@ Resources:
         - Key: Component
           Value: arc-walk-metrics
 
+  # ENC-TSK-T76-0B: no schedule on gamma (the rule was disabled there; with the condition gamma's own stack removes it).
   ArcWalkMetricsSchedule:
     Type: AWS::Events::Rule
+    Condition: NotGamma
     Properties:
       Name: !Sub "enceladus-arc-walk-metrics-hourly${EnvironmentSuffix}"
       ScheduleExpression: "rate(1 hour)"
-      State: ENABLED
+      # ENC-TSK-T76 (ENC-PLN-110 E-B3): gamma does not run the arc-walk telemetry (its figures
+      # are production's dashboard); production keeps ENABLED.
+      State: !If [IsGamma, DISABLED, ENABLED]
       Targets:
         - Arn: !GetAtt ArcWalkMetricsFunction.Arn
           Id: arc-walk-metrics-hourly
 
+  # ENC-TSK-T76-0B (retries zero) is NOT in this change: the CFN deploy role has no
+  # lambda:*FunctionEventInvokeConfig grant, so an AWS::Lambda::EventInvokeConfig here would fail the stack apply
+  # (and the deploy-role reach guard refuses an unclassified type). It follows once io grants it.
+
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
+    Condition: NotGamma
     Properties:
       FunctionName: !Ref ArcWalkMetricsFunction
       Action: lambda:InvokeFunction
@@ -4138,6 +4339,26 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              # ENC-TSK-T76: bounded read. Changed records only (type-updated-index + BatchGetItem)...
+              - Sid: TrackerBoundedRead
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}/index/type-updated-index"
+              # ...and its one state row, in the stream-less feed-publish-state table.
+              - Sid: ArcWalkStateRow
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/enceladus-feed-publish-state${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - "__arc_walk_metrics__"
       Tags:
         - Key: Project
           Value: enceladus
@@ -4176,6 +4397,7 @@ Resources:
 
   GraphConnectivityAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-graph-connectivity-low${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -4362,6 +4584,91 @@ Resources:
           - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"NewImage":{"record_type":{"S":[{"anything-but":"reference"}]},"write_kind":{"S":[{"anything-but":["marker"]}]}}}}'
           - Pattern: '{"eventName":["INSERT","MODIFY"],"dynamodb":{"NewImage":{"record_type":{"S":[{"anything-but":"reference"}]},"write_kind":{"S":[{"exists":false}]}}}}'
           - Pattern: '{"eventName":["REMOVE"],"dynamodb":{"OldImage":{"record_type":{"S":[{"anything-but":"reference"}]}}}}'
+      Enabled: true
+
+  # ENC-ISS-983 (ENC-TSK-T75-0N): the three agent stores reached the gamma graph only through the Pipes into
+  # GraphSyncQueue, whose consumer GraphSyncSqsTrigger is off on gamma since 2026-11-05, so no agent session,
+  # agent type or credential has been projected there since. Direct stream mappings, gamma only, in the style
+  # of the tracker mapping above (no parallel factor: agent records are few and ordered per item).
+  GraphSyncAgentOnFailureQueue:
+    Type: AWS::SQS::Queue
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      QueueName: !Sub "devops-graph-sync-agent-onfailure${EnvironmentSuffix}"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: enceladus
+
+  GraphSyncAgentSessionsStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentSessionsStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
+      Enabled: true
+
+  GraphSyncAgentTypesStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentTypesStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
+      Enabled: true
+
+  GraphSyncAgentCredentialsStreamTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Condition: IsGamma
+    DeletionPolicy: Retain
+    Properties:
+      EventSourceArn: !ImportValue
+        Fn::Sub: ${DataStackName}-AgentCredentialsStreamArn
+      FunctionName: !Ref GraphSyncFunction
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 0
+      StartingPosition: LATEST
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
+      BisectBatchOnFunctionError: true
+      MaximumRetryAttempts: 3
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt GraphSyncAgentOnFailureQueue.Arn
+      FilterCriteria:
+        Filters:
+          - Pattern: '{"eventName":["INSERT","MODIFY"]}'
       Enabled: true
 
   # ENC-TSK-S28-0E: on-failure destination for GraphSyncDocumentsStreamTrigger (14-day retention).
@@ -4718,95 +5025,23 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt IntentClassifierTrainingSchedule.Arn
 
-  IntentTrainingCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-intent-training-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K02 cost-preflight guard: 7-day invocation window; weekly cadence
-        should be <=1/week (threshold 2 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "devops-intent-classifier-training${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 2
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: IntentTrainingCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K03 / FTR-106: nightly unlearning cost-preflight (gamma only).
-  UnlearningCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-unlearning-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K03 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "devops-unlearning-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: UnlearningCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K41 / B66 Ph5: CEE cost-preflight guard (ISS-465). Nightly cadence
   # (1/day, EventBridge per-invocation, no standing compute) is far below the
   # threshold; 512MB/300s ceiling per run keeps a full-corpus scan well under
   # $1/mo even at max duration every night. 7-day invocation window mirrors
   # the K02/K03 sibling alarms; breach indicates a runaway/duplicate schedule.
-  CorpusEntropyEngineCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-corpus-entropy-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K41 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "enceladus-corpus-entropy-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: CorpusEntropyEngineCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-K42 / B66 Ph5: GDMP Stage-1 remediation cost-preflight guard
   # (ISS-465). Nightly cadence (1/day, EventBridge per-invocation, no standing
   # compute) is far below the threshold. 7-day invocation window mirrors the
   # K03/K41 sibling alarms; breach indicates a runaway/duplicate schedule.
-  CorpusEntropyGdmpRemediationCostHeadroomAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-corpus-entropy-gdmp-invocations${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-K42 cost-preflight guard: 7-day invocation window; nightly cadence
-        should be <=7/week (threshold 10 allows buffer). Breach indicates runaway schedule.
-      Namespace: AWS/Events
-      MetricName: Invocations
-      Dimensions:
-        - Name: RuleName
-          Value: !Sub "enceladus-corpus-entropy-gdmp-nightly${EnvironmentSuffix}"
-      Statistic: Sum
-      Period: 604800
-      EvaluationPeriods: 1
-      Threshold: 10
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: CorpusEntropyGdmpRemediationCostHeadroomAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   DeployCodeBuildFinalizeRule:
     Type: AWS::Events::Rule
@@ -4852,6 +5087,45 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: events.amazonaws.com
       SourceArn: !GetAtt Neo4jBackupSchedule.Arn
+
+  # ENC-TSK-T85-0J: the SECOND engine's nightly export (only while the stage is not neo4j, so absent on production and on gamma at stage
+  # neo4j). At stage dual-write it exports FalkorDB (Neo4j stays the primary and the primary's own nightly above sends the freshness
+  # metric); at stage falkordb it exports Neo4j, so the way back stays fresh. The fixed input names the engine; an invocation that names
+  # source_engine NEVER sends the freshness metric. One hour after the primary's gamma nightly (03:20), so the two never overlap.
+  Neo4jBackupSecondSchedule:
+    Type: AWS::Events::Rule
+    Condition: FalkorDBStageOn
+    Properties:
+      Name: !Sub "enceladus-neo4j-backup-second${EnvironmentSuffix}"
+      ScheduleExpression: "cron(20 4 * * ? *)"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt Neo4jBackupFunction.Arn
+          Id: neo4j-backup-second
+          Input: !If
+            - FalkorDBStageIsPrimary
+            - '{"source_engine": "neo4j"}'
+            - '{"source_engine": "falkordb"}'
+        # ENC-TSK-T87-0H: the Neo4j side of the read comparison. A second target on this rule, so the existing permission below covers it and
+        # the graph-plane job needs no right to invoke the function. The input transformer carries the rule's firing time (a constant input
+        # would not): the function derives the run id from it, so every day has its own digest document under the backup prefix. Gamma only:
+        # the rule itself exists only where FalkorDBStageOn is true (never production), and the function also refuses any other environment.
+        # C2: one more invocation a day, Neo4j reads of the listed statements.
+        - Arn: !GetAtt Neo4jBackupFunction.Arn
+          Id: neo4j-read-compare
+          InputTransformer:
+            InputPathsMap:
+              t: "$.time"
+            InputTemplate: '{"mode": "read_compare", "event_time": "<t>"}'
+
+  Neo4jBackupSecondPermission:
+    Type: AWS::Lambda::Permission
+    Condition: FalkorDBStageOn
+    Properties:
+      FunctionName: !Ref Neo4jBackupFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Neo4jBackupSecondSchedule.Arn
 
   # ENC-FTR-096 Ph1 / ENC-TSK-I84: nightly memory consolidation trigger (02:00 UTC)
   MemoryConsolidationSchedule:
@@ -7628,6 +7902,45 @@ Resources:
                   - dynamodb:ListStreams
                 Resource: !ImportValue
                   Fn::Sub: ${DataStackName}-DocumentsStreamArn
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentSessionsStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentSessionsStreamArn
+                - !Ref "AWS::NoValue"
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentTypesStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentTypesStreamArn
+                - !Ref "AWS::NoValue"
+              # ENC-ISS-983 (ENC-TSK-T75-0N): gamma only; production keeps its role as it is.
+              - !If
+                - IsGamma
+                - Sid: ReadAgentCredentialsStream
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetRecords
+                    - dynamodb:GetShardIterator
+                    - dynamodb:DescribeStream
+                    - dynamodb:ListStreams
+                  Resource: !ImportValue
+                    Fn::Sub: ${DataStackName}-AgentCredentialsStreamArn
+                - !Ref "AWS::NoValue"
       Tags:
         - Key: Project
           Value: enceladus
@@ -8620,7 +8933,7 @@ Resources:
 
   OpenSearchIndexerSubnetRouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
-    Condition: SearchNetworkOn
+    Condition: SearchSubnetRouteOn
     Properties:
       SubnetId: !Select [0, !Ref OpenSearchIndexerSubnetIds]
       RouteTableId: !Ref OpenSearchIndexerSubnetRouteTable
@@ -9501,6 +9814,7 @@ Resources:
   # Drift alarm — fires when the canonical record disagrees with live S3.
   GovernanceVersionDriftAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-governance-version-drift${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -9524,6 +9838,7 @@ Resources:
   # storage-event recompute Lambda is erroring.
   RecomputeGovernanceErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-recompute-governance-errors${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -9547,6 +9862,7 @@ Resources:
   # The drift-checker itself failing is a blind-spot — alarm on its errors too.
   GovernanceDriftCheckErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: IsProduction  # ENC-TSK-T75-0N: gamma twin removed (no alarm action, nobody notified); production keeps it
     Properties:
       AlarmName: !Sub "enceladus-governance-drift-check-errors${EnvironmentSuffix}"
       AlarmDescription: >-
@@ -10574,53 +10890,14 @@ Resources:
   # backend/lambda/governance_mart/lambda_function.py::_emit_heartbeat, which is
   # deliberately not in a finally block and is skipped on dry runs and on
   # full-refresh violations), so a missing datapoint means the work did not land.
-  GovernanceMartHeartbeatAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-governance-mart-heartbeat-missing${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-O81 dead-man's switch: the gamma governance mart has not
-        published a MartLastSuccess heartbeat within the expected daily window.
-        Absence is the alarm condition (TreatMissingData: breaching) because a
-        job that never runs produces no error to alarm on.
-      Namespace: Enceladus/GovernanceMart
-      MetricName: MartLastSuccess
-      Dimensions:
-        - Name: FunctionName
-          Value: !Ref GovernanceMartFunction
-      Statistic: Sum
-      Period: 86400
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
+  # ENC-TSK-T75-0N: GovernanceMartHeartbeatAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   # ENC-TSK-O81 -- the second half. The heartbeat catches "never ran"; this
   # catches "Scheduler tried and could not deliver". GovernanceMartScheduleGamma
   # carries a RetryPolicy and this DLQ, so an exhausted delivery lands here
   # rather than vanishing -- but a dead-letter nobody looks at is the same
   # silence in a different place.
-  GovernanceMartScheduleDlqDepthAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsGamma
-    Properties:
-      AlarmName: !Sub "enceladus-governance-mart-schedule-dlq-depth${EnvironmentSuffix}"
-      AlarmDescription: >-
-        ENC-TSK-O81: the gamma governance mart's EventBridge Scheduler DLQ is
-        non-empty, i.e. a scheduled delivery exhausted its RetryPolicy. Any
-        depth above zero is actionable.
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt GovernanceMartScheduleDlq.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
+  # ENC-TSK-T75-0N: GovernanceMartScheduleDlqDepthAlarm (gamma-only, no alarm action) removed; see the pull request text.
 
   GovernanceAuditStreamTrigger:
     Type: AWS::Lambda::EventSourceMapping

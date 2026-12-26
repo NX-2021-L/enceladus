@@ -81,6 +81,15 @@ CROSS_CUTTING_PATTERNS = [
 
 LAMBDA_DIR_RE = re.compile(r"^backend/lambda/([^/]+)/")
 
+# How the artifacts are packaged: a change here can change any function's zip.
+NARROWING_ONLY_FULL_SCOPE_PATTERNS = [
+    re.compile(r"^tools/arch_declaration\.py$"),
+    re.compile(r"^tools/mcp_runtime_functions\.txt$"),
+    re.compile(r"^tools/verify_lambda_package_arch\.py$"),
+    re.compile(r"^tools/assert_lambda_artifact_contents\.py$"),
+]
+CFN_TEMPLATE_RE = re.compile(r"^infrastructure/cloudformation/[^/]+\.ya?ml$")
+
 # ENC-ISS-778: out-of-tree Lambda sources that LAMBDA_DIR_RE cannot see
 # because the function's actual code does not live under
 # backend/lambda/<dir>/. Keyed by a path pattern, valued by the affected
@@ -106,6 +115,8 @@ EXTRA_SOURCE_MAP = {
 # record is only trustworthy evidence of a real Lambda deploy if it carries
 # this exact task.
 LAMBDA_CODE_DEPLOY_TASK = "lambda-artifacts"
+# ENC-TSK-U03-0E: a deploy of one named function (_deploy.yml input "function").
+NAMED_FUNCTION_DEPLOY_TASK = "lambda-artifacts-named"
 
 
 def _run(cmd: List[str]) -> Optional[str]:
@@ -124,29 +135,41 @@ def _run(cmd: List[str]) -> Optional[str]:
 LEGACY_ENVIRONMENT_NAMES = {"prod": "v3-prod", "gamma": "v4-gamma"}
 
 
+def resolve_deploy_history(environment: str, repo: str) -> dict:
+    """What the GitHub Deployments of `environment` say about the deployed code. Falls back to the pre-rename name.
+
+    {"base_sha": sha of the newest successful function deploy, or None,
+     "unfinished_shas": shas of newer function deploys that never finished (cancelled, running, unreadable),
+     "failed_sha": sha of a newer function deploy that failed, or None}
+    A None base_sha means "can't diff, go full_scope", never "nothing changed"."""
+    history = _deploy_history_in(environment, repo)
+    if history["base_sha"] is None and environment in LEGACY_ENVIRONMENT_NAMES:
+        legacy = _deploy_history_in(LEGACY_ENVIRONMENT_NAMES[environment], repo)
+        history = {
+            "base_sha": legacy["base_sha"],
+            "unfinished_shas": history["unfinished_shas"] + legacy["unfinished_shas"],
+            "failed_sha": history["failed_sha"] or legacy["failed_sha"],
+        }
+    return history
+
+
 def resolve_last_deployed_sha(environment: str, repo: str) -> Optional[str]:
-    """Last successful deployment SHA for `environment`; falls back to the pre-rename environment name."""
-    sha = _resolve_last_deployed_sha_in(environment, repo)
-    if sha is None and environment in LEGACY_ENVIRONMENT_NAMES:
-        sha = _resolve_last_deployed_sha_in(LEGACY_ENVIRONMENT_NAMES[environment], repo)
-    return sha
+    return resolve_deploy_history(environment, repo)["base_sha"]
 
 
-def _resolve_last_deployed_sha_in(environment: str, repo: str) -> Optional[str]:
-    """Last successful GitHub Deployment SHA for `environment`, via `gh api`.
-    Returns None on any failure -- caller must treat that as "can't diff,
-    go full_scope", never as "nothing changed"."""
+def _deploy_history_in(environment: str, repo: str) -> dict:
+    history = {"base_sha": None, "unfinished_shas": [], "failed_sha": None}
     out = _run([
         "gh", "api",
         f"/repos/{repo}/deployments?environment={environment}&per_page=30",
     ])
     if out is None:
-        return None
+        return history
     try:
         deployments = json.loads(out)
     except json.JSONDecodeError:
-        return None
-    for dep in deployments:
+        return history
+    for dep in deployments:  # newest first
         dep_id = dep.get("id")
         if dep_id is None:
             continue
@@ -159,32 +182,97 @@ def _resolve_last_deployed_sha_in(environment: str, repo: str) -> Optional[str]:
         # record (candidate 2) and hardens the same-sha short-circuit
         # (candidate 3): fail-open by falling through to the next matching
         # deployment, or to full_scope=True if none match.
-        if dep.get("task") != LAMBDA_CODE_DEPLOY_TASK:
+        if dep.get("task") not in (LAMBDA_CODE_DEPLOY_TASK, NAMED_FUNCTION_DEPLOY_TASK):
             continue
-        statuses_out = _run([
-            "gh", "api", f"/repos/{repo}/deployments/{dep_id}/statuses?per_page=10",
-        ])
-        if statuses_out is None:
-            continue
-        try:
-            statuses = json.loads(statuses_out)
-        except json.JSONDecodeError:
-            continue
-        if any(s.get("state") == "success" for s in statuses):
-            sha = dep.get("sha")
-            if sha:
-                return sha
-    return None
+        sha = dep.get("sha")
+        states = _deployment_states(repo, dep_id)
+        # A later "inactive" status does not erase an earlier success, so look at every state.
+        # A one-function deploy is never the baseline: its commit is diffed as well, like an unfinished deploy.
+        if sha and "success" in states and dep.get("task") == LAMBDA_CODE_DEPLOY_TASK:
+            history["base_sha"] = sha
+            return history
+        # A newer deploy that did not succeed may have updated some functions before it stopped.
+        if states & {"failure", "error"} and "success" not in states:
+            history["failed_sha"] = history["failed_sha"] or sha or "unknown"
+        else:
+            history["unfinished_shas"].append(sha or "")
+    return history
+
+
+def _deployment_states(repo: str, dep_id) -> set:
+    out = _run(["gh", "api", f"/repos/{repo}/deployments/{dep_id}/statuses?per_page=30"])
+    if out is None:
+        return set()
+    try:
+        return {s.get("state") for s in json.loads(out)}
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        return set()
 
 
 def diff_changed_files(base_sha: str, head_sha: str) -> Optional[List[str]]:
-    out = _run(["git", "diff", "--name-only", f"{base_sha}..{head_sha}"])
+    # --no-renames: a file moved between functions must name the function it LEFT as well.
+    # -z: a non-ASCII name is otherwise quoted and would match no pattern.
+    out = _run(["git", "diff", "--name-only", "--no-renames", "-z", f"{base_sha}..{head_sha}"])
     if out is None:
         return None
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    parts = out.split("\0") if "\0" in out else out.splitlines()
+    return [line.strip() for line in parts if line.strip()]
 
 
-def compute_from_changed_files(changed: List[str]) -> dict:
+def function_dirs(root: Path = REPO_ROOT) -> set:
+    """The directories this pipeline builds and deploys: backend/lambda/<dir>/lambda_function.py."""
+    return {p.parent.name for p in (root / "backend" / "lambda").glob("*/lambda_function.py")}
+
+
+def widens_narrowed_deploy(path: str, root: Path = REPO_ROOT) -> bool:
+    """Reasons to deploy everything that apply to choosing WHICH functions to deploy. They are kept apart from
+    CROSS_CUTTING_PATTERNS, which the prod relay also reads to decide WHETHER to dispatch a deploy."""
+    if any(pattern.match(path) for pattern in NARROWING_ONLY_FULL_SCOPE_PATTERNS):
+        return True
+    if CFN_TEMPLATE_RE.match(path):
+        # A template that declares functions can create one with a placeholder body (ENC-ISS-663).
+        try:
+            return "AWS::Lambda::Function" in (root / path).read_text(encoding="utf-8")
+        except OSError:
+            return True
+    return False
+
+
+# ENC-ISS-973 and the ENC-TSK-T85-0C finding: a function may PACKAGE a file that lives in another function's
+# directory (a line in backend/lambda/<fn>/.build_extras) or the MCP server source (every function listed in
+# tools/mcp_runtime_functions.txt). A change to such a file must select every function that packages it, or the
+# function keeps an old copy until its next unrelated deploy.
+# _build.yml copies the whole mcp_server/ package (every file) and each top-level *.py that is not a test.
+MCP_SERVER_SOURCE_RE = re.compile(r"^tools/enceladus-mcp-server/(mcp_server/.+|(?!test_)[^/]+\.py)$")
+
+
+def _read_list_file(path: Path) -> List[str]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+def packaged_by(root: Path = REPO_ROOT) -> dict:
+    """{repo-relative file path: sorted functions that package it through their .build_extras}."""
+    index: dict = {}
+    lambda_root = root / "backend" / "lambda"
+    if not lambda_root.is_dir():
+        return {}
+    for extras in sorted(lambda_root.glob("*/.build_extras")):
+        fn = extras.parent.name
+        for line in _read_list_file(extras):
+            rel = line.split(" => ")[0].strip()  # `<src> => <dest>` places the file at a path (ENC-TSK-T63-0C)
+            index.setdefault(rel, set()).add(fn)
+    return {k: sorted(v) for k, v in index.items()}
+
+
+def mcp_runtime_functions(root: Path = REPO_ROOT) -> List[str]:
+    return _read_list_file(root / "tools" / "mcp_runtime_functions.txt")
+
+
+def compute_from_changed_files(changed: List[str], root: Path = REPO_ROOT) -> dict:
     """Pure function (no git/gh/subprocess seam): given a list of changed
     file paths, determine full_scope and affected_functions. Used both by
     `compute()` (after it resolves `changed` via git diff) and directly by
@@ -205,14 +293,19 @@ def compute_from_changed_files(changed: List[str]) -> dict:
                 }
 
     affected = set()
+    vendored = packaged_by(root)
     for path in changed:
         m = LAMBDA_DIR_RE.match(path)
         if m:
             affected.add(m.group(1))
-            continue
-        for pattern, function_name in EXTRA_SOURCE_MAP.items():
-            if pattern.match(path):
-                affected.add(function_name)
+        else:
+            for pattern, function_name in EXTRA_SOURCE_MAP.items():
+                if pattern.match(path):
+                    affected.add(function_name)
+        # a changed file also selects every function that packages it (.build_extras)
+        affected.update(vendored.get(path, []))
+        if MCP_SERVER_SOURCE_RE.match(path):
+            affected.update(mcp_runtime_functions(root))
 
     return {
         "full_scope": False,
@@ -222,36 +315,39 @@ def compute_from_changed_files(changed: List[str]) -> dict:
 
 
 def compute(environment: str, repo: str, head_sha: str, base_sha_override: Optional[str] = None) -> dict:
-    base_sha = base_sha_override or resolve_last_deployed_sha(environment, repo)
+    if base_sha_override:
+        history = {"base_sha": base_sha_override, "unfinished_shas": [], "failed_sha": None}
+    else:
+        history = resolve_deploy_history(environment, repo)
+    base_sha = history["base_sha"]
+
+    def everything(reason: str) -> dict:
+        return {"full_scope": True, "reason": reason, "base_sha": base_sha, "head_sha": head_sha,
+                "affected_functions": []}
+
     if not base_sha:
-        return {
-            "full_scope": True,
-            "reason": "no prior successful deployment found for this environment (or GH API call failed) -- deploying everything",
-            "base_sha": None,
-            "head_sha": head_sha,
-            "affected_functions": [],
-        }
+        return everything("no prior successful deployment found for this environment (or GH API call failed) "
+                          "-- deploying everything")
+    if history["failed_sha"]:
+        return everything(f"the function deploy of {history['failed_sha']} failed after the last successful one "
+                          "-- deploying everything")
 
-    if base_sha == head_sha:
-        return {
-            "full_scope": False,
-            "reason": "base_sha == head_sha, nothing to diff",
-            "base_sha": base_sha,
-            "head_sha": head_sha,
-            "affected_functions": [],
-        }
+    # The last successful deploy, plus every unfinished one since: each may have left its code on some functions.
+    changed: set = set()
+    for sha in [base_sha] + history["unfinished_shas"]:
+        if sha == head_sha:
+            continue
+        files = diff_changed_files(sha, head_sha) if sha else None
+        if files is None:
+            return everything(f"git diff {sha or '<unknown>'}..{head_sha} failed -- deploying everything")
+        changed.update(files)
 
-    changed = diff_changed_files(base_sha, head_sha)
-    if changed is None:
-        return {
-            "full_scope": True,
-            "reason": f"git diff {base_sha}..{head_sha} failed -- deploying everything",
-            "base_sha": base_sha,
-            "head_sha": head_sha,
-            "affected_functions": [],
-        }
+    for path in sorted(changed):
+        if widens_narrowed_deploy(path):
+            return everything(f"cross-cutting path changed: {path}")
 
-    result = compute_from_changed_files(changed)
+    result = compute_from_changed_files(sorted(changed))
+    result["affected_functions"] = sorted(set(result["affected_functions"]) & function_dirs())
     result["base_sha"] = base_sha
     result["head_sha"] = head_sha
     return result

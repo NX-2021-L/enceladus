@@ -10,7 +10,7 @@
   },
   "expected_graph_engine": {
     "prod": "neo4j",
-    "gamma": "neo4j"
+    "gamma": "dual-write"
   },
   "functions": [
     {

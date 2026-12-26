@@ -4,7 +4,7 @@ import { Check, Copy, Ellipsis } from 'lucide-react'
 import { RecordId } from './RecordId'
 import { StatusPill } from './StatusPill'
 import { statusRole } from '../status/statusRole'
-import { Modal } from '../design-system'
+import { Button, Modal } from '../design-system'
 import { Tabs } from './StripTabs'
 import { RecordMetadataPanel } from './RecordMetadataPanel'
 import type {
@@ -20,8 +20,10 @@ import { TextWithIds } from './TextWithIds'
 import { getEnceladusCorpusStore } from '../search/corpusSource'
 import { MarkdownContent } from './MarkdownContent'
 import { useRecordMutation } from '../hooks/useRecordMutation'
-import { computePrimaryActions, type TransitionAction } from '../utils/transitionArcs'
-import { usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { bubbleLabel, computePrimaryActions, type TransitionAction } from '../utils/transitionArcs'
+import { usePhoneShell, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { PhoneFacts, PhoneHead, PhoneMore, PhoneSection, type PhoneFact } from './PhonePage'
+import { entryTime, phoneTime } from '../utils/phoneTime'
 import './recordDetailHub.css'
 
 /**
@@ -94,8 +96,11 @@ export function RecordDetailHub({
   status,
   recordType,
   chips,
+  tags,
   vitals = [],
   overview,
+  details,
+  timeline,
   content,
   history,
   neighbors,
@@ -114,8 +119,14 @@ export function RecordDetailHub({
   /** Extra chips (severity/category/active-session/checkout/component)
    *  rendered after the built-in StatusPill -- see components/ChipRow.tsx. */
   chips?: ReactNode
+  /** Component tags: after the chips on wide screens, under Details on phones. */
+  tags?: ReactNode
   vitals?: HubVital[]
   overview: ReactNode
+  /** The rest of the Overview tab; on phones it opens as Details (ENC-TSK-U94, board E5). */
+  details?: ReactNode
+  /** A plan's waves over time. Phones only: wide screens have them on the Plans page. */
+  timeline?: ReactNode
   /** Optional "Content" tab (Docs.dc.html) — full document body, rendered
    *  between Overview and Neighbors. ENC-TSK-M34. */
   content?: ReactNode
@@ -139,6 +150,8 @@ export function RecordDetailHub({
   const [copied, setCopied] = useState(false)
   const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
   const inBubble = usePhoneShellStore((s) => s.actionsInBubble)
+  const phone = usePhoneShell()
+  const [openMore, setOpenMore] = useState<ReadonlySet<string>>(new Set())
   const [activeTabId, setActiveTabId] = useState(initialTabId ?? 'overview')
   const [noteOpen, setNoteOpen] = useState(false)
   const [noteText, setNoteText] = useState('')
@@ -272,7 +285,7 @@ export function RecordDetailHub({
   }
 
   const tabs = [
-    { id: 'overview', label: 'Overview', content: overview },
+    { id: 'overview', label: 'Overview', content: <>{overview}{details}</> },
     ...(content !== undefined ? [{ id: 'content', label: 'Content', content }] : []),
     ...(history ? [{ id: 'history', label: 'History', content: history }] : []),
     ...(neighbors ? [{ id: 'neighbors', label: 'Neighbors', content: neighbors }] : []),
@@ -320,15 +333,72 @@ export function RecordDetailHub({
   const next = primaryActions.find((a) => a.kind === 'check-in') ?? primaryActions.find((a) => a.kind === 'advance' && !a.disabled)
   const mainAction = next
     ? {
-        label: next.label,
+        label: bubbleLabel(next),
         disabled: recordMutation.isPending,
         run: () => (next.kind === 'check-in' ? runCheckIn() : openTransition(next)),
       }
     : null
 
+  const toggleMore = (id: string) => {
+    const next = new Set(openMore)
+    if (!next.delete(id)) next.add(id)
+    setOpenMore(next)
+  }
+  // On phones a counter that jumps to a tab opens that tab's row instead.
+  const jump = phone
+    ? (id: string) => {
+        setOpenMore(new Set([...openMore, id]))
+        requestAnimationFrame(() => document.getElementById(`ev2-pp-${id}`)?.scrollIntoView({ block: 'start' }))
+      }
+    : setActiveTabId
+
+  // Boards E5: the page in the order it is drawn, then a row for each thing the board leaves out.
+  const phoneBody = phone && (
+    <div className="ev2-pp">
+      <PhoneHead kind={kindLabel} id={recordId} title={title}>
+        {status ? <StatusPill status={status} kind={recordType} /> : null}
+        {chips}
+      </PhoneHead>
+      {actionSuccess || actionError ? (
+        <p className={`ev2-rdh__action-feedback${actionError ? ' is-error' : ''}`}>{actionError ?? actionSuccess}</p>
+      ) : null}
+      <PhoneFacts boxed facts={mutation ? recordFacts(mutation) : vitals} />
+      <div className="ev2-pp__prose">{overview}</div>
+      {content !== undefined ? <PhoneSection title="Content">{content}</PhoneSection> : null}
+      {evidence}
+      {timeline}
+      {worklog}
+      <div className="ev2-pp__mores">
+        {[
+          { id: 'neighbors', title: 'Linked records', body: neighbors },
+          { id: 'history', title: 'History', body: history },
+          {
+            id: 'details',
+            title: 'Details',
+            body: details || tags || mutation ? (
+              <>
+                {tags}
+                {mutation ? <PhoneFacts facts={vitals.filter((v) => !ON_BOARD.has(v.label))} /> : null}
+                {details}
+              </>
+            ) : null,
+          },
+          { id: 'metadata', title: 'Edit metadata', body: tabs.find((t) => t.id === 'metadata')?.content },
+        ].map((m) =>
+          m.body ? (
+            <PhoneMore key={m.id} id={m.id} title={m.title} open={openMore.has(m.id)} onToggle={() => toggleMore(m.id)}>
+              {m.body}
+            </PhoneMore>
+          ) : null,
+        )}
+      </div>
+    </div>
+  )
+
   return (
-    <RecordHubTabJumpContext.Provider value={setActiveTabId}>
+    <RecordHubTabJumpContext.Provider value={jump}>
     <div className="ev2-rdh">
+      {phoneBody || (
       <div className="ev2-rdh__main">
         <header className="ev2-rdh__head">
           <div className="ev2-rdh__kicker">
@@ -343,6 +413,7 @@ export function RecordDetailHub({
               <StatusPill status={status} kind={recordType} />
             ) : null}
             {chips}
+            {tags}
           </div>
           <h1 className="ev2-rdh__title">{title}</h1>
           {vitals.length ? (
@@ -375,6 +446,7 @@ export function RecordDetailHub({
           />
         </section>
       </div>
+      )}
 
       {/* ENC-TSK-U41: with the phone bubble on screen the actions live in it; a second bar is never stacked on it. */}
       {phoneSlots ? (
@@ -503,6 +575,23 @@ export function RecordDetailHub({
     </div>
     </RecordHubTabJumpContext.Provider>
   )
+}
+
+/** What the head and the box of facts already show on a phone; every other vital goes under Details. */
+const ON_BOARD: ReadonlySet<string> = new Set(['Priority', 'Severity', 'Category', 'Project', 'Checkout'])
+
+/** Board E5's box: project, updated, who has it, and what it is part of. A fact the record does not carry is left out. */
+function recordFacts({ projectId, checkedOut, metadata = {} }: RecordMutationContext): PhoneFact[] {
+  const text = (key: string) => (typeof metadata[key] === 'string' ? (metadata[key] as string).trim() : '')
+  const holder = text('checked_out_by')
+  const parent = text('parent')
+  const updated = phoneTime(text('updated_at'))
+  return [
+    { label: 'Project', value: projectId },
+    ...(updated ? [{ label: 'Updated', value: updated }] : []),
+    ...(holder ? [{ label: checkedOut ? 'Checked out by' : 'Last checked out by', value: <TextWithIds text={holder} links /> }] : []),
+    ...(parent ? [{ label: 'Part of', value: <TextWithIds text={parent} links /> }] : []),
+  ]
 }
 
 function ActionButtons({
@@ -639,7 +728,7 @@ function BubbleActions({
             <Ellipsis aria-hidden="true" />
           </button>
           {main ? (
-            <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" disabled={main.disabled} onClick={main.run}>
+            <button type="button" className={`ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main${main.label.length > 12 ? ' ev2-bubble__pill--long' : ''}`} disabled={main.disabled} onClick={main.run}>
               <span className="ev2-bubble__pilltext">{main.label}</span>
             </button>
           ) : null}
@@ -769,6 +858,9 @@ export function NeighborsTab({
   )
 }
 
+/** Newest entries a phone shows before "Show all", so what follows the worklog stays within reach. */
+const PHONE_WORKLOG = 5
+
 /** Worklog tab body: the record's history[], most recent first. Entries
  *  render through MarkdownContent (ENC-TSK-M32) -- worklog descriptions
  *  routinely carry inline record IDs (PR merges, backport notes) that
@@ -783,7 +875,30 @@ export function WorklogTab({
   /** Record kind, so an entry that records a lifecycle status reads that kind's map (spec 4.2). */
   kind?: string
 }) {
+  const phone = usePhoneShell()
+  const [all, setAll] = useState(false)
   if (!history?.length) return null
+  if (phone) {
+    const newest = [...history].reverse()
+    return (
+      <PhoneSection title="Worklog">
+        <ul className="ev2-pp__log">
+          {(all ? newest : newest.slice(0, PHONE_WORKLOG)).map((h, i) => (
+            <li key={`${h.timestamp}-${i}`}>
+              <span className="ev2-pp__logtop">
+                {statusRole(kind, h.status) !== 'unknown' ? <StatusPill status={h.status} kind={kind} /> : null}
+                <time dateTime={h.timestamp}>{entryTime(h.timestamp) || h.timestamp}</time>
+              </span>
+              <MarkdownContent text={h.description} projectId={projectId} />
+            </li>
+          ))}
+        </ul>
+        {!all && newest.length > PHONE_WORKLOG ? (
+          <Button variant="normal" onClick={() => setAll(true)}>Show all {newest.length} entries</Button>
+        ) : null}
+      </PhoneSection>
+    )
+  }
   return (
     <ul className="ev2-rdh__worklog-list">
       {[...history].reverse().map((h, i) => (
@@ -819,7 +934,42 @@ export function EvidenceTab({
   criteria: AcceptanceCriterion[] | undefined
   projectId?: string
 }) {
+  const phone = usePhoneShell()
   if (!criteria?.length) return null
+  if (phone) {
+    return (
+      <PhoneSection title="Acceptance criteria">
+        <ul className="ev2-pp__checks">
+          {criteria.map((c, i) => {
+            const line = (
+              <>
+                <span
+                  className={`ev2-pp__circle${c.evidence_acceptance ? ' is-accepted' : ''}`}
+                  role="img"
+                  aria-label={c.evidence_acceptance ? 'Accepted' : 'Pending'}
+                >
+                  {c.evidence_acceptance ? <Check size={12} strokeWidth={3} aria-hidden="true" /> : null}
+                </span>
+                <MarkdownContent text={c.description} projectId={projectId} />
+              </>
+            )
+            return (
+              <li key={i}>
+                {c.evidence ? (
+                  <details>
+                    <summary>{line}</summary>
+                    <div className="ev2-pp__proof"><MarkdownContent text={c.evidence} projectId={projectId} /></div>
+                  </details>
+                ) : (
+                  <div className="ev2-pp__check">{line}</div>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      </PhoneSection>
+    )
+  }
   return (
     <ul className="ev2-rdh__evidence-list">
       {criteria.map((c, i) => (
@@ -855,8 +1005,9 @@ export function IssueEvidenceTab({
   entries: IssueEvidence[] | undefined
   projectId?: string
 }) {
+  const phone = usePhoneShell()
   if (!entries?.length) return null
-  return (
+  const list = (
     <ul className="ev2-rdh__evidence-list">
       {entries.map((e, i) => (
         <li className="ev2-rdh__evidence-item" key={i}>
@@ -874,4 +1025,5 @@ export function IssueEvidenceTab({
       ))}
     </ul>
   )
+  return phone ? <PhoneSection title="Evidence">{list}</PhoneSection> : list
 }

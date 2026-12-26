@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import cookie_write_guard as guard  # noqa: E402
 from test_escalation_decision_j70 import coordination_lambda as lf  # noqa: E402
+import pytest
 
 OWN = "https://plane.example"
 APP = "https://app.example"
@@ -51,6 +52,7 @@ class TestRule(unittest.TestCase):
         self.assertEqual(set(), guard.allowed_origins(None, "", "http://plain.example"))
 
 
+@pytest.mark.usefixtures("offline_urlopen", "offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestRoutes(unittest.TestCase):
     def setUp(self):
         self.handlers = {path: mock.MagicMock(return_value=OK) for path in ROUTES}
