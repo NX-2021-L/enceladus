@@ -1984,6 +1984,8 @@ Resources:
           # ENC-TSK-V28 (ENC-ISS-A42): no plane publishes the public mobile/v1 list files. The web app reads
           # its snapshot from the authenticated feed_query API (ENC-TSK-K98). Files already in the bucket stay.
           FEED_S3_PUBLISH_ENABLED: "false"
+          # ENC-TSK-V27 (ENC-ISS-A42): no plane copies records to the analytics sync stage or signals it.
+          FEED_ANALYTICS_SYNC_ENABLED: "false"
           # ENC-TSK-R26: coalesced MARK/SWEEP publish + invalidation flag (see FeedPublishMode).
           FEED_PUBLISH_MODE: !If [FeedCoalesced, "coalesced", "per_batch"]
           FEED_INVALIDATE: !If [FeedInvalidateOff, "false", "true"]
