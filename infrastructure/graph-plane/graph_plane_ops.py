@@ -1532,6 +1532,141 @@ def _node_answer_bytes(cell: Any) -> int:
     return len(_json.dumps(props, default=str))
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-1W: the weighted walk of the graph signal, the present statement beside the fixed-length form, on gamma's FalkorDB (read only, informative)
+# ------------------------------------------------------------------------------------------------
+WALK_CHECK_BEST_CONNECTED = 8            # the best connected anchors (most governed-type relationships): the heavy walks
+WALK_CHECK_SAMPLE = 12                   # and a fixed sample of the others (first by sha1 of the record id: the same ones on every run)
+WALK_CHECK_REPEATS = 3                   # present and new alternate this many times per anchor
+WALK_CHECK_TOTAL_SECONDS = 240.0         # later anchors are skipped (and said) after this; the graph is LIVE
+WALK_CHECK_PAUSE_SECONDS = 1.0           # between two anchors
+WALK_CHECK_ALL_ROWS = 100000             # the present statement's limit for the check: every endpoint, so that the whole result is compared
+WALK_CHECK_REL_TOL = 1e-9
+WALK_CHECK_ABS_TOL = 1e-12
+
+
+def walk_degree_statement(forms: Any) -> str:
+    """The degree of every record in the project, over the governed edge types, as _anchor_degree counts it (one row per relationship, per record id)."""
+    return (f"MATCH (a)-[r:{'|'.join(forms.WALK_EDGE_WEIGHTS)}]-() WHERE a.project_id = $pid AND a.record_id IS NOT NULL "
+            "RETURN a.record_id AS rid, count(r) AS deg")
+
+
+def walk_check_anchors(degrees: Dict[str, int], best: int = WALK_CHECK_BEST_CONNECTED, sample: int = WALK_CHECK_SAMPLE) -> List[Dict[str, Any]]:
+    """The best connected first, then a fixed sample of the rest ordered by sha1 of the record id."""
+    ranked = sorted(degrees.items(), key=lambda kv: (-kv[1], kv[0]))
+    top = [{"rid": rid, "degree": deg, "why": "best_connected"} for rid, deg in ranked[:best]]
+    rest = sorted(ranked[best:], key=lambda kv: hashlib.sha1(kv[0].encode()).hexdigest())[:sample]
+    return top + [{"rid": rid, "degree": deg, "why": "sample"} for rid, deg in rest]
+
+
+def walk_compare_scores(present: Dict[str, float], fixed: Dict[str, float], top_n: int = 25) -> Dict[str, Any]:
+    """Equal when both name the same record ids and every score agrees within 1e-9 (relative) or 1e-12 (absolute); the top list is compared by its
+    scores, so tied scores in another order do not count as a difference."""
+    only_present = sorted(set(present) - set(fixed))
+    only_fixed = sorted(set(fixed) - set(present))
+    worst, worst_rid = 0.0, None
+    differing: List[str] = []
+    for rid in sorted(set(present) & set(fixed)):
+        a, b = present[rid], fixed[rid]
+        err = abs(a - b)
+        if err > WALK_CHECK_ABS_TOL and err > WALK_CHECK_REL_TOL * max(abs(a), abs(b)):
+            differing.append(rid)
+        rel = err / max(abs(a), abs(b), 1e-300)
+        if rel > worst:
+            worst, worst_rid = rel, rid
+    top_p = sorted(present.values(), reverse=True)[:top_n]
+    top_f = sorted(fixed.values(), reverse=True)[:top_n]
+    top_equal = len(top_p) == len(top_f) and all(abs(a - b) <= max(WALK_CHECK_ABS_TOL, WALK_CHECK_REL_TOL * max(abs(a), abs(b))) for a, b in zip(top_p, top_f))
+    return {"equal": not (only_present or only_fixed or differing), "n_present": len(present), "n_fixed": len(fixed),
+            "only_in_present": only_present[:20], "only_in_fixed": only_fixed[:20], "differing": differing[:20],
+            "worst_relative_difference": worst, "worst_record_id": worst_rid, "top_scores_equal": top_equal}
+
+
+def walk_fixed_evidence(fn: Any, project_id: str = "enceladus", clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                        timer: Callable[[], float] = time.perf_counter, repeats: int = WALK_CHECK_REPEATS, pause_s: Optional[float] = None) -> Dict[str, Any]:
+    """Read only and informative (it never changes "passed"). For the best connected anchors and a fixed sample: the present walk statement and the
+    fixed-length form (one statement per hop, summed here) are each sent ``repeats`` times, alternating, and timed from this script (the invoke
+    included, the same for both); their scores are compared over EVERY endpoint. The hop bound is the function's (2 above degree 150, else 3). An
+    engine time limit on either statement is recorded and ends that anchor's repeats. Nothing is written; the evidence names record ids and numbers,
+    never a title or a row."""
+    forms = _falkordb_forms()
+    pause = WALK_CHECK_PAUSE_SECONDS if pause_s is None else pause_s
+    t0 = clock()
+    degrees = {str(r["rid"]): int(r["deg"]) for r in fn.query(walk_degree_statement(forms), {"pid": project_id}) if r.get("rid")}
+    anchors = walk_check_anchors(degrees)
+    out: Dict[str, Any] = {"informative": True, "read_only": True, "project_id": project_id, "records_with_edges": len(degrees), "repeats": repeats,
+                           "anchors": [], "settings": {"best_connected": WALK_CHECK_BEST_CONNECTED, "sample": WALK_CHECK_SAMPLE,
+                                                       "total_seconds": WALK_CHECK_TOTAL_SECONDS, "pause_s": pause,
+                                                       "relative_tolerance": WALK_CHECK_REL_TOL, "limit_for_the_present_statement": WALK_CHECK_ALL_ROWS}}
+
+    def run_present(rid: str, hops: int) -> Tuple[Dict[str, float], float]:
+        t = timer()
+        rows = fn.query(forms.walk_present_cypher(hops), {"rid": rid, "project_id": project_id, "limit": WALK_CHECK_ALL_ROWS})
+        ms = (timer() - t) * 1000.0
+        return {str(r["rid"]): float(r["score"]) for r in rows if r.get("rid")}, ms
+
+    def run_fixed(rid: str, hops: int) -> Tuple[Dict[str, float], float]:
+        t = timer()
+        sums: Dict[str, float] = {}
+        for length in range(1, hops + 1):
+            for r in fn.query(forms.walk_fixed_cypher(length), {"rid": rid, "project_id": project_id}):
+                if r.get("rid"):
+                    sums[str(r["rid"])] = sums.get(str(r["rid"]), 0.0) + float(r.get("score") or 0.0)
+        return sums, (timer() - t) * 1000.0
+
+    for a in anchors:
+        row: Dict[str, Any] = {"record_id": a["rid"], "degree": a["degree"], "why": a["why"],
+                               "hops": forms.WALK_HUB_HOPS if a["degree"] > forms.WALK_HUB_DEGREE else forms.WALK_MAX_HOPS}
+        out["anchors"].append(row)
+        if clock() - t0 > WALK_CHECK_TOTAL_SECONDS:
+            row["skipped"] = f"the check passed {WALK_CHECK_TOTAL_SECONDS} s"
+            continue
+        try:  # the present statement builds every path as an object: with less than 30 percent of the engine's memory free the anchor is skipped
+            mem = fn.memory()
+            free = (1.0 - (mem["used_memory_rss"] / mem["total_system_memory"])
+                    if mem.get("total_system_memory") and mem.get("used_memory_rss") else None)
+        except Exception as exc:  # noqa: BLE001 - without the number the anchor is not started
+            row["skipped"] = f"memory not read: {type(exc).__name__}: {str(exc)[:150]}"
+            continue
+        if free is None or free < LARGEST_MIN_FREE_SHARE:
+            row["skipped"] = "memory not measured" if free is None else f"free memory {round(free, 4)} below {LARGEST_MIN_FREE_SHARE}"
+            continue
+        present_ms: List[float] = []
+        fixed_ms: List[float] = []
+        present: Dict[str, float] = {}
+        fixed: Dict[str, float] = {}
+        try:
+            for _ in range(repeats):
+                present, ms = run_present(a["rid"], row["hops"])
+                present_ms.append(round(ms, 1))
+                fixed, ms = run_fixed(a["rid"], row["hops"])
+                fixed_ms.append(round(ms, 1))
+        except Exception as exc:  # noqa: BLE001
+            row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            row["engine_time_limit"] = _is_engine_timeout(exc)
+            row["completed_repeats"] = [len(present_ms), len(fixed_ms)]
+        if present_ms:
+            row["present_ms"] = {"each": present_ms, "min": min(present_ms), "median": sorted(present_ms)[len(present_ms) // 2]}
+        if fixed_ms:
+            row["fixed_ms"] = {"each": fixed_ms, "min": min(fixed_ms), "median": sorted(fixed_ms)[len(fixed_ms) // 2]}
+        if present_ms and fixed_ms and len(present_ms) == len(fixed_ms):
+            row["comparison"] = walk_compare_scores(present, fixed)
+        sleep(pause)
+    done = [r for r in out["anchors"] if "comparison" in r]
+    pm = sorted(r["present_ms"]["median"] for r in done)
+    fm = sorted(r["fixed_ms"]["median"] for r in done)
+    hub = [r for r in done if r["degree"] > forms.WALK_HUB_DEGREE]
+    out["summary"] = {"anchors_listed": len(out["anchors"]), "anchors_compared": len(done), "anchors_equal": sum(1 for r in done if r["comparison"]["equal"]),
+                      "anchors_differing": [r["record_id"] for r in done if not r["comparison"]["equal"]],
+                      "anchors_with_error": [r["record_id"] for r in out["anchors"] if r.get("error")],
+                      "anchors_skipped": [r["record_id"] for r in out["anchors"] if r.get("skipped")],
+                      "present_median_ms_total": round(sum(pm), 1), "fixed_median_ms_total": round(sum(fm), 1),
+                      "fixed_over_present": round(sum(fm) / sum(pm), 3) if pm and sum(pm) > 0 else None,
+                      "hub_anchors_compared": len(hub), "all_equal": bool(done) and all(r["comparison"]["equal"] for r in done),
+                      "worst_relative_difference": max((r["comparison"]["worst_relative_difference"] for r in done), default=None)}
+    return out
+
+
 def largest_answer_pick(fn: Any, project_id: str, page: int = LARGEST_NODE_FETCH_CHUNK) -> Dict[str, Any]:
     """Pick the three nodes: the best connected, the one with the most property bytes (vector left out) and the one at the median degree.
     Degrees come from one statement (at most one row per node); the bytes from pages of nodes read as the reader reads a chunk."""
@@ -6419,6 +6554,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence["largest_answer_read"] = largest_answer_evidence(fn, "enceladus")
             except Exception as exc:  # noqa: BLE001
                 evidence["largest_answer_read"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            try:  # ENC-TSK-T87-1W: the present weighted walk beside its fixed-length form, same engine, same time; informative, read only
+                evidence["walk_fixed_vs_present"] = walk_fixed_evidence(fn, "enceladus")
+            except Exception as exc:  # noqa: BLE001
+                evidence["walk_fixed_vs_present"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
         else:
             fn.health()
             import boto3

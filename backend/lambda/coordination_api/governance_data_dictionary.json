@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.82",
-  "updated_at": "2026-12-26T12:30:00Z",
-  "last_change_summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
+  "version": "2026-12-26.83",
+  "updated_at": "2026-12-26T11:57:35Z",
+  "last_change_summary": "ENC-TSK-T87-1W (ENC-PLN-111 W2.5): graph_query_api gains the setting GRAPH_WALK_FIXED (environment variable, default off; 1, true, on or yes turns it on, function-backed engine only). Off, or on Neo4j, the weighted walk of the cypher-fallback graph signal sends exactly the statements it sent before. On, it sends one fixed-length aggregation per hop (falkordb_forms.walk_fixed_cypher, with every pair of relationships written out as different) instead of the one variable-length match, adds the hops, and sorts by score descending with ties by record id; the candidates and scores are the same (1e-9 relative). The plane command read-compare gains an informative block walk_fixed_vs_present in its evidence (the present statement beside the fixed form on gamma's FalkorDB for the best connected records and a fixed sample: times, scores, differences; it never changes passed). No request, response or error shape changes. cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13624,6 +13624,11 @@
       "version": "2026-12-26.82",
       "date": "2026-12-26",
       "summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
+    },
+    {
+      "version": "2026-12-26.83",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1W (ENC-PLN-111 W2.5): graph_query_api gains the setting GRAPH_WALK_FIXED (environment variable, default off; 1, true, on or yes turns it on, function-backed engine only). Off, or on Neo4j, the weighted walk of the cypher-fallback graph signal sends exactly the statements it sent before. On, it sends one fixed-length aggregation per hop (falkordb_forms.walk_fixed_cypher, with every pair of relationships written out as different) instead of the one variable-length match, adds the hops, and sorts by score descending with ties by record id; the candidates and scores are the same (1e-9 relative). The plane command read-compare gains an informative block walk_fixed_vs_present in its evidence (the present statement beside the fixed form on gamma's FalkorDB for the best connected records and a fixed sample: times, scores, differences; it never changes passed). No request, response or error shape changes. cost_class C0."
     }
   ]
 }

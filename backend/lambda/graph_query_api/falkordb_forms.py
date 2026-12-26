@@ -233,3 +233,72 @@ def keyword_ids_cypher(cypher: str) -> str:
 # only in passing (toJSON(node {.prop})), so the plane's statement run measures it as an INFORMATIVE check.
 NODES_BY_ENGINE_IDS_NO_VECTOR_CYPHER = ("MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, labels(n) AS labels, "
                                         "n {.*, embedding: null} AS p")
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-1W: the weighted walk of the cypher-fallback graph signal (lambda_function._hybrid_graph_ranks_cypher_fallback), two spellings.
+#
+# walk_present_cypher is the statement the function sends today (one variable-length match; every path is built as an object and reduced over
+# relationships(path)); it is here only so that the plane's check can send the SAME text (a test pins it to the function's own text). The function
+# does not use it.
+#
+# walk_fixed_cypher(length) is one FIXED-length pattern per hop: (anchor)-[e1]-(n1)-[e2]-(neighbor) and so on. A relationship is used at most once
+# inside one pattern, which is the rule of the variable-length match (written out in the statement as id() <> id() for every pair, because the
+# engine's documentation does not promise it for fixed patterns), so the sums are the same by construction: per endpoint record id the sum over
+# the trails of that length of (sum of type weight x flow weight) x decay ^ length. The function adds the hops, sorts, and cuts at the limit. Nothing
+# uses it unless GRAPH_WALK_FIXED is set; whether the engine gives the same numbers, and faster, is what the plane's walk check reads on gamma.
+# ---------------------------------------------------------------------------------------------------------------------------------------------
+WALK_EDGE_WEIGHTS = {
+    "IMPLEMENTS": 1.00, "ADDRESSES": 0.90, "INVESTIGATES": 0.85, "INVESTIGATED_BY": 0.85, "RELATED_TO": 0.75, "LEARNED_FROM": 0.70,
+    "HANDS_OFF": 0.65, "CHILD_OF": 0.60, "PLAN_CONTAINS": 0.55, "TRACKS_WAVE_OF": 0.50, "HAS_WAVE_DOC": 0.50, "BELONGS_TO": 0.30,
+}
+WALK_DEFAULT_WEIGHT = 0.40
+WALK_FLOW_PROPERTY = "flow_weight"
+WALK_DECAY = 0.85
+WALK_MAX_HOPS = 3
+WALK_HUB_HOPS = 2
+WALK_HUB_DEGREE = 150
+_WALK_WHERE = ("WHERE anchor.record_id = $rid AND anchor.project_id = $project_id "
+               "AND neighbor.project_id = $project_id AND neighbor.record_id <> $rid ")
+
+
+def _walk_union() -> str:
+    return "|".join(WALK_EDGE_WEIGHTS.keys())
+
+
+def _walk_case(rel: str) -> str:
+    parts = " ".join(f"WHEN '{t}' THEN {w}" for t, w in WALK_EDGE_WEIGHTS.items())
+    return f"CASE type({rel}) {parts} ELSE {WALK_DEFAULT_WEIGHT} END"
+
+
+def walk_present_cypher(max_hops: int) -> str:
+    """Byte for byte the statement _hybrid_graph_ranks_cypher_fallback builds (the function's own text is pinned to this by a test)."""
+    return (
+        f"MATCH path = (anchor)-[:{_walk_union()}*1..{int(max_hops)}]-(neighbor) "
+        f"WHERE anchor.record_id = $rid AND anchor.project_id = $project_id "
+        f"AND neighbor.project_id = $project_id "
+        f"AND neighbor.record_id <> $rid "
+        f"WITH neighbor, path, "
+        f"  reduce(s = 0.0, rel IN relationships(path) | "
+        f"    s + ({_walk_case('rel')}) * coalesce(rel.{WALK_FLOW_PROPERTY}, 1.0)) "
+        f"  * ({WALK_DECAY} ^ length(path)) AS path_score "
+        f"WITH neighbor.record_id AS rid, sum(path_score) AS score "
+        f"RETURN rid, score ORDER BY score DESC LIMIT $limit"
+    )
+
+
+def walk_fixed_cypher(length: int) -> str:
+    """The sums of the trails of exactly ``length`` relationships (1 to 3), one row per endpoint record id: rid, score. No limit and no order: the
+    caller adds the hops and cuts. Parameters: $rid, $project_id."""
+    n = int(length)
+    if n < 1 or n > 3:
+        raise ValueError("the walk has 1 to 3 hops")
+    union = _walk_union()
+    pattern = "(anchor)" + "".join(f"-[e{i}:{union}]-" + (f"(n{i})" if i < n else "(neighbor)") for i in range(1, n + 1))
+    total = " + ".join(f"({_walk_case(f'e{i}')}) * coalesce(e{i}.{WALK_FLOW_PROPERTY}, 1.0)" for i in range(1, n + 1))
+    # FalkorDB's documentation does not say that a relationship is used at most once inside a FIXED pattern whose relationships are named (it
+    # says it for the variable-length match the present statement uses), so the rule is written out: every pair of the relationships differs.
+    pairs = [f"id(e{i}) <> id(e{j})" for i in range(1, n + 1) for j in range(i + 1, n + 1)]
+    guard = (" AND " + " AND ".join(pairs)) if pairs else ""
+    where = _WALK_WHERE.rstrip() + guard + " "
+    return f"MATCH {pattern} {where}RETURN neighbor.record_id AS rid, sum(({total}) * ({WALK_DECAY} ^ {n})) AS score"
