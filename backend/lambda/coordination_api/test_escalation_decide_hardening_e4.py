@@ -159,6 +159,81 @@ class TestIfMatchAndCallHash(unittest.TestCase):
             invoke.assert_not_called()
 
 
+class TestDenyNoteFromTheContract(unittest.TestCase):
+    """ENC-ISS-A47: gates.schema DecideRequest sends the text of a deny as `reason`, never as guidance_note."""
+
+    def _contract_body(self, item, **extra):
+        return dict({"verdict": "deny", "ifMatch": coord._escalation_etag(item), "idempotencyKey": "k-1"}, **extra)
+
+    def _stored(self, ddb):
+        values = ddb.update_item.call_args.kwargs["ExpressionAttributeValues"]
+        event = values[":event"]["L"][0]["M"]
+        return (values[":new_status"]["S"], values.get(":guidance_note", {}).get("S"),
+                event.get("guidance_note", {}).get("S"), _entries(ddb)[0].get("note"))
+
+    def _deny(self, item, **extra):
+        resp, ddb, invoke = _decide(item, "deny", body=self._contract_body(item, **extra),
+                                    headers=_strict_headers(item))
+        self.assertEqual(200, resp["statusCode"], resp["body"])
+        invoke.assert_not_called()
+        return json.loads(resp["body"]), ddb
+
+    def test_reason_alone_is_the_note(self):
+        for item in (_strict_item(), _escalation_item()):
+            out, ddb = self._deny(item, reason="  open a new task  ")
+            self.assertEqual(("denied_with_guidance",) + ("open a new task",) * 3, self._stored(ddb))
+            self.assertEqual("open a new task", out["guidance_note"])
+
+    def test_guidance_note_alone_is_the_note(self):
+        _out, ddb = self._deny(_strict_item(), guidance_note="as before")
+        self.assertEqual(("denied_with_guidance",) + ("as before",) * 3, self._stored(ddb))
+
+    def test_guidance_note_wins_over_reason_unless_it_is_blank(self):
+        _out, ddb = self._deny(_strict_item(), guidance_note="note", reason="reason")
+        self.assertEqual("note", self._stored(ddb)[1])
+        _out, ddb = self._deny(_strict_item(), guidance_note="  ", reason="reason")
+        self.assertEqual("reason", self._stored(ddb)[1])
+
+    def test_no_text_at_all_is_a_plain_denied(self):
+        _out, ddb = self._deny(_strict_item(), reason=" ")
+        self.assertEqual("denied", self._stored(ddb)[0])
+        self.assertIsNone(self._stored(ddb)[1])
+
+    def test_repeat_with_the_same_key_and_body_returns_the_stored_receipt(self):
+        item = _strict_item()
+        body, headers = self._contract_body(item, reason="no"), _strict_headers(item)
+        _first, ddb1, _inv = _decide(item, "deny", body=body, headers=headers)
+        log = _entries(ddb1)
+        second, ddb2, invoke2 = _decide(_item_after(item, log, "denied_with_guidance"), "deny",
+                                        body=body, headers=headers)
+        out = json.loads(second["body"])
+        self.assertEqual(200, second["statusCode"], second["body"])
+        self.assertTrue(out["idempotent_replay"])
+        self.assertEqual(log[0]["hash"], out["decision_entry"]["hash"])
+        ddb2.update_item.assert_not_called()
+        invoke2.assert_not_called()
+
+    def test_a_repeat_across_the_release_is_refused_and_writes_nothing(self):
+        # Decided before this change (reason ignored: hash of an empty note), repeated after it.
+        item = _strict_item()
+        headers = _strict_headers(item)
+        _first, ddb1, _inv = _decide(item, "deny", body=self._contract_body(item), headers=headers)
+        resp, ddb2, invoke2 = _decide(_item_after(item, _entries(ddb1), "denied"), "deny",
+                                      body=self._contract_body(item, reason="no"), headers=headers)
+        self.assertEqual(422, resp["statusCode"])
+        self.assertEqual("idempotency_key_reused", json.loads(resp["body"])["reason"])
+        ddb2.update_item.assert_not_called()
+        invoke2.assert_not_called()
+
+    def test_reason_on_an_approve_is_ignored(self):
+        item = _strict_item()
+        with_reason, ddb, _inv = _decide(item, body=_strict_body(item, reason="x"), headers=_strict_headers(item))
+        self.assertEqual(200, with_reason["statusCode"], with_reason["body"])
+        _plain, ddb_plain, _inv = _decide(item, body=_strict_body(item), headers=_strict_headers(item))
+        self.assertEqual(_entries(ddb_plain)[0]["payloadHash"], _entries(ddb)[0]["payloadHash"])
+        self.assertNotIn("note", _entries(ddb)[0])
+
+
 class TestIdempotencyAndSelfReview(unittest.TestCase):
     def test_repeat_with_same_key_returns_first_result_without_a_second_write(self):
         item = _strict_item()

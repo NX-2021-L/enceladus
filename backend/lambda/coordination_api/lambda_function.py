@@ -12878,6 +12878,9 @@ def _decide_escalation(
     candidate_id = str(body.get("candidateId") or body.get("candidate_id") or "").strip()
     client_call_hash = str(body.get("callHash") or body.get("call_hash") or "").strip().lower()
     guidance_note = str(body.get("guidance_note") or "").strip()
+    if verdict == "deny" and not guidance_note:
+        # ENC-ISS-A47: gates.schema DecideRequest carries the text of a deny as `reason` (required there).
+        guidance_note = str(body.get("reason") or "").strip()
     inputs = body.get("inputs")
     payload_hash = _gate_call_hash({
         "verdict": verdict, "candidateId": candidate_id, "callHash": client_call_hash,
