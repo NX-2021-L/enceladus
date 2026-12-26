@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.81",
-  "updated_at": "2026-12-26T11:38:00Z",
-  "last_change_summary": "ENC-TSK-T87-1V (ENC-PLN-111 W2.5): graph_query_api answers the same hybrid search results with less CPU and fewer function calls: the corroboration counts (rank_cpu_ms, about 400 ms of Python per search on gamma) are computed with one dot product per pair of candidates instead of one per ordered pair plus repeated norms, with bit-identical similarities and equal counts; the keyword index cold load on the function engine reads pages of 1,000 to 2,500 rows sized from the bytes per row (reply size rule 4.5 MB) instead of 500, so a new container makes about 4 reads instead of about 16 for the same rows. No request, response or error shape changes. cost_class C0.",
+  "version": "2026-12-26.83",
+  "updated_at": "2026-12-26T11:52:29Z",
+  "last_change_summary": "ENC-TSK-T87-1W (ENC-PLN-111 W2.5): graph_query_api gains the setting GRAPH_WALK_FIXED (environment variable, default off; 1, true, on or yes turns it on, function-backed engine only). Off, or on Neo4j, the weighted walk of the cypher-fallback graph signal sends exactly the statements it sent before. On, it sends one fixed-length aggregation per hop (falkordb_forms.walk_fixed_cypher) instead of the one variable-length match, adds the hops, and sorts by score descending with ties by record id; the candidates and scores are the same (1e-9 relative) by construction. The plane command read-compare gains an informative block walk_fixed_vs_present in its evidence (the present statement beside the fixed form on gamma's FalkorDB for the best connected records and a fixed sample: times, scores, differences; it never changes passed). No request, response or error shape changes. cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13619,6 +13619,11 @@
       "version": "2026-12-26.81",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1V (ENC-PLN-111 W2.5): graph_query_api answers the same hybrid search results with less CPU and fewer function calls: the corroboration counts (rank_cpu_ms, about 400 ms of Python per search on gamma) are computed with one dot product per pair of candidates instead of one per ordered pair plus repeated norms, with bit-identical similarities and equal counts; the keyword index cold load on the function engine reads pages of 1,000 to 2,500 rows sized from the bytes per row (reply size rule 4.5 MB) instead of 500, so a new container makes about 4 reads instead of about 16 for the same rows. No request, response or error shape changes. cost_class C0."
+    },
+    {
+      "version": "2026-12-26.83",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1W (ENC-PLN-111 W2.5): graph_query_api gains the setting GRAPH_WALK_FIXED (environment variable, default off; 1, true, on or yes turns it on, function-backed engine only). Off, or on Neo4j, the weighted walk of the cypher-fallback graph signal sends exactly the statements it sent before. On, it sends one fixed-length aggregation per hop (falkordb_forms.walk_fixed_cypher) instead of the one variable-length match, adds the hops, and sorts by score descending with ties by record id; the candidates and scores are the same (1e-9 relative) by construction. The plane command read-compare gains an informative block walk_fixed_vs_present in its evidence (the present statement beside the fixed form on gamma's FalkorDB for the best connected records and a fixed sample: times, scores, differences; it never changes passed). No request, response or error shape changes. cost_class C0."
     }
   ]
 }
