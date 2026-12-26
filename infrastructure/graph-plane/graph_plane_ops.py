@@ -6133,6 +6133,54 @@ def reader_texts_evidence(fn: Any, s3: Any, bucket: str, prefix: str, export_run
     return out
 
 
+def read_compare_public_view(evidence: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """The read-compare evidence as the public job log gets it (ENC-TSK-T87-2C): the reader_texts block without its id lists and error texts; statements[].differing
+    (the keys of the rows that differ: a listed text such as R02 has no project filter on the neighbour) as {entries, ids: withheld}; differing_statements when it
+    carries anything but statement ids; the per-anchor error text of walk_fixed_vs_present as the exception type. Everything else as it was."""
+    public = dict(evidence)
+    withheld: List[str] = []
+    block = evidence.get("reader_texts")
+    if isinstance(block, dict):
+        public_block, w = _reader_texts_module().public_reader_texts(block)
+        public["reader_texts"] = public_block
+        withheld.extend(w)
+    if isinstance(evidence.get("statements"), list):
+        stmts = []
+        for st in evidence["statements"]:
+            if isinstance(st, dict) and isinstance(st.get("differing"), list):
+                st = dict(st, differing={"entries": len(st["differing"]), "ids": "withheld"})
+                withheld.append(f"{st.get('id')}.differing")
+            stmts.append(st)
+        public["statements"] = stmts
+    ds = evidence.get("differing_statements")
+    if isinstance(ds, list) and not all(isinstance(x, str) and re.fullmatch(r"R\d+", x) for x in ds):
+        public["differing_statements"] = {"entries": len(ds), "ids": "withheld"}
+        withheld.append("differing_statements")
+    walk = evidence.get("walk_fixed_vs_present")
+    if isinstance(walk, dict) and isinstance(walk.get("anchors"), list):
+        anchors = []
+        for row in walk["anchors"]:
+            if isinstance(row, dict) and isinstance(row.get("error"), str):
+                row = dict(row, error=row["error"].split(":", 1)[0][:80])
+            anchors.append(row)
+        public["walk_fixed_vs_present"] = dict(walk, anchors=anchors)
+    return public, withheld
+
+
+def emit_read_compare(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str], stream: Optional[str], sink: str, fn: Optional["GraphFunction"],
+                      out: Any = None, err: Any = None) -> None:
+    """stdout (the public job log) gets the public view; the function sink gets the full evidence with out=io.StringIO() (the same pattern as the parity branch). With
+    another sink the withheld lists are written nowhere and one line says so."""
+    public, withheld = read_compare_public_view(evidence)
+    if sink == "function":
+        emit(command, run_id, public, None, out=out, stream=stream, sink="stdout", fn=fn)
+        emit(command, run_id, evidence, None, out=io.StringIO(), stream=stream, sink="function", fn=fn)
+        return
+    emit(command, run_id, public, log_group, out=out, stream=stream, sink=sink, fn=fn)
+    if withheld:
+        print("the withheld id lists were not written: use --evidence-sink function for them", file=err or sys.stderr)
+
+
 # The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the seven DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
 ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
                           "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
@@ -6187,7 +6235,7 @@ def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], l
         doc["early_comparison_document"] = True
         doc["parent_run_id"] = run_id
         doc["run_id"] = rid
-        (emitter or emit)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
+        (emitter or emit_read_compare)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
         return {"ok": True, "run_id": rid, "parent_run_id": run_id}
     except Exception as exc:  # noqa: BLE001 - recorded, never stops the run
         return {"ok": False, "run_id": rid, "parent_run_id": run_id, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
@@ -6654,6 +6702,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 emit(a.cmd, run_id, evidence, None, stream=a.evidence_stream or None, out=io.StringIO(), sink="function", fn=fn)
             elif public["withheld_fields"]:
                 print("the withheld fields were not written: use --evidence-sink function for them", file=sys.stderr)
+        elif a.cmd == "read-compare":
+            emit_read_compare(a.cmd, run_id, evidence, a.evidence_log_group or None, a.evidence_stream or None, a.evidence_sink, fn)
         else:
             emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
                  sink=a.evidence_sink, fn=fn)
