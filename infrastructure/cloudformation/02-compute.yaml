@@ -5117,6 +5117,15 @@ Resources:
             InputPathsMap:
               t: "$.time"
             InputTemplate: '{"mode": "read_compare", "event_time": "<t>"}'
+        # ENC-TSK-T87-1D: the Neo4j lookup indexes (Task, Issue, Feature, Plan, Lesson, Document record_id, Project project_id). A third target on this
+        # rule, so the same permission covers it and the graph-plane job needs no right to invoke the function. A constant input: apply false means
+        # the function only LISTS the indexes and writes their states under the backup prefix (ensure-indexes/latest.json, read by the plane's
+        # ensure-indexes command). Creating them is a later, reviewed one-word change of this input (false to true), and the creation is idempotent
+        # (CREATE INDEX IF NOT EXISTS). Gamma only: the rule exists only where FalkorDBStageOn is true, and the function refuses any other environment.
+        # C2: one more invocation a day, one SHOW INDEXES; a range index on Aura costs nothing.
+        - Arn: !GetAtt Neo4jBackupFunction.Arn
+          Id: neo4j-ensure-indexes
+          Input: '{"mode": "ensure_indexes", "apply": false}'
 
   Neo4jBackupSecondPermission:
     Type: AWS::Lambda::Permission

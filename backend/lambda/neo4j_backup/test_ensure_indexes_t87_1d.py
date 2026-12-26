@@ -136,3 +136,12 @@ def test_the_handler_runs_the_mode_on_neo4j_even_at_stage_falkordb_and_refuses_b
     with pytest.raises(lf.BackupError):
         lf.lambda_handler({"mode": "ensure_indexes"}, None)
     assert opened == ["neo4j"]
+
+
+def test_the_template_carries_the_event_as_a_third_target_of_the_gamma_second_rule_with_apply_false():
+    text = (_HERE.parents[2] / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text()
+    rule = text[text.index("  Neo4jBackupSecondSchedule:"):text.index("  Neo4jBackupSecondPermission:")]
+    assert "Condition: FalkorDBStageOn" in rule
+    assert rule.count("Id: neo4j-") == 3 and "Id: neo4j-ensure-indexes" in rule
+    assert """Input: '{"mode": "ensure_indexes", "apply": false}'""" in rule
+    assert "apply\": true" not in rule
