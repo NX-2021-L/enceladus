@@ -5695,6 +5695,31 @@ def keyword_load_statement() -> str:
     raise RuntimeError("_KW_LOAD_PAGE_CYPHER was not found in graph_query_api/lambda_function.py")
 
 
+def parity_public_view(evidence: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The public (job log) form of a parity-mode evidence document: every list of record or element ids is replaced by its count. None when the
+    document holds none (then it is written as it is)."""
+    public = dict(evidence)
+    changed = False
+    for key in ("anchors", "not_scored", "not_loaded", "nodes_not_loaded"):
+        if key in public and isinstance(public[key], (list, dict)) and (key != "anchors" or public[key] or evidence.get("part") == "keyword-parity"):
+            if key == "anchors":
+                public["anchors"] = "withheld: the record ids go through the function sink only"
+                public["record_ids_in_this_document"] = False
+            else:
+                public[f"{key}_count"] = len(public[key])
+                del public[key]
+            changed = True
+    elm = public.get("endpoint_label_mismatches")
+    if isinstance(elm, dict) and elm.get("examples"):
+        public["endpoint_label_mismatches"] = {k: v for k, v in elm.items() if k != "examples"}
+        changed = True
+    npp = public.get("non_primitive_properties")
+    if isinstance(npp, dict) and "examples" in npp:
+        public["non_primitive_properties"] = {k: v for k, v in npp.items() if k != "examples"}
+        changed = True
+    return public if changed else None
+
+
 def keyword_parity_prod(fn: "GraphFunction", run_id: str) -> Dict[str, Any]:
     """Rows read, records indexed and the top 20 record ids for each of the 40 anchors from the in-process keyword scorer, over the rows of this key
     read with the function's own load statement. No title or other row content is in the result. This is NOT the V2 gate and says so."""
@@ -5971,8 +5996,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"evidence sink failed too: {type(exc2).__name__ if parity else exc2}", file=sys.stderr)
         return 2
     try:
-        emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
-             sink=a.evidence_sink, fn=fn)
+        public = parity_public_view(evidence) if parity else None
+        if public is not None:
+            # The job log is public: it gets the counts only. Lists of record ids and element ids (the top 20 of each anchor, the relationships not
+            # loaded) name records of other projects: they go through the function sink alone; with any other sink they are written nowhere.
+            emit(a.cmd, run_id, public, None, sink="stdout")
+            if a.evidence_sink == "function":
+                emit(a.cmd, run_id, evidence, None, stream=a.evidence_stream or None, out=io.StringIO(), sink="function", fn=fn)
+            else:
+                print("the lists of ids were not written: use --evidence-sink function for them", file=sys.stderr)
+        else:
+            emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
+                 sink=a.evidence_sink, fn=fn)
     except Exception as exc:  # noqa: BLE001 - the result was printed; a lost sink is an inability to report
         print(f"evidence sink failed: {type(exc).__name__ if parity else exc}", file=sys.stderr)
         return 2

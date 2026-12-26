@@ -18,12 +18,12 @@ HOST = "secret-host.example.invalid"
 RUN_PREFIX = ops.PARITY_PREFIX + "2026/12/22/" + ops.PARITY_RUN_TS + "/"
 
 
-def prod_s3():
+def prod_s3(extra_rel=None):
     """A real writer export with env prod, moved to the fixed stored-run path of 2026-12-22 (manifest rewritten to name its new keys)."""
     nodes = [base._nrow(base.EID["1"], ["Task"], {"record_id": "ENC-TSK-A1", "project_id": "enceladus", "title": TITLE + " one", "intent": "x " + TITLE}),
              base._nrow(base.EID["2"], ["Task"], {"record_id": "ENC-TSK-A2", "project_id": "enceladus", "title": "second " + TITLE}),
              base._nrow(base.EID["3"], ["Project"], {"project_id": "enceladus"})]
-    src = base._export(env="prod", bucket=ops.DEFAULT_BUCKET, node_rows=nodes)
+    src = base._export(env="prod", bucket=ops.DEFAULT_BUCKET, node_rows=nodes, extra_rel=extra_rel)
     old_prefix = base._run_prefix(src)
     files = {}
     manifest = json.loads(src.files[old_prefix + "manifest.json"])
@@ -43,12 +43,14 @@ class FakeEngine:
     def __init__(self, fail_with=None, kw_rows=None):
         self.ops, self.statements, self.fail_with, self.kw_rows = [], [], fail_with, kw_rows
         self.nodes_created = 0
+        self.evidence = []
 
     def __call__(self, payload):
         self.ops.append(payload["op"])
         if payload["op"] == "health":
             return {"ok": True}
         if payload["op"] == "evidence":
+            self.evidence.append(payload["doc"])
             return {"ok": True}
         assert payload["op"] == "transaction", payload["op"]
         out = []
@@ -159,6 +161,29 @@ class NoTitleLeaks(unittest.TestCase):
             self.assertEqual(doc["source"], "withheld (production export)")
             self.assertEqual(doc["export_rows"]["nodes"], 3)
 
+    def test_the_lists_of_ids_of_the_load_go_to_the_function_sink_only(self):
+        dangling = base._rrow("5:abc:9", "RELATES_TO", base.EID["1"], "4:abc:99", {}, ["Task"], ["Task"])
+        for argv in (LOAD + ["--dry-run"], LOAD + ["--vectors", "skip"]):
+            eng = FakeEngine()
+            code, out, err = run_main(argv + ["--evidence-sink", "function"], prod_s3(extra_rel=dangling), eng)
+            self.assertIn(code, (0, 1), err)
+            pub = json.loads(out)
+            self.assertNotIn("4:abc:", out + err)                 # no element id on stdout or stderr
+            self.assertEqual(pub["not_loaded_count"], 1)
+            self.assertNotIn("not_loaded", [k for k in pub if k != "not_loaded_count"])
+            full = json.loads("".join(eng.evidence))
+            self.assertEqual(len(full["not_loaded"]), 1)           # the list itself is in the sink
+            self.assertIn("4:abc:99", json.dumps(full))
+            self.assertNotIn(TITLE, out + err + "".join(eng.evidence))
+
+    def test_with_another_sink_the_load_lists_are_written_nowhere(self):
+        dangling = base._rrow("5:abc:9", "RELATES_TO", base.EID["1"], "4:abc:99", {}, ["Task"], ["Task"])
+        eng = FakeEngine()
+        code, out, err = run_main(LOAD + ["--dry-run", "--evidence-sink", "stdout"], prod_s3(extra_rel=dangling), eng)
+        self.assertNotIn("4:abc:", out)
+        self.assertEqual(eng.evidence, [])
+        self.assertIn("--evidence-sink function", err)
+
     def test_every_statement_goes_through_op_transaction_never_op_query(self):
         eng = FakeEngine()
         run_main(LOAD + ["--vectors", "skip"], prod_s3(), eng)
@@ -232,25 +257,41 @@ class KeywordParity(unittest.TestCase):
 
     def test_compare_graphs_on_the_key_runs_only_the_keyword_part_with_ids_and_counts(self):
         eng = FakeEngine(kw_rows=self.rows())
-        argv = ["compare-graphs", "--plane", "gamma", "--graph", ops.PARITY_KEY, "--run-ts", ops.PARITY_RUN_TS, "--evidence-sink", "stdout"]
+        argv = ["compare-graphs", "--plane", "gamma", "--graph", ops.PARITY_KEY, "--run-ts", ops.PARITY_RUN_TS, "--evidence-sink", "function"]
         with mock.patch.object(ops, "compare_graphs", side_effect=AssertionError("the graph is not compared with the export in this mode")), \
                 mock.patch.object(ops, "prove_v2", side_effect=AssertionError("no other V2 part runs in this mode")):
             code, out, err = run_main(argv, prod_s3(), eng)
         self.assertEqual(code, 0, err)
-        doc = json.loads(out)
-        self.assertEqual(doc["part"], "keyword-parity")
-        self.assertEqual(doc["rows_read"], 100)
-        self.assertEqual(doc["records_indexed"], 100)
-        self.assertEqual(doc["anchors_scored"], 40)
-        self.assertIsNone(doc["passed"])                          # no verdict
-        self.assertIn("not evaluated", doc["v2_gate"])
-        self.assertNotIn("passed", doc["v2_gate"].replace("not evaluated", ""))
-        for a, v in doc["anchors"].items():
+        pub = json.loads(out)                                      # what the public job log got: counts only
+        self.assertEqual(pub["part"], "keyword-parity")
+        self.assertEqual((pub["rows_read"], pub["records_indexed"], pub["anchors_scored"], pub["not_scored_count"]), (100, 100, 40, 0))
+        self.assertIsNone(pub["passed"])                          # no verdict
+        self.assertIn("not evaluated", pub["v2_gate"])
+        self.assertFalse(pub["record_ids_in_this_document"])
+        full = json.loads("".join(eng.evidence))                   # what the function sink got: with the ids
+        self.assertEqual(len(full["anchors"]), 40)
+        for a, v in full["anchors"].items():
             self.assertLessEqual(len(v["top20"]), 20)
             self.assertNotIn(a, v["top20"])                       # the anchor is removed from its own list
-            self.assertTrue(all(r.startswith("ENC-TSK-") or "-TSK-" in r for r in v["top20"]))
-        self.assertNotIn(TITLE, out + err)
+            self.assertTrue(v["top20"])
+        # no anchor and no listed id reaches stdout or stderr
+        listed = {i for v in full["anchors"].values() for i in v["top20"]} | set(full["anchors"])
+        for text in (out, err):
+            for i in listed:
+                self.assertNotIn(i, text)
+        self.assertNotIn("-TSK-", out + err)
+        self.assertNotIn(TITLE, out + err + "".join(eng.evidence))
         self.assertEqual(set(eng.ops) - {"health", "transaction", "evidence"}, set())
+
+    def test_with_any_other_sink_the_ids_are_written_nowhere(self):
+        eng = FakeEngine(kw_rows=self.rows())
+        argv = ["compare-graphs", "--plane", "gamma", "--graph", ops.PARITY_KEY, "--run-ts", ops.PARITY_RUN_TS, "--evidence-sink", "stdout"]
+        code, out, err = run_main(argv, prod_s3(), eng)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("-TSK-", out)
+        self.assertEqual(eng.evidence, [])
+        self.assertIn("--evidence-sink function", err)
+        self.assertEqual(json.loads(out)["anchors_scored"], 40)
 
     def test_an_anchor_missing_from_the_graph_is_listed_not_scored(self):
         rows = [r for r in self.rows() if r[1] != ops.V2_ANCHORS[0]]
