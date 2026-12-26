@@ -144,6 +144,8 @@ Resources:
       # A query the engine refuses at admission ("Max pending queries exceeded") has not run and is sent again for up to 5 s; a transaction
       # list is never sent twice. [GRAPH-OP] "retries" counts the repeats; "engine_ms" is the time inside query and transaction calls to the
       # engine (send, wait, the wire reply read), so ms minus it is the function's own work on the reply plus any retry waits (ENC-TSK-T87-1R).
+      # [GRAPH-OP] also carries "reply_bytes" (the length of the serialized reply, the string built for the size check) and "row_count" (query: the
+      # result rows; transaction: the rows of all its statements; else 0), numbers only (ENC-TSK-T87-1Z); a failed op reports 0 and 0.
       # A reply over 5,500,000 characters is {"error": "reply_too_large", "bytes": n}, never a cut result (a transaction's writes have happened).
       Code:
         ZipFile: |
@@ -221,9 +223,10 @@ Resources:
               return graph
 
 
-          def _served(op, graph, ok, t0, err="", retries=0, engine=0.0):
-              # The function's own record of every op it served: never parameters, never rows.
-              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries, "engine_ms": int(engine * 1000)}))
+          def _served(op, graph, ok, t0, err="", retries=0, engine=0.0, reply_bytes=0, row_count=0):
+              # The function's own record of every op it served: never parameters, never rows. reply_bytes and rows are numbers only
+              # (ENC-TSK-T87-1Z): the length of the serialized reply the function builds anyway, and the count of its result rows.
+              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries, "engine_ms": int(engine * 1000), "reply_bytes": reply_bytes, "row_count": row_count}))
 
 
           def _value(x):
@@ -344,6 +347,13 @@ Resources:
                   else:
                       raise ValueError("unknown op: %s" % op)
                   text = json.dumps(out, default=str)  # once, for the size and for the value
+                  reply_bytes = len(text)  # ENC-TSK-T87-1Z: json.dumps escapes non-ASCII, so characters are bytes
+                  if op == "query":
+                      row_count = len(out.get("rows") or [])
+                  elif op == "transaction":
+                      row_count = sum(len(r.get("rows") or []) for r in out.get("results", []) if isinstance(r, dict))
+                  else:
+                      row_count = 0
                   if len(text) > _MAX_REPLY:
                       # Never a cut result. A transaction's writes have already happened when this fires.
                       out = {"error": "reply_too_large", "bytes": len(text)}
@@ -352,7 +362,7 @@ Resources:
               except Exception as exc:
                   _served(op, graph, False, t0, type(exc).__name__, retries["n"], retries["engine"])
                   raise
-              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "", retries["n"], retries["engine"])
+              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "", retries["n"], retries["engine"], reply_bytes, row_count)
               return out
       Tags:
         - { Key: plane, Value: !Ref Plane }
