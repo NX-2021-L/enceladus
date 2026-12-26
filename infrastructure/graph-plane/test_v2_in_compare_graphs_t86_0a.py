@@ -225,6 +225,13 @@ class V2Tests(unittest.TestCase):
             again = ops.vector_top_check(FakeEngine(self.nodes, self.rels), self.model, list(ANCHORS), ["Task"])
         self.assertEqual(base_v["per_anchor"], again["per_anchor"])
 
+    def test_the_evidence_carries_the_cap_note_and_the_canon_limit_is_untouched(self):
+        with mock.patch.object(ops, "hot_path_set_check", return_value={"passed": False}):
+            out = ops.prove_v2(FakeEngine(self.nodes, self.rels), self.export(), "r", None, index_labels=["Task"], scorer_index_factory=mock.MagicMock())
+        self.assertIn("R02, R24 and R63", out["cap_note"])
+        self.assertIn("ENC-TSK-T85-1C", out["cap_note"])
+        self.assertEqual(ops._canon_module().LIMIT_ALL, 10000)
+
     def test_no_new_workflow_input_and_no_new_command(self):
         import re
         src = inspect.getsource(ops.main)
