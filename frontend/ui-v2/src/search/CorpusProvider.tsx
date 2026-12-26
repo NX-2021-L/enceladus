@@ -93,7 +93,9 @@ export { SEED_MAX_AGE_MS }
  * ENC-TSK-T13 made the Plans page's refresh control authoritative, which fixes this ONLY for a user who presses it.
  * This fixes the first paint, which is what anyone actually sees.
  */
-export const CORPUS_ROW_CONTRACT = 'w2.1-objectives-set+parent+wave;t46-plan-created-at'
+export const CORPUS_ROW_CONTRACT = 'w2.1-objectives-set+parent+wave;t46-plan-created-at;v20-task-superseded'
+// ENC-TSK-V20: the feed served superseded tasks as open. No delta corrects them (a supersession moves no version_seq,
+// ENC-ISS-A39), so every device re-seeds once.
 // ENC-TSK-T47 (ENC-ISS-933, DOC-AE30A50B5D31 D-1a/D-9): plan rows gained created_at, so every device re-seeds once.
 const CONTRACT_KEY = 'enceladus:corpus-row-contract'
 
