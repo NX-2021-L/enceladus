@@ -786,6 +786,19 @@ KEYWORD_ANCHORS = (
     "GLC-TSK-131", "ENC-TSK-206", "ENC-TSK-N28", "GLC-TSK-106", "FIN-TSK-245", "ENC-TSK-441", "JAP-TSK-477", "DVP-TSK-086", "ENC-TSK-724",
     "DVP-TSK-A52", "FLY-TSK-060", "DVP-TSK-020", "DVP-TSK-631",
 )
+# ENC-TSK-T86 (V2 anchors on gamma): the anchors of the V2 proof ON GAMMA. The 40 production ids above exist on gamma only in part (17 of 40), so the floors of the vector and
+# keyword parts (32 of 40) could never be reached there. This is the SAME derivation as the original set (DOC-C4F5107E1651), applied to the gamma tracker: tasks with status closed
+# and a title over 15 characters, of the nine projects of KEYWORD_PROJECTS, sorted by record_id, shuffled with random.Random(1), the first 40. Read through the gamma connector
+# (tracker.list per project, record_type task, status closed, page_size 100, all pages) on 2026-12-26 at about 06:38Z: 2271 candidates (closed tasks with a title over 15 characters; closed in all: enceladus 1494,
+# devops 423, jobapps 163, mod 139, harrisonfamily 37, travel 14, intelligence 1, glamcocks 0, finance 0 closed). The embedding condition of the
+# original was NOT checked at selection (the connector cannot read it): a record without a vector or text stays in and counts as not scored; none is swapped. Fixed before any score.
+KEYWORD_ANCHORS_GAMMA = (
+    "ENC-TSK-025", "DVP-TSK-345", "FLY-TSK-006", "ENC-TSK-A91", "DVP-TSK-042", "DVP-TSK-030", "ENC-TSK-H64", "ENC-TSK-137", "ENC-TSK-806",
+    "ENC-TSK-126", "ENC-TSK-534", "DVP-TSK-321", "ENC-TSK-G23", "ENC-TSK-824", "ENC-TSK-E94", "MOD-TSK-209", "ENC-TSK-816", "ENC-TSK-144",
+    "ENC-TSK-362", "ENC-TSK-B93", "ENC-TSK-F41", "ENC-TSK-263", "ENC-TSK-468", "ENC-TSK-425", "ENC-TSK-G20", "ENC-TSK-A36", "ENC-TSK-041",
+    "JAP-TASK-296", "ENC-TSK-802", "MOD-TSK-097", "DVP-TSK-032", "ENC-TSK-140", "ENC-TSK-831", "ENC-TSK-C43", "ENC-TSK-C11", "ENC-TSK-E60",
+    "ENC-TSK-009", "ENC-TSK-303", "JAP-TASK-328", "ENC-TSK-C39",
+)
 KEYWORD_NODE_STATEMENT = ("MATCH (n {record_id: $rid, project_id: $pid}) RETURN n.title AS title, n.intent AS intent, n.updated_at AS updated_at LIMIT 1")
 KEYWORD_STATEMENT = ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
                      "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
@@ -881,7 +894,7 @@ def _keyword_reference(driver, database, run_ts, now=None):
         def read(text, params):
             return [dict(rec) for rec in session.run(_timed_query(text, KEYWORD_CALL_TIMEOUT_S), **params)]
 
-        for rid in KEYWORD_ANCHORS:
+        for rid in KEYWORD_ANCHORS_GAMMA:
             pid = KEYWORD_PROJECTS.get(rid.split("-", 1)[0], "")
             entry = {"query": None, "text": None, "project_id": pid, "updated_at": None, "results": []}
             if _now() - began > KEYWORD_BUDGET_S:

@@ -116,6 +116,24 @@ class ListStats(unittest.TestCase):
         st = ops._list_stats([("a", 0.99), ("b", 0.98)], [("a", 0.99), ("b", 0.98)], None, 10)
         self.assertEqual((st["missing"], st["extra"], st["share_found"], st["max_score_diff"]), (0, 0, 1.0, 0.0))
 
+    def test_the_score_difference_per_common_pair_is_listed_with_record_ids_when_asked(self):
+        exact = [("a", 0.99), ("b", 0.98), ("c", 0.97)]
+        other = [("a", 0.989), ("c", 0.9705), ("z", 0.5)]
+        self.assertNotIn("pair_diffs", ops._list_stats(exact, other, None, 10))            # off by default: the other callers' numbers do not grow
+        st = ops._list_stats(exact, other, None, 10, True)
+        self.assertEqual(st["pair_diffs"], {"a": 0.001, "c": 0.0005})                      # only the common pairs, rounded to 6 places, ids and numbers only
+        self.assertEqual(st["max_score_diff"], 0.001)
+
+    def test_the_node_rows_of_the_vector_top_k_check_carry_the_pair_differences(self):
+        # growth of one node's entry for 25 common pairs: three lists (index, reader, vector search) x 25 x about 25 bytes
+        exact = [("ENC-TSK-%03d" % i, 0.99 - i / 1000.0) for i in range(25)]
+        other = [(r, sc - 0.000123) for r, sc in exact]
+        with_pairs = ops._list_stats(exact, other, None, 25, True)
+        without = ops._list_stats(exact, other, None, 25)
+        grow = len(json.dumps(with_pairs)) - len(json.dumps(without))
+        self.assertEqual(len(with_pairs["pair_diffs"]), 25)
+        self.assertTrue(500 < grow < 1100, grow)
+
     def test_the_reference_cuts_at_k_over_all_nodes_before_the_filters(self):
         nodes = [(1, "N", "p", None, [1.0, 0.0]), (2, "O", "q", None, [0.99, 0.14]), (3, "S", "p", "N", [0.98, 0.2]), (4, "A", "p", None, [0.97, 0.24]),
                  (5, "B", "p", None, [0.9, 0.43]), (6, "C", "p", None, [0.8, 0.6])]
@@ -158,6 +176,15 @@ class VectorTopK(unittest.TestCase):
             if agg["reader_exact_n"]:
                 self.assertEqual(agg["reader_share_found"], 1.0)
         self.assertLess(full["reader_max_score_diff"], 1e-9)
+
+    def test_the_node_rows_carry_the_score_difference_per_common_pair(self):
+        _, ev = self.run_check()
+        node = next(n for n in ev["nodes"] if n["class"] == "full")
+        for key in ("index_with_k", "reader_neighbors", "vector_search"):
+            pd = node[key]["pair_diffs"]
+            self.assertEqual(len(pd), node[key]["common"], key)
+            self.assertTrue(all(isinstance(r, str) and isinstance(v, float) and v < 1e-6 for r, v in pd.items()), key)
+        self.assertNotIn("pair_diffs", node["index_with_145"])                # the older shape is not repeated per pair
 
     def test_a_dropped_neighbour_gives_one_missing_for_each_statement(self):
         _, probe = self.run_check()

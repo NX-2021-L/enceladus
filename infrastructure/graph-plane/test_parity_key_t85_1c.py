@@ -271,6 +271,7 @@ class KeywordParity(unittest.TestCase):
         self.assertFalse(pub["record_ids_in_this_document"])
         full = json.loads("".join(eng.evidence))                   # what the function sink got: with the ids
         self.assertEqual(len(full["anchors"]), 40)
+        self.assertEqual(set(full["anchors"]), set(ops.V2_ANCHORS))      # ENC-TSK-T86: the production export is still asked for the 40 PRODUCTION ids
         for a, v in full["anchors"].items():
             self.assertLessEqual(len(v["top20"]), 20)
             self.assertNotIn(a, v["top20"])                       # the anchor is removed from its own list

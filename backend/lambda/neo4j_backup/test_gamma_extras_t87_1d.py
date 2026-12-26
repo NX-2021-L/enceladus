@@ -148,16 +148,16 @@ class KwDriver:
         return self.s
 
 
-def test_the_keyword_reference_has_the_agreed_shape_for_the_40_anchors_with_production_query_text():
-    assert len(lf.KEYWORD_ANCHORS) == 40 and len(set(lf.KEYWORD_ANCHORS)) == 40
+def test_the_keyword_reference_has_the_agreed_shape_for_the_40_gamma_anchors_with_production_query_text():
+    assert len(lf.KEYWORD_ANCHORS_GAMMA) == 40 and len(set(lf.KEYWORD_ANCHORS_GAMMA)) == 40
     s = KwSession()
     doc = lf._keyword_reference(KwDriver(s), "neo4j", "20261226T043300Z")
     assert set(doc) == {"export_run_ts", "as_of", "index", "top", "anchors"} and doc["top"] == 21 and doc["index"] == "governed_record_text_ft"   # asked as 21: the anchor itself takes one place
-    assert list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS)
-    one = doc["anchors"]["ENC-TSK-Q15"]
+    assert list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS_GAMMA)
+    one = doc["anchors"]["ENC-TSK-025"]
     assert set(one) == {"query", "text", "project_id", "updated_at", "results"} and one["project_id"] == "enceladus" and one["updated_at"] == "A1"
     assert one["text"] == "Fix the (graph) read: path/to [x] make it work" and one["query"] == lf._lucene_query(one["text"]) and "title:(" in one["query"]
-    assert doc["anchors"]["DVP-TSK-671"]["project_id"] == "devops" and doc["anchors"]["FLY-TSK-008"]["project_id"] == "travel"
+    assert doc["anchors"]["DVP-TSK-345"]["project_id"] == "devops" and doc["anchors"]["FLY-TSK-006"]["project_id"] == "travel"
     assert one["results"] == [{"record_id": "R-C", "score": 5.5, "updated_at": "t3"}, {"record_id": "R-A", "score": 2.0, "updated_at": "t1"}, {"record_id": "R-B", "score": 2.0, "updated_at": "t2"}]   # best score per id, rank order, ties by id
     assert all(set(r) == {"record_id", "score", "updated_at"} for r in one["results"])                                                    # ids, scores and the stored updated_at only
     assert [t for t, p in s.statements if t == lf.KEYWORD_STATEMENT and p["limit"] == 21] and len([1 for t, _ in s.statements if t == lf.KEYWORD_STATEMENT]) == 40
@@ -171,15 +171,15 @@ def test_the_query_text_and_the_statements_are_the_production_ones():
     for text in ("Fix the (graph) read: path/to [x] make it work", "a b  cc dd+ee -ff \"gg\" hh/ii ^jj", "x"):
         assert lf._lucene_query(text) == ac.lucene_query(text)
     assert (lf.KEYWORD_INDEX, lf.KEYWORD_TOP, lf.KEYWORD_FIELD_BOOSTS) == (ac.KEYWORD_INDEX, ac.KEYWORD_TOP, ac.FIELD_BOOSTS)
-    assert lf.KEYWORD_PROJECTS == {k: v for k, v in lf.KEYWORD_PROJECTS.items()} and all(ac.project_of(a) == lf.KEYWORD_PROJECTS[a.split("-", 1)[0]] for a in lf.KEYWORD_ANCHORS)
+    assert lf.KEYWORD_PROJECTS == {k: v for k, v in lf.KEYWORD_PROJECTS.items()} and all(ac.project_of(a) == lf.KEYWORD_PROJECTS[a.split("-", 1)[0]] for a in lf.KEYWORD_ANCHORS_GAMMA)
     # production's statement plus one extra returned column (updated_at); the match, filter, order and limit are the same
     assert lf.KEYWORD_STATEMENT == ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
                                     "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
 
 
 def test_a_missing_anchor_or_a_failing_query_is_recorded_in_its_own_entry_only():
-    doc = lf._keyword_reference(KwDriver(KwSession(missing={"ENC-TSK-Q15"})), None, "x")
-    assert doc["anchors"]["ENC-TSK-Q15"]["error"] == "anchor not found" and doc["anchors"]["ENC-TSK-D32"]["results"]
+    doc = lf._keyword_reference(KwDriver(KwSession(missing={"ENC-TSK-025"})), None, "x")
+    assert doc["anchors"]["ENC-TSK-025"]["error"] == "anchor not found" and doc["anchors"]["ENC-TSK-A91"]["results"]
     doc = lf._keyword_reference(KwDriver(KwSession(fail_for="title")), None, "x")
     assert all(e.get("error", "").startswith("RuntimeError") for e in doc["anchors"].values())
 
@@ -252,7 +252,7 @@ def test_the_whole_reference_has_a_hard_budget_and_the_rest_is_marked_not_read_t
     doc = lf._keyword_reference(KwDriver(s), None, "x")
     done = [a for a, e in doc["anchors"].items() if "error" not in e]
     late = [a for a, e in doc["anchors"].items() if e.get("error") == "not read: time"]
-    assert 1 <= len(done) <= 6 and len(done) + len(late) == 40 and list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS)
+    assert 1 <= len(done) <= 6 and len(done) + len(late) == 40 and list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS_GAMMA)
     assert len(s.statements) == 2 * len(done)                             # nothing is asked after the budget
 
 
