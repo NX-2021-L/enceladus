@@ -130,7 +130,8 @@ def env(monkeypatch):
                 patch.object(fp, "TRACKER_TABLE", TRACKER),
                 patch.object(fp, "TRACKER_REGION", "us-west-2"),
                 patch.object(fp, "FEED_CLAIM_GRACE_SECONDS", 5.0),
-                patch.object(fp, "FEED_S3_PUBLISH_ENABLED", False),
+                patch.object(fp, "FEED_S3_PUBLISH_ENABLED", True),  # the sweep builds the files only when it publishes
+                patch.object(fp, "publish_mobile_feeds_to_s3", return_value=[]),
                 patch.object(fp, "_record_project_activity", MagicMock(return_value=0)),
                 patch.object(fp, "_all_project_entries", return_value=[SimpleNamespace(name=PROJECT)]),
                 patch.object(fp, "query_documents_since", return_value=[]),
