@@ -712,6 +712,7 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
 
             def send(self, *cmd):
                 sent.append(cmd)
+                outer.clock[0] += 0.125          # the time the engine takes
                 reply = replies.pop(0) if len(replies) > 1 else replies[0]
                 if isinstance(reply, Exception):
                     raise reply
@@ -727,7 +728,7 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
         import contextlib
         sent, slept, out = [], [], io.StringIO()
         ns = self._ns(falkordb=self._engine(replies, sent))
-        clock = [1000.0]
+        clock = self.clock = [1000.0]
 
         def sleep(s):
             slept.append(s)
@@ -749,7 +750,9 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
         self.assertEqual(result["rows"], [[1]])
         self.assertEqual(len(sent), 7)
         self.assertEqual(len(set(sent)), 1)                       # the same command every time
-        self.assertEqual(sorted(line), ["err", "graph", "ms", "ok", "op", "retries"])
+        self.assertEqual(sorted(line), ["engine_ms", "err", "graph", "ms", "ok", "op", "retries"])
+        self.assertEqual(line["engine_ms"], 875)                  # seven sends of 125 ms; the waits are not in it
+        self.assertAlmostEqual(line["ms"], 875 + 1000 * sum(slept), delta=2)
         self.assertEqual((line["ok"], line["retries"]), (True, 6))
         for n, wait in enumerate(slept):                          # random between half and the whole of 20 ms doubling, capped at 250 ms
             step = min(0.02 * 2 ** n, 0.25)
@@ -787,6 +790,40 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
         self.assertEqual(len(pipe_seen), 2)
         self.assertEqual(out["results"][1], {"error": self.REFUSAL})
         self.assertEqual(out["failed_index"], 1)
+
+    def test_engine_time_of_a_list_is_its_one_round_trip(self):
+        import contextlib
+        import sys
+        clock = [1000.0]
+
+        class _Pipe:
+            def execute_command(self, *cmd):
+                pass
+
+            def execute(self, raise_on_error=True):
+                clock[0] += 0.25
+                return ["r1"]
+
+        class _Graph:
+            name = "g"
+
+            def _build_params_header(self, params):
+                return ""
+
+        def reading(graph, reply):
+            clock[0] += 0.5                                       # unpacking is the function's own time
+            return self._result([[reply]])
+
+        fake_mod = types.ModuleType("falkordb.query_result")
+        fake_mod.QueryResult = reading
+        ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True, pipeline=lambda transaction: _Pipe()), select_graph=lambda name: _Graph()))
+        ns["time"] = types.SimpleNamespace(time=lambda: clock[0], sleep=None)
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", self.ENV), mock.patch.dict(sys.modules, {"falkordb.query_result": fake_mod}), contextlib.redirect_stdout(out):
+            ns["handler"]({"op": "transaction", "graph": "g", "statements": [{"query": "CREATE (:A)"}]}, None)
+        line = json.loads([x for x in out.getvalue().splitlines() if x.startswith("[GRAPH-OP] ")][0].split(" ", 1)[1])
+        self.assertEqual((line["engine_ms"], line["ms"]), (250, 750))
 
     @unittest.skipUnless(importlib.util.find_spec("falkordb"), "needs the falkordb client library")
     def test_with_the_real_client_a_refused_schema_read_does_not_send_the_write_again(self):
