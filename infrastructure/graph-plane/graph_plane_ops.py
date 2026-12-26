@@ -3170,6 +3170,7 @@ def hot_path_set_check(fn: Optional["GraphFunction"], graph: Any, falkordb_docs:
     ev = mod.Evaluator(graph, listed)
     t0 = time.perf_counter()
     ref = mod.evaluate_statements(ev, listed, canon, ids)
+    mixed = {k: len(v) for k, v in ev.mixed_pairs.items()}
     ref_ms = int((time.perf_counter() - t0) * 1000)
     covered = [i for i in ids if "not_covered" not in ref[i]]
     if falkordb_docs is None:
@@ -3205,6 +3206,8 @@ def hot_path_set_check(fn: Optional["GraphFunction"], graph: Any, falkordb_docs:
     status = "passed" if agrees and proof["proven"] else ("agrees, evaluator not proven here" if agrees else "differs")
     return {"statement_ids": ids, "covered": covered, "not_covered": not_covered, "covers": f"{len(covered)} of {len(ids)}", "statements": per,
             "differing": bad, "evaluator_ms": ref_ms, "evaluator_proof": proof, "hot_path_status": status,
+            "mixed_shortest_path_pairs": dict(mixed, note="pairs of R03/R16 that have shortest paths both through the Project hub and not: Neo4j returns ONE of "
+                                              "them and then filters it, so it may return no row where the evaluator returns one; a difference on such a pair is this case. No rule is widened."),
             "note": ("passed means: nothing differs AND the evaluator proved itself in THIS run against the Neo4j digest. On an older export no digest of "
                      "that night exists, so the status stays 'agrees, evaluator not proven here' and passed is false by itself; the evidence of the "
                      "proving run (tonight's final export, same night as the digest) is what the older results cite."),
