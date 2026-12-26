@@ -12,12 +12,13 @@ import { formatDay, formatStamp, formatStampZone, toMs } from './format'
 import { formatSkipped, layoutTime, type TimeInput, type TimeLayout } from './lens/layoutTime'
 import { resolveWaves } from './lens/resolveWaves'
 import type { LensRow } from './lens/types'
-import { isCheckedOut, isTerminal, waveStatus, type WaveFacts, type WaveState, type WaveTaskFacts } from './lens/waveState'
+import { isCheckedOut, isSuperseded, isTerminal, waveStatus, type WaveFacts, type WaveState, type WaveTaskFacts } from './lens/waveState'
 
 /** One corpus row as the page reads it: the lens row, the task facts of waveState, and the close stamp. */
 export type PlansRow = LensRow &
   WaveTaskFacts & {
     closed_at?: string | null
+    superseded_at?: string | null
     /** ENC-TSK-T53 (P-8): tooltip lines, drawn only when a row carries them. */
     checkout_count?: number | string | null
     transition_type?: string | null
@@ -42,6 +43,8 @@ export interface TaskTip {
   created: string
   firstCheckout: string
   closed: string
+  /** ENC-TSK-V19: superseded_at in Pacific; empty when the row does not carry it. */
+  superseded: string
   wait: string
   work: string
   checkouts: string
@@ -54,6 +57,7 @@ export interface TaskView {
   id: string
   title: string
   status: string | null
+  superseded: boolean
   /** The task's status role: the colour of its bar and nothing else (priority and record type never touch it). */
   role: StatusRole
   tip: string
@@ -62,6 +66,7 @@ export interface TaskView {
   createdPct: number | null
   wait: Bar | null
   work: (Bar & { role: StatusRole }) | null
+  /** The end dot: closed or superseded. */
   closedPct: number | null
   waitText: string
   workText: string
@@ -78,7 +83,10 @@ export interface WaveView {
   state: WaveState
   hot: boolean
   settling: boolean
+  /** ENC-TSK-V19: finished = closed + superseded. The pie, the tally and the done colour read it. */
+  finished: number
   closed: number
+  superseded: number
   total: number
   tally: string
   /** ENC-TSK-T53 (P-5): the mono tally of the right column, "5/5". */
@@ -114,7 +122,10 @@ export interface AxisView {
 export interface PlanStats {
   nTasks: number
   nWaves: number
+  /** nClosed + nSuperseded (ENC-TSK-V19). */
+  nFinished: number
   nClosed: number
+  nSuperseded: number
   /** Two or more tasks have a checkout and a close: only then are the span and the medians meaningful. */
   hasStats: boolean
   span: string
@@ -134,6 +145,7 @@ export interface PageStats {
   nPlans: number
   nTasks: number
   nClosed: number
+  nSuperseded: number
   /** '' when no leaf task of the shown plans has the two stamps. */
   medianWait: string
   medianWork: string
@@ -207,15 +219,19 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
 
   const members = groups.flatMap((g) => g.members)
   const closedAtOf = (t: PlansRow): number | null => (isTerminal(t) ? toMs(t.closed_at) : null)
+  // ENC-TSK-V19: where a finished task's bar ends. A superseded task has no close; without superseded_at its last update
+  // stands in. The medians stay on closedAtOf: they are about checkout to close.
+  const endOf = (t: PlansRow): number | null =>
+    isSuperseded(t) ? (toMs(t.superseded_at) ?? toMs(t.closed_at) ?? toMs(t.updated_at)) : closedAtOf(t)
   const checkoutOf = (t: PlansRow): number | null => toMs(t.first_checked_out_at)
 
-  // Events on the scale: creation, first checkout and close of every member, and the close of every wave parent.
+  // Events on the scale: creation, first checkout and end of every member, and the end of every wave parent.
   const events: number[] = []
   for (const t of members) {
-    for (const v of [toMs(t.created_at), checkoutOf(t), closedAtOf(t)]) if (v !== null) events.push(v)
+    for (const v of [toMs(t.created_at), checkoutOf(t), endOf(t)]) if (v !== null) events.push(v)
   }
   for (const g of groups) {
-    const z = g.parent ? closedAtOf(g.parent) : null
+    const z = g.parent ? endOf(g.parent) : null
     if (z !== null) events.push(z)
   }
   // An open bar (checked out, not closed) runs to now, so the scale ends in the `now` segment.
@@ -233,8 +249,10 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
   const taskView = (t: PlansRow): TaskView => {
     const c = toMs(t.created_at)
     const co = checkoutOf(t)
-    const z = closedAtOf(t)
+    const z = endOf(t)
     const fin = isTerminal(t)
+    const superseded = isSuperseded(t)
+    const supersededAt = superseded ? toMs(t.superseded_at) : null
     const role = statusRole('task', t.status)
     // Waiting means not yet checked out: a task that is in flight without a stamp (before the backfill) is not waiting.
     const waitOpen = c !== null && co === null && started && !fin && !isCheckedOut(t)
@@ -244,7 +262,8 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
     const tipData: TaskTip = {
       created: c !== null ? formatStampZone(c) : '',
       firstCheckout: co !== null ? formatStampZone(co) : '',
-      closed: z !== null ? formatStampZone(z) : '',
+      closed: z !== null && !superseded ? formatStampZone(z) : '',
+      superseded: supersededAt !== null ? formatStampZone(supersededAt) : '',
       wait: c !== null && co !== null ? dur(co - c) : '',
       work: co !== null && z !== null ? dur(z - co) : '',
       checkouts: n === null || n === undefined || n === '' ? '' : String(n),
@@ -255,12 +274,13 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       t.status ?? 'no status',
       c !== null ? `created ${formatStamp(c)}` : null,
       co !== null ? `first checkout ${formatStamp(co)}` : null,
-      z !== null ? `closed ${formatStamp(z)}` : null,
+      superseded ? (supersededAt !== null ? `superseded ${formatStamp(supersededAt)}` : null) : z !== null ? `closed ${formatStamp(z)}` : null,
     ].filter((p): p is string => p !== null)
     return {
       id: t.item_id,
       title: t.title ?? t.item_id,
       status: t.status ?? null,
+      superseded,
       role,
       tip: tipParts.join(' · '),
       tipData,
@@ -283,13 +303,15 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
   const waves: WaveView[] = groups.map((g) => {
     const facts: WaveFacts = { parent: g.parent, members: g.members }
     const st = waveStatus(facts)
-    const closed = g.members.filter(isTerminal).length
+    const finished = g.members.filter(isTerminal).length
+    const superseded = g.members.filter(isSuperseded).length
+    const closed = finished - superseded
     const total = g.members.length
     const checkouts = g.members.flatMap((t) => checkoutOf(t) ?? [])
     const a = checkouts.length > 0 ? Math.min(...checkouts) : null
-    const closes = [...g.members.map(closedAtOf), g.parent ? closedAtOf(g.parent) : null].filter((v): v is number => v !== null)
-    // A hot wave's window runs to now; otherwise to its last close, or it is a point when nothing has closed.
-    const b = a === null ? null : st.hot && nowMs !== null ? nowMs : closes.length > 0 ? Math.max(...closes) : a
+    const ends = [...g.members.map(endOf), g.parent ? endOf(g.parent) : null].filter((v): v is number => v !== null)
+    // A hot wave's window runs to now; otherwise to its last end, or it is a point when nothing has ended.
+    const b = a === null ? null : st.hot && nowMs !== null ? nowMs : ends.length > 0 ? Math.max(...ends) : a
     const band: Bar | null =
       a !== null && b !== null ? { leftPct: at(a), widthPct: Math.max(0, at(Math.max(a, b)) - at(a)), open: st.hot } : null
     const ariaTail = st.settling ? ', waiting for its parent to close' : ''
@@ -301,11 +323,13 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
       state: st.state,
       hot: st.hot,
       settling: st.settling,
+      finished,
       closed,
+      superseded,
       total,
       tally: total > 0 ? `${closed} of ${total}` : 'no tasks',
-      tallyShort: `${closed}/${total}`,
-      ariaLabel: (open) => `${open ? 'Collapse' : 'Expand'} wave ${g.tag}, ${st.state}, ${closed} of ${total} closed${ariaTail}`,
+      tallyShort: `${finished}/${total}`,
+      ariaLabel: (open) => `${open ? 'Collapse' : 'Expand'} wave ${g.tag}, ${st.state}, ${superseded > 0 ? `${finished} of ${total} finished, ${superseded} superseded` : `${closed} of ${total} closed`}${ariaTail}`,
       facts,
       band,
       windowText: a === null || b === null ? '' : st.hot ? 'open' : dur(b - a),
@@ -348,7 +372,9 @@ export function buildPlanView(plan: PlansRow, rows: readonly PlansRow[], now: Ti
     stats: {
       nTasks: members.length,
       nWaves: waves.length,
-      nClosed: members.filter(isTerminal).length,
+      nFinished: members.filter(isTerminal).length,
+      nClosed: members.filter((t) => isTerminal(t) && !isSuperseded(t)).length,
+      nSuperseded: members.filter(isSuperseded).length,
       hasStats: works.length > 1,
       span: lastEvent !== null && firstEvent !== null ? dur(lastEvent - firstEvent) : '',
       // P-7: the medians are the leaf tasks' ("Median leaf wait ..., work ..."), '' when no leaf has both stamps.
@@ -403,6 +429,7 @@ export function pageStatsOf(views: readonly Pick<PlanView, 'stats'>[]): PageStat
     nPlans: views.length,
     nTasks: views.reduce((a, v) => a + v.stats.nTasks, 0),
     nClosed: views.reduce((a, v) => a + v.stats.nClosed, 0),
+    nSuperseded: views.reduce((a, v) => a + v.stats.nSuperseded, 0),
     medianWait: mw === null ? '' : dur(mw),
     medianWork: mk === null ? '' : dur(mk),
   }

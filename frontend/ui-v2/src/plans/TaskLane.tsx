@@ -45,7 +45,7 @@ export function TaskLane({ task }: { task: TaskView }) {
     >
       <div className="pl-lab">
         <RecordLink id={task.id} recordType="task" className="enc-id" />
-        <span className="pl-ttl">{task.title}</span>
+        <span className="pl-ttl">{task.superseded ? `Superseded: ${task.title}` : task.title}</span>
         {task.showStatusPill && task.status ? <StatusPill status={task.status} kind="task" /> : null}
       </div>
       <div className="pl-track">
@@ -54,7 +54,7 @@ export function TaskLane({ task }: { task: TaskView }) {
           <span className="pl-work" data-role={task.work.role} data-open={task.work.open ? 'true' : undefined} style={{ left: pct(task.work.leftPct), width: pct(task.work.widthPct) }} />
         ) : null}
         {task.createdPct !== null ? <span className="pl-c" style={{ left: pct(task.createdPct) }} /> : null}
-        {task.closedPct !== null ? <span className="pl-z" style={{ left: pct(task.closedPct) }} /> : null}
+        {task.closedPct !== null ? <span className="pl-z" data-superseded={task.superseded ? 'true' : undefined} style={{ left: pct(task.closedPct) }} /> : null}
       </div>
       <div className="pl-dur">
         <span>{task.waitText}</span>

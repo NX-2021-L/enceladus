@@ -200,7 +200,7 @@ export function PlansPage({
           ) : (
             'across all projects'
           )}
-          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed.
+          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed{lead.nSuperseded > 0 ? <>, <b>{lead.nSuperseded}</b> superseded</> : null}.
           {lead.medianWait ? (
             <>
               {' '}
@@ -265,6 +265,12 @@ export function PlansPage({
             <span className="pl-z" style={{ left: '50%' }} />
           </span>
           Closed
+        </li>
+        <li>
+          <span className="pl-key">
+            <span className="pl-z" data-superseded="true" style={{ left: '50%' }} />
+          </span>
+          Superseded
         </li>
         <li>
           <span className="pl-key">

@@ -56,6 +56,9 @@ export const isTerminal = (t: WaveTaskFacts): boolean => {
   return s === 'closed' || s === 'superseded'
 }
 
+/** ENC-TSK-V19: ended, but not closed. It counts as finished everywhere and is named apart. */
+export const isSuperseded = (t: WaveTaskFacts): boolean => norm(t.status) === 'superseded'
+
 const hasCheckout = (t: WaveTaskFacts): boolean => typeof t.first_checked_out_at === 'string' && t.first_checked_out_at.trim() !== ''
 
 /**
