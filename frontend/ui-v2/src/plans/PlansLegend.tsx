@@ -47,6 +47,12 @@ export function PlansLegend() {
       </li>
       <li>
         <span className="pl-key">
+          <span className="pl-z" data-superseded="true" style={{ left: '50%' }} />
+        </span>
+        Superseded
+      </li>
+      <li>
+        <span className="pl-key">
           <span className="pl-band" style={{ left: 0, width: '100%' }} />
         </span>
         Wave window

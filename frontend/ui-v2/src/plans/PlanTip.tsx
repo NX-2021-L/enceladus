@@ -66,10 +66,10 @@ function TaskTipBody({ task }: { task: TaskView }) {
       {task.title && task.title !== task.id ? <div className="pl-tip__title">{task.title}</div> : null}
       <Line label="Created" value={t.created || 'unknown'} />
       <Line label="First checkout" value={t.firstCheckout || 'not yet'} />
-      {/* ENC-TSK-T60: Last update follows First checkout on an open task and Closed on a closed one. */}
-      {t.lastUpdate && !t.closed ? <Line label="Last update" value={t.lastUpdate} /> : null}
-      <Line label="Closed" value={t.closed || 'not yet'} />
-      {t.lastUpdate && t.closed ? <Line label="Last update" value={t.lastUpdate} /> : null}
+      {/* ENC-TSK-T60: Last update follows First checkout on an open task and Closed or Superseded on a finished one. */}
+      {t.lastUpdate && !t.closed && !task.superseded ? <Line label="Last update" value={t.lastUpdate} /> : null}
+      {task.superseded ? <Line label="Superseded" value={t.superseded || 'time not recorded'} /> : <Line label="Closed" value={t.closed || 'not yet'} />}
+      {t.lastUpdate && (t.closed || task.superseded) ? <Line label="Last update" value={t.lastUpdate} /> : null}
       {t.wait ? <Line label="Wait" value={t.wait} /> : null}
       {t.work ? <Line label="Work" value={t.work} /> : null}
       {t.checkouts ? <Line label="Checkouts" value={t.checkouts} /> : null}
@@ -87,6 +87,7 @@ function WaveTipBody({ wave }: { wave: WaveView }) {
       </div>
       {wave.title ? <div className="pl-tip__title">{wave.title}</div> : null}
       <Line label="Tasks closed" value={wave.tally} />
+      {wave.superseded > 0 ? <Line label="Tasks superseded" value={String(wave.superseded)} /> : null}
       {wave.windowText ? <Line label="Wave window" value={wave.windowText} /> : null}
     </>
   )

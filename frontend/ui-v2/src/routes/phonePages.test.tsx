@@ -221,6 +221,18 @@ describe('board E8: Plans', () => {
     expect(container.querySelector('.pl-legend')).toBeNull()
   })
 
+  it('ENC-TSK-V19: a superseded task counts as finished, and the name of the bar says so', () => {
+    const corpus = [
+      { item_id: 'ENC-PLN-14', record_type: 'plan', project_id: 'sample', title: 'A sample plan', status: 'complete', objectives_set: ['ENC-TSK-1', 'ENC-TSK-2'], created_at: at(9, 0) },
+      { item_id: 'ENC-TSK-1', record_type: 'task', project_id: 'sample', title: 'A', status: 'closed' },
+      { item_id: 'ENC-TSK-2', record_type: 'task', project_id: 'sample', title: 'B', status: 'superseded' },
+    ]
+    show(<PlansList corpus={corpus as never} now={NOW} loading={false} error={null} project="" onProjectChange={() => {}} />)
+    const bar = container.querySelector('[role="progressbar"]')!
+    expect([bar.getAttribute('aria-label'), bar.getAttribute('aria-valuenow'), (bar.firstElementChild as HTMLElement).style.width]).toEqual(['2 of 2 tasks finished, 1 superseded', '2', '100%'])
+    expect(container.querySelector('.ev2-pls__count')!.textContent).toBe('2 of 2')
+  })
+
   it('stands newest first by the age it shows', () => {
     const plan = (n: number, created_at: string, updated_at?: string) => ({ item_id: `ENC-PLN-${n}`, record_type: 'plan', project_id: 'sample', title: `Plan ${n}`, status: 'started', objectives_set: [], created_at, updated_at })
     const corpus = [plan(1, at(1, 0), at(11, 19)), plan(2, at(3, 0), at(4, 0)), plan(3, at(9, 0))]

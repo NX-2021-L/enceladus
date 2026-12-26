@@ -179,13 +179,58 @@ describe('stats sentences (P-7): medians from the rows match a fixture', () => {
   it('the page: plans, tasks and closed summed; medians over the leaves of every shown plan', () => {
     const views = [buildPlanView(p1, rows1, DEMO_NOW), buildPlanView(p2, rows2, DEMO_NOW)]
     // waits 10, 30, 50 -> 30m; works 30, 120, 20 -> 30m
-    expect(pageStatsOf(views)).toEqual({ nPlans: 2, nTasks: 4, nClosed: 4, medianWait: '30m', medianWork: '30m' })
+    expect(pageStatsOf(views)).toEqual({ nPlans: 2, nTasks: 4, nClosed: 4, nSuperseded: 0, medianWait: '30m', medianWork: '30m' })
   })
 
   it('no leaf with both stamps: the medians are empty and the sentence leaves them out', () => {
     const bare = plan('drafted', ['SYN-TSK-X'])
     const v = buildPlanView(bare, [bare, task('SYN-TSK-X', { title: 'W1 nothing yet' })], DEMO_NOW)
     expect([v.stats.medianWait, v.stats.medianWork]).toEqual(['', ''])
-    expect(pageStatsOf([v])).toEqual({ nPlans: 1, nTasks: 1, nClosed: 0, medianWait: '', medianWork: '' })
+    expect(pageStatsOf([v])).toEqual({ nPlans: 1, nTasks: 1, nClosed: 0, nSuperseded: 0, medianWait: '', medianWork: '' })
+  })
+})
+
+describe('ENC-TSK-V19: a superseded task is finished, and named apart', () => {
+  const closed = (id: string, wave: string) => task(id, { wave, status: 'closed', first_checked_out_at: iso(10, '02:00'), closed_at: iso(10, '04:00') })
+  const superseded = (id: string, wave: string, extra: Partial<PlansRow> = {}) =>
+    task(id, { wave, status: 'superseded', first_checked_out_at: iso(10, '02:00'), superseded_at: iso(10, '05:00'), updated_at: iso(11, '00:00'), ...extra })
+  const rows = [closed('S-TSK-1', 'W1'), superseded('S-TSK-2', 'W1'), superseded('S-TSK-3', 'W1', { first_checked_out_at: null }), superseded('S-TSK-4', 'W2'), superseded('S-TSK-5', 'W2', { superseded_at: null })]
+  const view = (status = 'complete', from: readonly PlansRow[] = rows) => {
+    const p = plan(status, from.map((r) => r.item_id))
+    return buildPlanView(p, [p, ...from], iso(20, '00:00'))
+  }
+
+  it('a wave with superseded members and a wave of superseded members only are full, done and ended', () => {
+    const [w1, w2] = view().waves
+    expect([w1?.tallyShort, w1?.finished, w1?.closed, w1?.superseded, w1?.tally, w1?.state, w1?.hot]).toEqual(['3/3', 3, 1, 2, '1 of 3', 'done', false])
+    expect(w1?.ariaLabel(true)).toBe('Collapse wave W1, done, 3 of 3 finished, 2 superseded')
+    expect([w1?.windowText, w1?.band?.open]).toEqual(['3h', false])
+    expect([w2?.tallyShort, w2?.closed, w2?.superseded, w2?.state, w2?.band?.open]).toEqual(['2/2', 0, 2, 'done', false])
+  })
+
+  it('a complete plan counts both and has no now edge', () => {
+    const v = view()
+    expect(v.stats).toMatchObject({ nTasks: 5, nFinished: 5, nClosed: 1, nSuperseded: 4 })
+    expect(pageStatsOf([v])).toMatchObject({ nTasks: 5, nClosed: 1, nSuperseded: 4 })
+    expect(v.axis.hasNow).toBe(false)
+    // Checkout to close: the one closed leaf only.
+    expect(v.stats.leafWorksMs).toEqual([2 * 3_600_000])
+  })
+
+  it('the bar ends at superseded_at, or at the last update when the row does not carry it; the tip says which', () => {
+    const [w1, w2] = view().waves
+    const t2 = w1?.tasks.find((t) => t.id === 'S-TSK-2')
+    expect([t2?.superseded, t2?.role, t2?.workText, t2?.work?.open, t2?.closedPct !== null]).toEqual([true, 'retired', '3h', false, true])
+    expect([t2?.tipData.closed, t2?.tipData.superseded]).toEqual(['', 'Nov 9 21:00 PST'])
+    expect(t2?.tip).toContain('superseded Nov 9 21:00')
+    const never = w1?.tasks.find((t) => t.id === 'S-TSK-3')
+    expect([never?.work, never?.wait, never?.workText]).toEqual([null, null, ''])
+    const noStamp = w2?.tasks.find((t) => t.id === 'S-TSK-5')
+    expect([noStamp?.workText, noStamp?.work?.open, noStamp?.tipData.superseded]).toEqual(['22h', false, ''])
+  })
+
+  it('an open member keeps the wave unfinished', () => {
+    const [w1] = view('started', [...rows, task('S-TSK-6', { wave: 'W1', first_checked_out_at: iso(10, '03:00') })]).waves
+    expect([w1?.tallyShort, w1?.state, w1?.band?.open, w1?.windowText]).toEqual(['3/4', 'active', true, 'open'])
   })
 })
