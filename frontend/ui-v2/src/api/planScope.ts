@@ -67,6 +67,9 @@ export interface PlanScopeTimes {
   created_at?: string | null
   first_checked_out_at?: string | null
   closed_at?: string | null
+  /** ENC-TSK-V19: the server says the task is superseded, and since when. */
+  superseded?: true
+  superseded_at?: string | null
   checkout_count?: number | null
   transition_type?: string | null
   /** ENC-TSK-T60: the row's own updated_at (top level, not attrs), for the tooltip's Last update line. */
@@ -97,6 +100,11 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
     if (created) entry.created_at = created
     if (firstOut) entry.first_checked_out_at = firstOut
     if (closed) entry.closed_at = closed
+    if (text(attrs.status)?.toLowerCase() === 'superseded') {
+      entry.superseded = true
+      const at = text(attrs.superseded_at)
+      if (at) entry.superseded_at = at
+    }
     // ENC-TSK-T55: the tooltip's Checkouts and Arc lines. A count must be a whole number of 0 or more to count.
     const count = attrs.checkout_count
     if (typeof count === 'number' && Number.isInteger(count) && count >= 0) entry.checkout_count = count
@@ -115,7 +123,8 @@ function toTimes(items: readonly PlanScopeItem[], into: Map<string, PlanScopeTim
  * Only the three timestamps, and the tooltip's checkout count and arc, are taken. Everything else on these rows — title,
  * status, parent, wave, objectives_set —
  * is deliberately ignored in favour of the corpus copy, so there is exactly one source of truth for structure and
- * this route cannot drift the page's wave resolution. More than PLAN_SCOPE_MAX_IDS ids go out as several requests in
+ * this route cannot drift the page's wave resolution. One exception (ENC-TSK-V19): the status `superseded`, because a
+ * supersession does not move version_seq, so a delta never brings it to a device that already holds the row. More than PLAN_SCOPE_MAX_IDS ids go out as several requests in
  * parallel; any one failing fails the whole call, so the caller sees one outcome per ask.
  */
 export async function postPlanScope(asks: readonly PlanScopeAsk[], init?: { signal?: AbortSignal }): Promise<PlanScopeResult> {

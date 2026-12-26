@@ -75,7 +75,7 @@ export function PlanCard({ plan, overrides, onToggle, heldOpen, desktop = false 
       <div className="pl-card__chips">
         <StatusPill status={plan.status} kind="plan" />
         <p className="pl-sum">
-          <b>{stats.nTasks}</b> tree {plural(stats.nTasks, 'task', 'tasks')} in <b>{stats.nWaves}</b> {plural(stats.nWaves, 'wave', 'waves')}, <b>{stats.nClosed}</b> closed.
+          <b>{stats.nTasks}</b> tree {plural(stats.nTasks, 'task', 'tasks')} in <b>{stats.nWaves}</b> {plural(stats.nWaves, 'wave', 'waves')}, <b>{stats.nClosed}</b> closed{stats.nSuperseded > 0 ? <>, <b>{stats.nSuperseded}</b> superseded</> : null}.
           {stats.span ? (
             <>
               {' '}

@@ -201,7 +201,7 @@ export function PlansPage({
           ) : (
             'across all projects'
           )}
-          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed.
+          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed{lead.nSuperseded > 0 ? <>, <b>{lead.nSuperseded}</b> superseded</> : null}.
           {lead.medianWait ? (
             <>
               {' '}
