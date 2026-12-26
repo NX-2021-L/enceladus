@@ -33,6 +33,15 @@ def _render(t, suffix):
     return out
 
 
+def _without_u45_0a(rendered, namespace):
+    """Drop what ENC-TSK-U45-0A added to the function's environment, after checking its value."""
+    env = rendered["ArcWalkMetricsFunction"][1]["Environment"]["Variables"]
+    env.pop("ARC_WALK_STATE_TABLE")
+    assert env["CLOUDWATCH_NAMESPACE"] == namespace, env["CLOUDWATCH_NAMESPACE"]
+    env["CLOUDWATCH_NAMESPACE"] = "Enceladus/ArcWalk"
+    return rendered
+
+
 def _baseline():
     try:
         raw = subprocess.run(
@@ -74,12 +83,19 @@ class ArcWalkNotOnGammaTest(unittest.TestCase):
         base = _baseline()
         if base is None:
             self.skipTest("baseline revision not available in this checkout")
-        self.assertEqual(_render(self.t, ""), _render(base, ""))  # production: byte-identical rendered resources
-        before_g, after_g = _render(base, "-gamma"), _render(self.t, "-gamma")
+        # production: identical rendered resources, apart from the state table's name (U45-0A)
+        self.assertEqual(_without_u45_0a(_render(self.t, ""), "Enceladus/ArcWalk"), _render(base, ""))
+        before_g = _render(base, "-gamma")
+        after_g = _without_u45_0a(_render(self.t, "-gamma"), "Enceladus/ArcWalkGamma")
         self.assertEqual(set(before_g) - set(after_g), GATED)
         self.assertEqual(set(after_g) - set(before_g), set())
         for lid in after_g:
             self.assertEqual(before_g[lid], after_g[lid], lid)
+
+    def test_each_plane_names_its_own_state_table(self):
+        for suffix in ("", "-gamma"):
+            env = _render(self.t, suffix)["ArcWalkMetricsFunction"][1]["Environment"]["Variables"]
+            self.assertEqual(env["ARC_WALK_STATE_TABLE"], "enceladus-feed-publish-state" + suffix)
 
     def test_no_event_invoke_config_in_the_template(self):
         types = {res.get("Type") for res in self.t["Resources"].values()}

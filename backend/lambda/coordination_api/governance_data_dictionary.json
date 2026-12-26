@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.79",
-  "updated_at": "2026-12-26T10:40:58Z",
-  "last_change_summary": "ENC-TSK-T87-1S (ENC-PLN-111 W2.5): graph_query_api answers 503 with error_envelope.code GRAPH_BUSY and retryable true when the graph engine refuses a statement because its queue of pending queries is full ('Max pending queries exceeded'); before, such a refusal was swallowed at several sites and the search came back as 200 with a short or empty answer. The refusal is graph_repo.GraphEngineBusy (a GraphFunctionError); a caller should repeat the request. graph_repo.FunctionEngine keeps the module version and the vector index list per container for at most 300 s (a failed or refused read is never kept) and reads the index list again once when a vector query reports a missing index. cost_class C0.",
+  "version": "2026-12-26.80",
+  "updated_at": "2026-12-26T11:35:00Z",
+  "last_change_summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13614,6 +13614,11 @@
       "version": "2026-12-26.79",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1S (ENC-PLN-111 W2.5): graph_query_api answers 503 with error_envelope.code GRAPH_BUSY and retryable true when the graph engine refuses a statement because its queue of pending queries is full ('Max pending queries exceeded'); before, such a refusal was swallowed at several sites and the search came back as 200 with a short or empty answer. The refusal is graph_repo.GraphEngineBusy (a GraphFunctionError); a caller should repeat the request. graph_repo.FunctionEngine keeps the module version and the vector index list per container for at most 300 s (a failed or refused read is never kept) and reads the index list again once when a vector query reports a missing index. cost_class C0."
+    },
+    {
+      "version": "2026-12-26.80",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
   ]
 }

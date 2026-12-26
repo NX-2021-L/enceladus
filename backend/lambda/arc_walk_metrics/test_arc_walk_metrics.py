@@ -170,7 +170,7 @@ if __name__ == "__main__":
 
 
 # ---------------------------------------------------------------------------
-# ENC-TSK-T76: bounded read (seed + incremental) vs the legacy scan
+# ENC-TSK-T76 / U45-0A: seeded incremental read vs the legacy scan
 # ---------------------------------------------------------------------------
 import copy  # noqa: E402
 import json  # noqa: E402
@@ -259,34 +259,40 @@ class FakeWorld:
         monkeypatch.setattr(m, "_write_state", ws)
 
 
+def _seed(world, now):
+    """What the operator's tool writes: the module's own count of a copy of the table."""
+    watermark = now - timedelta(seconds=120)
+    records = copy.deepcopy(list(world.records.values()))
+    agg = m.aggregate(records, _policy, upto=watermark)
+    world.state = json.loads(json.dumps(m._build_state(records, agg, watermark, now)))
+    return agg
+
+
 def _k(r):
     return f"{r['project_id']}#{r['record_id']}"
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in ("ARC_WALK_LEGACY_SCAN", "ARC_WALK_RESEED_DAYS", "ARC_WALK_SETTLE_SECONDS"):
+    for name in ("ARC_WALK_LEGACY_SCAN", "ARC_WALK_SETTLE_SECONDS", "ARC_WALK_MAX_DELTA"):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_new_path_equals_legacy_scan_on_fixture(monkeypatch):
+def test_seeded_path_equals_legacy_scan_on_fixture(monkeypatch):
     world = FakeWorld(_fixture())
     world.install(monkeypatch)
-    now = T0 + timedelta(hours=1)
     legacy = m.aggregate(world.records.values(), _policy)
     assert legacy["convergence_backlog_records"] == 2 and legacy["opt_out_latched_records"] == 1
-    agg, mode = m.compute_agg(now, _policy)           # seed
-    assert mode == "seed" and _six(agg) == _six(legacy)
-    now2 = now + timedelta(hours=1)
-    agg2, mode2 = m.compute_agg(now2, _policy)        # incremental, nothing changed
-    assert mode2 == "incremental" and _six(agg2) == _six(legacy)
-    assert world.scans == 1                           # seed only; the second run never scanned
+    assert _six(_seed(world, T0 + timedelta(hours=1))) == _six(legacy)
+    agg, mode = m.compute_agg(T0 + timedelta(hours=2), _policy)        # nothing changed
+    assert mode == "incremental" and _six(agg) == _six(legacy)
+    assert world.scans == 0
 
 
 def test_incremental_tracks_changes_exactly_like_a_fresh_scan(monkeypatch):
     world = FakeWorld(_fixture())
     world.install(monkeypatch)
-    m.compute_agg(T0 + timedelta(hours=1), _policy)   # seed
+    _seed(world, T0 + timedelta(hours=1))
     # between runs: T-1 gains an advance and leaves merged-main, T-3 clears its latch, T-6 appears
     t1 = T0 + timedelta(hours=1, minutes=10)
     r1 = world.records["enceladus#T-1"]
@@ -314,7 +320,7 @@ def test_incremental_tracks_changes_exactly_like_a_fresh_scan(monkeypatch):
 def test_policy_change_moves_backlog_without_a_rescan(monkeypatch):
     world = FakeWorld(_fixture())
     world.install(monkeypatch)
-    m.compute_agg(T0 + timedelta(hours=1), _policy)
+    _seed(world, T0 + timedelta(hours=1))
     agg, _ = m.compute_agg(T0 + timedelta(hours=2), lambda pid: "manual")
     assert agg["convergence_backlog_records"] == 1    # only the code_only task
 
@@ -326,23 +332,9 @@ def test_history_inside_settle_window_counted_exactly_once(monkeypatch):
     late = world.records["enceladus#T-2"]
     late["history"].append({"description": ADV2, "timestamp": _iso(now - timedelta(seconds=30))})
     late["updated_at"] = _iso(now - timedelta(seconds=30))
-    m.compute_agg(now, _policy)                       # seed: that entry is newer than the watermark
+    _seed(world, now)                                 # that entry is newer than the watermark
     agg, _ = m.compute_agg(now + timedelta(hours=1), _policy)
     assert _six(agg) == _six(m.aggregate(world.records.values(), _policy))
-
-
-def test_seed_runs_once_then_reseeds_on_schedule(monkeypatch):
-    world = FakeWorld(_fixture())
-    world.install(monkeypatch)
-    now = T0 + timedelta(hours=1)
-    assert m.compute_agg(now, _policy)[1] == "seed"
-    assert m.compute_agg(now + timedelta(hours=1), _policy)[1] == "incremental"
-    assert m.compute_agg(now + timedelta(days=3), _policy)[1] == "incremental"
-    assert world.scans == 1
-    assert m.compute_agg(now + timedelta(days=8), _policy)[1] == "seed"   # weekly drift bound
-    assert world.scans == 2
-    monkeypatch.setenv("ARC_WALK_RESEED_DAYS", "0")
-    assert m.compute_agg(now + timedelta(days=30), _policy)[1] == "incremental"
 
 
 def test_legacy_flag_scans_every_time_and_never_touches_state(monkeypatch):
@@ -358,16 +350,48 @@ def test_legacy_flag_scans_every_time_and_never_touches_state(monkeypatch):
     assert world.scans == 2
 
 
-def test_state_failure_falls_back_to_full_scan(monkeypatch):
+def _must_fail_without_scan_or_publish(world, monkeypatch, match):
+    monkeypatch.setattr(m, "_get_cw", lambda: pytest.fail("published after a failure"))
+    monkeypatch.setattr(m, "_DeployPolicyResolver", lambda: _policy)
+    before = copy.deepcopy(world.state)
+    with pytest.raises(Exception, match=match):
+        m.handler({}, None)
+    assert world.scans == 0 and world.state == before
+
+
+def test_missing_state_row_fails_the_run(monkeypatch):
+    world = FakeWorld(_fixture())
+    world.install(monkeypatch)
+    _must_fail_without_scan_or_publish(world, monkeypatch, "seed it")
+
+
+def test_state_read_error_fails_the_run(monkeypatch):
     world = FakeWorld(_fixture())
     world.install(monkeypatch)
 
     def boom():
         raise RuntimeError("AccessDenied")
     monkeypatch.setattr(m, "_read_state", boom)
-    agg, mode = m.compute_agg(T0 + timedelta(hours=1), _policy)
-    assert mode == "legacy"
-    assert _six(agg) == _six(m.aggregate(world.records.values(), _policy))
+    _must_fail_without_scan_or_publish(world, monkeypatch, "AccessDenied")
+
+
+def test_too_many_changed_records_fails_the_run(monkeypatch):
+    world = FakeWorld(_fixture())
+    world.install(monkeypatch)
+    _seed(world, T0 + timedelta(hours=1))
+
+    def over(_since, _max):
+        raise OverflowError("6000 changed records exceeds max delta 5000")
+    monkeypatch.setattr(m, "_changed_keys", over)
+    _must_fail_without_scan_or_publish(world, monkeypatch, "max delta")
+
+
+def test_old_seed_is_not_reseeded_by_a_scan(monkeypatch):
+    world = FakeWorld(_fixture())
+    world.install(monkeypatch)
+    _seed(world, T0 + timedelta(hours=1))
+    assert m.compute_agg(T0 + timedelta(days=60), _policy)[1] == "incremental"
+    assert world.scans == 0
 
 
 def test_default_is_new_path_flag_unset(monkeypatch):
