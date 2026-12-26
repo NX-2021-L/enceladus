@@ -447,6 +447,8 @@ Conditions:
   HasRecipeMcpUrlOverride: !Not [!Equals [!Ref RecipeMcpUrlOverride, ""]]
   IsProduction: !Equals [!Ref Environment, "production"]
   IsGamma: !Not [!Equals [!Ref EnvironmentSuffix, ""]]
+  # ENC-TSK-T76-0B: the production plane only (empty suffix); gamma carries no arc-walk schedule.
+  NotGamma: !Equals [!Ref EnvironmentSuffix, ""]
   # ENC-TSK-T73-0A: gamma AND the search switch is on (inline, parameter-driven condition).
   SearchIndexingOn: !And
     - !Not [!Equals [!Ref EnvironmentSuffix, ""]]
@@ -4073,27 +4075,39 @@ Resources:
         Variables:
           TRACKER_TABLE: !Sub "devops-project-tracker${EnvironmentSuffix}"
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
-          CLOUDWATCH_NAMESPACE: Enceladus/ArcWalk
+          # ENC-TSK-U45-0A: gamma publishes apart, so the dashboard's Enceladus/ArcWalk is production's only.
+          CLOUDWATCH_NAMESPACE: !If [IsGamma, Enceladus/ArcWalkGamma, Enceladus/ArcWalk]
           DYNAMODB_REGION: !Ref "AWS::Region"
           PROJECT_ID: enceladus
+          # ENC-TSK-U45-0A: without this the gamma function asks for production's table name.
+          ARC_WALK_STATE_TABLE: !Sub "enceladus-feed-publish-state${EnvironmentSuffix}"
       Tags:
         - Key: Project
           Value: enceladus
         - Key: Component
           Value: arc-walk-metrics
 
+  # ENC-TSK-T76-0B: no schedule on gamma (the rule was disabled there; with the condition gamma's own stack removes it).
   ArcWalkMetricsSchedule:
     Type: AWS::Events::Rule
+    Condition: NotGamma
     Properties:
       Name: !Sub "enceladus-arc-walk-metrics-hourly${EnvironmentSuffix}"
       ScheduleExpression: "rate(1 hour)"
-      State: ENABLED
+      # ENC-TSK-T76 (ENC-PLN-110 E-B3): gamma does not run the arc-walk telemetry (its figures
+      # are production's dashboard); production keeps ENABLED.
+      State: !If [IsGamma, DISABLED, ENABLED]
       Targets:
         - Arn: !GetAtt ArcWalkMetricsFunction.Arn
           Id: arc-walk-metrics-hourly
 
+  # ENC-TSK-T76-0B (retries zero) is NOT in this change: the CFN deploy role has no
+  # lambda:*FunctionEventInvokeConfig grant, so an AWS::Lambda::EventInvokeConfig here would fail the stack apply
+  # (and the deploy-role reach guard refuses an unclassified type). It follows once io grants it.
+
   ArcWalkMetricsPermission:
     Type: AWS::Lambda::Permission
+    Condition: NotGamma
     Properties:
       FunctionName: !Ref ArcWalkMetricsFunction
       Action: lambda:InvokeFunction
@@ -4138,6 +4152,26 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/projects${EnvironmentSuffix}"
+              # ENC-TSK-T76: bounded read. Changed records only (type-updated-index + BatchGetItem)...
+              - Sid: TrackerBoundedRead
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:BatchGetItem
+                Resource:
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+                  - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}/index/type-updated-index"
+              # ...and its one state row, in the stream-less feed-publish-state table.
+              - Sid: ArcWalkStateRow
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/enceladus-feed-publish-state${EnvironmentSuffix}"
+                Condition:
+                  ForAllValues:StringEquals:
+                    dynamodb:LeadingKeys:
+                      - "__arc_walk_metrics__"
       Tags:
         - Key: Project
           Value: enceladus
