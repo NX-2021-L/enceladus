@@ -3279,7 +3279,8 @@ def vector_top_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[s
 
 # --- 3 keyword top 20 ------------------------------------------------------------------------------------------------------------
 # The reference is Neo4j's native fulltext top 20 for the 40 anchors, written by the gamma export as keyword-reference.json beside its other files:
-# {"as_of": ISO, "index": name, "top": 20, "anchors": {anchor: {"query": str, "project_id": str, "results": [{"record_id", "score", "updated_at"}]}}}.
+# {"export_run_ts", "as_of": ISO, "index": name, "top": 21, "anchors": {anchor: {"query", "project_id", "updated_at", "results": [{"record_id", "score", "updated_at"}], "error"?}}}
+# (top 21: the anchor is not removed in the file, so 20 remain after it is dropped here; an entry with "error" is skipped and counted).
 # Ours is the in-process scorer (keyword_scorer.py, ENC-TSK-T83-0I) over the rows of the export being compared. Counted only over records present in
 # the export AND unchanged (same updated_at in the reference and in the export; when the reference has no updated_at the weaker rule "not updated after
 # as_of" is used and the evidence says so). Anchors and records that drop out are counted. No file means red.
@@ -3337,6 +3338,12 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
         row = rows.get(a)
         if not isinstance(entry, dict) or not isinstance(entry.get("results"), list) or row is None:
             dropped_anchors.append({"anchor": a, "why": "not in the reference" if not isinstance(entry, dict) else "not in the export"})
+            continue
+        if entry.get("error"):
+            dropped_anchors.append({"anchor": a, "why": "the reference could not read it: " + str(entry["error"])[:60]})
+            continue
+        if entry.get("updated_at") is not None and str(row.get("updated_at")) != str(entry["updated_at"]):
+            dropped_anchors.append({"anchor": a, "why": "the anchor changed since the reference"})
             continue
         keep: List[str] = []
         for res in entry["results"]:
