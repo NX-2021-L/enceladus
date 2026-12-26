@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)  # its own: production's function has no log level setting, and the root logger drops INFO there
 
 OFF, OBSERVE, ENFORCE = "off", "observe", "enforce"
 MODE_ENV = "REQUIRED_CHECKS_MODE"

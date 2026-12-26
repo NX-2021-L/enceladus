@@ -378,6 +378,22 @@ def journey(w, files, provider=SES, sci=SCI):
     return answers
 
 
+@pytest.fixture
+def root_logger_at_warning():
+    """ENC-TSK-U27-0R. Production's function has no log level setting, so its root logger stays at WARNING. Gamma's has
+    INFO in its settings, which is why missing lines do not show there."""
+    root, before = logging.getLogger(), logging.getLogger().level
+    root.setLevel(logging.WARNING)
+    yield
+    root.setLevel(before)
+
+
+def test_every_point_writes_its_line_when_the_root_logger_drops_info(world, caplog, root_logger_at_warning):
+    journey(world(None), CLEAN)
+    points = {re.match(r"\[SCOPE\] point=(\S+) mode=observe ", line).group(1) for line in scope_lines(caplog)}
+    assert points == {sg.CHECKOUT, sg.DESK_COMMIT, sg.COMMITTED, sg.PR_GATE, sg.MERGED, sg.CLOSED}
+
+
 def same_world(w):
     """The task without what this stage adds to it."""
     return {k: v for k, v in w.task.items() if k not in SCOPE_FIELDS}
