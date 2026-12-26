@@ -934,6 +934,15 @@ def _nodes_within_budget(order: List[Any], lazy: "_LazyNodes") -> Tuple[List[Dic
     return nodes, None
 
 
+def _mark_limit_cut(out: Dict[str, Any], cap: int, what: str = "") -> None:
+    """ENC-TSK-T87-1Z: a fixed cap cut the answer and more really exists (the caller read one row past the cap): say so, with the cap.
+    Fields only added; nothing the answer already carried changes."""
+    out["truncated"] = True
+    out["truncated_by"] = "limit"
+    out["limit"] = cap
+    out["summary"] = str(out.get("summary", "")) + f" (truncated: {what}more exists past the limit of {cap})"
+
+
 def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
     """Walk edge hierarchy from a record_id. Supports configurable edge_type (default CHILD_OF)."""
     record_id = params.get("record_id", "")
@@ -1006,6 +1015,7 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
     }
     if truncated_by == "limit":
         out["truncated"] = True
+        out["truncated_by"] = "limit"        # ENC-TSK-T87-1Z: the handler passes it on now
         out["limit"] = _trav_limit
         out["summary"] += f" (truncated at {_trav_limit})"
     elif truncated_by in ("size", "time"):
@@ -1105,8 +1115,10 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     seen_ids: set = set()
     seen_edges: set = set()
     with _graph_repo.as_repository(driver).session() as session:
-        result = session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS)
-        for rec in result:
+        # ENC-TSK-T87-1Z: one row past the cap is read (the statement text is unchanged, only the parameter) so a cut is known, not guessed
+        _rows = list(session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS + 1))
+        _neighbors_cut = len(_rows) > MAX_RESULTS
+        for rec in _rows[:MAX_RESULTS]:
             start_node = rec.get("start")
             if start_node is not None:
                 snd = _compact_neighbor_node(_node_to_dict(start_node))
@@ -1128,13 +1140,16 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
                         edges.append(e)
                         seen_edges.add(canon)
 
-    return {
+    out = {
         "nodes": nodes,
         "edges": edges,
         "paths": [],
         "summary": f"Neighbors of {record_id}, depth {depth}: {len(nodes)} nodes, {len(edges)} edges",
         "query_cypher": cypher,
     }
+    if _neighbors_cut:
+        _mark_limit_cut(out, MAX_RESULTS, "neighbors: ")
+    return out
 
 
 _PATH_ALLOWLIST_CACHE: Dict[str, List[str]] = {}
@@ -1269,12 +1284,16 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
     nodes = []
     seen = set()
     truncated_by: Optional[str] = None
+    _kw_cut = False
     _kw_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
     if _kw_fe is not None:
         # ENC-TSK-T87-0P: the matches and ALL their neighbours (a hub has hundreds) would each carry a 256-float embedding in the function's
         # reply: the statement returns engine ids and the nodes are read in chunks; the answer stops at its size budget and says so.
         cypher = _FORMS().keyword_ids_cypher(cypher)
-        rows = _kw_fe.query(cypher, {"project_id": project_id, "search_query": search_query, "limit": MAX_RESULTS}, read_only=True)
+        rows = _kw_fe.query(cypher, {"project_id": project_id, "search_query": search_query, "limit": MAX_RESULTS + 1}, read_only=True)
+        if len(rows) > MAX_RESULTS:      # ENC-TSK-T87-1Z: one match past the cap was read
+            _kw_cut = True
+            rows = rows[:MAX_RESULTS]
         order: List[Tuple[Any, bool]] = []
         for row in rows:
             order.append((row["nid"], True))
@@ -1302,7 +1321,10 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
             seen.add(nrid)
     else:
         with _graph_repo.as_repository(driver).session() as session:
-            result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
+            result = list(session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS + 1))
+            if len(result) > MAX_RESULTS:    # ENC-TSK-T87-1Z: one match past the cap was read
+                _kw_cut = True
+                result = result[:MAX_RESULTS]
             for rec in result:
                 main_node = _node_to_dict(rec["n"])
                 rid = main_node.get("record_id", "")
@@ -1331,6 +1353,8 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
         out["truncated_by"] = truncated_by
         out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow the query or record_type)" if truncated_by == "size"
                            else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow the query or record_type)")
+    elif _kw_cut:
+        _mark_limit_cut(out, MAX_RESULTS, "matches: ")
     return out
 
 
@@ -1450,6 +1474,9 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "component_size": component_size,
         "component_coverage": round(len(ids) / component_size, 6) if component_size else 0.0,
         "query_cypher": f"{seed_cypher} ;; {hop_cypher}",
+        # ENC-TSK-T87-1Z: the component is walked whole (its size is at hand), so a cut at the limit is known, not guessed
+        "limit_cut": component_size > len(ids),
+        "limit": limit,
     }
 
 
@@ -1484,7 +1511,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "AND coalesce(n.is_placeholder, false) = false "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "ids": explicit_ids, "limit": limit}
+        run_params = {"project_id": project_id, "ids": explicit_ids, "limit": limit + 1}
     elif vertex_set_query:
         cypher = (
             "MATCH (n) "
@@ -1494,7 +1521,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "OR n.record_id CONTAINS toUpper($q)) "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "q": vertex_set_query, "limit": limit}
+        run_params = {"project_id": project_id, "q": vertex_set_query, "limit": limit + 1}
     else:
         # ENC-TSK-R80-0J: default selection samples the giant component (BFS),
         # not the alphabetically-first ids. If no seed resolves, fall back to the
@@ -1510,12 +1537,14 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "AND (n)-[]-() "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "limit": limit}
+        run_params = {"project_id": project_id, "limit": limit + 1}
 
     with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, **run_params)
         ids = [rec["rid"] for rec in result if rec.get("rid")]
-    return {"ids": ids, "query_cypher": cypher, "sampling": "explicit_or_filtered"}
+    # ENC-TSK-T87-1Z: one id past the limit was read (statement text unchanged, only the parameter)
+    limit_cut = len(ids) > limit
+    return {"ids": ids[:limit], "query_cypher": cypher, "sampling": "explicit_or_filtered", "limit_cut": limit_cut, "limit": limit}
 
 
 def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
@@ -1664,7 +1693,7 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
     }
 
     lambda0 = eigenvalues[0] if eigenvalues else float("nan")
-    return {
+    _lap_out = {
         "nodes": [],
         "edges": [],
         "paths": [],
@@ -1699,6 +1728,9 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
         ),
         "query_cypher": f"{selection['query_cypher']} ;; {edge_cypher}",
     }
+    if selection.get("limit_cut"):
+        _mark_limit_cut(_lap_out, int(selection.get("limit") or LAPLACIAN_MAX_VERTICES), "vertices: ")
+    return _lap_out
 
 
 # ---------------------------------------------------------------------------
@@ -2117,7 +2149,9 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
 
 
 def _walk_fixed_enabled(driver) -> bool:
-    """ENC-TSK-T87-1W: GRAPH_WALK_FIXED (1, true, on, yes) AND an engine that is not Neo4j."""
+    """ENC-TSK-T87-1W: GRAPH_WALK_FIXED (1, true, on, yes) AND an engine that is not Neo4j.
+    LEAVE OFF: gamma read-compare 51949179744 (evidence 86011da585cf4a2ab8b303855f0ea69d): 19 of 19 anchors equal but the fixed form was SLOWER on every
+    one (sum of medians 44,204 ms against 28,175 ms), so by the rule fixed before the run it stays off."""
     if os.environ.get("GRAPH_WALK_FIXED", "").strip().lower() not in ("1", "true", "on", "yes"):
         return False
     return getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") != "neo4j"
@@ -4242,7 +4276,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         node_params: Dict[str, Any] = {
             "project_id": project_id,
             "anchor": vertex_set_query.upper(),
-            "limit": MAX_RESULTS,
+            "limit": MAX_RESULTS + 1,        # ENC-TSK-T87-1Z: one row past the cap, to know a cut
         }
     else:
         node_cypher = (
@@ -4250,15 +4284,18 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
             "AND NOT 'Project' IN labels(n) AND n.record_id IS NOT NULL "
             + node_projection
         )
-        node_params = {"project_id": project_id, "limit": MAX_RESULTS}
+        node_params = {"project_id": project_id, "limit": MAX_RESULTS + 1}
     if not _on_neo4j:
         node_params["embedding_dim"] = _graph_repo.EMBEDDING_DIMENSIONS
 
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
     embedding_dims: List[int] = []
+    _sheaf_edges_cut = False
     with _graph_repo.as_repository(driver).session() as session:
-        for rec in session.run(node_cypher, **node_params):
+        _node_rows = list(session.run(node_cypher, **node_params))
+        _sheaf_nodes_cut = len(_node_rows) > MAX_RESULTS
+        for rec in _node_rows[:MAX_RESULTS]:
             rid = rec.get("record_id")
             if not rid:
                 continue
@@ -4277,9 +4314,11 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
                 "RETURN startNode(r).record_id AS start, endNode(r).record_id AS end, "
                 "type(r) AS type LIMIT $limit"
             )
-            for rec in session.run(
-                edge_cypher, project_id=project_id, ids=node_ids, limit=MAX_RESULTS * 10
-            ):
+            _edge_rows = list(session.run(
+                edge_cypher, project_id=project_id, ids=node_ids, limit=MAX_RESULTS * 10 + 1
+            ))
+            _sheaf_edges_cut = len(_edge_rows) > MAX_RESULTS * 10
+            for rec in _edge_rows[:MAX_RESULTS * 10]:
                 edges.append({
                     "start": rec.get("start"),
                     "end": rec.get("end"),
@@ -4289,7 +4328,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
     embedding_dim = max(embedding_dims) if embedding_dims else 1
     result = _sheaf_cohomology.compute_sheaf_h1(nodes, edges, embedding_dim=embedding_dim)
 
-    return {
+    _sheaf_out = {
         "nodes": [],
         "edges": [],
         "paths": [],
@@ -4310,6 +4349,13 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         ),
         "query_cypher": node_cypher,
     }
+    if _sheaf_nodes_cut:
+        _mark_limit_cut(_sheaf_out, MAX_RESULTS, "nodes: ")
+    elif _sheaf_edges_cut:
+        _mark_limit_cut(_sheaf_out, MAX_RESULTS * 10, "edges: ")
+    return _sheaf_out
+
+
 def _query_dedup_convergence(driver, project_id: str, params: Dict) -> Dict:
     """ENC-TSK-I10 (Dedup P6): on-demand duplicate-dedup convergence snapshot
     (DOC-DF651F07D5C2 §10). Read-only; mutation-free.
@@ -4699,6 +4745,9 @@ def _handle_search(event: Dict) -> Dict:
         "eigenvalues",
         "fiedler_vector",
         "laplacian",
+        # ENC-TSK-T87-1Z: a cut answer says so, for every search type that sets these (limit rides above).
+        "truncated",
+        "truncated_by",
     ):
         if hybrid_key in result:
             response_body[hybrid_key] = result[hybrid_key]

@@ -750,13 +750,25 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
         self.assertEqual(result["rows"], [[1]])
         self.assertEqual(len(sent), 7)
         self.assertEqual(len(set(sent)), 1)                       # the same command every time
-        self.assertEqual(sorted(line), ["engine_ms", "err", "graph", "ms", "ok", "op", "retries"])
+        self.assertEqual(sorted(line), ["engine_ms", "err", "graph", "ms", "ok", "op", "reply_bytes", "retries", "row_count"])
+        self.assertEqual((line["row_count"], line["reply_bytes"]), (1, len(json.dumps(result, default=str))))   # ENC-TSK-T87-1Z: numbers only, the reply itself unchanged
         self.assertEqual(line["engine_ms"], 875)                  # seven sends of 125 ms; the waits are not in it
         self.assertAlmostEqual(line["ms"], 875 + 1000 * sum(slept), delta=2)
         self.assertEqual((line["ok"], line["retries"]), (True, 6))
         for n, wait in enumerate(slept):                          # random between half and the whole of 20 ms doubling, capped at 250 ms
             step = min(0.02 * 2 ** n, 0.25)
             self.assertTrue(step / 2 <= wait <= step, (n, wait))
+
+    def test_the_log_line_carries_the_reply_size_and_row_count_and_never_content(self):
+        result, error, sent, slept, line = self._call([[[1], [2], [3]]])
+        self.assertIsNone(error)
+        self.assertEqual(line["row_count"], 3)
+        self.assertEqual(line["reply_bytes"], len(json.dumps(result, default=str)))
+        for secret in ("CREATE", "rows\": ["):
+            self.assertNotIn(secret, json.dumps(line))
+        self.assertTrue(all(isinstance(line[k], int) for k in ("row_count", "reply_bytes")))
+        result, error, sent, slept, line = self._call([RuntimeError("boom")])           # a failed op: zeros
+        self.assertEqual((line["row_count"], line["reply_bytes"], line["ok"]), (0, 0, False))
 
     def test_a_refusal_until_the_budget_ends_raises_and_never_answers_empty(self):
         result, error, sent, slept, line = self._call([self.ResponseError(self.REFUSAL)])
@@ -824,6 +836,8 @@ class GraphFunctionQueueFullTests(unittest.TestCase):
             ns["handler"]({"op": "transaction", "graph": "g", "statements": [{"query": "CREATE (:A)"}]}, None)
         line = json.loads([x for x in out.getvalue().splitlines() if x.startswith("[GRAPH-OP] ")][0].split(" ", 1)[1])
         self.assertEqual((line["engine_ms"], line["ms"]), (250, 750))
+        self.assertEqual(line["row_count"], 1)                    # ENC-TSK-T87-1Z: the rows of all the statements of a list
+        self.assertGreater(line["reply_bytes"], 0)
 
     @unittest.skipUnless(importlib.util.find_spec("falkordb"), "needs the falkordb client library")
     def test_with_the_real_client_a_refused_schema_read_does_not_send_the_write_again(self):
