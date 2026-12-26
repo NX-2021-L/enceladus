@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import contextlib
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -1007,7 +1008,13 @@ def decode_graph_value(v: Any) -> Any:
     node_cls, rel_cls, path_cls = _value_classes()
     props = {k: decode_graph_value(x) for k, x in (v.get("properties") or {}).items()}
     if kind == "node":
-        return node_cls(props, list(v.get("labels") or []), v.get("id"))
+        node = node_cls(props, list(v.get("labels") or []), v.get("id"))
+        if v.get("omitted"):                      # ENC-TSK-T87-2A: the names the function left out, kept as a fact on the value
+            try:
+                node.omitted_properties = list(v["omitted"])
+            except Exception:  # noqa: BLE001 - a layer class that takes no new attribute: the fact is dropped, the node is the same
+                pass
+        return node
     if kind == "relationship":
         return rel_cls(props, v.get("type"), v.get("start"), v.get("end"), v.get("id"))
     if kind == "path":
@@ -1077,6 +1084,7 @@ class FunctionEngine:
         self._health_at = 0.0
         self._vector_indexes: Optional[Tuple[float, frozenset]] = None      # (monotonic read time, {(label, property)}) of CALL db.indexes()
         self._vector_indexes_lock = threading.Lock()
+        self._omit_local = threading.local()
         self.last_response_bytes = 0
 
     # -- transport --
@@ -1121,14 +1129,34 @@ class FunctionEngine:
         return body if isinstance(body, dict) else {"rows": body}
 
     # -- the five engine methods --
-    def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> _ExecuteResult:
+    def execute(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False,
+                omit_properties: Optional[Iterable[str]] = None) -> _ExecuteResult:
         # An embedding assignment is stored as vecf32(...) on FalkorDB, as the dual-write replay does (a plain list is an ordinary array that
         # no vector index sees); every other statement is sent unchanged.
-        body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only))
+        # ENC-TSK-T87-2A: ``omit_properties`` (or the names of an enclosing ``omitting(...)`` of this thread) asks the function to leave those
+        # properties out of the node values of the reply. The field is sent ONLY when names are given, so with none the request is byte for
+        # byte what it was; a function that does not know the field ignores it and answers with the properties, which every caller copes with.
+        fields: Dict[str, Any] = {}
+        names = list(omit_properties) if omit_properties else list(getattr(self._omit_local, "names", ()) or ())
+        if names:
+            fields["omit_properties"] = names
+        body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only), **fields)
         return _ExecuteResult(_decode_rows(body), body.get("counters"), _header_names(body.get("header")) or None)
 
-    def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False) -> List[Dict[str, Any]]:
-        return self.check_cap(self.execute(q, params, read_only=read_only).rows)
+    def query(self, q: str, params: Optional[Dict[str, Any]] = None, *, read_only: bool = False,
+              omit_properties: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+        return self.check_cap(self.execute(q, params, read_only=read_only, omit_properties=omit_properties).rows)
+
+    @contextlib.contextmanager
+    def omitting(self, *names: str):
+        """Reads of THIS thread inside the block leave ``names`` out of their node values (see ``execute``). Only for reads whose caller
+        never uses those properties."""
+        before = getattr(self._omit_local, "names", ())
+        self._omit_local.names = tuple(names)
+        try:
+            yield self
+        finally:
+            self._omit_local.names = before
 
     def check_cap(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """``rows`` unchanged, or GraphResultCapReached when the count reaches the engine's RESULTSET_SIZE (the result may be cut).

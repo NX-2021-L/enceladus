@@ -144,6 +144,9 @@ Resources:
       # A query the engine refuses at admission ("Max pending queries exceeded") has not run and is sent again for up to 5 s; a transaction
       # list is never sent twice. [GRAPH-OP] "retries" counts the repeats; "engine_ms" is the time inside query and transaction calls to the
       # engine (send, wait, the wire reply read), so ms minus it is the function's own work on the reply plus any retry waits (ENC-TSK-T87-1R).
+      # query also takes an optional "omit_properties" (a list of at most 8 property names; default none): those properties are left out of
+      # NODE values before the reply is built, and a node that had one carries "omitted": [names] (ENC-TSK-T87-2A). An older function
+      # ignores the field and answers with the properties; a caller that sends nothing gets the reply it always got.
       # [GRAPH-OP] also carries "reply_bytes" (the length of the serialized reply, the string built for the size check) and "row_count" (query: the
       # result rows; transaction: the rows of all its statements; else 0), numbers only (ENC-TSK-T87-1Z); a failed op reports 0 and 0.
       # A reply over 5,500,000 characters is {"error": "reply_too_large", "bytes": n}, never a cut result (a transaction's writes have happened).
@@ -229,29 +232,48 @@ Resources:
               print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries, "engine_ms": int(engine * 1000), "reply_bytes": reply_bytes, "row_count": row_count}))
 
 
-          def _value(x):
+          def _value(x, omit=()):
               # A node, relationship or path becomes an object that carries the marker key "$graph" (no property is named so by accident);
               # an ordinary map stays an ordinary map. Everything else is left to json default=str, as before.
+              # ``omit`` (ENC-TSK-T87-2A, query op only, default none): property names left out of NODE values, before the typed value is built;
+              # a node that had one says so in "omitted" (the names, sorted), so a caller can still tell that the value existed.
               kind = type(x).__name__
               if kind == "Node":
-                  return {"$graph": "node", "id": x.id, "labels": list(x.labels or []), "properties": _value(x.properties)}
+                  props = x.properties or {}
+                  gone = sorted(k for k in props if k in omit)
+                  out = {"$graph": "node", "id": x.id, "labels": list(x.labels or []),
+                         "properties": _value({k: v for k, v in props.items() if k not in omit}) if gone else _value(props)}
+                  if gone:
+                      out["omitted"] = gone
+                  return out
               if kind == "Edge":
                   s, d = x.src_node, x.dest_node
                   return {"$graph": "relationship", "id": x.id, "type": x.relation, "properties": _value(x.properties),
                           "start": getattr(s, "id", s), "end": getattr(d, "id", d)}
               if kind == "Path":
-                  return {"$graph": "path", "nodes": _value(x.nodes()), "relationships": _value(x.edges())}
+                  return {"$graph": "path", "nodes": _value(x.nodes(), omit), "relationships": _value(x.edges())}
               if isinstance(x, dict):
-                  return {k: _value(v) for k, v in x.items()}
+                  return {k: _value(v, omit) for k, v in x.items()}
               if isinstance(x, (list, tuple)):
-                  return [_value(v) for v in x]
+                  return [_value(v, omit) for v in x]
               return x
 
 
-          def _result(res):
+          def _omit(event):
+              # The optional list of node property names to leave out of the reply (query op). Absent or empty: nothing is left out, the
+              # reply is what it always was. Anything but a short list of plain names is refused before the engine is touched.
+              names = event.get("omit_properties")
+              if not names:
+                  return ()
+              if not isinstance(names, list) or len(names) > 8 or not all(isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", n) for n in names):
+                  raise ValueError("bad omit_properties")
+              return frozenset(names)
+
+
+          def _result(res, omit=()):
               return {
                   "header": res.header,
-                  "rows": _value(res.result_set),
+                  "rows": _value(res.result_set, omit),
                   "counters": {name: int(getattr(res, name, 0) or 0) for name in _COUNTERS},
               }
 
@@ -339,9 +361,10 @@ Resources:
                       info = db.connection.info("memory")
                       out = {k: int(info.get(k) or 0) for k in ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")}
                   elif op == "query":
+                      omit = _omit(event)
                       g = _retrying(db.select_graph(event["graph"]), t0, retries)
                       run = g.ro_query if event.get("read_only") else g.query
-                      out = _result(run(event["cypher"], event.get("params") or {}))
+                      out = _result(run(event["cypher"], event.get("params") or {}), omit)
                   elif op == "transaction":
                       out = _transaction(db, event["graph"], _statements(event.get("statements")), t0, retries)
                   else:
