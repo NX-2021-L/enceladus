@@ -7911,7 +7911,7 @@
         },
         "POST /api/v1/coordination/escalations/{projectId}/{escalationId}/deny": {
           "type": "route",
-          "definition": "Non-delegable deny: requested->denied (or denied_with_guidance when body.guidance_note is non-empty). Denied escalations are never applied. ENC-TSK-L92: same dual gate as approve. ENC-TSK-M12: same triple gate as approve."
+          "definition": "Non-delegable deny: requested->denied (or denied_with_guidance when the note is non-empty; the note is body.guidance_note, else body.reason, the field gates.schema DecideRequest requires for a deny, ENC-ISS-A47). Denied escalations are never applied. ENC-TSK-L92: same dual gate as approve. ENC-TSK-M12: same triple gate as approve."
         },
         "ESCALATION_APPROVER_ALLOWLIST_BUCKET": {
           "type": "string",
