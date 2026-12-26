@@ -449,6 +449,9 @@ class StatementRunTests(unittest.TestCase):
         p6 = mock.patch.object(ops, "neighbour_cut_checks", lambda fn: [])  # ENC-ISS-A36: test_neighbour_cut_checks_a36.py runs them
         p6.start()
         self.addCleanup(p6.stop)
+        p6b = mock.patch.object(ops, "vector_index_drop_checks", lambda fn: [])  # ENC-TSK-T87-1F: test_vector_option_sets_t87_1f.py runs it
+        p6b.start()
+        self.addCleanup(p6b.stop)
         p7 = mock.patch.object(ops, "stamped_flow_weight_checks", lambda fn, forms: [])  # ENC-TSK-T87-0X: test_stamped_flow_weight_checks_t87_0x.py runs them
         p7.start()
         self.addCleanup(p7.stop)
@@ -2736,7 +2739,7 @@ class RepairShapeChecksTests(unittest.TestCase):
         fn = StatementRunTests()._fn([{"hops": 2, "ids": ["A", "B", "C"]}], StatementRunTests.GOOD_WALK)
         red = [{"name": "repair_x", "cypher": "x", "ok": False, "required": True, "error": "no"}]
         with mock.patch.object(ops, "repair_shape_checks", lambda f: red), mock.patch.object(ops, "neighbour_cut_checks", lambda f: []), \
-                mock.patch.object(ops, "STAMPED_INDEX_WAIT_S", 0.0):
+                mock.patch.object(ops, "vector_index_drop_checks", lambda f: []), mock.patch.object(ops, "STAMPED_INDEX_WAIT_S", 0.0):
             ev = ops.statement_run(fn, "abcdef123456")
         self.assertIn("repair_x", [c["name"] for c in ev["checks"]])
         self.assertFalse(ev["passed"])
