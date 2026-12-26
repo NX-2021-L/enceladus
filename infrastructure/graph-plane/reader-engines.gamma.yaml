@@ -5,6 +5,6 @@
 # dispatch. A flip back is the same with the value set back to "". A flip is refused while the stage is neo4j.
 # Each key appears exactly once; values are "" or "falkordb" only (tools/verify_graph_engine_contract.py pins this file).
 graph_query_api: ""
-graph_health_metrics: "falkordb"
+graph_health_metrics: ""
 prod_health_monitor: ""
 neo4j_backup: ""
