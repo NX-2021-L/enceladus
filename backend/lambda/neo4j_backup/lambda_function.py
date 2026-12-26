@@ -1019,6 +1019,93 @@ def _read_compare(driver, database, cfg, event, run_id, s3=None):
             "statements": [dict(canon.summary(docs[i]), ms=docs[i]["ms"]) for i in wanted]}
 
 
+# ---------------------------------------------------------------------------
+# Index mode (ENC-TSK-T87-1D). A second gamma-only mode: an event {"mode": "ensure_indexes", "apply": <bool>} lists the ordinary (range)
+# indexes the record lookups of Neo4j need and, with apply true, creates the missing ones (CREATE INDEX ... IF NOT EXISTS: idempotent, a range
+# index on Aura costs nothing). Without apply it only reads SHOW INDEXES. The label and property pairs are the fixed list below, never taken
+# from the event, and an event with any other key is refused. The result (before and after states, no row content) is written to
+# <prefix><env>/ensure-indexes/latest.json, which the graph-plane ensure-indexes command reads from S3: that job holds no right to invoke
+# this function, so the scheduled event is the only way in. Neo4j only, gamma only; refused on any other environment before a connection opens.
+# ---------------------------------------------------------------------------
+
+ENSURE_INDEXES_MODE = "ensure_indexes"
+NEO4J_LOOKUP_INDEXES = (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                        ("Lesson", "record_id"), ("Document", "record_id"), ("Project", "project_id"))
+
+
+class EnsureIndexesRefused(RuntimeError):
+    """The index mode refuses: not gamma, or an event that is not exactly what the mode accepts."""
+
+
+def _ensure_indexes_check(event, cfg):
+    if cfg["env"] != "gamma":
+        raise EnsureIndexesRefused("ensure_indexes runs on gamma only (this function is %s)" % cfg["env"])
+    if event.get("source_engine"):
+        raise EnsureIndexesRefused("ensure_indexes works on Neo4j only; source_engine must not be set")
+    extra = set(event) - {"mode", "apply"}
+    if extra:
+        raise EnsureIndexesRefused("unknown event keys: %s" % ", ".join(sorted(extra)))
+    apply = event.get("apply", False)
+    if not isinstance(apply, bool):
+        raise EnsureIndexesRefused("apply must be true or false")
+    return apply
+
+
+def _index_name(label, prop):
+    return "enc_%s_%s" % (label.lower(), prop)
+
+
+def _covering(rows, label, prop):
+    """The index row that serves a lookup of `label`.`prop`: a RANGE (or the older BTREE) index, or a uniqueness constraint's index, on exactly that one property."""
+    for r in rows:
+        if r.get("type") in ("RANGE", "BTREE") and list(r.get("labelsOrTypes") or []) == [label] and list(r.get("properties") or []) == [prop]:
+            return r
+    return None
+
+
+def _show_indexes(session):
+    result = session.run("SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state")
+    return [{"name": r["name"], "type": r["type"], "entityType": r["entityType"], "labelsOrTypes": list(r["labelsOrTypes"] or []),
+             "properties": list(r["properties"] or []), "state": r["state"]} for r in result]
+
+
+def _ensure_indexes(driver, database, cfg, apply, s3=None, now=None):
+    session_kwargs = {"database": database} if database else {}
+    started = time.time()
+    with driver.session(**session_kwargs) as session:
+        before = _show_indexes(session)
+        targets = []
+        for label, prop in NEO4J_LOOKUP_INDEXES:
+            row = _covering(before, label, prop)
+            targets.append({"label": label, "property": prop, "before": ("exists:" + row["state"]) if row else "missing", "name": row["name"] if row else _index_name(label, prop)})
+        created = []
+        if apply:
+            for t in targets:
+                if t["before"] == "missing":
+                    # the names come from the fixed list above, never from the event: the statement text carries no outside value
+                    session.run("CREATE INDEX %s IF NOT EXISTS FOR (n:`%s`) ON (n.`%s`)" % (t["name"], t["label"], t["property"])).consume()
+                    created.append(t["name"])
+            if created:
+                try:
+                    session.run("CALL db.awaitIndexes(120)").consume()
+                except Exception as exc:  # noqa: BLE001 - the states read below are the evidence either way
+                    logger.warning("[WARN] db.awaitIndexes did not return cleanly: %s", type(exc).__name__)
+        after = _show_indexes(session)
+    for t in targets:
+        row = _covering(after, t["label"], t["property"])
+        t["after"] = ("exists:" + row["state"]) if row else "missing"
+        t["created"] = t["name"] in created
+    at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    all_online = all(t["after"] == "exists:ONLINE" for t in targets)
+    document = {"mode": ENSURE_INDEXES_MODE, "engine": "neo4j", "env": cfg["env"], "apply": apply, "at": at, "targets": targets,
+                "created": created, "all_online": all_online, "index_count_before": len(before), "index_count_after": len(after)}
+    s3 = s3 or _get_s3()
+    key = "%s%s/ensure-indexes/latest.json" % (cfg["prefix"], cfg["env"])
+    written = _put_json(s3, cfg["bucket"], key, document)
+    return {"mode": ENSURE_INDEXES_MODE, "env": cfg["env"], "apply": apply, "bucket": cfg["bucket"], "key": key, "bytes": written["bytes"], "sha256": written["sha256"],
+            "created": created, "all_online": all_online, "missing_before": [t["name"] for t in targets if t["before"] == "missing"], "ms": int((time.time() - started) * 1000)}
+
+
 def lambda_handler(event, context):
     """Export the Neo4j graph to S3 (or, with ``{"dry_run": true}``, probe it)."""
     event = event if isinstance(event, dict) else {}
@@ -1031,9 +1118,11 @@ def lambda_handler(event, context):
         stage.set("config")
         cfg = _config()
         read_compare_run = _read_compare_check(event, cfg) if event.get("mode") == READ_COMPARE_MODE else None
+        ensure_run = event.get("mode") == ENSURE_INDEXES_MODE
+        ensure_apply = _ensure_indexes_check(event, cfg) if ensure_run else False
 
-        # the read comparison reads Neo4j and nothing else: at stage falkordb (no source_engine in the event) the stage default would be the FalkorDB reader
-        engine = "neo4j" if read_compare_run else _source_engine(event)
+        # the read comparison and the index mode work on Neo4j and nothing else: at stage falkordb (no source_engine in the event) the stage default would be the FalkorDB reader
+        engine = "neo4j" if (read_compare_run or ensure_run) else _source_engine(event)
         if engine == "falkordb":  # ENC-TSK-T85-0J: no Neo4j credentials; the plane's graph function is the source
             creds, database = {}, None
             stage.set("connect")
@@ -1050,6 +1139,12 @@ def lambda_handler(event, context):
             driver.verify_connectivity()
             logger.info("[INFO] Neo4j connection verified")
 
+        if ensure_run:
+            stage.set("ensure_indexes")
+            logger.info("[ENSURE-INDEXES] start apply=%s", ensure_apply)
+            result = _ensure_indexes(driver, database, cfg, ensure_apply)
+            logger.info("[ENSURE-INDEXES] success apply=%s created=%s all_online=%s key=%s", ensure_apply, result.get("created"), result.get("all_online"), result.get("key"))
+            return result
         if read_compare_run:
             stage.set("read_compare")
             _log_read_compare("start", run_id=read_compare_run, event_time=event.get("event_time"))

@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.66",
-  "updated_at": "2026-12-25T21:49:14Z",
-  "last_change_summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer.",
+  "version": "2026-12-24.70",
+  "updated_at": "2026-12-26T03:00:00Z",
+  "last_change_summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): neo4j_backup gains an ensure_indexes mode, gamma only, Neo4j only (event keys mode and an optional boolean apply; any other key, a source_engine or another environment is refused before a connection opens). It lists the ordinary indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (never from the event); with apply true it creates the missing ones with CREATE INDEX IF NOT EXISTS and waits for them to be online. It writes the before and after states (no row content) to the backup prefix at gamma/ensure-indexes/latest.json, which the graph-plane ensure-indexes command reads from S3. A second scheduled target on the gamma second-nightly rule carries the event; the default input has apply false, so the first runs only list. No new resource and no right; range indexes on Aura cost nothing. The nightly export and read_compare are unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13545,6 +13545,11 @@
       "version": "2026-12-24.66",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
+    },
+    {
+      "version": "2026-12-24.70",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): neo4j_backup gains an ensure_indexes mode, gamma only, Neo4j only (event keys mode and an optional boolean apply; any other key, a source_engine or another environment is refused before a connection opens). It lists the ordinary indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (never from the event); with apply true it creates the missing ones with CREATE INDEX IF NOT EXISTS and waits for them to be online. It writes the before and after states (no row content) to the backup prefix at gamma/ensure-indexes/latest.json, which the graph-plane ensure-indexes command reads from S3. A second scheduled target on the gamma second-nightly rule carries the event; the default input has apply false, so the first runs only list. No new resource and no right; range indexes on Aura cost nothing. The nightly export and read_compare are unchanged."
     }
   ]
 }
