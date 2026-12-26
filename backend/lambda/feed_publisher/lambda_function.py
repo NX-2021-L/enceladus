@@ -1437,7 +1437,10 @@ class _ProjectSpool:
     holds one project whatever the number of projects (ENC-ISS-990)."""
 
     def __init__(self) -> None:
-        self._dir = tempfile.mkdtemp(prefix="feed-model-")
+        # One fixed directory per container, emptied first: a run that timed out leaves no pile-up.
+        self._dir = os.path.join(tempfile.gettempdir(), "feed-model")
+        self.close()
+        os.makedirs(self._dir, exist_ok=True)
         self._paths: Dict[str, str] = {}
 
     def __setitem__(self, name: str, value: Dict[str, Any]) -> None:
@@ -2126,7 +2129,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
             # Non-fatal: continue with remaining projects
 
     if model_ctx is not None:
-        all_project_data.close()
+        all_project_data.close()  # a publish that raises leaves it for the next sweep to empty
 
     return PublishResult(
         generated_at=generated_at,
