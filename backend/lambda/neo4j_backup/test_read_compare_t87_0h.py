@@ -378,6 +378,31 @@ class FakeFunction:
     def __init__(self, tamper=None, cap=None, too_large=None, dialect_error=None):
         self.tamper, self.cap, self.too_large, self.calls = tamper, cap, too_large, 0
         self.dialect_error = dialect_error or self.ENGINE_REFUSAL
+        self.node_ids, self.nodes, self.sent = {}, {}, []      # ENC-TSK-T87-1E: R02 in two steps: the engine ids handed out by the walk, then read by id
+
+    def _r02_walk(self, params):
+        """The walk of R02 as the graph function answers it: only the engine ids of the neighbours (the rows are the ones the whole-node form gave)."""
+        if self.too_large == "R02":
+            return {"error": "reply_too_large", "bytes": 7_000_000}
+        cols, rows = rows_for("R02", params, "falkordb")
+        if self.tamper:
+            rows = self.tamper("R02", params, rows)
+        ids = []
+        for r in rows:
+            key = r["neighbor"]["properties"]["record_id"]
+            nid = self.node_ids.setdefault(key, 1000 + len(self.node_ids))
+            self.nodes[nid] = r["neighbor"]
+            ids.append(nid)
+        return {"header": [[1, "nid"]], "rows": [[i] for i in ids], "counters": {}}
+
+    def _r02_nodes(self, params):
+        cols = ["nid", "labels", "record_id", "doc_id", "id", "item_id", "project_id"]
+        rows = []
+        for nid in params["ids"]:
+            n = self.nodes[nid]
+            p = n["properties"]
+            rows.append([nid, n["labels"], p.get("record_id"), p.get("doc_id"), p.get("id"), p.get("item_id"), p.get("project_id")])
+        return {"header": [[1, c] for c in cols], "rows": rows, "counters": {}}
 
     def __call__(self, payload):
         if payload["op"] == "health":
@@ -388,6 +413,11 @@ class FakeFunction:
         if cypher in (ops.ALL_TYPES_QUERY, ops.PROJECT_TYPES_QUERY):
             cols, rows = _fake_form_exec(cypher, payload["params"])
             return {"header": [[1, c] for c in cols], "rows": [[r[c] for c in cols] for r in rows], "counters": {}}
+        self.sent.append(cypher)
+        if cypher == ops.NEIGHBOR_WALK:
+            return self._r02_walk(payload["params"])
+        if cypher == ops.NEIGHBOR_NODE_KEYS:
+            return self._r02_nodes(payload["params"])
         listed_dialect = [i for i, s in LISTED.items() if s["class"] == "DIALECT" and s["statement"] == cypher]
         if listed_dialect:  # the Neo4j text of a DIALECT statement: the engine refuses it
             raise RuntimeError(self.dialect_error)
@@ -629,7 +659,9 @@ def test_export_pages_walk_both_engines_to_the_end_with_their_own_cursors(monkey
 def test_the_evidence_names_where_each_falkordb_form_came_from():
     ev, _ = run_command()
     src = {s["id"]: s["falkordb_form_from"] for s in ev["statements"] if "falkordb_form_from" in s}
-    assert set(src) == {"R02", "R03", "R11", "R12", "R16", "R26", "R51", "R52", "R62", "R63"} and "falkordb_forms.py" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+    assert set(src) == {"R02", "R03", "R05", "R11", "R12", "R16", "R26", "R51", "R52", "R62", "R63"}
+    assert "two-step walk" in src["R02"] and "T87-1E" in src["R02"] and "DOC-6605B603BA99" in src["R03"]
+    assert "R05_FALKORDB_FORM" in src["R05"] and "named relationship" in src["R05"] and "T87-1E" in src["R05"]
 
 
 # ---- compare only what the statement fixes -----------------------------------------------------------------------------------------
@@ -642,8 +674,8 @@ def different_but_right(sid, params, rows):
     rows = list(reversed(rows))
     if sid in ("R04", "R17"):
         rows = [dict(r, neighbors=list(reversed(r["neighbors"]))) for r in rows]
-    if sid == "R02":
-        rows = [dict(r, path_lists=r["path_lists"][1:9]) for r in rows]           # this engine lists only eight of the LONG paths, not the direct one
+    # R02 (ENC-TSK-T87-1E): the listed paths are no longer read at all (the FalkorDB side reads the neighbours' engine ids, then the nodes), so
+    # what a correct engine may do differently here is only the ORDER of the ids it returns: the reversal above is the whole difference.
     if sid == "R26":
         rows = [dict(r, e="T9") for r in rows]                                     # a different shortest path, same ends and length
     return rows
@@ -830,3 +862,58 @@ def test_r11_on_falkordb_runs_a_count_and_its_total_is_compared_with_the_neo4j_r
     assert fal["n"] == neo["n"] == 40000 and canon.compare_statement("flow", neo, fal)["result"] == "equal"
     assert canon.compare_statement("flow", neo, other)["result"] == "differs"
     assert canon.digest_run("flow", ["total"], []) ["n"] == 0
+
+
+# ---- ENC-TSK-T87-1E: R02 compared through the two steps, R58 and R05 through the whole command ---------------------------------------
+
+def _run_with_double(fal_tamper=None, cap=None, too_large=None):
+    s3 = FakeS3()
+    write_neo4j_side(FakeNeo4j(), s3)
+    double = FakeFunction(fal_tamper, cap, too_large)
+    fn = ops.GraphFunction("gamma", "enceladus", invoke=double)
+    return ops.read_compare(fn, s3, "b", "neo4j-backups/gamma/", "c" * 32, now=NOW), double
+
+
+def test_r02_is_really_compared_through_the_two_steps_and_the_old_whole_node_text_is_never_sent():
+    ev, double = _run_with_double()
+    r02 = next(s for s in ev["statements"] if s["id"] == "R02")
+    assert r02["result"] == "equal" and ev["passed"] is True
+    assert double.sent.count(ops.NEIGHBOR_WALK) == 20 and double.sent.count(ops.NEIGHBOR_NODE_KEYS) >= 1      # one walk per anchor, nodes by id in chunks
+    # the whole-node form with its path lists is gone as a compared read; the listed Neo4j text of R02 is still sent once, only as the dialect check (refused by the engine)
+    assert not any("collect(" in t and "path_lists" in t and t != LISTED["R02"]["statement"] for t in double.sent)
+    assert "R05" in {s["id"] for s in ev["statements"]} and next(s for s in ev["statements"] if s["id"] == "R05")["result"] == "equal"
+
+
+def test_a_missing_neighbour_in_the_walk_fails_r02_for_the_right_reason_not_as_a_refusal():
+    def drop(sid, params, rows):
+        return rows[:-1] if sid == "R02" else rows
+
+    ev, _ = _run_with_double(fal_tamper=drop)
+    r02 = next(s for s in ev["statements"] if s["id"] == "R02")
+    assert r02["result"] == "differs" and r02["differing"] and ev["passed"] is False
+    assert all(d["side"] == "neo4j_only" for d in r02["differing"])
+    assert next(d for d in ev["dialect"] if d["id"] == "R02")["result"] == "rejected_as_expected"      # the dialect check of the listed text is separate and still passes
+
+
+def test_a_walk_at_the_cap_or_a_reply_over_the_size_limit_fails_r02_as_a_cap():
+    def many(sid, params, rows):
+        if sid != "R02":
+            return rows
+        base = rows[0]
+        return [dict(base, neighbor=_gnode(2, "B-%s-%d" % (params["record_id"], k))) for k in range(3)]     # 3 neighbours = the row cap of 3
+
+    ev, _ = _run_with_double(fal_tamper=many, cap=3)
+    r02 = next(s for s in ev["statements"] if s["id"] == "R02")
+    assert r02["result"] == "fails_cap_or_size" and ev["passed"] is False
+    ev, _ = _run_with_double(too_large="R02")
+    r02 = next(s for s in ev["statements"] if s["id"] == "R02")
+    assert r02["result"] == "fails_cap_or_size" and ev["passed"] is False
+
+
+def test_sum_columns_that_come_back_as_floats_and_a_named_relationship_count_compare_equal_through_the_command():
+    def floats(sid, params, rows):
+        return [dict(r, **{k: float(v) for k, v in r.items() if isinstance(v, int) and not isinstance(v, bool)}) if sid == "R58" else r for r in rows]
+
+    ev, _ = _run_with_double(fal_tamper=floats)
+    r58 = next(s for s in ev["statements"] if s["id"] == "R58")
+    assert r58["result"] == "equal" and ev["passed"] is True

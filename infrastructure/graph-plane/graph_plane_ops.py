@@ -4532,6 +4532,72 @@ PROJECT_TYPES_QUERY = "MATCH (:Project)-[r]-() RETURN DISTINCT type(r) AS t"
 ALL_TYPES_QUERY = "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType AS t"
 
 
+# ENC-TSK-T87-1E (read-compare fixes from the run of 2026-12-26):
+# R02: one reply with up to 10,000 WHOLE nodes per anchor (embeddings included) used up the graph function's memory and its 30 s. The reader itself asks for
+# 100 (MAX_RESULTS) and reads nodes in chunks by id, so the test now does the same in two steps: per anchor only the distinct engine ids of the neighbours
+# (same pattern, depth 2, start scoped by project), then the nodes by id in chunks, each node read ONCE for all anchors, only the properties that make the
+# stable key. The rows (neighbor, start) handed to the canon rule are rebuilt from those, so the digest is the one the whole-node form would give.
+NEIGHBOR_WALK = ("MATCH p = (start)-[*1..2]-(neighbor) WHERE start.record_id = $record_id AND start.project_id = $project_id "
+                 "WITH neighbor, min(length(p)) AS dist ORDER BY dist ASC RETURN id(neighbor) AS nid LIMIT $limit")
+NEIGHBOR_NODE_KEYS = ("MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, labels(n) AS labels, n.record_id AS record_id, n.doc_id AS doc_id, "
+                      "n.id AS id, n.item_id AS item_id, n.project_id AS project_id")
+NEIGHBOR_CHUNK = 500
+# R05: FalkorDB does not multiply parallel edges when the relationship is not named in the pattern (a limitation its documentation lists), Neo4j does.
+# The FalkorDB form names the relationship and counts it. Source: FalkorDB documentation (known limitations) as read by the lead, ENC-TSK-T87-1E.
+R05_FALKORDB_FORM = ("MATCH (n)-[r]-(m) WHERE n.project_id = $project_id AND m.project_id = $project_id AND coalesce(n.is_placeholder, false) = false "
+                     "AND coalesce(m.is_placeholder, false) = false AND n.record_id IS NOT NULL RETURN n.record_id AS seed, count(r) AS d ORDER BY d DESC, seed LIMIT 1")
+
+
+def whole_floats_to_ints(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """R58 (rule count): FalkorDB returns sum() as a float (12.0) where Neo4j returns an integer (12), and the canon hashes the two differently. On the
+    ops side only: a whole-number float becomes an int. A fraction stays; read_compare_canon.py is lambda code and is not touched."""
+    out = []
+    for r in rows:
+        out.append({k: (int(v) if isinstance(v, float) and v == v and v not in (float("inf"), float("-inf")) and v == int(v) else v) for k, v in r.items()})
+    return out
+
+
+def _neighbors_two_step(execute: Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]], canon: Any, stmt: Dict[str, Any],
+                        row_cap: Optional[int]) -> Dict[str, Any]:
+    """R02 on FalkorDB in two bounded steps (see NEIGHBOR_WALK). A walk at the cap, like a run at the row cap, marks the run capped and the caller fails."""
+    runs_params = canon.bind_runs(stmt)
+    walked: List[Tuple[str, Dict[str, Any], List[int]]] = []
+    needed: List[int] = []
+    capped: List[str] = []
+    for label, params in runs_params:
+        _, rows = execute(NEIGHBOR_WALK, params)
+        ids = [int(r["nid"]) for r in rows]
+        if (row_cap and len(ids) >= row_cap) or (params.get("limit") == canon.LIMIT_ALL and len(ids) >= canon.LIMIT_ALL):
+            capped.append(label)
+        walked.append((label, params, ids))
+        needed.extend(ids)
+    nodes: Dict[int, Dict[str, Any]] = {}
+    todo = sorted(set(needed))
+    for at in range(0, len(todo), NEIGHBOR_CHUNK):
+        chunk = todo[at:at + NEIGHBOR_CHUNK]
+        _, rows = execute(NEIGHBOR_NODE_KEYS, {"ids": chunk})
+        if (row_cap and len(rows) >= row_cap):
+            capped.append("nodes chunk")
+        for r in rows:
+            props = {k: r[k] for k in ("record_id", "doc_id", "id", "item_id", "project_id") if r.get(k) is not None}
+            nodes[int(r["nid"])] = {"$graph": "node", "id": int(r["nid"]), "labels": list(r.get("labels") or []), "properties": props}
+        missing = [i for i in chunk if i not in nodes]
+        if missing:
+            raise RuntimeError(f"R02: {len(missing)} neighbour id(s) read by the walk are gone when read by id (the graph changed under the run)")
+    runs = []
+    for label, params, ids in walked:
+        start = {"$graph": "node", "id": -1, "labels": [], "properties": {"record_id": params["record_id"]}}
+        rows = [{"neighbor": nodes[i], "start": start} for i in ids]
+        run = canon.digest_run("neighbors", ["neighbor", "start", "path_lists"], rows)
+        run["label"] = label
+        runs.append(run)
+    doc = {"id": stmt["id"], "rule": canon.rule_of(stmt), "runs": runs, "n": sum(r["n"] for r in runs), "d": canon._h([r["d"] for r in runs]),
+           "text_sha256": canon.statement_text_sha256(NEIGHBOR_WALK + "\n" + NEIGHBOR_NODE_KEYS)}
+    if capped:
+        doc["capped"] = capped
+    return doc
+
+
 class FalkorForms:
     """The text the FalkorDB side runs for a listed statement: its own form for the DIALECT ids and R12, else the listed text unchanged."""
 
@@ -4555,8 +4621,11 @@ class FalkorForms:
             self.source[i] = "read-statements list falkordb_form"
             return stmt["falkordb_form"]
         if i == "R02":
-            self.source[i] = "graph_query_api/falkordb_forms.py neighbors_cypher"
-            return _falkordb_forms().neighbors_cypher("-", "-", None, 2, returns="neighbor, start, path_lists")
+            self.source[i] = "graph-plane two-step walk (ids per anchor, then nodes by id in chunks): ENC-TSK-T87-1E"
+            return NEIGHBOR_WALK
+        if i == "R05":
+            self.source[i] = "graph-plane constant R05_FALKORDB_FORM (named relationship, count(r)): FalkorDB documentation limitation, ENC-TSK-T87-1E"
+            return R05_FALKORDB_FORM
         if i in ("R03", "R16"):
             self.source[i] = "DOC-6605B603BA99 (reader branch of the seam lane)"
             depth = re.search(r"\*\.\.(\d+)\]", listed).group(1)
@@ -4605,8 +4674,15 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
         before = stats["bytes"]
         try:
             extra = listed[i].get("falkordb_params_added") or {}
-            doc = canon.run_statement(listed[i], (lambda text, params, _x=extra: execute(text, dict(params, **_x))), titles, row_cap, text=forms.text(listed[i]),
-                                      paging=canon.paging_for("falkordb", canon.rule_of(listed[i])))
+            run_execute = (lambda text, params, _x=extra: execute(text, dict(params, **_x)))
+            if canon.rule_of(listed[i]) == "count":     # R58: sum() comes back as a float on FalkorDB (see whole_floats_to_ints)
+                run_execute = (lambda text, params, _x=extra: (lambda cr: (cr[0], whole_floats_to_ints(cr[1])))(execute(text, dict(params, **_x))))
+            if i == "R02":
+                forms.text(listed[i])                    # records where the form came from
+                doc = _neighbors_two_step(execute, canon, listed[i], row_cap)
+            else:
+                doc = canon.run_statement(listed[i], run_execute, titles, row_cap, text=forms.text(listed[i]),
+                                          paging=canon.paging_for("falkordb", canon.rule_of(listed[i])))
         except ReplyTooLarge as exc:
             doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc), "too_large": True}
         except Exception as exc:  # noqa: BLE001 - an engine refusal of a RUN statement is a result, not a crash
