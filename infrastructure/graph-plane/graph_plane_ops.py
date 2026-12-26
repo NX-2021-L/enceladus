@@ -2411,13 +2411,14 @@ def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[D
 
 # ------------------------------------------------------------------------------------------------
 # ENC-TSK-T87-1F: named option sets of the vector index (ENC-ISS-A36: the live index missed neighbours beyond ties). The set is chosen by the ENDING of
-# the graph key, so no workflow input is needed: a key ending -ixa, -ixb or -ixc takes that set; any other ending of the form -ix<word> is REFUSED; the live
+# the graph key, so no workflow input is needed: a key ending -ixa, -ixb, -ixc or -ixd takes that set; any other ending of the form -ix<word> is REFUSED; the live
 # key keeps LIVE_VECTOR_SET (default) until the lead changes that constant in a reviewed pull request. The evidence shows the options the ENGINE reports.
 #   default / ixa: no options beyond dimension and similarity (what a fresh build gives)          ixb: efRuntime 500, the rest default
-#   ixc: M 32, efConstruction 400, efRuntime 500
+#   ixc: M 32, efConstruction 400, efRuntime 500                                           ixd: M 32, efConstruction 400, efRuntime 2000
 # ------------------------------------------------------------------------------------------------
 VECTOR_DEFAULT_OPTIONS = {"M": 16, "efConstruction": 200, "efRuntime": 10}      # the engine's own defaults, as the live index reports them
-VECTOR_SETS: Dict[str, Dict[str, int]] = {"default": {}, "ixa": {}, "ixb": {"efRuntime": 500}, "ixc": {"M": 32, "efConstruction": 400, "efRuntime": 500}}
+VECTOR_SETS: Dict[str, Dict[str, int]] = {"default": {}, "ixa": {}, "ixb": {"efRuntime": 500}, "ixc": {"M": 32, "efConstruction": 400, "efRuntime": 500},
+                                    "ixd": {"M": 32, "efConstruction": 400, "efRuntime": 2000}}
 VECTOR_KEY_ENDING_RE = re.compile(r"-(ix[a-z0-9]+)$")
 LIVE_GRAPH_KEY = "enceladus"
 LIVE_VECTOR_SET = "default"       # the lead's word changes this line (and the way back changes it again)
