@@ -62,6 +62,7 @@ class SetByKeyTests(unittest.TestCase):
         self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixa"), ("ixa", {}))
         self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixb"), ("ixb", {"efRuntime": 500}))
         self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixc"), ("ixc", {"M": 32, "efConstruction": 400, "efRuntime": 500}))
+        self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixd"), ("ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}))
 
     def test_an_unknown_ending_is_refused_and_other_keys_keep_the_default(self):
         with self.assertRaises(ops.VectorSetRefused):
@@ -108,6 +109,25 @@ class EnsureVectorIndexesTests(unittest.TestCase):
         e, ev = self.run_set("ixa")
         self.assertTrue(ev["passed"] and ev["engine_reported_options"]["Task"]["efRuntime"] == 10)
         self.assertTrue(all(s.endswith("OPTIONS {dimension: 256, similarityFunction: 'cosine'}") for s in e.statements if s.startswith("CREATE VECTOR")))
+
+    def test_ixd_sends_m_32_ef_construction_400_ef_runtime_2000_and_the_engine_reports_them(self):
+        e, ev = self.run_set("ixd")
+        sent = [s for s in e.statements if s.startswith("CREATE VECTOR")]
+        self.assertTrue(sent)
+        for s in sent:
+            for opt in ("M: 32", "efConstruction: 400", "efRuntime: 2000"):
+                self.assertIn(opt, s)
+        self.assertTrue(ev["passed"], ev)
+        self.assertEqual({k: ev["engine_reported_options"]["Task"][k] for k in ("M", "efConstruction", "efRuntime")}, {"M": 32, "efConstruction": 400, "efRuntime": 2000})
+        self.assertEqual(ev["vector_set"]["name"], "ixd")
+
+    def test_ixd_is_not_the_live_set_and_ixb_and_ixc_are_unchanged(self):
+        self.assertEqual(ops.LIVE_VECTOR_SET, "default")                       # the builder owns that line; this change does not touch it
+        self.assertEqual(ops.VECTOR_SETS["ixb"], {"efRuntime": 500})
+        self.assertEqual(ops.VECTOR_SETS["ixc"], {"M": 32, "efConstruction": 400, "efRuntime": 500})
+        self.assertEqual(ops.vector_set_for_key("enceladus"), ("default", {}))
+        with self.assertRaises(ops.VectorSetRefused):
+            ops.vector_set_for_key("rehearsal-20261226-ixe")                    # an ending that names no set is still refused
 
     def test_options_the_engine_did_not_take_fail_the_run_by_what_it_reports_not_what_was_asked(self):
         _, ev = self.run_set("ixb", FakeEngine(ignore_options=True))
