@@ -11,6 +11,7 @@ import { createGateSource } from '@io-kit/gates'
 import { createRunClient, httpTransport } from '@io-kit/recipes'
 import type { RunClient } from '@io-kit/recipes'
 import { API_BASE } from './client'
+import { withGuidanceNote } from '../routes/denyNote'
 
 /** The kit appends /api/v1/...; the base is the origin (empty = same origin). */
 function apiOrigin(): string {
@@ -41,7 +42,7 @@ let gateSource: ReturnType<typeof createGateSource> | undefined
 
 /** Same cookie fetch as the escalations inbox; GateCardView/GateForm decide through it. */
 export function createRecipeGateSource() {
-  gateSource ??= createGateSource({ baseUrl: apiOrigin(), fetch: cookieFetch })
+  gateSource ??= createGateSource({ baseUrl: apiOrigin(), fetch: (input, init) => cookieFetch(input, withGuidanceNote(init)) })
   return gateSource
 }
 
