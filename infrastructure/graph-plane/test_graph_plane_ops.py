@@ -1,4 +1,5 @@
 """ENC-TSK-T83-0D / ENC-TSK-T85-0A: the plane scripts, against fakes (no AWS, no engine)."""
+import datetime
 import gzip
 import io
 import json
@@ -1422,6 +1423,57 @@ class EnsureOrdinaryIndexesTests(unittest.TestCase):  # NOT the name of the vect
             if cypher.startswith("MATCH (n:") and "RETURN count(n) AS c" in cypher:
                 return [{"c": 1}]
             raise AssertionError(cypher)
+
+    # ENC-TSK-T87-1D: the Neo4j side of ensure-indexes is the document the gamma backup function wrote; absent or foreign is reported, never an error
+    NEO_NOW = datetime.datetime(2026, 12, 26, 6, 0, 0, tzinfo=datetime.timezone.utc)
+
+    @staticmethod
+    def _neo_doc(at="2026-12-26T04:21:00Z", apply=False, online=False, env="gamma", engine="neo4j"):
+        targets = [{"label": l, "property": p, "before": "missing", "after": "exists:ONLINE" if online else "missing", "created": online}
+                   for l, p in (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                                ("Lesson", "record_id"), ("Document", "record_id"), ("Project", "project_id"))]
+        return {"mode": "ensure_indexes", "engine": engine, "env": env, "apply": apply, "at": at, "targets": targets, "created": [], "all_online": online}
+
+    class _S3Doc:
+        def __init__(self, doc=None, boom=None):
+            self.doc, self.boom, self.keys = doc, boom, []
+
+        def get_object(self, Bucket, Key):
+            self.keys.append(Key)
+            if self.boom:
+                raise self.boom
+            return {"Body": io.BytesIO(json.dumps(self.doc).encode())}
+
+    def test_neo4j_index_document_is_read_from_the_backup_prefix_and_judged(self):
+        s3 = self._S3Doc(self._neo_doc())
+        got = ops.read_neo4j_index_doc(s3, "b", "neo4j-backups/gamma/", now=self.NEO_NOW)
+        self.assertEqual(s3.keys, ["neo4j-backups/gamma/ensure-indexes/latest.json"])
+        self.assertTrue(got["available"]) 
+        self.assertFalse(got["stale"])
+        self.assertFalse(got["all_online"])
+        self.assertEqual(len(got["targets"]), 7)
+        self.assertTrue(ops.read_neo4j_index_doc(self._S3Doc(self._neo_doc(at="2026-12-24T04:21:00Z")), "b", "p/", now=self.NEO_NOW)["stale"])
+        for bad in (self._S3Doc(boom=RuntimeError("NoSuchKey")), self._S3Doc(self._neo_doc(env="production")), self._S3Doc(self._neo_doc(engine="falkordb")),
+                    self._S3Doc({"mode": "ensure_indexes", "engine": "neo4j", "env": "gamma", "targets": [], "at": "not a time"})):
+            self.assertFalse(ops.read_neo4j_index_doc(bad, "b", "p/", now=self.NEO_NOW)["available"])
+
+    def test_neo4j_lookup_indexes_are_required_only_once_the_function_applied_them(self):
+        ft = _FakeTime()
+        absent = ops.ensure_indexes(self._E(), self.SHAPES)                                   # default: not read, reported, nothing required
+        self.assertEqual(absent["neo4j"]["available"], False)
+        self.assertEqual(absent["neo4j_lookup_indexes_online"], {"required": False, "ok": False})
+        listed = ops.read_neo4j_index_doc(self._S3Doc(self._neo_doc()), "b", "p/", now=self.NEO_NOW)
+        ev = ops.ensure_indexes(self._E(), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock, neo4j_doc=listed)
+        self.assertEqual(ev["neo4j_lookup_indexes_online"], {"required": False, "ok": False})
+        self.assertTrue(ev["passed"])                                                         # a listing alone never fails the FalkorDB side
+        applied_red = ops.read_neo4j_index_doc(self._S3Doc(self._neo_doc(apply=True, online=False)), "b", "p/", now=self.NEO_NOW)
+        ev = ops.ensure_indexes(self._E(), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock, neo4j_doc=applied_red)
+        self.assertEqual(ev["neo4j_lookup_indexes_online"], {"required": True, "ok": False})
+        self.assertFalse(ev["passed"])
+        applied_ok = ops.read_neo4j_index_doc(self._S3Doc(self._neo_doc(apply=True, online=True)), "b", "p/", now=self.NEO_NOW)
+        ev = ops.ensure_indexes(self._E(), self.SHAPES, apply=True, sleep=ft.sleep, clock=ft.clock, neo4j_doc=applied_ok)
+        self.assertEqual(ev["neo4j_lookup_indexes_online"], {"required": True, "ok": True})
+        self.assertTrue(ev["passed"])
 
     def test_one_merged_row_per_label_each_function_judges_its_own_property(self):
         row = {"label": "Task", "properties": ["embedding", "record_id"],

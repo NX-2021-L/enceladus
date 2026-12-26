@@ -4933,9 +4933,36 @@ def vector_option_section(fn: "GraphFunction", set_name: str, options: Dict[str,
     return out
 
 
+# ENC-TSK-T87-1D: the gamma backup function's ensure_indexes mode writes the Neo4j lookup indexes' before and after states to the backup prefix; this
+# job holds no right to invoke it and only reads that document.
+NEO4J_INDEX_DOC = "ensure-indexes/latest.json"
+NEO4J_INDEX_MAX_AGE_H = 30
+
+
+def read_neo4j_index_doc(s3: Any, bucket: str, prefix: str, now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
+    """The Neo4j side of ensure-indexes, read from S3. An absent, unreadable or foreign document is reported as not available, never as an error:
+    the FalkorDB side of the command does not depend on it."""
+    key = prefix.rstrip("/") + "/" + NEO4J_INDEX_DOC
+    try:
+        doc = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "key": key, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    if doc.get("engine") != "neo4j" or doc.get("env") != "gamma" or doc.get("mode") != "ensure_indexes" or not isinstance(doc.get("targets"), list):
+        return {"available": False, "key": key, "reason": "the document is not the gamma Neo4j ensure_indexes result"}
+    try:
+        when = datetime.datetime.strptime(doc["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        age_h = round(((now or datetime.datetime.now(datetime.timezone.utc)) - when).total_seconds() / 3600, 2)
+    except Exception:  # noqa: BLE001
+        return {"available": False, "key": key, "reason": "the document has no readable time"}
+    targets = [{"label": t.get("label"), "property": t.get("property"), "before": t.get("before"), "after": t.get("after"), "created": bool(t.get("created"))} for t in doc["targets"]]
+    return {"available": True, "key": key, "at": doc["at"], "age_h": age_h, "stale": age_h > NEO4J_INDEX_MAX_AGE_H, "apply": bool(doc.get("apply")),
+            "all_online": bool(doc.get("all_online")), "targets": targets, "created": list(doc.get("created") or [])}
+
+
 def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_summary: Optional[Dict[str, Any]] = None,
                    apply: bool = False, wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
-                   clock: Callable[[], float] = time.monotonic, vector_set: Optional[Tuple[str, Dict[str, int]]] = None) -> Dict[str, Any]:
+                   clock: Callable[[], float] = time.monotonic, vector_set: Optional[Tuple[str, Dict[str, int]]] = None,
+                   neo4j_doc: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
     exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
     timed before and after, when the graph holds data.
@@ -4968,6 +4995,10 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
         ev["timing_before"] = None
     missing = [k for k in sorted(wanted) if _covers(before_rows, k[0], k[1]) is None]
     ev["missing_before"] = [{"label": k[0], "property": k[1]} for k in missing]
+    ev["neo4j"] = neo4j_doc if neo4j_doc is not None else {"available": False, "reason": "not read"}
+    # the Neo4j lookup indexes: required only once the function's own run applied them (apply true in its document); until then the states are reported
+    ev["neo4j_lookup_indexes_online"] = {"required": bool(ev["neo4j"].get("available") and ev["neo4j"].get("apply")),
+                                         "ok": bool(ev["neo4j"].get("available") and ev["neo4j"].get("all_online") and not ev["neo4j"].get("stale"))}
     if vector_set is not None:
         try:
             ev["vector"] = vector_option_section(fn, vector_set[0], vector_set[1], False)
@@ -5005,7 +5036,8 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
     ev["waited_s"] = waited["waited_s"]
     if probe_key:
         ev["timing_after"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
-    ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted))
+    ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted)
+                    and (not ev["neo4j_lookup_indexes_online"]["required"] or ev["neo4j_lookup_indexes_online"]["ok"]))
     if vector_set is not None:      # ENC-TSK-T87-1F: last, because an ordinary index on a label can set its vector row back under construction
         try:
             ev["vector"] = vector_option_section(fn, vector_set[0], vector_set[1], True)
@@ -5668,11 +5700,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             golden = os.path.join(os.path.dirname(os.path.abspath(__file__)), GOLDEN_REL)
             summary = None
+            neo4j_doc = None  # --golden-only reads nothing from S3 (an explicit choice), the Neo4j side included
             if not a.golden_only:
                 import boto3
 
                 summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
-            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply, vector_set=vset)
+                neo4j_doc = read_neo4j_index_doc(boto3.client("s3"), a.bucket, a.prefix)
+            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply, vector_set=vset, neo4j_doc=neo4j_doc)
             evidence["run_id"] = run_id
         elif a.cmd == "repair-from-export":
             if a.apply:
