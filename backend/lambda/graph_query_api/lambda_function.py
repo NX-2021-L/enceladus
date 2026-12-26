@@ -32,6 +32,7 @@ Environment variables:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import logging
@@ -45,6 +46,7 @@ from urllib.parse import parse_qs
 
 import corroboration
 import graph_repo as _graph_repo  # ENC-TSK-T83-0A: the one graph adapter factory
+import keyword_scorer as _keyword_scorer  # ENC-TSK-T83-0I: in-process BM25F for engines without fulltext
 import dedup_convergence
 import energy_function
 import inproc_ppr
@@ -154,13 +156,8 @@ GRAPH_FALLBACK_DEFAULT_WEIGHT = 0.40
 
 # Per-label HNSW index name template (matches B90 migration 001).
 LABEL_VECTOR_INDEXES: Dict[str, str] = {
-    "Task": "governed_task_embedding",
-    "Issue": "governed_issue_embedding",
-    "Feature": "governed_feature_embedding",
-    "Plan": "governed_plan_embedding",
-    "Lesson": "governed_lesson_embedding",
-    "Document": "governed_document_embedding",
-}
+    label: name for (label, _prop), name in _graph_repo.VECTOR_INDEXES.items()
+}  # ENC-TSK-T83 amendment A3: the one mapping lives in graph_repo.VECTOR_INDEXES
 
 # FSRS-6 retrieval-invisible threshold for Lesson records (B62 scope item #4).
 # Lessons with stability S < T3 are suppressed from default context unless the
@@ -444,9 +441,24 @@ def _get_neo4j_credentials() -> Dict[str, str]:
     return json.loads(resp["SecretString"])
 
 
+def _function_engine_stage() -> bool:
+    """True only for the stage falkordb with FALKORDB_FUNCTION_NAME set (ENC-TSK-T87-0F). The stages neo4j and dual-write
+    (and any unset value) are False, so nothing below changes for them."""
+    return _graph_repo.function_engine_stage()
+
+
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        if _function_engine_stage():
+            # ENC-TSK-T87-0F: stage falkordb with the in-network function named by the settings: the reader runs on
+            # FalkorDB through the function; no neo4j package, no Neo4j secret, no connection pool.
+            try:
+                _neo4j_driver = _graph_repo.open_repository({}).driver
+                return _neo4j_driver
+            except Exception:
+                logger.exception("[ERROR] Failed to initialize the function engine")
+                return None
         try:
             _graph_repo.require_driver()
         except ImportError:
@@ -862,6 +874,87 @@ _ALLOWED_EDGE_TYPES = frozenset({
 })
 
 
+NODE_ANSWER_MAX_BYTES = 4_500_000   # ENC-TSK-T87-0P: below the 6 MB a Lambda answer may carry
+NODE_READ_MAX_SECONDS = 8.0         # the connector and ELR stop waiting at 20 s (API Gateway at 30 s): the nodes are read until this much time has passed;
+                                    # a chunk of 200 nodes takes up to about 2.7 s (the function's slowest calls), so the reading ends within about 11 s
+_NODE_FETCH_CHUNK = 200            # nodes per function reply: 200 x (embedding 5.6 KB + text 3 KB) stays under 2 MB
+
+
+# ENC-TSK-T87-2A: BOTH release orders are safe. A new function with an old caller (no field): the reply is what it always was. A new caller with an old
+# function (the field is unknown and ignored): the reply still carries the embedding and the answer is the same, only the wire is as big as before.
+# Here graph_query_api goes first (its merge releases it); the graph function follows by Graph Plane Deploy.
+_NODE_READ_OMIT = ("embedding",)
+
+
+class _LazyNodes:
+    """Nodes of a function-backed engine by engine id, read a chunk at a time and only when the answer being built asks for the next
+    one: when the answer is full (size) or the time is up, no further chunk is requested. ``ids`` is the order in which the answer
+    is built. The first chunk is always read; after that the time is checked before every chunk (``timed_out``)."""
+
+    def __init__(self, engine, ids: List[Any], max_seconds: Optional[float] = None) -> None:
+        import time as _time
+        self._engine = engine
+        self._ids = list(dict.fromkeys(ids))
+        self._pos = 0
+        self._cache: Dict[Any, Any] = {}
+        self._clock = _time.monotonic
+        self._deadline = self._clock() + (NODE_READ_MAX_SECONDS if max_seconds is None else max_seconds)
+        self.timed_out = False
+        self.chunks = 0
+
+    def get(self, ident: Any) -> Any:
+        while ident not in self._cache and self._pos < len(self._ids) and not self.timed_out:
+            if self.chunks and self._clock() >= self._deadline:
+                self.timed_out = True
+                break
+            chunk = self._ids[self._pos:self._pos + _NODE_FETCH_CHUNK]
+            self._pos += len(chunk)
+            self.chunks += 1
+            # ENC-TSK-T87-2A: these nodes go through _node_to_dict, which drops the embedding: the function leaves it out of the reply
+            # (a FunctionEngine only; any other engine, and a function that does not know the field, still answer as before)
+            _omit = self._engine.omitting(*_NODE_READ_OMIT) if isinstance(self._engine, _graph_repo.FunctionEngine) else contextlib.nullcontext()
+            with _omit:
+                _rows = self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True)
+            for r in _rows:
+                self._cache[r["nid"]] = r["n"]
+            for i in chunk:                                     # an id of a chunk that was read is read, also when its node is gone
+                self._cache.setdefault(i, None)
+        return self._cache.get(ident)
+
+
+def _FORMS():
+    import falkordb_forms as _fforms
+    return _fforms
+
+
+def _nodes_within_budget(order: List[Any], lazy: "_LazyNodes") -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """_node_to_dict of each node, in ``order``, until their JSON reaches NODE_ANSWER_MAX_BYTES ("size") or the time of the reads is up
+    ("time"); the rest is neither read nor returned."""
+    nodes: List[Dict[str, Any]] = []
+    used = 0
+    for ident in order:
+        raw = lazy.get(ident)
+        if raw is None:
+            if lazy.timed_out:
+                return nodes, "time"
+            continue                                            # the node was deleted since the walk
+        nd = _node_to_dict(raw)
+        used += len(json.dumps(nd, default=str))
+        if used > NODE_ANSWER_MAX_BYTES:
+            return nodes, "size"
+        nodes.append(nd)
+    return nodes, None
+
+
+def _mark_limit_cut(out: Dict[str, Any], cap: int, what: str = "") -> None:
+    """ENC-TSK-T87-1Z: a fixed cap cut the answer and more really exists (the caller read one row past the cap): say so, with the cap.
+    Fields only added; nothing the answer already carried changes."""
+    out["truncated"] = True
+    out["truncated_by"] = "limit"
+    out["limit"] = cap
+    out["summary"] = str(out.get("summary", "")) + f" (truncated: {what}more exists past the limit of {cap})"
+
+
 def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
     """Walk edge hierarchy from a record_id. Supports configurable edge_type (default CHILD_OF)."""
     record_id = params.get("record_id", "")
@@ -901,17 +994,48 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
             "RETURN DISTINCT n"
         )
 
-    with driver.session() as session:
-        result = session.run(cypher, record_id=record_id, project_id=project_id)
-        nodes = [_node_to_dict(rec["n"]) for rec in result]
+    # ENC-TSK-T87-0O/0P: on the function-backed engine the walk has an explicit limit one row below the engine's (a result at the limit
+    # raises there, and the engine would cut it silently), and the reply says when the limit was reached. Each node of a function reply
+    # carries its 256-float embedding (3 to 5 KB) that _node_to_dict drops afterwards, so the nodes are not returned by the walk: it
+    # returns their engine ids, and the nodes are read in chunks, only as far as the answer is built (_LazyNodes). Neo4j: statement and reply unchanged.
+    _trav_limit: Optional[int] = None
+    _trav_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    truncated_by: Optional[str] = None
+    if _trav_fe is not None:
+        _trav_cap = _trav_fe.result_cap()
+        if _trav_cap:
+            _trav_limit = _trav_cap - 1
+        cypher = _FORMS().traversal_ids_cypher(cypher, limited=bool(_trav_limit))
+        _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
+        if _trav_limit is not None:
+            _trav_params["limit"] = _trav_limit
+        ids = [r["nid"] for r in _trav_fe.query(cypher, _trav_params, read_only=True)]
+        nodes, truncated_by = _nodes_within_budget(ids, _LazyNodes(_trav_fe, ids))
+        if _trav_limit is not None and len(ids) >= _trav_limit:
+            truncated_by = truncated_by or "limit"
+    else:
+        with _graph_repo.as_repository(driver).session() as session:
+            result = session.run(cypher, record_id=record_id, project_id=project_id)
+            nodes = [_node_to_dict(rec["n"]) for rec in result]
 
-    return {
+    out = {
         "nodes": nodes,
         "edges": [],
         "paths": [],
         "summary": f"Traversal ({direction}, {edge_type}) from {record_id}, depth {depth}: {len(nodes)} nodes",
         "query_cypher": cypher,
     }
+    if truncated_by == "limit":
+        out["truncated"] = True
+        out["truncated_by"] = "limit"        # ENC-TSK-T87-1Z: the handler passes it on now
+        out["limit"] = _trav_limit
+        out["summary"] += f" (truncated at {_trav_limit})"
+    elif truncated_by in ("size", "time"):
+        out["truncated"] = True
+        out["truncated_by"] = truncated_by
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow depth or edge type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow depth or edge type)")
+    return out
 
 
 def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
@@ -990,13 +1114,25 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
         "LIMIT $limit"
     )
 
+    # ENC-TSK-T85-0L: FalkorDB rejects the statement above (a path value inside collect, run 51556532668). Any engine other
+    # than neo4j takes the named-path form; with the engine at neo4j the statement above is sent byte for byte.
+    if getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") != "neo4j":
+        import falkordb_forms as _fforms
+
+        cypher = _fforms.neighbors_cypher(left, right, "|".join(types) if edge_types_param else None, depth,
+                                          float(min_weight) if min_weight else None)
+
     nodes = []
     edges = []
     seen_ids: set = set()
     seen_edges: set = set()
-    with driver.session() as session:
-        result = session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS)
-        for rec in result:
+    _nb_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    with (_nb_fe.omitting(*_NODE_READ_OMIT) if _nb_fe is not None else contextlib.nullcontext()), \
+            _graph_repo.as_repository(driver).session() as session:
+        # ENC-TSK-T87-1Z: one row past the cap is read (the statement text is unchanged, only the parameter) so a cut is known, not guessed
+        _rows = list(session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS + 1))
+        _neighbors_cut = len(_rows) > MAX_RESULTS
+        for rec in _rows[:MAX_RESULTS]:
             start_node = rec.get("start")
             if start_node is not None:
                 snd = _compact_neighbor_node(_node_to_dict(start_node))
@@ -1018,13 +1154,42 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
                         edges.append(e)
                         seen_edges.add(canon)
 
-    return {
+    out = {
         "nodes": nodes,
         "edges": edges,
         "paths": [],
         "summary": f"Neighbors of {record_id}, depth {depth}: {len(nodes)} nodes, {len(edges)} edges",
         "query_cypher": cypher,
     }
+    if _neighbors_cut:
+        _mark_limit_cut(out, MAX_RESULTS, "neighbors: ")
+    return out
+
+
+_PATH_ALLOWLIST_CACHE: Dict[str, List[str]] = {}
+
+
+def _path_edge_allowlist(repo) -> List[str]:
+    """Relationship types a Project-avoiding path may use (engines without an in-search path
+    predicate). Cached per container. Raises when the live graph has a Project edge type this
+    code does not know, so a new Project-touching type fails loudly instead of leaking Project
+    hubs into paths (ENC-TSK-T83 contract amendment A2)."""
+    cached = _PATH_ALLOWLIST_CACHE.get(getattr(repo, "engine_name", "?"))
+    if cached is not None:
+        return cached
+    known = list(_graph_repo.PROJECT_EDGE_TYPES)
+    unexpected = [r.get("t") for r in repo.query(
+        "MATCH (:Project)-[r]-() WHERE NOT type(r) IN $known RETURN DISTINCT type(r) AS t LIMIT 5",
+        known=known)]
+    if unexpected:
+        raise RuntimeError(f"relationship types touching Project not in PROJECT_EDGE_TYPES: {unexpected}")
+    types = [r["relationshipType"] for r in repo.query(
+        "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")]
+    allowed = sorted(t for t in types if t not in known)
+    if not allowed:
+        raise RuntimeError("no relationship types available for path search")
+    _PATH_ALLOWLIST_CACHE[getattr(repo, "engine_name", "?")] = allowed
+    return allowed
 
 
 def _query_path(driver, project_id: str, params: Dict) -> Dict:
@@ -1035,23 +1200,45 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
         return {"error": "from_record_id and to_record_id required for path search"}
     max_depth = min(int(params.get("depth", 5)), MAX_DEPTH)
 
-    cypher = (
-        f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
-        "WHERE a.record_id = $from_id AND a.project_id = $project_id "
-        "AND b.record_id = $to_id AND b.project_id = $project_id "
-        "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
-        "RETURN path"
-    )
+    _repo = _graph_repo.as_repository(driver)
+    if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+        # Aura keeps the in-search path predicate: the shortest path that avoids Project hubs.
+        cypher = (
+            f"MATCH (a), (b), path = shortestPath((a)-[*..{max_depth}]-(b)) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            "AND NONE(n IN nodes(path) WHERE 'Project' IN labels(n)) "
+            "RETURN path"
+        )
+    else:
+        # ENC-TSK-T83-0D / contract amendment A2: shortestPath bound in a WITH clause over every
+        # relationship type except those that touch a Project node (exact, ~50 ms on FalkorDB;
+        # shortest-then-filter is wrong on a third of pairs, a bounded variable-length match times out).
+        try:
+            allowed = _path_edge_allowlist(_repo)
+        except _graph_repo.GraphEngineBusy:
+            raise      # ENC-TSK-T87-1S: a full queue is not "path search unavailable"
+        except RuntimeError as exc:
+            logger.error("[ERROR] path search allowlist: %s", exc)
+            return {"error": f"path search unavailable: {exc}"}
+        cypher = (
+            "MATCH (a), (b) "
+            "WHERE a.record_id = $from_id AND a.project_id = $project_id "
+            "AND b.record_id = $to_id AND b.project_id = $project_id "
+            f"WITH a, b, shortestPath((a)-[:{'|'.join(allowed)}*..{max_depth}]-(b)) AS path "
+            "WHERE path IS NOT NULL "
+            "RETURN path"
+        )
 
     paths = []
     nodes = []
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, from_id=from_id, to_id=to_id, project_id=project_id)
         for rec in result:
             path = rec["path"]
             path_nodes = [_node_to_dict(n) for n in path.nodes]
             path_rels = [
-                {"type": type(r).__name__, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
+                {"type": r.type, "start": r.start_node["record_id"], "end": r.end_node["record_id"]}
                 for r in path.relationships
             ]
             paths.append({"nodes": path_nodes, "relationships": path_rels})
@@ -1110,31 +1297,79 @@ def _query_keyword(driver, project_id: str, params: Dict) -> Dict:
 
     nodes = []
     seen = set()
-    with driver.session() as session:
-        result = session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS)
-        for rec in result:
-            main_node = _node_to_dict(rec["n"])
-            rid = main_node.get("record_id", "")
-            if rid not in seen:
-                main_node["_match"] = True
-                nodes.append(main_node)
-                seen.add(rid)
-            for neighbor in rec.get("neighbors", []):
-                if neighbor is not None:
-                    nd = _node_to_dict(neighbor)
-                    nrid = nd.get("record_id", "")
-                    if nrid and nrid not in seen:
-                        nodes.append(nd)
-                        seen.add(nrid)
+    truncated_by: Optional[str] = None
+    _kw_cut = False
+    _kw_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    if _kw_fe is not None:
+        # ENC-TSK-T87-0P: the matches and ALL their neighbours (a hub has hundreds) would each carry a 256-float embedding in the function's
+        # reply: the statement returns engine ids and the nodes are read in chunks; the answer stops at its size budget and says so.
+        cypher = _FORMS().keyword_ids_cypher(cypher)
+        rows = _kw_fe.query(cypher, {"project_id": project_id, "search_query": search_query, "limit": MAX_RESULTS + 1}, read_only=True)
+        if len(rows) > MAX_RESULTS:      # ENC-TSK-T87-1Z: one match past the cap was read
+            _kw_cut = True
+            rows = rows[:MAX_RESULTS]
+        order: List[Tuple[Any, bool]] = []
+        for row in rows:
+            order.append((row["nid"], True))
+            order.extend((i, False) for i in (row.get("nbrs") or []) if i is not None)
+        lazy = _LazyNodes(_kw_fe, [i for i, _ in order])           # read in the order the answer is built, a chunk at a time
+        used = 0
+        for ident, is_match in order:
+            raw = lazy.get(ident)
+            if raw is None:
+                if lazy.timed_out:
+                    truncated_by = "time"
+                    break
+                continue                                            # deleted since the statement
+            nd = _node_to_dict(raw)
+            nrid = nd.get("record_id", "")
+            if nrid in seen or (not is_match and not nrid):         # as the Neo4j loop: a match is kept once, a neighbour needs an id
+                continue
+            used += len(json.dumps(nd, default=str))
+            if used > NODE_ANSWER_MAX_BYTES:
+                truncated_by = "size"
+                break
+            if is_match:
+                nd["_match"] = True
+            nodes.append(nd)
+            seen.add(nrid)
+    else:
+        with _graph_repo.as_repository(driver).session() as session:
+            result = list(session.run(cypher, project_id=project_id, search_query=search_query, limit=MAX_RESULTS + 1))
+            if len(result) > MAX_RESULTS:    # ENC-TSK-T87-1Z: one match past the cap was read
+                _kw_cut = True
+                result = result[:MAX_RESULTS]
+            for rec in result:
+                main_node = _node_to_dict(rec["n"])
+                rid = main_node.get("record_id", "")
+                if rid not in seen:
+                    main_node["_match"] = True
+                    nodes.append(main_node)
+                    seen.add(rid)
+                for neighbor in rec.get("neighbors", []):
+                    if neighbor is not None:
+                        nd = _node_to_dict(neighbor)
+                        nrid = nd.get("record_id", "")
+                        if nrid and nrid not in seen:
+                            nodes.append(nd)
+                            seen.add(nrid)
 
     matched = sum(1 for n in nodes if n.get("_match"))
-    return {
+    out = {
         "nodes": nodes,
         "edges": [],
         "paths": [],
         "summary": f"Keyword '{search_query}': {matched} matches, {len(nodes)} total nodes (with neighbors)",
         "query_cypher": cypher,
     }
+    if truncated_by:
+        out["truncated"] = True
+        out["truncated_by"] = truncated_by
+        out["summary"] += (f" (truncated: the answer reached {NODE_ANSWER_MAX_BYTES} bytes; narrow the query or record_type)" if truncated_by == "size"
+                           else f" (truncated: reading the nodes took {NODE_READ_MAX_SECONDS} s; narrow the query or record_type)")
+    elif _kw_cut:
+        _mark_limit_cut(out, MAX_RESULTS, "matches: ")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1169,6 +1404,7 @@ def _b64_array(arr, np_dtype: str) -> str:
 
 LAPLACIAN_BFS_MAX_HOPS = 64
 LAPLACIAN_BFS_MAX_VISITED = 50000
+LAPLACIAN_HOP_PAGE = 2000   # ENC-TSK-T87-0O: distinct neighbour ids per statement on the function engine
 
 
 def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Optional[Dict]:
@@ -1192,6 +1428,7 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "WHERE n.project_id = $project_id AND m.project_id = $project_id "
         "AND coalesce(n.is_placeholder, false) = false "
         "AND coalesce(m.is_placeholder, false) = false "
+        "AND n.record_id IS NOT NULL "  # ENC-TSK-T85-0D: a node without one (Project) cannot seed the walk
         "RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1"
     )
     hop_cypher = (
@@ -1201,7 +1438,23 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "AND coalesce(b.is_placeholder, false) = false "
         "RETURN DISTINCT b.record_id AS nbr"
     )
-    with driver.session() as session:
+    # ENC-TSK-T87-0O: on the function-backed engine one hop is read a page of distinct neighbour ids at a time (keyset on the id: the
+    # DISTINCT values are unique), so a hop never reaches the engine's row limit. Neo4j: the statement above, unchanged.
+    _hop_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    _hop_page = 0
+    if _hop_fe is not None:
+        import falkordb_forms as _fforms
+        seed_cypher = _fforms.LAPLACIAN_SEED_CYPHER   # ENC-TSK-T87-1G: the relationship named and counted; Neo4j keeps the text above
+        _hop_cap = _hop_fe.result_cap()
+        _hop_page = min(LAPLACIAN_HOP_PAGE, _hop_cap - 1) if _hop_cap else LAPLACIAN_HOP_PAGE
+        hop_page_cypher = (
+            "MATCH (a)-[]-(b) "
+            "WHERE a.project_id = $project_id AND b.project_id = $project_id "
+            "AND a.record_id IN $frontier "
+            "AND coalesce(b.is_placeholder, false) = false AND b.record_id > $after "
+            "RETURN DISTINCT b.record_id AS nbr ORDER BY nbr LIMIT $page"
+        )
+    with _graph_repo.as_repository(driver).session() as session:
         seed = None
         for rec in session.run(seed_cypher, project_id=project_id):
             seed = rec.get("seed")
@@ -1215,7 +1468,13 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
             if not frontier or len(seen) >= LAPLACIAN_BFS_MAX_VISITED:
                 break
             found = set()
-            for rec in session.run(hop_cypher, project_id=project_id, frontier=frontier):
+            if _hop_fe is not None:
+                hop_rows: Any = (r for batch in _graph_repo.paged_rows(
+                    _hop_fe, hop_page_cypher, {"project_id": project_id, "frontier": frontier, "page": _hop_page},
+                    cursor_param="after", cursor_column="nbr", page_size=_hop_page, start="") for r in batch)
+            else:
+                hop_rows = session.run(hop_cypher, project_id=project_id, frontier=frontier)
+            for rec in hop_rows:
                 nbr = rec.get("nbr")
                 if nbr and nbr not in seen:
                     found.add(nbr)
@@ -1229,6 +1488,9 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
         "component_size": component_size,
         "component_coverage": round(len(ids) / component_size, 6) if component_size else 0.0,
         "query_cypher": f"{seed_cypher} ;; {hop_cypher}",
+        # ENC-TSK-T87-1Z: the component is walked whole (its size is at hand), so a cut at the limit is known, not guessed
+        "limit_cut": component_size > len(ids),
+        "limit": limit,
     }
 
 
@@ -1263,7 +1525,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "AND coalesce(n.is_placeholder, false) = false "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "ids": explicit_ids, "limit": limit}
+        run_params = {"project_id": project_id, "ids": explicit_ids, "limit": limit + 1}
     elif vertex_set_query:
         cypher = (
             "MATCH (n) "
@@ -1273,7 +1535,7 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "OR n.record_id CONTAINS toUpper($q)) "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "q": vertex_set_query, "limit": limit}
+        run_params = {"project_id": project_id, "q": vertex_set_query, "limit": limit + 1}
     else:
         # ENC-TSK-R80-0J: default selection samples the giant component (BFS),
         # not the alphabetically-first ids. If no seed resolves, fall back to the
@@ -1289,12 +1551,14 @@ def _laplacian_select_vertices(driver, project_id: str, params: Dict) -> Dict:
             "AND (n)-[]-() "
             "RETURN DISTINCT n.record_id AS rid ORDER BY rid LIMIT $limit"
         )
-        run_params = {"project_id": project_id, "limit": limit}
+        run_params = {"project_id": project_id, "limit": limit + 1}
 
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(cypher, **run_params)
         ids = [rec["rid"] for rec in result if rec.get("rid")]
-    return {"ids": ids, "query_cypher": cypher, "sampling": "explicit_or_filtered"}
+    # ENC-TSK-T87-1Z: one id past the limit was read (statement text unchanged, only the parameter)
+    limit_cut = len(ids) > limit
+    return {"ids": ids[:limit], "query_cypher": cypher, "sampling": "explicit_or_filtered", "limit_cut": limit_cut, "limit": limit}
 
 
 def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
@@ -1361,7 +1625,7 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
         edge_run = {"project_id": project_id, "ids": ids}
 
     pairs: set = set()  # unordered {(i, j) : i < j} — binary, undirected adjacency
-    with driver.session() as session:
+    with _graph_repo.as_repository(driver).session() as session:
         result = session.run(edge_cypher, **edge_run)
         for rec in result:
             s, t = rec.get("s"), rec.get("t")
@@ -1443,7 +1707,7 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
     }
 
     lambda0 = eigenvalues[0] if eigenvalues else float("nan")
-    return {
+    _lap_out = {
         "nodes": [],
         "edges": [],
         "paths": [],
@@ -1478,6 +1742,9 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
         ),
         "query_cypher": f"{selection['query_cypher']} ;; {edge_cypher}",
     }
+    if selection.get("limit_cut"):
+        _mark_limit_cut(_lap_out, int(selection.get("limit") or LAPLACIAN_MAX_VERTICES), "vertices: ")
+    return _lap_out
 
 
 # ---------------------------------------------------------------------------
@@ -1495,6 +1762,24 @@ def _query_laplacian(driver, project_id: str, params: Dict) -> Dict:
 # unless include_below_threshold=true is passed.
 
 
+def _gds_repo(driver):
+    """The repository for a graph-data-science call, or None when the engine refuses GDS
+    (FalkorDB). Callers degrade exactly as they do when the plugin is absent (ENC-TSK-T83-0E)."""
+    repo = _graph_repo.as_repository(driver)
+    try:
+        repo.require_gds()
+    except _graph_repo.refusals("UnsupportedOnEngine"):   # ENC-TSK-T87-1P: the layer's own class of this refusal too
+        return None
+    return repo
+
+
+def _gds_skipped_on_engine(driver) -> Optional[str]:
+    """ENC-TSK-T85-0K: why the GDS arms of the graph signal are not tried, when the reason is the ENGINE: the GDS procedures do not exist
+    on FalkorDB, so nothing is sent (see _gds_repo) and the answer must SAY so rather than look like an empty or failed signal.
+    None for Neo4j, where the answer stays byte for byte what it was."""
+    return None if _gds_repo(driver) is not None else "skipped: gds_unsupported_on_engine"
+
+
 def _check_gds_available(driver) -> bool:
     """Probe gamma AuraDB for the GDS plugin. Cached for 5 minutes.
 
@@ -1502,6 +1787,9 @@ def _check_gds_available(driver) -> bool:
     """
     if _GDS_HARD_DISABLED:
         return False  # ENC-ISS-465/J41: force cypher_fallback; never create an AGA session
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return False
     import time as _time
     now = _time.time()
     if (
@@ -1512,7 +1800,7 @@ def _check_gds_available(driver) -> bool:
 
     available = False
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             session.run("CALL gds.list() YIELD name RETURN name LIMIT 1").consume()
         available = True
     except Exception as exc:
@@ -1563,13 +1851,12 @@ def _normalize_embedding(value: Any) -> Optional[List[float]]:
 def _read_anchor_embedding(driver, project_id: str, anchor_record_id: str):
     """One Cypher read: (stored embedding | None, record-derived query text)."""
     try:
-        with driver.session() as session:
-            rec = session.run(
-                "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
-                "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
-                rid=anchor_record_id,
-                project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            "MATCH (a) WHERE a.record_id = $rid AND a.project_id = $project_id "
+            "RETURN a.embedding AS embedding, a.title AS title, a.intent AS intent LIMIT 1",
+            rid=anchor_record_id,
+            project_id=project_id,
+        )
         if rec is None:
             return None, ""
         title, intent = rec.get("title"), rec.get("intent")
@@ -1577,6 +1864,8 @@ def _read_anchor_embedding(driver, project_id: str, anchor_record_id: str):
         if isinstance(title, str):
             derived = " ".join(f"{title} {intent if isinstance(intent, str) else ''}".split())[:300].strip()
         return _normalize_embedding(rec.get("embedding")), derived
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: a full engine queue is not "no embedding": no silent change of the query vector
     except Exception:
         logger.warning("[WARNING] anchor embedding read failed for %s", anchor_record_id, exc_info=True)
         return None, ""
@@ -1631,34 +1920,21 @@ def _hybrid_vector_ranks(
     # not thread-safe, the driver is). Results are merged in the original label order, so
     # dedup (highest score wins, first label wins ties) and ranking match the sequential
     # implementation exactly. A failing label degrades only that label.
-    cypher = (
-        "CALL db.index.vector.queryNodes($index_name, $k, $query_embedding) "
-        "YIELD node, score "
-        "WHERE node.project_id = $project_id "
-        # ENC-TSK-I07 (Dedup P3): exclude superseded duplicates from the vector
-        # recall signal so a twin no longer competes with its canonical - the
-        # central precision@1 fix (DOC-DF651F07D5C2 section 3).
-        "AND node.superseded_by IS NULL "
-        "RETURN node.record_id AS rid, score, labels(node) AS labels"
-    )
-
     def _query_label(label: str) -> List[Any]:
         index_name = LABEL_VECTOR_INDEXES[label]
         rows: List[Any] = []
         try:
-            with driver.session() as session:
-                result = session.run(
-                    cypher,
-                    index_name=index_name,
-                    k=k_per_label,
-                    query_embedding=query_embedding,
-                    project_id=project_id,
-                )
-                for rec in result:
-                    rid = rec.get("rid")
-                    if rid:
-                        rows.append((rid, float(rec.get("score") or 0.0)))
+            # ENC-TSK-I07 (Dedup P3): superseded twins are excluded from the vector recall signal.
+            for rec in _graph_repo.as_repository(driver).vector_search(
+                label, "embedding", query_embedding, k_per_label,
+                project_id=project_id, exclude_superseded=True,
+            ):
+                rid = rec.get("rid")
+                if rid:
+                    rows.append((rid, float(rec.get("score") or 0.0)))
         except Exception as exc:
+            if _graph_repo.is_engine_busy(exc):
+                raise      # ENC-TSK-T87-1S: not a missing label, also when the layer words it as "no vector index"
             # Index missing or unreachable - log and continue with other labels.
             logger.warning("[WARNING] vector index %s query failed: %s", index_name, exc)
             return []
@@ -1722,8 +1998,11 @@ def _hybrid_graph_ranks_gds(
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
 
     ranked: List[Dict[str, Any]] = []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection with this name.
             session.run(
                 f"CALL gds.graph.exists($name) YIELD exists "
@@ -1869,17 +2148,50 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
     Returns 0 on any failure (treated as a non-hub: the full 3-hop walk)."""
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     try:
-        with driver.session() as session:
-            rec = session.run(
-                f"MATCH (a)-[r:{edge_union}]-() "
-                f"WHERE a.record_id = $rid AND a.project_id = $project_id "
-                f"RETURN count(r) AS degree",
-                rid=anchor_record_id, project_id=project_id,
-            ).single()
+        rec = _graph_repo.as_repository(driver).query_one(
+            f"MATCH (a)-[r:{edge_union}]-() "
+            f"WHERE a.record_id = $rid AND a.project_id = $project_id "
+            f"RETURN count(r) AS degree",
+            rid=anchor_record_id, project_id=project_id,
+        )
         return int(rec["degree"]) if rec is not None else 0
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "0 = not a hub"
     except Exception:
         logger.warning("[WARNING] anchor degree precheck failed for %s", anchor_record_id, exc_info=True)
         return 0
+
+
+def _walk_fixed_enabled(driver) -> bool:
+    """ENC-TSK-T87-1W: GRAPH_WALK_FIXED (1, true, on, yes) AND an engine that is not Neo4j.
+    LEAVE OFF: gamma read-compare 51949179744 (evidence 86011da585cf4a2ab8b303855f0ea69d): 19 of 19 anchors equal but the fixed form was SLOWER on every
+    one (sum of medians 44,204 ms against 28,175 ms), so by the rule fixed before the run it stays off."""
+    if os.environ.get("GRAPH_WALK_FIXED", "").strip().lower() not in ("1", "true", "on", "yes"):
+        return False
+    return getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") != "neo4j"
+
+
+def _walk_fixed_ranks(driver, project_id: str, anchor_record_id: str, top_n: int, max_hops: int) -> List[Dict[str, Any]]:
+    """The same candidates and scores as the variable-length walk (falkordb_forms.walk_fixed_cypher: one fixed-length pattern per hop, per endpoint
+    record id the sum over its trails of (type weight x flow weight) x decay ^ length), the hops added here, then sorted by score descending (ties by
+    record id: the engine's own order for tied scores is not fixed) and cut at ``top_n``."""
+    forms = _FORMS()
+    repo = _graph_repo.as_repository(driver)
+    sums: Dict[str, float] = {}
+    try:
+        for length in range(1, int(max_hops) + 1):
+            for rec in repo.query(forms.walk_fixed_cypher(length), rid=anchor_record_id, project_id=project_id):
+                rid = rec.get("rid")
+                if not rid:
+                    continue
+                sums[rid] = sums.get(rid, 0.0) + float(rec.get("score") or 0.0)
+    except _graph_repo.GraphEngineBusy:
+        raise
+    except Exception:
+        logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
+        return []
+    ordered = sorted(sums.items(), key=lambda kv: (-kv[1], kv[0]))[:int(top_n)]
+    return [{"record_id": rid, "score": score, "rank": i} for i, (rid, score) in enumerate(ordered, start=1)]
 
 
 def _hybrid_graph_ranks_cypher_fallback(
@@ -1906,6 +2218,11 @@ def _hybrid_graph_ranks_cypher_fallback(
     if hop_info is not None:
         hop_info["hop_bound"] = max_hops
 
+    # ENC-TSK-T87-1W: with GRAPH_WALK_FIXED set (off by default) and a function-backed engine, one fixed-length aggregation per hop replaces the one
+    # variable-length match below. With the setting off, or on Neo4j, nothing below changes: not one statement.
+    if _walk_fixed_enabled(driver):
+        return _walk_fixed_ranks(driver, project_id, anchor_record_id, top_n, max_hops)
+
     # Cypher-side weight CASE for edge types.
     weight_case_parts = []
     for edge_type, weight in GRAPH_EDGE_WEIGHTS.items():
@@ -1929,19 +2246,20 @@ def _hybrid_graph_ranks_cypher_fallback(
     )
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
-            result = session.run(
-                cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
-            )
-            for idx, rec in enumerate(result, start=1):
-                rid = rec.get("rid")
-                if not rid:
-                    continue
-                ranked.append({
-                    "record_id": rid,
-                    "score": float(rec.get("score") or 0.0),
-                    "rank": idx,
-                })
+        result = _graph_repo.as_repository(driver).query(
+            cypher, rid=anchor_record_id, project_id=project_id, limit=top_n,
+        )
+        for idx, rec in enumerate(result, start=1):
+            rid = rec.get("rid")
+            if not rid:
+                continue
+            ranked.append({
+                "record_id": rid,
+                "score": float(rec.get("score") or 0.0),
+                "rank": idx,
+            })
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
         return []
@@ -1990,9 +2308,12 @@ def _hybrid_graph_ranks_gds_warm(
     graph_name = _standing_projection_name(project_id)
     if not graph_name:
         return []
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return []
     ranked: List[Dict[str, Any]] = []
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,
@@ -2092,8 +2413,11 @@ def _refresh_standing_projection(driver, project_id: str) -> Dict[str, Any]:
     )
     edge_union = "|".join(list(GRAPH_EDGE_WEIGHTS.keys()))
     result: Dict[str, Any] = {"project_id": project_id, "graph_name": graph_name}
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        return {"refreshed": False, "reason": "UNSUPPORTED_ON_ENGINE", "project_id": project_id}
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             # Drop any prior projection of this name (idempotent rebuild). Meta
             # marker nodes are excluded from the projection node set below.
             session.run(
@@ -2152,8 +2476,12 @@ def _standing_projection_status(driver, project_id: str) -> Dict[str, Any]:
     status: Dict[str, Any] = {"configured": bool(graph_name), "name": graph_name or None}
     if not graph_name:
         return status
+    _repo = _gds_repo(driver)
+    if _repo is None:
+        status.update({"exists": False, "reason": "UNSUPPORTED_ON_ENGINE"})
+        return status
     try:
-        with driver.session() as session:
+        with _repo.session() as session:
             exists_rec = session.run(
                 "CALL gds.graph.exists($name) YIELD exists RETURN exists",
                 name=graph_name,
@@ -2288,7 +2616,32 @@ def _handle_publish_graph_health(event: Dict) -> Dict[str, Any]:
         get_driver_fn=lambda: _ensure_live_driver(_get_neo4j_driver()),
         get_cloudwatch_fn=_get_cloudwatch,
         query_laplacian_fn=_query_laplacian,
+        get_secondary_fn=_fiedler_secondary_repository,
     )
+
+
+FIEDLER_COMPARE_BUDGET_DEFAULT_S = 25.0  # ENC-TSK-T85-0D: see _fiedler_secondary_repository and test_fiedler_two_engine_t85_0d
+
+
+def _fiedler_secondary_repository():
+    """ENC-TSK-T85-0D: the second engine for the Fiedler comparison, or None. On only at stage dual-write (the
+    template's stage) or with GRAPH_STATS_COMPARE=on, like graph_health_metrics' counts. The comparison walks the
+    graph breadth first (many reads), so it has its own budget, FIEDLER_COMPARE_BUDGET_S (default
+    FIEDLER_COMPARE_BUDGET_DEFAULT_S = 25 s); the caller, graph_health_metrics, invokes this function once with a read timeout of
+    75 s inside its own 120 s limit, and a test holds the numbers together. Each read still times out after 8 s, never retried."""
+    if (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "falkordb":
+        # This function's own engine is FalkorDB (the stage, or a reader flip): a "second engine" would be the same graph, so no comparison is
+        # made and none can read as agreement, even with GRAPH_STATS_COMPARE=on.
+        logger.info("[INFO] Fiedler comparison not made: this function already reads FalkorDB (GRAPH_ENGINE=falkordb)")
+        return None
+    stage_on = (os.environ.get("GRAPH_ENGINE") or "").strip().lower() == "dual-write"
+    if not stage_on and (os.environ.get("GRAPH_STATS_COMPARE") or "off").strip().lower() not in ("on", "true", "1"):
+        return None
+    try:
+        return _graph_repo.function_read_repository_from_env("FIEDLER_COMPARE_BUDGET_S", FIEDLER_COMPARE_BUDGET_DEFAULT_S)
+    except Exception:  # noqa: BLE001
+        logger.exception("[ERROR] Fiedler comparison: second engine unavailable")
+        return None
 
 
 # ENC-TSK-S12 (N5c, ruling P103-R4): the keyword signal queries the sibling fulltext index
@@ -2304,6 +2657,129 @@ def _lucene_escape(token: str) -> str:
     """Escape Lucene query syntax characters in a single token; neutralise bare AND/OR/NOT."""
     esc = "".join("\\" + c if c in _LUCENE_SPECIAL else c for c in token)
     return esc.lower()
+
+
+_KW_LOCK = threading.Lock()
+_KW_STATE: Dict[str, Any] = {"index": None, "checked_at": 0.0}
+_KW_REFRESH_S = max(60, int(os.environ.get("KEYWORD_INDEX_REFRESH_S", "300")))
+_KW_LOAD_CYPHER = (
+    "MATCH (n) WHERE n.record_id IS NOT NULL AND ("
+    + " OR ".join(f"n:{lb}" for lb in _keyword_scorer.INDEXED_LABELS) + ") "
+    "{since}"
+    "RETURN n.record_id AS rid, n.project_id AS project_id, labels(n) AS labels, "
+    "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at"
+)
+
+# ENC-TSK-T87-0O: on the function-backed engine the cold load is read a page of nodes at a time by engine node id (unique; the
+# record id is not: a few ids sit on two nodes). Page size: the projected text of one row is at most 1,000 (intent) + 2,000
+# (description) characters plus a title, so 500 rows are about 1.7 MB at worst, below half of the 6 MB invoke reply; a page whose
+# reply passes 2 MB halves the next page. Neo4j keeps the statement above, byte for byte.
+_KW_LOAD_PAGE_CYPHER = (
+    "MATCH (n) WHERE n.record_id IS NOT NULL AND ("
+    + " OR ".join(f"n:{lb}" for lb in _keyword_scorer.INDEXED_LABELS) + ") "
+    "{since}AND id(n) >= $after "
+    "RETURN id(n) AS eid, n.record_id AS rid, n.project_id AS project_id, labels(n) AS labels, "
+    "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at "
+    "ORDER BY eid LIMIT $page"
+)
+_KW_LOAD_PAGE_ROWS = 1000            # the first page; the next ones are sized from the bytes per row the function reported (below)
+_KW_LOAD_PAGE_MAX_ROWS = 2500
+_KW_LOAD_PAGE_MIN_ROWS = 50
+_KW_LOAD_PAGE_BYTES = 4_500_000       # ENC-TSK-T87-1V: a page's reply stays under this (the function's own refusal is at 5.5 MB)
+_KW_LOAD_PAGE_FILL = 0.8              # a page is sized to fill this share of that, by the largest bytes per row seen so far
+
+
+def _kw_load_rows(repo, since: Any = None) -> List[Any]:
+    """The rows of the keyword index load: one statement on Neo4j, pages by node id on the function engine.
+
+    ENC-TSK-T87-1V: the same rows in far fewer pages. Pages of 500 rows (about 15 sequential reads per cold container) read a reply of a few
+    hundred KB each; a page now takes as many rows as fit the reply size rule: the first one 1,000, the next ones sized from the bytes per
+    row of the pages read so far (the largest seen, so a run of long descriptions shrinks the next page), never over ENGINE row cap - 1.
+    A page the function refuses as too large is read again at half the rows. The statement, its order and the cursor are unchanged."""
+    fe = _graph_repo.function_engine_of(repo)
+    if fe is None:
+        if since:
+            return repo.query(_KW_LOAD_CYPHER.format(since="AND n.updated_at > $since "), since=since)
+        return repo.query(_KW_LOAD_CYPHER.format(since=""))
+    cap = fe.result_cap()
+    limit = min(_KW_LOAD_PAGE_MAX_ROWS, cap - 1) if cap else _KW_LOAD_PAGE_MAX_ROWS
+    page = min(_KW_LOAD_PAGE_ROWS, limit)
+    text = _KW_LOAD_PAGE_CYPHER.format(since="AND n.updated_at > $since " if since else "")
+    params: Dict[str, Any] = {"since": since} if since else {}
+    rows: List[Any] = []
+    after = 0
+    row_bytes = 0.0
+    while True:
+        used = page
+        try:
+            batch = fe.query(text, dict(params, after=after, page=used), read_only=True)
+        except _graph_repo.GraphReplyTooLarge:
+            if used <= _KW_LOAD_PAGE_MIN_ROWS:
+                raise
+            page = max(_KW_LOAD_PAGE_MIN_ROWS, used // 2)
+            continue
+        rows.extend(batch)
+        if len(batch) < used:
+            return rows
+        after = int(batch[-1]["eid"]) + 1   # ">=" and a start of 0: "id(x) > negative" wraps on FalkorDB
+        row_bytes = max(row_bytes, fe.last_response_bytes / max(len(batch), 1))
+        if row_bytes > 0:
+            page = int(max(_KW_LOAD_PAGE_MIN_ROWS, min(limit, (_KW_LOAD_PAGE_BYTES * _KW_LOAD_PAGE_FILL) // row_bytes)))
+
+
+def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
+    """The in-memory keyword term index (ENC-TSK-T83-0I): built at cold start from the records the
+    function already reads, then refreshed at most every KEYWORD_INDEX_REFRESH_S seconds by
+    re-reading only nodes whose updated_at is newer than the newest one indexed. Deleted nodes
+    leave the index at the next cold start. No table, bucket or schedule is added."""
+    now = time.time()
+    idx = _KW_STATE["index"]
+    if idx is not None and (now - _KW_STATE["checked_at"]) < _KW_REFRESH_S:
+        return idx
+    with _KW_LOCK:
+        idx = _KW_STATE["index"]
+        if idx is not None and (time.time() - _KW_STATE["checked_at"]) < _KW_REFRESH_S:
+            return idx
+        if idx is None:
+            rows = _kw_load_rows(repo)
+            base: Dict[str, Any] = {}
+        else:
+            since = idx.max_updated_at
+            rows = _kw_load_rows(repo, since) if since else []
+            base = dict(idx.rows)
+        changed = 0
+        for r in rows:
+            rid = r.get("rid")
+            if rid:
+                # One row per record id. Aura holds a few ids on two nodes (finding for the load step,
+                # ENC-TSK-T85): the node with the newer updated_at wins; on a tie the first row read wins.
+                prev = base.get(rid)
+                if prev is not None and str(prev.get("updated_at") or "") >= str(r.get("updated_at") or ""):
+                    continue
+                base[rid] = {k: r.get(k) for k in ("project_id", "labels", "title", "intent", "description",
+                                                  "updated_at")}
+                changed += 1
+        if idx is None or changed:
+            idx = _keyword_scorer.KeywordIndex(base)
+            _KW_STATE["index"] = idx
+        _KW_STATE["checked_at"] = time.time()
+        return idx
+
+
+def _keyword_ranks_inprocess(repo, project_id: str, query_text: str, top_n: int,
+                             label: str, timings: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    t0 = time.perf_counter()
+    try:
+        hits = _keyword_index(repo).search(query_text, project_id, label=label or None, limit=top_n)
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: a refused index page read is not "no keyword hits"
+    except Exception:
+        logger.exception("[ERROR] in-process keyword scoring failed")
+        return []
+    out = [{"record_id": rid, "score": float(sc), "rank": i} for i, (rid, sc) in enumerate(hits, start=1)]
+    if timings is not None:
+        timings.update(keyword_fulltext_ms=_ms_since(t0), keyword_fallback_ms=0, keyword_rows=len(out))
+    return out
 
 
 def _hybrid_keyword_ranks(
@@ -2363,6 +2839,11 @@ def _hybrid_keyword_ranks(
     if not tokens:
         return []
 
+    # ENC-TSK-T83-0I: engines without a native fulltext index rank on our side (BM25F, DOC-137DC2ABDA6F).
+    _repo = _graph_repo.as_repository(driver)
+    if getattr(_repo, "engine_name", "neo4j") != "neo4j":
+        return _keyword_ranks_inprocess(_repo, project_id, query_text, top_n, label, timings)
+
     ft_plain = " OR ".join(_lucene_escape(t) for t in tokens)
     ft_boosted = " OR ".join(f"{field}:({ft_plain})^{boost}" for field, boost in KEYWORD_FIELD_BOOSTS)
     # (index, query): the title-only index has no intent/description fields, so it gets the plain query.
@@ -2407,7 +2888,7 @@ def _hybrid_keyword_ranks(
 
     _kt0 = time.perf_counter()
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             for index_name, ft_query in ft_attempts:
                 try:
                     _rows = _collect(session.run(
@@ -2421,6 +2902,8 @@ def _hybrid_keyword_ranks(
                     _note(keyword_fulltext_ms=_ms_since(_kt0), keyword_fallback_ms=0,
                           keyword_rows=len(_rows))
                     return _rows
+                except _graph_repo.GraphEngineBusy:
+                    raise      # ENC-TSK-T87-1S
                 except Exception:
                     logger.warning(
                         "[INFO] fulltext keyword index %s unavailable; trying next fallback",
@@ -2434,6 +2917,8 @@ def _hybrid_keyword_ranks(
             _note(keyword_fulltext_ms=_ft_ms, keyword_fallback_ms=_ms_since(_kt1),
                   keyword_rows=len(_rows))
             return _rows
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] keyword signal scoring failed")
         return []
@@ -2495,13 +2980,13 @@ def _fetch_nodes_by_record_ids(
     )
     out: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
-            result = session.run(cypher, project_id=project_id, rids=record_ids)
-            for rec in result:
-                nd = _node_to_dict(rec["n"], include_embedding=True)
-                rid = nd.get("record_id")
-                if rid:
-                    out[rid] = nd
+        for rec in _graph_repo.as_repository(driver).query(cypher, project_id=project_id, rids=record_ids):
+            nd = _node_to_dict(rec["n"], include_embedding=True)
+            rid = nd.get("record_id")
+            if rid:
+                out[rid] = nd
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "no nodes": the answer would be cut silently
     except Exception:
         logger.exception("[ERROR] bulk node fetch failed")
     return out
@@ -2708,6 +3193,20 @@ def _derive_intent_signature(query_text: str, anchor_record_id: str,
     return "sha256:" + hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
+def _edge_key(src: Any, rel_type: Any, dst: Any) -> str:
+    """Stable, engine-independent relationship key stored in pathway telemetry."""
+    return f"{src}|{rel_type}|{dst}"
+
+
+def _telemetry_edge_key(src: Any, rel_type: Any, dst: Any) -> Optional[str]:
+    """ENC-TSK-T85-0Z: the edge key stored beside edge_id, or None where a part is missing or holds the separator (the entry then
+    carries edge_id alone, so a key never splits into the wrong three parts)."""
+    parts = (src, rel_type, dst)
+    if not all(isinstance(p, str) and p and "|" not in p for p in parts):
+        return None
+    return _edge_key(*parts)
+
+
 def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids):
     """AC-1 (edges_traversed + node_sequence) and AC-10 (edge_participation).
 
@@ -2738,35 +3237,86 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                     anchor_record_id)
         return [], [], [anchor_record_id]
 
+    walked: Dict[str, Any] = {}  # rows and extra key ends, kept so a late key read never costs the walked edges
+
+    def _end_keys(_repo, rows):
+        """ENC-TSK-T85-1A: an end with no record_id (a Project) is keyed by its project_id. Read by elementId, only in the
+        stamped refresh form (plain Neo4j runs nothing new); the walk statement is untouched."""
+        ids = [row[0] for row in rows if row[2] is None or row[3] is None]
+        if not ids:
+            return
+        import falkordb_forms as _fforms
+        import flow_weight_refresh as _fwr
+        if not _fwr._stamped(driver):
+            return
+        try:
+            walked["keys"] = {
+                r["id"]: (r["src"], r["dst"])
+                for r in _repo.query(_fforms.ELEMENT_ID_TO_TRIPLE_CYPHER, ids=ids)
+            }
+        except _graph_repo.GraphEngineBusy:
+            raise      # ENC-TSK-T87-1S
+        except Exception:
+            logger.warning("[WARNING] pathway edge key read failed for %d edge(s)", len(ids), exc_info=True)
+
     def _walk():
+        _repo = _graph_repo.as_repository(driver)
+        if getattr(_repo, "engine_name", "neo4j") == "neo4j":
+            # Pre-seam statement and edge id, byte for byte (ENC-TSK-T83-0D, DOC-3E8A49AA7305 section 4).
+            cypher = (
+                "MATCH (anchor {record_id: $rid, project_id: $pid}) "
+                "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
+                "AND target.record_id <> $rid "
+                f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+                "UNWIND relationships(path) AS rel "
+                "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
+                "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
+                "RETURN edge_id, etype, s, e"
+            )
+            rows = []
+            for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
+                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+            walked["rows"] = rows
+            _end_keys(_repo, rows)
+            return rows
+        # Other engines: shortestPath bound in a WITH clause; the edge id is the stable triple.
         cypher = (
             "MATCH (anchor {record_id: $rid, project_id: $pid}) "
             "MATCH (target) WHERE target.record_id IN $rids AND target.project_id = $pid "
             "AND target.record_id <> $rid "
-            f"MATCH path = shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) "
+            "WITH anchor, target, "
+            f"shortestPath((anchor)-[:{_PATHWAY_WALK_EDGE_UNION}*1..3]-(target)) AS path "
             "UNWIND relationships(path) AS rel "
-            "WITH DISTINCT elementId(rel) AS edge_id, type(rel) AS etype, "
-            "     startNode(rel).record_id AS s, endNode(rel).record_id AS e "
-            "RETURN edge_id, etype, s, e"
+            "WITH DISTINCT type(rel) AS etype, "
+            "     startNode(rel).record_id AS s, endNode(rel).record_id AS e, "
+            "     coalesce(startNode(rel).record_id, startNode(rel).project_id) AS sk, "
+            "     coalesce(endNode(rel).record_id, endNode(rel).project_id) AS ek "
+            "RETURN etype, s, e, sk, ek"
         )
-        rows = []
-        with driver.session() as session:
-            res = session.run(cypher, rid=anchor_record_id, pid=project_id,
-                              rids=targets)
-            for r in res:
-                rows.append((r["edge_id"], r["etype"], r["s"], r["e"]))
+        rows, keys = [], {}
+        for r in _repo.query(cypher, rid=anchor_record_id, pid=project_id, rids=targets):
+            ends = (r.get("sk") or r["s"], r.get("ek") or r["e"])
+            edge_id = _edge_key(ends[0], r["etype"], ends[1])
+            rows.append((edge_id, r["etype"], r["s"], r["e"]))
+            keys[edge_id] = ends
+        walked["keys"] = keys
         return rows
 
     _pex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         rows = _pex.submit(_walk).result(timeout=_PATHWAY_EDGE_DEADLINE_S)
     except concurrent.futures.TimeoutError:
-        logger.warning(
-            "[WARNING] pathway edge reconstruction exceeded %.1fs for anchor=%s — "
-            "emitting empty edge telemetry", _PATHWAY_EDGE_DEADLINE_S, anchor_record_id,
-        )
-        _hybrid_telemetry_set(pathway_status="timeout")
-        return [], [], [anchor_record_id]
+        rows = walked.get("rows")
+        if rows is None:
+            logger.warning(
+                "[WARNING] pathway edge reconstruction exceeded %.1fs for anchor=%s — "
+                "emitting empty edge telemetry", _PATHWAY_EDGE_DEADLINE_S, anchor_record_id,
+            )
+            _hybrid_telemetry_set(pathway_status="timeout")
+            return [], [], [anchor_record_id]
+        logger.warning("[WARNING] pathway edge key read exceeded the walk deadline for anchor=%s", anchor_record_id)
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "no pathway edges"
     except Exception:
         logger.warning("[WARNING] pathway edge reconstruction failed", exc_info=True)
         _hybrid_telemetry_set(pathway_status="failed")
@@ -2779,6 +3329,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
     participation: Dict[str, Dict[str, Any]] = {}
     node_sequence: List[str] = [anchor_record_id]
     seen_nodes = {anchor_record_id}
+    end_keys = walked.get("keys") or {}
+    unkeyed = 0
     for edge_id, etype, s, e in rows:
         edges_traversed.append({"edge_id": edge_id, "type": etype, "start": s, "end": e})
         outcome = "hit" if (s in result_set or e in result_set) else "traversed"
@@ -2789,6 +3341,12 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 "traversal_count": 1,
                 "retrieval_outcome": outcome,
             }
+            key_src, key_dst = end_keys.get(edge_id, (s, e))
+            edge_key = _telemetry_edge_key(key_src, etype, key_dst)
+            if edge_key:
+                participation[edge_id]["edge_key"] = edge_key
+            else:
+                unkeyed += 1
         else:
             agg["traversal_count"] += 1
             if outcome == "hit":
@@ -2798,6 +3356,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 seen_nodes.add(rid)
                 node_sequence.append(rid)
 
+    if unkeyed:
+        logger.info("[INFO] pathway edges without edge_key: %d of %d", unkeyed, len(participation))
     return edges_traversed, list(participation.values()), node_sequence
 
 
@@ -3202,6 +3762,8 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                 )
                 graph_ranks, graph_available, graph_algorithm = [], False, "timeout"
                 _tel["graph_ms"] = _ms_since(_sig_t0)
+            except _graph_repo.GraphEngineBusy:
+                raise      # ENC-TSK-T87-1S: a full engine queue is not "graph signal unavailable"
             except Exception:
                 logger.exception("[ERROR] graph signal computation failed")
                 graph_ranks, graph_available, graph_algorithm = [], False, "unavailable"
@@ -3450,6 +4012,9 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         f"(vector={len(vector_ranks)}, graph={len(graph_ranks)}, keyword={len(keyword_ranks)}; "
         f"graph_algo={graph_algorithm}; embedded={embedding_covered}/{len(top_fused)})"
     )
+    _gds_skip = _gds_skipped_on_engine(driver)
+    if _gds_skip:  # only on an engine without GDS; with Neo4j the summary is unchanged
+        summary = summary[:-1] + f"; gds={_gds_skip})"
 
     _sig_avail = {
         "vector": vector_available,
@@ -3540,6 +4105,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         "facets": facets,
         "facets_source": FACETS_SOURCE_FUSED,
         "keyword_source": keyword_source,
+        **({"graph_gds": _gds_skip} if _gds_skip else {}),  # ENC-TSK-T85-0K: said, never silent (absent with Neo4j)
     }
 # without forcing an import at module load time (deploy packages the helper at
 # the top level, so the import is deferred to _compute_query_embedding).
@@ -3602,7 +4168,15 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
     edges: List[Dict[str, str]] = []
     node_count: Optional[int] = None
     edge_count: Optional[int] = None
-    with driver.session() as session:
+    # ENC-TSK-T87-0O: on the function-backed engine a page of its row limit or more raises (the engine would cut it silently),
+    # so the page is one row below the limit and the reply says which size was used. Neo4j: nothing changes.
+    _adj_engine = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    limit_requested = limit
+    if _adj_engine is not None:
+        _adj_cap = _adj_engine.result_cap()
+        if _adj_cap and limit >= _adj_cap:
+            limit = _adj_cap - 1
+    with _graph_repo.as_repository(driver).session() as session:
         if offset == 0:
             node_count = int(
                 session.run(
@@ -3644,21 +4218,29 @@ def _query_adjacency(driver, project_id: str, params: Dict) -> Dict:
         "summary": f"Adjacency page for {project_id}: {returned} edges (offset {offset}, has_more={has_more})",
         "query_cypher": "adjacency",
     }
+    if limit != limit_requested:
+        result["limit_requested"] = limit_requested
+        result["page_clamped"] = True
     if node_count is not None:
         result["node_count"] = node_count
         result["edge_count"] = edge_count
         result["spurious_attractor_rate"] = _recent_spurious_attractor_rate(project_id)
         try:
             import flow_weight_entropy as _fwe
-            with driver.session() as entropy_session:
-                entropy_info = _fwe.compute_from_session(entropy_session, project_id)
+            if _adj_engine is not None:  # ENC-TSK-T87-0O: paged below the engine's row limit
+                entropy_info = _fwe.compute_from_engine(_adj_engine, project_id)
+            else:
+                with _graph_repo.as_repository(driver).session() as entropy_session:
+                    entropy_info = _fwe.compute_from_session(entropy_session, project_id)
             result.update(entropy_info)
-        except Exception:  # noqa: BLE001 — enrichment must never break adjacency reads
+        except Exception as exc:  # noqa: BLE001 — enrichment must never break adjacency reads
             logger.warning(
                 "[WARNING] flow_weight_entropy enrichment failed project_id=%s",
                 project_id,
                 exc_info=True,
             )
+            # ENC-TSK-T87-0O: the reply says why the two fields are missing, not only the log
+            result["flow_weight_entropy_unavailable"] = f"{type(exc).__name__}: {str(exc)[:200]}"
     return result
 # ---------------------------------------------------------------------------
 # ENC-FTR-095 / ENC-TSK-I90: Sheaf Laplacian H1 inconsistency detection
@@ -3686,6 +4268,15 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         "CASE WHEN n.embedding IS NULL THEN 0 ELSE size(n.embedding) END AS embedding_dim "
         "LIMIT $limit"
     )
+    _on_neo4j = getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") == "neo4j"
+    if not _on_neo4j:
+        # ENC-TSK-T87-0F (found by the read comparison): FalkorDB refuses size() on a vecf32 value; every stored embedding has the one
+        # length the pipeline enforces, so the dimension is a parameter. The Neo4j text above is untouched.
+        node_projection = (
+            "RETURN n.record_id AS record_id, n.status AS status, "
+            "CASE WHEN n.embedding IS NULL THEN 0 ELSE $embedding_dim END AS embedding_dim "
+            "LIMIT $limit"
+        )
     if vertex_set_query:
         node_cypher = (
             "MATCH (start) WHERE start.project_id = $project_id "
@@ -3699,7 +4290,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         node_params: Dict[str, Any] = {
             "project_id": project_id,
             "anchor": vertex_set_query.upper(),
-            "limit": MAX_RESULTS,
+            "limit": MAX_RESULTS + 1,        # ENC-TSK-T87-1Z: one row past the cap, to know a cut
         }
     else:
         node_cypher = (
@@ -3707,13 +4298,18 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
             "AND NOT 'Project' IN labels(n) AND n.record_id IS NOT NULL "
             + node_projection
         )
-        node_params = {"project_id": project_id, "limit": MAX_RESULTS}
+        node_params = {"project_id": project_id, "limit": MAX_RESULTS + 1}
+    if not _on_neo4j:
+        node_params["embedding_dim"] = _graph_repo.EMBEDDING_DIMENSIONS
 
     nodes: List[Dict[str, Any]] = []
     node_ids: List[str] = []
     embedding_dims: List[int] = []
-    with driver.session() as session:
-        for rec in session.run(node_cypher, **node_params):
+    _sheaf_edges_cut = False
+    with _graph_repo.as_repository(driver).session() as session:
+        _node_rows = list(session.run(node_cypher, **node_params))
+        _sheaf_nodes_cut = len(_node_rows) > MAX_RESULTS
+        for rec in _node_rows[:MAX_RESULTS]:
             rid = rec.get("record_id")
             if not rid:
                 continue
@@ -3732,9 +4328,11 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
                 "RETURN startNode(r).record_id AS start, endNode(r).record_id AS end, "
                 "type(r) AS type LIMIT $limit"
             )
-            for rec in session.run(
-                edge_cypher, project_id=project_id, ids=node_ids, limit=MAX_RESULTS * 10
-            ):
+            _edge_rows = list(session.run(
+                edge_cypher, project_id=project_id, ids=node_ids, limit=MAX_RESULTS * 10 + 1
+            ))
+            _sheaf_edges_cut = len(_edge_rows) > MAX_RESULTS * 10
+            for rec in _edge_rows[:MAX_RESULTS * 10]:
                 edges.append({
                     "start": rec.get("start"),
                     "end": rec.get("end"),
@@ -3744,7 +4342,7 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
     embedding_dim = max(embedding_dims) if embedding_dims else 1
     result = _sheaf_cohomology.compute_sheaf_h1(nodes, edges, embedding_dim=embedding_dim)
 
-    return {
+    _sheaf_out = {
         "nodes": [],
         "edges": [],
         "paths": [],
@@ -3765,6 +4363,13 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
         ),
         "query_cypher": node_cypher,
     }
+    if _sheaf_nodes_cut:
+        _mark_limit_cut(_sheaf_out, MAX_RESULTS, "nodes: ")
+    elif _sheaf_edges_cut:
+        _mark_limit_cut(_sheaf_out, MAX_RESULTS * 10, "edges: ")
+    return _sheaf_out
+
+
 def _query_dedup_convergence(driver, project_id: str, params: Dict) -> Dict:
     """ENC-TSK-I10 (Dedup P6): on-demand duplicate-dedup convergence snapshot
     (DOC-DF651F07D5C2 §10). Read-only; mutation-free.
@@ -4036,7 +4641,38 @@ def _handle_search(event: Dict) -> Dict:
 
     try:
         result = handler_fn(driver, project_id, qs)
-    except Exception:
+    except (_graph_repo.GraphReplyTooLarge, *_graph_repo.refusals("GraphResultCapReached")) as exc:   # ENC-TSK-T87-1P: and the layer's ResultTruncated
+        # ENC-TSK-T87-0P: the result is too large for the engine, whatever the number of tries: its own answer, never "unavailable, retry"
+        logger.warning("[WARNING] Graph query result too large: search_type=%s project_id=%s cause=%s: %s", search_type, project_id,
+                       type(exc).__name__, str(exc)[:200])
+        too_large = isinstance(exc, _graph_repo.GraphReplyTooLarge)
+        return _error(422, "The result is too large to return: " + str(exc)[:300],
+                      code="RESULT_TOO_LARGE" if too_large else "RESULT_LIMIT_REACHED", retryable=False,
+                      search_type=search_type, cause=type(exc).__name__,
+                      hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
+                           "the same request will fail again.")
+    except _graph_repo.GraphEngineBusy as exc:
+        # ENC-TSK-T87-1S: the engine's queue of pending queries is full. Never a short 200: the request can be repeated.
+        logger.warning("[WARNING] Graph engine busy: search_type=%s project_id=%s: %s", search_type, project_id, str(exc)[:200])
+        return _error(503, "The graph engine is busy (its queue of pending queries is full). Repeat the request.",
+                      code="GRAPH_BUSY", retryable=True, search_type=search_type, cause=type(exc).__name__)
+    except _graph_repo.GraphQueryTimeLimit as exc:
+        # ENC-TSK-T87-0T: the engine ended the statement at its own time limit (10 s). The graph is up and the same request ends the same way each time,
+        # so it is not "unavailable, retry": a caller that obeys retry would repeat a long walk on the live graph. Neo4j path today: no time limit of
+        # its own is set here (QUERY_TIMEOUT_SECONDS is defined and unused), so a query that runs too long ends at the server's transaction timeout, if
+        # one is set (a driver error, answered by the generic handler below as 503 GRAPH_UNAVAILABLE), else at the Lambda or API Gateway time limit.
+        logger.warning("[WARNING] Graph query hit the engine's time limit: search_type=%s project_id=%s: %s", search_type, project_id, str(exc)[:200])
+        return _error(422, "The query ran into the engine's time limit: " + str(exc)[:300],
+                      code="QUERY_TIME_LIMIT_REACHED", retryable=False,
+                      search_type=search_type, cause=type(exc).__name__,
+                      hint="Use a smaller depth or a narrower filter (an edge_type or edge_types filter, a record_type, or a more specific query); "
+                           "the same request will end the same way.")
+    except Exception as exc:
+        if _graph_repo.is_engine_busy(exc):
+            # ENC-TSK-T87-1S: a busy engine behind another class (the layer's ValueError "no vector index ..." raised from the refusal)
+            logger.warning("[WARNING] Graph engine busy (behind %s): search_type=%s project_id=%s", type(exc).__name__, search_type, project_id)
+            return _error(503, "The graph engine is busy (its queue of pending queries is full). Repeat the request.",
+                          code="GRAPH_BUSY", retryable=True, search_type=search_type, cause="GraphEngineBusy")
         logger.exception("[ERROR] Graph query failed: search_type=%s project_id=%s", search_type, project_id)
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
                        code="GRAPH_UNAVAILABLE", retryable=True)
@@ -4123,6 +4759,9 @@ def _handle_search(event: Dict) -> Dict:
         "eigenvalues",
         "fiedler_vector",
         "laplacian",
+        # ENC-TSK-T87-1Z: a cut answer says so, for every search type that sets these (limit rides above).
+        "truncated",
+        "truncated_by",
     ):
         if hybrid_key in result:
             response_body[hybrid_key] = result[hybrid_key]
@@ -4231,6 +4870,15 @@ def _parse_egress_record_ids(event: Dict) -> List[str]:
     return ordered
 
 
+# ENC-TSK-T87-2A: the statement of the embeddings_for egress as a module constant (it was built inside the handler, which needs a signed-in event), so the
+# plane's read-compare block can run the reader's own text. The text is unchanged.
+_EMBEDDINGS_FOR_CYPHER = (
+    "MATCH (n) WHERE n.project_id = $project_id AND n.record_id IN $record_ids "
+    f"RETURN n.record_id AS record_id, n.`{_EMBEDDING_PROPERTY}` AS embedding, "
+    "labels(n) AS labels"
+)
+
+
 def _handle_embeddings_for(event: Dict) -> Dict:
     """Handle GET /api/v1/tracker/graphsearch?search_type=embeddings_for.
 
@@ -4262,16 +4910,12 @@ def _handle_embeddings_for(event: Dict) -> Dict:
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
                       code="GRAPH_UNAVAILABLE", retryable=True)
 
-    cypher = (
-        "MATCH (n) WHERE n.project_id = $project_id AND n.record_id IN $record_ids "
-        f"RETURN n.record_id AS record_id, n.`{_EMBEDDING_PROPERTY}` AS embedding, "
-        "labels(n) AS labels"
-    )
+    cypher = _EMBEDDINGS_FOR_CYPHER
 
     start = time.time()
     found: Dict[str, Dict[str, Any]] = {}
     try:
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             result = session.run(cypher, project_id=project_id, record_ids=record_ids)
             for record in result:
                 rid = record["record_id"]
@@ -4368,6 +5012,14 @@ def _graph_operating_mode(gds_plugin_present: bool, projection: Dict[str, Any]) 
     return {"mode": "cypher_fallback", "reason": "gds_plugin_absent", "gds_plugin_present": False}
 
 
+def _graph_operating_mode_for_engine(driver, mode: Dict[str, Any]) -> Dict[str, Any]:
+    """ENC-TSK-T85-0K: on an engine without GDS the health says so (a reason of its own), not 'plugin absent'. Neo4j: unchanged."""
+    skip = _gds_skipped_on_engine(driver)
+    if skip and mode.get("mode") == "cypher_fallback":
+        return dict(mode, reason="gds_unsupported_on_engine")
+    return mode
+
+
 def _handle_health(event: Dict) -> Dict:
     """Handle GET /api/v1/tracker/graphsearch/health.
 
@@ -4383,7 +5035,7 @@ def _handle_health(event: Dict) -> Dict:
 
     try:
         start = time.time()
-        with driver.session() as session:
+        with _graph_repo.as_repository(driver).session() as session:
             session.run("RETURN 1 AS health").single()
 
         signals = {"vector": False, "graph": False, "keyword": False}
@@ -4415,7 +5067,7 @@ def _handle_health(event: Dict) -> Dict:
         except Exception:
             logger.warning("[WARNING] health standing-projection probe failed", exc_info=True)
 
-        graph_mode = _graph_operating_mode(gds_plugin_present, graph_projection)
+        graph_mode = _graph_operating_mode_for_engine(driver, _graph_operating_mode(gds_plugin_present, graph_projection))
         # ENC-TSK-S13 (N12): when inproc_ppr is the active mode the health ping also
         # warms the projection cache (N10 pings every 5 min, TTL is 10) and the
         # operating mode reports inproc_ppr; an unloadable cache keeps the old mode.

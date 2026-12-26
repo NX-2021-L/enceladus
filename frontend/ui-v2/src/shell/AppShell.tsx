@@ -11,6 +11,7 @@ import { useUiStore } from '../store/uiStore'
 import { refreshApp } from '../offline/swUpdate'
 import { projectRegistryQueryOptions } from '../api/projectRegistry'
 import { useEnceladusCorpus } from '../search/CorpusProvider'
+import { forgetSearches } from '../search/recentSearches'
 import { HeaderSearch } from './HeaderSearch'
 import { loadOrFallback, reloadToLatest, usePhoneShell, usePhoneShellStore } from './phoneShell'
 import type { PhoneBubble as PhoneBubbleType } from './PhoneBubble'
@@ -177,6 +178,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (href === LOGOUT_HREF) {
       // DVP-TSK-B41: async -- awaits the server logout (revokes the HttpOnly
       // refresh cookie) before navigating away.
+      forgetSearches()
       void performLogout()
       return
     }
@@ -250,7 +252,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <SideNavigation
               items={
                 phone
-                  ? PHONE_ITEMS.map((item) => ('icon' in item || !('href' in item) ? item : { ...item, icon: menuIcons[item.href ?? ''] }))
+                  ? PHONE_ITEMS.map((item) => ('icon' in item || !('href' in item) ? item : { ...item, text: item.href === '/skills' ? 'Skill library' : item.text, icon: menuIcons[item.href ?? ''] }))
                   : SIDEBAR_ITEMS
               }
               activeHref={activeHref}

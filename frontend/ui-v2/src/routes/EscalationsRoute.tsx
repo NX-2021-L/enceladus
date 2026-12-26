@@ -13,18 +13,23 @@ import { useParams } from '@tanstack/react-router'
 import { PageHeader } from '../components/PageHeader'
 import { useDocumentTitle } from '../hooks/useDocumentTitle'
 import { EscalationsCockpit } from './EscalationsCockpit'
+import { usePhoneShell } from '../shell/phoneShell'
 
 export function EscalationsRoute({ escalationId }: { escalationId?: string } = {}) {
   useDocumentTitle('Escalations')
   const [pending, setPending] = useState<number | null>(null)
+  const phone = usePhoneShell()
+  // Board E6: the page is the escalation, headed by its own title.
+  const phonePage = phone && escalationId !== undefined
   return (
     <div className="ev2-page">
-      <PageHeader
+      {phonePage ? null : <PageHeader
         title="Escalations"
         count={pending === null ? undefined : `${pending} pending`}
         description="Every gate from every project that needs a human verdict. Approve or deny with the exact call shown; each verdict is bound to the card's version and recorded as a receipt."
-      />
-      <EscalationsCockpit focusId={escalationId} onPendingCount={setPending} />
+      />}
+      {/* A choice or a note never carries over from one escalation's page to the next. */}
+      <EscalationsCockpit key={phonePage ? escalationId : 'list'} focusId={escalationId} phonePage={phonePage} onPendingCount={setPending} />
     </div>
   )
 }

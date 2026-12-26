@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } fr
 import { flushSync } from 'react-dom'
 import { ArrowLeft, Search, X } from 'lucide-react'
 import { readClipboard, usePhoneShellStore } from './phoneShell'
+import { RecentSearches } from './RecentSearches'
 import './bubble.css'
 import { RecordId } from '../components/RecordId'
 
@@ -44,7 +45,10 @@ export interface BubbleMenuProps {
   onNavigate: (href: string) => void
   onBack: () => void
   suggest: (text: string) => BubbleSuggestion[]
-  recents: () => BubbleSuggestion[]
+  /** The last texts searched for, newest first. */
+  recents: () => string[]
+  /** Called with the text once it led somewhere. */
+  onSearched: (text: string) => void
   searchHref: (text: string) => string
 }
 
@@ -93,17 +97,18 @@ export function BubbleMenu(props: BubbleMenuProps) {
     flushSync(() => setSearchingAt(null))
     magnifierRef.current?.focus({ preventScroll: true })
   }
-  const go = (href: string) => {
+  const go = (href: string, searched?: string) => {
+    if (searched) props.onSearched(searched)
     setSearchingAt(null)
     onNavigate(href)
   }
   const query = text.trim()
 
   if (searching) {
-    const rows = query ? props.suggest(query) : props.recents()
+    const rows = query ? props.suggest(query) : []
     const submit = (event: FormEvent) => {
       event.preventDefault()
-      if (query) go(props.searchHref(query))
+      if (query) go(props.searchHref(query), query)
     }
     const paste = async () => {
       const pasted = await readClipboard()
@@ -112,13 +117,13 @@ export function BubbleMenu(props: BubbleMenuProps) {
     }
     return (
       <div className="ev2-dock">
-        {rows.length > 0 || query ? (
+        {query ? (
           <div className="ev2-dock__panel ev2-glass" id={listId}>
-            <p className="ev2-dock__heading">{query ? 'Results' : 'Recent'}</p>
+            <p className="ev2-dock__heading">Results</p>
             <ul className="ev2-dock__list">
               {rows.map((row) => (
                 <li key={row.id}>
-                  <button type="button" className="ev2-dock__row" onClick={() => go(row.href)}>
+                  <button type="button" className="ev2-dock__row" onClick={() => go(row.href, query)}>
                     <span className="ev2-dock__title">{row.title}</span>
                     <span className="ev2-dock__meta">
                       {row.recordId ? <RecordId id={row.recordId} className="ev2-dock__id" nested /> : null}
@@ -127,16 +132,16 @@ export function BubbleMenu(props: BubbleMenuProps) {
                   </button>
                 </li>
               ))}
-              {query ? (
-                <li>
-                  <button type="button" className="ev2-dock__row" onClick={() => go(props.searchHref(query))}>
-                    <span className="ev2-dock__title">See all results</span>
-                  </button>
-                </li>
-              ) : null}
+              <li>
+                <button type="button" className="ev2-dock__row" onClick={() => go(props.searchHref(query), query)}>
+                  <span className="ev2-dock__title">See all results</span>
+                </button>
+              </li>
             </ul>
           </div>
-        ) : null}
+        ) : (
+          <RecentSearches texts={props.recents()} onChoose={(recent) => go(props.searchHref(recent), recent)} onDismiss={closeSearch} />
+        )}
         <form
           className="ev2-bubble ev2-bubble--search ev2-glass"
           role="search"

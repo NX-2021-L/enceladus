@@ -158,8 +158,7 @@ def verb(w, action, io_word=False):
 
 
 def test_the_list_of_pull_request_verbs_is_complete():
-    # Production (ENC-TSK-U27-0Q) has six: github.pr.ready and github.pr.label (ENC-TSK-U07) are not on main.
-    assert len(PR_VERBS) == 6 and all(v.startswith("pr_") for v in PR_VERBS)
+    assert len(PR_VERBS) == 8 and all(v.startswith("pr_") for v in PR_VERBS)
 
 
 @pytest.mark.parametrize("io_word", [False, True])

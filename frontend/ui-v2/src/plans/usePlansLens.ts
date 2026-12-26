@@ -219,6 +219,8 @@ export const __resetReseedGuard = (): void => {
 export interface PlansLensOptions {
   /** Project filter; empty or absent means all projects. */
   project?: string | null
+  /** One plan's page (phones): only this plan is visible, whatever the filter and the count. */
+  only?: string
   /** How many plans are visible: PLAN_PAGE_SIZE, plus PLAN_PAGE_SIZE per "Show older plans". */
   count?: number
 }
@@ -259,7 +261,7 @@ const addAll = (held: ReadonlySet<string>, ids: readonly string[]): ReadonlySet<
   return next
 }
 
-export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLensOptions = {}): PlansLens {
+export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE, only }: PlansLensOptions = {}): PlansLens {
   const corpus = useEnceladusCorpus()
   const [times, setTimes] = useState<ReadonlyMap<string, PlanScopeTimes>>(() => new Map())
   /** Ids whose POST has settled, well or badly. A settled id is never asked for again (write-once facts). */
@@ -319,7 +321,7 @@ export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLe
   const corpusSettled = SETTLED.has(corpus.status)
   const plans = rows.filter((r) => r.record_type.toLowerCase() === 'plan')
   const plansDated = plans.every((p) => p.created_at)
-  const selection = selectPlans(rows, { project: project || null, count })
+  const selection = only ? { plans: plans.filter((p) => p.item_id === only) } : selectPlans(rows, { project: project || null, count })
   const wanted = planScopeIds(selection.plans, rows)
   // Each id travels with the project from its own corpus row: the server keys the read by it (ENC-TSK-T46 follow-up).
   const projectOf = new Map(rows.map((r) => [r.item_id, r.project_id ?? '']))

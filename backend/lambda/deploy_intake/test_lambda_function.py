@@ -339,7 +339,10 @@ class DeployIntakeRecordOnlyTests(unittest.TestCase):
 
     def _submit(self, body: dict):
         """Run _handle_submit with GitHub, DynamoDB, S3 and SQS stubbed out."""
+        # ENC-TSK-U46: _validate_project built its own boto3 client and read the live projects
+        # table; the project is stubbed as registered (None = no error) like the other lookups.
         with patch.object(deploy_intake, "_validate_pr_merged", return_value=(True, "")), \
+             patch.object(deploy_intake, "_validate_project", return_value=None), \
              patch.object(deploy_intake, "_resolve_deploy_state", return_value=("ACTIVE", None)), \
              patch.object(deploy_intake, "_content_store", side_effect=RuntimeError("no s3 in tests")), \
              patch.object(deploy_intake, "_get_ddb") as mock_ddb, \

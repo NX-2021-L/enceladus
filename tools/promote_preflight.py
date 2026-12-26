@@ -42,6 +42,18 @@ def run_git(args: List[str]) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], capture_output=True, text=True)
 
 
+def merge_bases(a: str, b: str) -> List[str]:
+    """Every best merge base of `a` and `b`. Raises when there is none, or git fails."""
+    result = run_git(["merge-base", "--all", a, b])
+    bases = result.stdout.split()
+    if result.returncode != 0 or not bases:
+        raise RuntimeError(
+            f"git merge-base --all {a} {b} found no merge base "
+            f"(exit {result.returncode}): {result.stderr.strip()}"
+        )
+    return bases
+
+
 def is_ancestor(ancestor: str, descendant: str) -> bool:
     """True if `ancestor` is an ancestor of, or equal to, `descendant`."""
     if ancestor == descendant:

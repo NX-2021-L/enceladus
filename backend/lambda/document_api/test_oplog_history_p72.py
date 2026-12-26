@@ -39,6 +39,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -105,6 +106,7 @@ def _mk_event(**overrides):
     return document_api._section_history_event(**kwargs)
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class TestAC1EventPerWritePath(unittest.TestCase):
     @patch.object(document_api, "_get_ddb")
     def test_metadata_only_patch_appends_one_event_same_update_item(self, mock_ddb):

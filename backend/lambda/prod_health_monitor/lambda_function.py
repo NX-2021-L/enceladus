@@ -205,17 +205,30 @@ def check_dynamodb(table_name: str) -> Dict[str, Any]:
         }
 
 
+def _function_stage() -> bool:
+    try:
+        import graph_repo
+
+        return graph_repo.function_engine_stage()
+    except ImportError:
+        return False
+
+
 def check_neo4j(secret_name: str) -> Dict[str, Any]:
     """Check Neo4j AuraDB connectivity via a lightweight Bolt handshake."""
-    if not secret_name:
+    function_stage = _function_stage()  # ENC-TSK-T87-0F: FalkorDB through the function: no secret, the health op
+    if not secret_name and not function_stage:
         return {"service": "neo4j", "healthy": False, "error": "NEO4J_SECRET_NAME not configured"}
     try:
         import graph_repo
 
-        resp = _get_secrets().get_secret_value(SecretId=secret_name)
-        creds = json.loads(resp["SecretString"])
-        driver = graph_repo.open_repository(
-            creds, driver_options={"connection_acquisition_timeout": 10}).driver
+        if function_stage:
+            driver = graph_repo.open_repository({})
+        else:
+            resp = _get_secrets().get_secret_value(SecretId=secret_name)
+            creds = json.loads(resp["SecretString"])
+            driver = graph_repo.open_repository(
+                creds, driver_options={"connection_acquisition_timeout": 10})
         try:
             driver.verify_connectivity()
             return {"service": "neo4j", "healthy": True}

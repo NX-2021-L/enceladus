@@ -99,6 +99,33 @@ export function cardId(card: GateCard): string {
   return card.id ?? card.item_id ?? card.title ?? card.subject.record_id
 }
 
+/** ENC-TSK-U96: what a card asks, short enough for a list, from its mutation type and target; undefined for a card without one. */
+function requestTitle(card: GateCard): string | undefined {
+  const { mutation_type: type, payload } = card as GateCard & { mutation_type?: unknown; payload?: unknown }
+  if (typeof type !== 'string' || type === '') return undefined
+  const p = (payload ?? {}) as Record<string, unknown>
+  const target = card.subject.record_id
+  const words = (v: string) => v.replace(/[_.-]+/g, ' ').trim()
+  // A title may not say less than the card, since the bulk review shows only the title: the merge right, an open
+  // repository, skipped steps and the new rules belong in it.
+  if (type === 'delivery_lease') {
+    return `Delivery lease for ${target}${typeof p.repo === 'string' ? ` on ${p.repo}` : ''}${p.merge_when_green === true ? ', may merge on its own' : ''}`
+  }
+  if (type === 'direct_state_override' && typeof p.target_status === 'string') return `Set ${target} to ${words(p.target_status)}, skipping the usual steps`
+  if (type === 'deploy_arc_change') return `Change how ${target} is closed${typeof p.new_deploy_arc_type === 'string' ? ` to ${p.new_deploy_arc_type}` : ''}`
+  if (type === 'repo_add' && typeof p.repo === 'string') return `Add the ${p.private === false ? 'public' : 'private'} repository ${p.repo}`
+  const name = words(type)
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)} for ${target}`
+}
+
+/** The hub fills an untitled card's title with its id or with "<mutation_type> on <target>"; neither is what someone wrote. */
+function titleOf(card: GateCard, id: string): string {
+  const type = (card as GateCard & { mutation_type?: unknown }).mutation_type
+  const filled = [id, card.item_id, `${type} on ${card.subject.record_id}`]
+  const own = card.title && !filled.includes(card.title) ? card.title : undefined
+  return own ?? requestTitle(card) ?? card.proposedCalls?.[0]?.capability ?? card.why?.summary ?? id
+}
+
 export function toEscalationRows(cards: readonly GateCard[], now: number = Date.now()): EscalationRow[] {
   const rows = cards.map((card): EscalationRow => {
     const id = cardId(card)
@@ -111,7 +138,7 @@ export function toEscalationRows(cards: readonly GateCard[], now: number = Date.
       risk: card.risk,
       state: card.state,
       status: statusOf(card),
-      title: card.title ?? card.proposedCalls?.[0]?.capability ?? card.why?.summary ?? id,
+      title: titleOf(card, id),
       targetRecordId: card.subject.record_id,
       requestedBy: card.requestedBy ?? card.sourcePrincipal ?? requesterOf(card) ?? '—',
       expiresAt: card.expiresAt,

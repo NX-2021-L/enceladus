@@ -209,9 +209,14 @@ def test_the_word_lifts_no_other_check_of_open(over, code):
 
 
 @pytest.mark.parametrize("verb", ["pr_open", "pr_update"])
-def test_the_word_does_not_lift_the_claim(verb):
+def test_the_word_lifts_neither_the_claim_nor_the_scope_latch(verb):
     env = env_for(claim_error=dw.DeskWriteError(403, "SCI_REQUIRED", "no"))
     refused(verb, env, 403, "SCI_REQUIRED", **WORD)
+    env = env_for()
+    deps = dataclasses.replace(
+        env.deps(), log=Log(), scope_latch=lambda *a: {"status": 409, "code": "SCOPE_LATCHED", "message": "m", "details": {}})
+    st, out = dw.run(verb, deps, PROJECT, TASK, body(**WORD))
+    assert out["code"] == "SCOPE_LATCHED" and not env.calls
 
 
 @pytest.mark.parametrize("verb", ["pr_open", "pr_update"])

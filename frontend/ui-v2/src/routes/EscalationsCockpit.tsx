@@ -27,6 +27,8 @@ import {
   type BulkVerdict, type CockpitFeed, type CockpitNotice,
 } from './escalationCockpit'
 import { EscalationTarget } from './EscalationTarget'
+import { PhoneEscalation } from './PhoneEscalation'
+import { SkeletonCard } from '../components/SkeletonCard'
 import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, type EscalationRow } from './escalationRows'
 import type { DeliveryLeasePanel as LeasePanelType } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
@@ -53,7 +55,13 @@ const ONE_LINE = { whiteSpace: 'nowrap' } as const
 const COMPACT_LIMIT = 8
 const FEED_KEY = ESCALATION_FEED_KEY
 
-export function EscalationsCockpit({ compact = false, onPendingCount, focusId }: { compact?: boolean; onPendingCount?: (n: number) => void; focusId?: string }) {
+export function EscalationsCockpit({ compact = false, onPendingCount, focusId, phonePage = false }: {
+  compact?: boolean
+  onPendingCount?: (n: number) => void
+  focusId?: string
+  /** A phone shows the one escalation of focusId as a page of its own. */
+  phonePage?: boolean
+}) {
   const queryClient = useQueryClient()
   const [bucket, setBucket] = useState<EscalationBucket>(() =>
     !compact && new URLSearchParams(window.location.search).get('tab') === 'deploys' ? 'deploys' : 'pending')
@@ -94,7 +102,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
   const notShown = compact ? pendingCount - visibleRows.length : 0
   const focusRow = focusId ? (rows.find((r) => r.id === focusId) ?? null) : null
   const openRow = openKey ? (rows.find((r) => r.key === openKey) ?? null) : null
-  const bulkOn = bucket === 'pending'
+  const bulkOn = bucket === 'pending' && !phonePage
   const selectable = bulkOn ? visibleRows.filter((r) => bulkEligible(r, canDecide)) : []
   const selectedRows = rows.filter((r) => selectedKeys.has(r.key) && bulkEligible(r, canDecide))
   const approveRows = selectedRows.filter((r) => bulkEligible(r, canDecide, 'approve'))
@@ -224,7 +232,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
         </span>
       ),
     },
-    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono">{row.title}</span> },
+    { id: 'mutation', header: 'Requested mutation', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names ev2-esc__asked"><TextWithIds text={row.title} /></span> },
     { id: 'session', header: 'Requested by', cell: (row: EscalationRow) => <span className="ev2-esc__mono ev2-esc__names"><TextWithIds text={row.requestedBy} /></span> },
     { id: 'expires', header: 'Expires', cell: (row: EscalationRow) => <span className="ev2-esc__expiry">{row.expiresLabel}</span> },
     { id: 'age', header: 'Age', sortingField: 'createdAt', cell: (row: EscalationRow) => row.ageLabel },
@@ -337,39 +345,98 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
     </div>
   )
 
+  // The decision in the page itself, while the bubble does not hold it.
+  // Only the phone page shows the choices beside its decision; elsewhere they are in the Details window.
+  const mustChoose = Boolean(focusRow?.card.candidates) && (!phonePage || candidateId === undefined)
+  const pageNote = !inBubble && focusRow?.card.family === 'decision' && (
+    <textarea
+      className="ev2-esc__textarea" rows={1} value={note} disabled={deciding}
+      placeholder="Guidance note (required to deny)" aria-label="Guidance note"
+      onChange={(event) => setNote(event.target.value)}
+    />
+  )
+  const pageButtons = !inBubble && focusRow && (
+    <>
+      {focusVerdicts.includes('deny') && (
+        <Button variant="normal" disabled={deciding || note.trim() === ''} onClick={() => void submit(focusRow, deny(note))}>Deny</Button>
+      )}
+      {focusVerdicts.includes('approve') && (
+        <Button variant="primary" disabled={deciding || mustChoose} onClick={() => void submit(focusRow, approve(candidateId))}>Approve</Button>
+      )}
+      {!focusVerdicts.includes('approve') && focusVerdicts.includes('ack') && (
+        <Button variant="primary" disabled={deciding} onClick={() => void submit(focusRow, { type: 'ack' })}>Acknowledge</Button>
+      )}
+    </>
+  )
+  const bubbleDecision = phoneSlots && focusRow && (
+    <BubbleDecision
+      slots={phoneSlots} id={focusRow.id} note={note} onNote={setNote} deciding={deciding}
+      onDeny={focusCanAct && focusVerdicts.includes('deny') ? () => submit(focusRow, deny(note)) : undefined}
+      main={
+        !focusCanAct ? undefined
+          : focusVerdicts.includes('approve') ? { label: 'Approve', disabled: mustChoose, run: () => void submit(focusRow, approve(candidateId)) }
+          : focusVerdicts.includes('ack') ? { label: 'Acknowledge', disabled: false, run: () => void submit(focusRow, { type: 'ack' }) }
+          : undefined
+      }
+    />
+  )
+  const leasePanel = focusRow?.card.mutation_type === 'delivery_lease' && (
+    <Suspense fallback={null}><DeliveryLeasePanel card={focusRow.card} /></Suspense>
+  )
+  const readError = feedQuery.isError && (
+    <div className="ev2-esc__notice">
+      <Alert type="error" header="Could not load the escalation queue">
+        {feedQuery.error instanceof Error ? feedQuery.error.message : 'Unknown error'}
+      </Alert>
+    </div>
+  )
+  const notFound = focusId && !feedQuery.isPending && !feedQuery.isError && !recentMissing && !focusRow && (
+    <div className="ev2-esc__notice">
+      <Alert type="warning" header={<TextWithIds text={`${focusId} was not found`} />}>It is not in the pending queue or the recent decisions; it may have expired or belong to a project you cannot see.</Alert>
+    </div>
+  )
+
+  // ENC-TSK-U94, board E6: on phones an escalation is a page of its own, with its decision in the bubble. Without the
+  // bubble (its download failed) the buttons stand at the end of the page.
+  if (phonePage) {
+    return (
+      <>
+        {noticeAlert}
+        {notFound}
+        {readError}
+        {feedQuery.isPending && <SkeletonCard label="Loading escalation" />}
+        {recentMissing && !focusRow && (
+          <div className="ev2-esc__notice">
+            <Alert type="warning" header="Recent decisions did not load"><TextWithIds text={`${focusId} is not among the pending ones.`} /></Alert>
+          </div>
+        )}
+        {focusRow && (
+          <PhoneEscalation row={focusRow} candidateId={candidateId} onCandidate={setCandidateId} disabled={deciding || !focusCanAct}>
+            <EscalationDetail row={focusRow} candidateId={candidateId} onCandidate={setCandidateId} disabled />
+          </PhoneEscalation>
+        )}
+        {leasePanel}
+        {focusCanAct && <div className="ev2-esc__actions">{pageNote}{pageButtons}</div>}
+        {bubbleDecision}
+      </>
+    )
+  }
+
   return (
     <>
       {!compact && <EscalationPushNudge api={notifyApi} className="ev2-esc__notice" />}
-      {focusId && !feedQuery.isPending && !feedQuery.isError && !recentMissing && !focusRow && (
-        <div className="ev2-esc__notice">
-          <Alert type="warning" header={<TextWithIds text={`${focusId} was not found`} />}>It is not in the pending queue or the recent decisions; it may have expired or belong to a project you cannot see.</Alert>
-        </div>
-      )}
+      {notFound}
       {focusRow && (
         <div className="ev2-esc__focus" data-testid="escalation-focus">
           <div className="ev2-esc__focus-head">
             <RecordId id={focusRow.id} className="ev2-esc__mono" /> <Tag code>{focusRow.projectId}</Tag> <Tag>{focusRow.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={focusRow.risk} title="Gate risk" /> <StatusPill status={focusRow.status} kind="escalation" />
           </div>
-          <div className="ev2-esc__prose">{focusRow.title}</div>
+          <div className="ev2-esc__prose"><TextWithIds text={focusRow.title} /></div>
           {focusCanAct ? (
             <>
-              {!inBubble && focusRow.card.family === 'decision' && (
-                <textarea
-                  className="ev2-esc__textarea" rows={1} value={note} disabled={deciding}
-                  placeholder="Guidance note (required to deny)" aria-label="Guidance note"
-                  onChange={(event) => setNote(event.target.value)}
-                />
-              )}
+              {pageNote}
               <div className="ev2-esc__actions">
-                {!inBubble && focusVerdicts.includes('deny') && (
-                  <Button variant="normal" disabled={deciding || note.trim() === ''} onClick={() => void submit(focusRow, deny(note))}>Deny</Button>
-                )}
-                {!inBubble && focusVerdicts.includes('approve') && (
-                  <Button variant="primary" disabled={deciding || Boolean(focusRow.card.candidates)} onClick={() => void submit(focusRow, approve(undefined))}>Approve</Button>
-                )}
-                {!inBubble && !focusVerdicts.includes('approve') && focusVerdicts.includes('ack') && (
-                  <Button variant="primary" disabled={deciding} onClick={() => void submit(focusRow, { type: 'ack' })}>Acknowledge</Button>
-                )}
+                {pageButtons}
                 <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button>
               </div>
             </>
@@ -377,23 +444,10 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
             <div className="ev2-esc__actions ev2-esc__actions--closed">This escalation is {focusRow.status}: decisions are only available while it is pending. <Button variant="link" onClick={() => setOpenKey(focusRow.key)}>Details</Button></div>
           )}
           {/* ENC-TSK-T66-0G: an approved delivery_lease card shows its lease and io's one way to end it. */}
-          {focusRow.card.mutation_type === 'delivery_lease' && (
-            <Suspense fallback={null}><DeliveryLeasePanel card={focusRow.card} /></Suspense>
-          )}
+          {leasePanel}
         </div>
       )}
-      {phoneSlots && focusRow && (
-        <BubbleDecision
-          slots={phoneSlots} id={focusRow.id} note={note} onNote={setNote} deciding={deciding}
-          onDeny={focusCanAct && focusVerdicts.includes('deny') ? () => submit(focusRow, deny(note)) : undefined}
-          main={
-            !focusCanAct ? undefined
-              : focusVerdicts.includes('approve') ? { label: 'Approve', disabled: Boolean(focusRow.card.candidates), run: () => void submit(focusRow, approve(undefined)) }
-              : focusVerdicts.includes('ack') ? { label: 'Acknowledge', disabled: false, run: () => void submit(focusRow, { type: 'ack' }) }
-              : undefined
-          }
-        />
-      )}
+      {bubbleDecision}
       {/* With a card open the notice renders inside the modal (a 412 keeps it open), else here. */}
       {openRow === null && noticeAlert}
       {bubbleSelection}
@@ -403,13 +457,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId }:
         </div>
       )}
 
-      {feedQuery.isError && (
-        <div className="ev2-esc__notice">
-          <Alert type="error" header="Could not load the escalation queue">
-            {feedQuery.error instanceof Error ? feedQuery.error.message : 'Unknown error'}
-          </Alert>
-        </div>
-      )}
+      {readError}
 
       {feedQuery.data?.terminalError && (
         <div className="ev2-esc__notice">
@@ -639,7 +687,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
       <div className="ev2-esc__mono">
-        <EscalationTarget row={row} /> {row.title}
+        <EscalationTarget row={row} /> <TextWithIds text={row.title} />
         {row.filedAgainst?.changed && <span className="ev2-esc__drift" title="The record changed after this was filed; review the computed diff">changed since filed</span>}
       </div>
       <button type="button" className="ev2-esc__idlink" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
@@ -649,7 +697,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
         <div className="ev2-esc__bulkpreview" data-testid="bulk-preview">
           {calls.map((c) => <ProposedCallPreview key={c.callHash} call={c} diff={card.diff} />)}
           {calls.length === 0 && card.diff && <DiffView diff={card.diff} />}
-          {calls.length === 0 && !card.diff && <p className="ev2-esc__prose">This card carries no proposed call or computed diff; the hub applies its requested mutation: {row.title}.</p>}
+          {calls.length === 0 && !card.diff && <p className="ev2-esc__prose">This card carries no proposed call or computed diff; the hub applies its requested mutation: <TextWithIds text={row.title} />.</p>}
         </div>
       )}
       {note !== undefined && (

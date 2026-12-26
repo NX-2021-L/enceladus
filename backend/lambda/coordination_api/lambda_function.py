@@ -9655,6 +9655,8 @@ def _handle_components_list(event: Dict[str, Any]) -> Dict[str, Any]:
     proposal_status_filter = (params.get("proposal_status") or "").strip().lower()
     if kind_filter == "ownership":  # ENC-TSK-U25-0F
         return _ownership_api.ownership_read(_HOST, params)
+    if kind_filter == "scope":  # ENC-TSK-U28-0G
+        return _ownership_api.scope_settings_read(_HOST)
     if kind_filter == "proposal":
         # status filters the component 'status' attribute; for proposals it is proposal_status.
         status_filter = ""
@@ -10005,6 +10007,11 @@ def _handle_components_create(event: Dict[str, Any], claims: Dict[str, Any]) -> 
                 expected_type="array[string]",
             )
         item[field] = val
+    if "required_checks" in body:  # ENC-TSK-U76
+        try:
+            item["required_checks"] = _ownership_api.required_checks(_HOST, body["required_checks"])
+        except _ownership_api.Refused as refused:
+            return refused.response(_HOST)
 
     ddb = _get_ddb()
     try:
@@ -10060,6 +10067,7 @@ def _proposal_view(item: Dict[str, Any]) -> Dict[str, Any]:
     }
     for key in (
         "component_address", "component_repo_dir", "component_address_class", "component_class",
+        "required_checks",
         *_COMPONENT_CAPABILITY_FIELDS,
     ):
         if key in item:
@@ -10265,6 +10273,8 @@ def _handle_components_propose(event: Dict[str, Any], claims: Dict[str, Any]) ->
     # ENC-TSK-U25-0F: claims are judged when proposed; an overlap with a standing
     # component is stored and shown, and refuses at approval.
     try:
+        if "required_checks" in body:  # ENC-TSK-U76: an agent may name them; io's approval decides
+            component_item["required_checks"] = _ownership_api.required_checks(_HOST, body["required_checks"])
         component_item.update(_ownership_api.review_single(_HOST, component_item, body))
     except _ownership_api.Refused as refused:
         return refused.response(_HOST)
@@ -10584,6 +10594,13 @@ def _approve_component_proposal(
     requested = str(proposal.get("requested_minimum_transition_type") or "code")
     required_type = override_required_type or requested
     component_item = {k: v for k, v in proposal.items() if k not in _PROPOSAL_ONLY_FIELDS}
+    if "required_checks" in body or "required_checks" in component_item:  # ENC-TSK-U76: io's list, checked now
+        try:
+            component_item["required_checks"] = _ownership_api.required_checks(
+                _HOST, body.get("required_checks", component_item.get("required_checks")),
+            )
+        except _ownership_api.Refused as refused:
+            return refused.response(_HOST)
     component_item.update(
         {
             "component_id": chosen,
@@ -10863,6 +10880,13 @@ def _handle_components_approve(
     if alarm_arn is not None:
         update_parts.append("alarm_arn = :alarm")
         attr_vals[":alarm"] = {"S": alarm_arn}
+    if "required_checks" in body:  # ENC-TSK-U76: io may replace the list at approval
+        try:
+            checks = _ownership_api.required_checks(_HOST, body["required_checks"])
+        except _ownership_api.Refused as refused:
+            return refused.response(_HOST)
+        update_parts.append("required_checks = :rc")
+        attr_vals[":rc"] = TypeSerializer().serialize(checks)
 
     ddb = _get_ddb()
     try:
@@ -14855,6 +14879,8 @@ def _handle_components_update(
         "lifecycle_status", "status", "project_id", "component_id",
         "ownership_claims", "component_repo_dir", "component_class",
         "component_address_class", "component_address", "github_repo",
+        # ENC-TSK-U76: an agent that could empty the list could remove its own gate
+        "required_checks",
     }
     if _gov_fields & set(body.keys()):
         _decider_denied = _require_component_decider(claims)
@@ -15008,6 +15034,14 @@ def _handle_components_update(
                 400, "ownership_claims must be a list of claim strings",
                 field="ownership_claims", component_id=component_id, expected_type="array[string]",
             )
+    if "required_checks" in body:  # ENC-TSK-U76 (decider only, above)
+        try:
+            checks = _ownership_api.required_checks(_HOST, body["required_checks"])
+        except _ownership_api.Refused as refused:
+            return refused.response(_HOST)
+        attr_names["#f_required_checks"] = "required_checks"
+        attr_vals[":v_required_checks"] = ss.serialize(checks)
+        update_parts.append("#f_required_checks = :v_required_checks")
     for field in updatable_map_fields:
         if field not in body:
             continue

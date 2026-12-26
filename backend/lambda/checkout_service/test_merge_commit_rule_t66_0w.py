@@ -12,6 +12,7 @@ Run: python3 -m pytest test_merge_commit_rule_t66_0w.py -q
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import json
 import os
@@ -212,6 +213,7 @@ _COMPONENT_PATCHES = (
 )
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class MergedMainGateTests(unittest.TestCase):
     EVIDENCE = {"owner": "o", "repo": "r", "pr_id": 7, "merged_at": "2026-12-23T00:00:00Z"}
 

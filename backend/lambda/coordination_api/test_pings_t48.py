@@ -417,6 +417,15 @@ class Devices(Base):
 
 
 class Isolation(Base):
+    def setUp(self):
+        super().setUp()
+        # ENC-TSK-U46: lambda_handler binds pings to sys.modules[__name__]; when another test file
+        # had registered its own copy of lambda_function there, the ping check ran on that copy and
+        # its real DynamoDB client. Pin the module under test.
+        patch_modules = mock.patch.dict(sys.modules, {lf.__name__: lf})
+        patch_modules.start()
+        self.addCleanup(patch_modules.stop)
+
     def test_ping_failure_does_not_affect_batch_poll(self):
         with mock.patch.object(pings, "check", side_effect=RuntimeError("ddb down")), \
                 mock.patch.object(lf, "_find_pending_batch_requests", return_value=[]):

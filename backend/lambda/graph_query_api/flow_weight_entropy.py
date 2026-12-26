@@ -69,3 +69,44 @@ def compute_from_session(session, project_id: str) -> dict:
         "flow_weight_entropy": shannon_entropy(weights),
         "flow_weight_edge_count": len(weights),
     }
+
+
+# ENC-TSK-T87-0O: on the function-backed engine the undirected statement above (one row per relationship per orientation, about
+# 2 x 17,000 rows) passes the engine's 10,000-row limit and raises. The same weights are read one row per relationship, by relationship
+# id, a page at a time; the Neo4j statement above is untouched.
+FLOW_WEIGHTS_PAGE_CYPHER = (
+    "MATCH (a)-[r]->(b) "
+    "WHERE a.project_id = $project_id AND b.project_id = $project_id "
+    "AND NOT 'Project' IN labels(a) AND NOT 'Project' IN labels(b) "
+    "AND coalesce(a.is_placeholder, false) = false "
+    "AND coalesce(b.is_placeholder, false) = false "
+    "AND a.record_id IS NOT NULL AND b.record_id IS NOT NULL AND id(r) >= $after "
+    "RETURN id(r) AS eid, coalesce(r.flow_weight, 1.0) AS fw, id(a) = id(b) AS loop "
+    "ORDER BY eid LIMIT $page"
+)
+FLOW_WEIGHTS_PAGE_SIZE = 5000
+
+
+def compute_from_engine(engine, project_id: str) -> dict:
+    """The same answer as compute_from_session, from a function-backed engine, below its row limit.
+
+    The undirected pattern counts a relationship once for each end it is matched from, so every relationship whose ends are two
+    different nodes is counted twice and a relationship from a node to itself once (as Neo4j does); the weights, the entropy and the
+    edge count are those of that list, so they equal the Neo4j statement's on the same graph. A read that cannot finish raises."""
+    import graph_repo as _graph_repo
+
+    cap = engine.result_cap()
+    page = min(FLOW_WEIGHTS_PAGE_SIZE, cap - 1) if cap else FLOW_WEIGHTS_PAGE_SIZE
+    weights: List[float] = []
+    for batch in _graph_repo.paged_rows(engine, FLOW_WEIGHTS_PAGE_CYPHER, {"project_id": project_id, "page": page},
+                                        cursor_param="after", cursor_column="eid", page_size=page, start=0,
+                                        advance=lambda last: int(last) + 1):
+        for r in batch:
+            w = float(r["fw"])
+            weights.append(w)
+            if not r.get("loop"):
+                weights.append(w)
+    return {
+        "flow_weight_entropy": shannon_entropy(weights),
+        "flow_weight_edge_count": len(weights),
+    }

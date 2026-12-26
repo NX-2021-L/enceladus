@@ -231,6 +231,9 @@ def _collect_stream_records(event: Any) -> List[Dict[str, Any]]:
 PROJECTION_ONLY_ATTRS = frozenset({
     "projection_status", "projected_version_seq", "t_projected", "feed_published_version_seq",
     "write_kind",  # ENC-TSK-S47-0B: marker writers flip it to "marker"; governed writes set "governed"
+    # ENC-TSK-T85-0C: graph_sync's secondary-engine marker (dual-write). Consumer-owned like the primary's.
+    "secondary_projection_status", "secondary_projected_version_seq", "t_secondary_projected",
+    "secondary_projection_error",
     # ENC-TSK-S96-0C (ENC-PLN-108 W1.3): the W1 backfill dates roughly 7,878
     # historical records with first_checked_out_at / closed_at / closed_at_unknown
     # as MARKER writes (write_kind="marker", no version_seq). Without these three

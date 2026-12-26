@@ -300,8 +300,10 @@ Resources:
     Properties:
       Name: !Sub "enceladus-graph-flow-weight-refresh${EnvironmentSuffix}"
       Description: >
-        Daily FTR-108 flow_weight refresh via graph_query_api (ENC-TSK-S14, N4)
-      ScheduleExpression: "cron(30 9 * * ? *)"
+        FTR-108 flow_weight refresh via graph_query_api (ENC-TSK-S14, N4): daily on production, every 3 hours on gamma while the second graph reader is proven (ENC-TSK-T85-0K)
+      # ENC-TSK-T85-0K: ONE line to change. Gamma: cron(M H/3 * * ? *) = every 3 hours from hour H at minute M (set M and H from the deploy time so the
+      # first run falls within 30 minutes after it; avoid :20 and :31); back to the daily form when the reader is proven. Production unchanged.
+      ScheduleExpression: !If [IsGamma, "cron(15 1/3 * * ? *)", "cron(30 9 * * ? *)"]
       State: ENABLED
       Targets:
         - Id: GraphFlowWeightRefreshTarget
@@ -1131,7 +1133,7 @@ Resources:
               "type": "text",
               "x": 0, "y": 19, "width": 24, "height": 1,
               "properties": {
-                "markdown": "## Arc-Walk Telemetry (Enceladus/ArcWalk, ENC-TSK-H86 / FTR-111 AC-6, B66 AC-7)"
+                "markdown": "## Arc-Walk Telemetry: PRODUCTION figures (Enceladus/ArcWalk, ENC-TSK-H86 / FTR-111 AC-6, B66 AC-7)"
               }
             },
             {

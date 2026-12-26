@@ -414,6 +414,11 @@ describe('PWA UI polish (ENC-TSK-M75)', () => {
     expect(phones).toMatch(/\.ev2-al__content\s*\{[^}]*padding-bottom:\s*var\(--ev2-bubble-clear\)/)
   })
 
+  it('ENC-TSK-U98: a long action gives up side room on phones narrower than 375px', () => {
+    const narrow = extractBlock(stripCssComments(readSrc('shell/bubble.css')), /@media\s*\(max-width:\s*23\.4rem\)\s*\{/)
+    expect(narrow).toMatch(/\.ev2-bubble__pill--long\s*\{\s*padding-inline:\s*var\(--space-2\)/)
+  })
+
   it('AC-1: the mobile bottom nav bar (Home/Projects/Feed/Docs) is fully removed', () => {
     // No component, no MOBILE_NAV array, no render in AppShell...
     expect(appShell).not.toMatch(/MobileBottomNav/)
