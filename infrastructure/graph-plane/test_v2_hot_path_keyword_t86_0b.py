@@ -124,7 +124,7 @@ class HotPathSet(unittest.TestCase):
         self.assertEqual(out["differing"], [])
         self.assertEqual(out["hot_path_status"], "agrees, evaluator not proven here")
         self.assertFalse(out["passed"])                        # nothing differs, but the evaluator is not proven in this run: not passed
-        self.assertIn("older export", out["note"])
+        self.assertIn("next after the digest", out["note"])
         self.assertEqual([n["id"] for n in out["not_covered"]], ["R26"])
         self.assertNotIn("R26", [s["id"] for s in out["statements"]])
         self.assertEqual(out["covers"], "17 of 18")
@@ -169,16 +169,108 @@ class HotPathSet(unittest.TestCase):
         self.assertFalse(out3["evaluator_proof"]["proven"])
         self.assertTrue(out3["evaluator_proof"]["differing"])
 
-    def test_pairs_with_both_kinds_of_shortest_path_are_counted(self):
-        # A0-A1-A2 (clean) and A0-P-A2 (through the Project hub) are both 2 hops: a mixed pair
+    # ---- ENC-TSK-T86: the evaluator proves itself on the Neo4j export next after the digest, also when the tested export is another one --------------
+    def _digest_of(self, g):
+        full = mod.evaluate_statements(mod.Evaluator(g, LISTED), LISTED, canon, list(mod.HOT_PATH_IDS) + list(mod.HELPER_IDS))
+        return {i: d for i, d in full.items() if "not_covered" not in d}
+
+    def _older_export_graph(self):
+        # the tested (older) export has one relationship type fewer than the proof export: its own answers differ from the digest's night
+        return graph_of(self.nodes, [r for r in self.rels if r[0] != "RELATED_TO"])
+
+    def test_an_older_export_with_a_good_proof_export_passes(self):
+        digest = self._digest_of(self.g)                                   # the digest of the night = the proof export's answers
+        tested = self._older_export_graph()
+        built = []
+        info = {"run_ts": "20261226T043847Z"}
+        out = ops.hot_path_set_check(None, lambda: tested, self.engine_docs(tested), digest, {"event_time": "2026-12-26T04:20:00Z"},
+                                     lambda: built.append(1) or self.g, info)
+        self.assertEqual(built, [1])
+        self.assertTrue(out["evaluator_proof"]["proven"], out["evaluator_proof"])
+        self.assertEqual(out["evaluator_proof"]["proof_export"]["run_ts"], "20261226T043847Z")
+        self.assertIn("seconds", out["evaluator_proof"]["proof_export"])
+        self.assertIn("maxrss_mb_after_proof_model", out["evaluator_proof"]["proof_export"])
+        self.assertEqual(out["differing"], [])                              # the tested export is compared as before: evaluator over it against the engine
+        self.assertEqual(out["hot_path_status"], "passed")
+        self.assertTrue(out["passed"])
+
+    def test_the_tested_export_alone_against_that_digest_would_not_prove_it(self):
+        digest = self._digest_of(self.g)
+        tested = self._older_export_graph()
+        out = ops.hot_path_set_check(None, tested, self.engine_docs(tested), digest, {"event_time": "2026-12-26T04:20:00Z"})
+        self.assertFalse(out["evaluator_proof"]["proven"])                  # the old behaviour on an older export: red by design
+        self.assertFalse(out["passed"])
+
+    def test_no_proof_export_means_not_proven_and_not_passed(self):
+        digest = self._digest_of(self.g)
+        out = ops.hot_path_set_check(None, self.g, self.engine_docs(self.g), digest, {"event_time": "2026-12-26T04:20:00Z"}, None,
+                                     {"unavailable": "no Neo4j export lies within 2 hours after the digest"})
+        self.assertFalse(out["evaluator_proof"]["proven"])
+        self.assertIn("no proof export", out["evaluator_proof"]["reason"])
+        self.assertEqual(out["hot_path_status"], "agrees, evaluator not proven here")
+        self.assertFalse(out["passed"])
+
+    def test_a_proof_export_that_differs_from_the_digest_is_not_proven(self):
+        digest = self._digest_of(self.g)
+        wrong_export = self._older_export_graph()
+        out = ops.hot_path_set_check(None, self.g, self.engine_docs(self.g), digest, {"event_time": "2026-12-26T04:20:00Z"}, lambda: wrong_export, {"run_ts": "x"})
+        self.assertFalse(out["evaluator_proof"]["proven"])
+        self.assertTrue(out["evaluator_proof"]["differing"])
+        self.assertFalse(out["passed"])
+
+    def test_a_project_as_the_start_node_gives_no_row(self):
+        # NONE(n IN nodes(p) WHERE n:Project) covers every node of the path, the start node included
+        nodes = [("p", ["Project"], {"project_id": PID})] + [(n, ["Task"], {"record_id": n, "project_id": PID, "title": n, "status": "open"}) for n in ("X", "Y")]
+        g = graph_of(nodes, [("BELONGS_TO", "X", "p", {}), ("BELONGS_TO", "Y", "p", {})])
+        self.assertEqual(g.shortest("p", "X", None, 2, "Project"), [])
+        self.assertEqual(len(g.shortest("p", "X", None, 2)), 1)                         # without the label rule the path exists
+        self.assertEqual(run(g, "R03", from_id=PID, to_id="X", project_id=PID), [])
+
+    def test_the_first_model_is_freed_before_the_proof_model_is_built(self):
+        import gc
+        import weakref
+
+        class Probe(mod.ExportGraph):
+            pass
+
+        refs, seen = [], []
+
+        def first():
+            g = Probe(*tiny())
+            refs.append(weakref.ref(g))
+            return g
+
+        def build_proof():
+            gc.collect()
+            seen.append(refs[0]() is None)             # the tested export's model is gone when the proof export's model is built
+            return self.g
+
+        digest = self._digest_of(self.g)
+        ops.hot_path_set_check(None, first, lambda want: mod.evaluate_statements(mod.Evaluator(self.g, LISTED), LISTED, canon, want), digest, {}, build_proof, {})
+        self.assertEqual(seen, [True])
+
+    def test_pairs_whose_hub_path_is_shorter_than_the_clean_one_are_counted(self):
+        # A0-A1-A2 (clean) and A0-P-A2 (through the Project hub) are both 2 hops: not counted (the clean path is as short)
         ev = mod.Evaluator(self.g, LISTED)
         ev.execute(LISTED["R03"]["statement"], {"from_id": A[0], "to_id": A[2], "project_id": PID})
-        self.assertEqual(ev.mixed_pairs["R03"], {(A[0], A[2])})
-        ev.execute(LISTED["R03"]["statement"], {"from_id": A[0], "to_id": A[1], "project_id": PID})   # one hop: only the clean path
-        self.assertEqual(len(ev.mixed_pairs["R03"]), 1)
+        self.assertEqual(ev.mixed_pairs["R03"], set())
+        # A2 and A3: through the hub 2 hops (A2-P-A3), clean A2-A1-A0-A3 is 3 hops: counted for R16 (limit 5), and R03 (limit 2) gives no row
+        ev.execute(LISTED["R16"]["statement"], {"from_id": A[2], "to_id": A[3], "project_id": PID})
+        self.assertEqual(ev.mixed_pairs["R16"], {(A[2], A[3])})
         out = ops.hot_path_set_check(None, self.g, lambda want: mod.evaluate_statements(mod.Evaluator(self.g, LISTED), LISTED, canon, want))
         self.assertIn("R03", out["mixed_shortest_path_pairs"])
         self.assertIsInstance(out["mixed_shortest_path_pairs"]["R03"], int)
+
+    def test_the_path_search_avoids_project_nodes_instead_of_dropping_a_path_through_one(self):
+        # X-P-Y is the unrestricted shortest path (2 hops, through the Project); the clean path X-Z-W-Y has 3 hops
+        nodes = [("p", ["Project"], {"project_id": PID})] + [(n, ["Task"], {"record_id": n, "project_id": PID, "title": n, "status": "open"}) for n in ("X", "Y", "Z", "W", "V")]
+        rels = [("BELONGS_TO", n, "p", {}) for n in ("X", "Y", "Z", "W", "V")] + [("RELATED_TO", "X", "Z", {}), ("RELATED_TO", "Z", "W", {}), ("RELATED_TO", "W", "Y", {})]
+        g = graph_of(nodes, rels)
+        r16 = run(g, "R16", from_id="X", to_id="Y", project_id=PID)
+        self.assertEqual(len(r16), 1)                                          # one row: the clean path of 3 hops, found because the search leaves the Project out
+        self.assertEqual([n["properties"]["record_id"] for n in r16[0]["path"]["nodes"]], ["X", "Z", "W", "Y"])
+        self.assertEqual(run(g, "R03", from_id="X", to_id="Y", project_id=PID), [])   # within 2 hops there is no clean path
+        self.assertEqual(run(g, "R16", from_id="X", to_id="V", project_id=PID), [])   # V is reachable only through the Project: no clean path, no row
 
     def test_the_sixteen_listed_ids_are_the_leads_set(self):
         self.assertEqual(mod.HOT_PATH_IDS, ("R01", "R02", "R03", "R04", "R13", "R14", "R15", "R16", "R17", "R19", "R20", "R21", "R23", "R24", "R25", "R26"))
@@ -411,3 +503,86 @@ class BoundedReplies(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeS3:
+    """Keys are manifest paths; list_objects_v2 answers CommonPrefixes of a day prefix."""
+
+    def __init__(self, manifests, fail_listing=False):
+        self.manifests, self.fail_listing = manifests, fail_listing
+
+    def list_objects_v2(self, Bucket, Prefix, Delimiter, ContinuationToken=None):
+        if self.fail_listing:
+            raise RuntimeError("AccessDenied")
+        subs = sorted({k[len(Prefix):].split("/", 1)[0] for k in self.manifests if k.startswith(Prefix)})
+        return {"CommonPrefixes": [{"Prefix": f"{Prefix}{x}/"} for x in subs], "IsTruncated": False}
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(json.dumps(self.manifests[Key]).encode())}
+
+
+def _man(ts, engine=None):
+    return f"gamma/{ts[:4]}/{ts[4:6]}/{ts[6:8]}/{ts}/manifest.json", ({"engine": engine} if engine else {"export_version": 1})
+
+
+class ProofExportRun(unittest.TestCase):
+    def s3(self, *runs, **kw):
+        return _FakeS3(dict(_man(ts, eng) for ts, eng in runs), **kw)
+
+    def find(self, s3, event="2026-12-26T04:20:00Z", run_id="", table=None):
+        ts, note, _source = ops.find_proof_export_run(s3, "b", "gamma/", event, run_id, {} if table is None else table)
+        return ts, note
+
+    def find3(self, s3, event="2026-12-26T04:20:00Z", run_id="", table=None):
+        return ops.find_proof_export_run(s3, "b", "gamma/", event, run_id, {} if table is None else table)
+
+    def test_the_fixed_table_holds_the_one_known_digest_and_is_used_before_any_listing(self):
+        self.assertEqual(ops.PROOF_EXPORT_TABLE, {"a6af34fb2820efe0369d7b813ac4732f": "20261226T043847Z"})
+        s3 = self.s3(("20261226T043847Z", None), fail_listing=True)               # the listing would be denied: the table does not need it
+        ts, note, source = ops.find_proof_export_run(s3, "b", "gamma/", "2026-12-26T04:20:00Z", "a6af34fb2820efe0369d7b813ac4732f")
+        self.assertEqual((ts, source), ("20261226T043847Z", "table"))
+
+    def test_a_table_entry_must_pass_the_rule_in_code(self):
+        table = {"d1": "20261226T043847Z"}
+        self.assertEqual(self.find3(self.s3(("20261226T043847Z", None)), run_id="d1", table=table)[::2], ("20261226T043847Z", "table"))
+        late = self.find3(self.s3(("20261226T043847Z", None)), event="2026-12-26T02:00:00Z", run_id="d1", table=table)      # 2 h 38 min after the digest
+        self.assertEqual((late[0], late[2]), (None, "table"))
+        early = self.find3(self.s3(("20261226T043847Z", None)), event="2026-12-26T05:00:00Z", run_id="d1", table=table)     # before the digest
+        self.assertEqual((early[0], early[2]), (None, "table"))
+        fk = self.find3(self.s3(("20261226T043847Z", "falkordb")), run_id="d1", table=table)
+        self.assertEqual((fk[0], fk[2]), (None, "table"))
+        self.assertIn("FalkorDB", fk[1])
+        nomanifest = self.find3(self.s3(), run_id="d1", table=table)
+        self.assertEqual((nomanifest[0], nomanifest[2]), (None, "table"))          # a bad entry never falls back to the listing
+
+    def test_an_unknown_digest_id_uses_the_listing_and_a_denied_listing_is_not_proven(self):
+        ok = self.find3(self.s3(("20261226T043847Z", None)), run_id="unknown", table={"d1": "20261226T043847Z"})
+        self.assertEqual((ok[0], ok[2]), ("20261226T043847Z", "listing"))
+        denied = self.find3(self.s3(("20261226T043847Z", None), fail_listing=True), run_id="unknown", table={"d1": "x"})
+        self.assertEqual((denied[0], denied[2]), (None, "listing"))
+        self.assertIn("could not be listed", denied[1])
+
+    def test_the_next_neo4j_export_after_the_digest_within_two_hours_is_taken(self):
+        s3 = self.s3(("20261226T033000Z", None), ("20261226T043847Z", None), ("20261226T054349Z", None))
+        ts, note = self.find(s3)
+        self.assertEqual(ts, "20261226T043847Z")
+        self.assertIn("18 minutes", note)
+
+    def test_a_falkordb_export_is_skipped(self):
+        s3 = self.s3(("20261226T042500Z", "falkordb"), ("20261226T043847Z", None))
+        self.assertEqual(self.find(s3)[0], "20261226T043847Z")
+
+    def test_too_late_is_no_proof_export(self):
+        ts, note = self.find(self.s3(("20261226T063100Z", None)))      # 2 h 11 min after the digest
+        self.assertIsNone(ts)
+        self.assertIn("within 2 hours", note)
+
+    def test_an_export_before_the_digest_is_not_taken_and_a_failed_listing_says_so(self):
+        self.assertIsNone(self.find(self.s3(("20261226T040000Z", None)))[0])
+        ts, note = self.find(self.s3(("20261226T043847Z", None), fail_listing=True))
+        self.assertIsNone(ts)
+        self.assertIn("could not be listed", note)
+
+    def test_the_window_crosses_midnight(self):
+        s3 = self.s3(("20261227T003000Z", None))
+        self.assertEqual(self.find(s3, "2026-12-26T23:30:00Z")[0], "20261227T003000Z")

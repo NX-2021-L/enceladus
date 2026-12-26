@@ -82,10 +82,13 @@ class ExportGraph:
                     yield from step(nxt, u2, n2)
         yield from step(start, (), (start,))
 
-    def shortest(self, a: str, b: str, types: Optional[frozenset], max_len: int) -> List[Tuple[List[int], List[str]]]:
-        """All shortest paths a..b of at most max_len hops (undirected), by breadth first search; empty when none."""
+    def shortest(self, a: str, b: str, types: Optional[frozenset], max_len: int, skip_label: Optional[str] = None) -> List[Tuple[List[int], List[str]]]:
+        """All shortest paths a..b of at most max_len hops (undirected), by breadth first search; empty when none. With skip_label, nodes carrying that label are
+        never entered: the search is for the shortest path that avoids them (what R03 and R16 ask for: NONE(n IN nodes(p) WHERE n:Project) inside the search)."""
         if a == b:
             return []
+        if skip_label is not None and skip_label in self.nodes[a]["labels"]:
+            return []        # NONE(n IN nodes(p) ...) covers the start node too: a path that starts on such a node is no path
         dist = {a: 0}
         parents: Dict[str, List[Tuple[str, int]]] = collections.defaultdict(list)
         frontier = [a]
@@ -97,6 +100,8 @@ class ExportGraph:
                     if types is not None and r["type"] not in types:
                         continue
                     v = r["end"] if r["start"] == u else r["start"]
+                    if skip_label is not None and skip_label in self.nodes[v]["labels"]:
+                        continue
                     if v not in dist:
                         dist[v] = d
                         nxt.append(v)
@@ -148,7 +153,7 @@ class Evaluator:
         self.g = graph
         self.by_text = {s["statement"]: i for i, s in listed.items()}
         self.union_cache: Dict[str, frozenset] = {}
-        self.mixed_pairs: Dict[str, set] = {"R03": set(), "R16": set()}   # pairs whose shortest paths are BOTH through the Project hub and not
+        self.mixed_pairs: Dict[str, set] = {"R03": set(), "R16": set()}   # pairs whose unrestricted shortest path runs through a Project node while the clean path is longer or absent (informative)
 
     def covered(self, stmt_id: str) -> bool:
         return stmt_id in HOT_PATH_IDS + HELPER_IDS and stmt_id not in NOT_COVERED
@@ -208,12 +213,14 @@ class Evaluator:
         rows = []
         for a in self.g.anchors(p["from_id"], p["project_id"]):
             for b in self.g.anchors(p["to_id"], p["project_id"]):
-                found = self.g.shortest(a, b, None, max_len)
-                # Neo4j returns ONE shortest path and the statement then filters it with NONE(Project): a path through the Project hub gives no row
-                clean = [x for x in found if not any("Project" in self.g.nodes[n]["labels"] for n in x[1])]
-                if clean and len(clean) < len(found):
-                    # Neo4j returns ONE shortest path and filters it: with both kinds present it may return no row, the evaluator returns one.
-                    # Counted so that a difference on such a pair is recognised as this case (no rule is widened for it).
+                # ENC-TSK-T86 (corrected against Neo4j's own digest): both engines search the shortest path that AVOIDS Project nodes, so the breadth first search
+                # leaves Project nodes out. (The earlier version searched the shortest path first and dropped it when it ran through a Project: it gave 1 row for R16
+                # where Neo4j and FalkorDB give the same 9.) No rule or limit moved.
+                clean = self.g.shortest(a, b, None, max_len, "Project")
+                free = self.g.shortest(a, b, None, max_len)
+                if free and (not clean or len(clean[0][0]) > len(free[0][0])):
+                    # An unrestricted shortest path exists and runs through a Project node while the clean one is longer or absent: counted, informative only
+                    # (it is the case the corrected search handles; it shows how often the hub shortens a pair).
                     self.mixed_pairs[sid].add((p["from_id"], p["to_id"]))
                 if clean:
                     rows.append({"path": self.g.path_object(*clean[0])})

@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import gc
 import gzip
 import hashlib
 import io
@@ -1251,11 +1252,12 @@ def _topk_sample(units: Dict[str, List[float]], threshold: float, k: int, pool: 
     return classes
 
 
-def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: Optional[float], k: int) -> Dict[str, Any]:
+def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], threshold: Optional[float], k: int, pairs: bool = False) -> Dict[str, Any]:
     """Overlap of the neighbours at the threshold (all k with threshold None), the share of the exact list found, the lowest score of each
     list, and the score difference per common pair. A missing neighbour is a TIE when its score is within VECTOR_TOPK_TIE of the lowest score of
     the other list, an extra one when its score is within that of the lowest score of the exact list: which of equal scores falls inside a cut is
-    arbitrary, so only "beyond ties" counts as a real miss or a real extra."""
+    arbitrary, so only "beyond ties" counts as a real miss or a real extra. With pairs=True the result also carries pair_diffs: the score difference of every
+    common pair as {record id: difference rounded to 6 places} (ENC-TSK-T87-0Q criterion 3; numbers with ids, no vector)."""
     e = {r: sc for r, sc in exact[:k] if threshold is None or sc >= threshold}
     o = {r: sc for r, sc in other[:k] if threshold is None or sc >= threshold}
     common = set(e) & set(o)
@@ -1265,12 +1267,15 @@ def _list_stats(exact: List[Tuple[str, float]], other: List[Tuple[str, float]], 
     extra = set(o) - set(e)
     miss_ties = sum(1 for r in miss if low_o is not None and abs(e[r] - low_o) <= VECTOR_TOPK_TIE)
     extra_ties = sum(1 for r in extra if low_e is not None and abs(o[r] - low_e) <= VECTOR_TOPK_TIE)
-    return {"exact_n": len(e), "index_n": len(o), "common": len(common), "share_found": round(len(common) / len(e), 4) if e else None,
+    out = {"exact_n": len(e), "index_n": len(o), "common": len(common), "share_found": round(len(common) / len(e), 4) if e else None,
             "share_found_with_ties": round((len(common) + miss_ties) / len(e), 4) if e else None,
             "missing": len(miss), "missing_ties": miss_ties, "missing_beyond_ties": len(miss) - miss_ties,
             "extra": len(extra), "extra_ties": extra_ties, "extra_beyond_ties": len(extra) - extra_ties,
             "lowest_exact": round(low_e, 6) if low_e is not None else None, "lowest_index": round(low_o, 6) if low_o is not None else None,
             "max_score_diff": round(max(diffs), 6) if diffs else None}
+    if pairs:
+        out["pair_diffs"] = {r: round(abs(e[r] - o[r]), 6) for r in sorted(common)}
+    return out
 
 
 def reference_cut_first(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: List[float], k: int, project_id: str, threshold: Optional[float],
@@ -1338,13 +1343,13 @@ def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "encel
         for rid, exact in items:
             by_k = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": k})]
             by_fetch = [(r["b"], float(r["s"])) for r in fn.query(index_q, {"rid": rid, "pid": project_id, "fetch": fetch})]
-            sk, sf = _list_stats(exact, by_k, threshold, k), _list_stats(exact, by_fetch, threshold, k)
+            sk, sf = _list_stats(exact, by_k, threshold, k, True), _list_stats(exact, by_fetch, threshold, k)
             ref_n = reference_cut_first(allnodes, units[rid], k, project_id, threshold, drop_rid=rid)     # the reference follows the statement's rule
             ref_s = reference_cut_first(allnodes, units[rid], k, project_id, None)
             reader = [(r["b"], float(r["score"])) for r in fn.query(reader_q, {"pid": project_id, "rid": rid, "fetch": fetch, "k": k, "thr": threshold})]
-            sr = _list_stats(ref_n, reader, None, 10 ** 6)
+            sr = _list_stats(ref_n, reader, None, 10 ** 6, True)
             vs = [(r["rid"], 1.0 - float(r["dist"]) / 2.0) for r in fn.query(vs_q, {"k": k, "fetch": vs_fetch, "vec": units[rid], "pid": project_id})]
-            ssearch = _list_stats(ref_s, sorted(vs, key=lambda t: -t[1]), None, 10 ** 6)
+            ssearch = _list_stats(ref_s, sorted(vs, key=lambda t: -t[1]), None, 10 ** 6, True)
             n_k1 = sum(1 for _, sc in exact[:k - 1] if sc >= threshold)     # the Neo4j shape: k results include the node itself
             row = {"id": rid, "class": cls, "exact_n": sk["exact_n"], "exact_n_if_k_minus_1": n_k1, "index_with_k": sk, "index_with_145": sf,
                    "reader_neighbors": sr, "vector_search": ssearch}
@@ -3261,6 +3266,19 @@ V2_ANCHORS = ("MOD-TSK-122 DVP-TSK-671 INT-TSK-388 ENC-TSK-Q15 ENC-TSK-D32 ENC-T
               "ENC-TSK-S43 DVP-TSK-626 DVP-TSK-807 HFY-TSK-398 DVP-TSK-848 ENC-TSK-R79 ENC-TSK-307 ENC-TSK-R22 "
               "MOD-TSK-083 DVP-TSK-482 FLY-TSK-008 GLC-TSK-131 ENC-TSK-206 ENC-TSK-N28 GLC-TSK-106 FIN-TSK-245 "
               "ENC-TSK-441 JAP-TSK-477 DVP-TSK-086 ENC-TSK-724 DVP-TSK-A52 FLY-TSK-060 DVP-TSK-020 DVP-TSK-631").split()
+# ENC-TSK-T86 (V2 anchors on gamma; the same list as KEYWORD_ANCHORS_GAMMA of the neo4j_backup function, one test compares them): the anchors of the V2 proof ON GAMMA. The 40 production ids above exist on gamma only in part (17 of 40), so the floors of the vector and
+# keyword parts (32 of 40) could never be reached there. This is the SAME derivation as the original set (DOC-C4F5107E1651), applied to the gamma tracker: tasks with status closed
+# and a title over 15 characters, of the nine projects of KEYWORD_PROJECTS, sorted by record_id, shuffled with random.Random(1), the first 40. Read through the gamma connector
+# (tracker.list per project, record_type task, status closed, page_size 100, all pages) on 2026-12-26 at about 06:38Z: 2271 candidates (closed tasks with a title over 15 characters; closed in all: enceladus 1494,
+# devops 423, jobapps 163, mod 139, harrisonfamily 37, travel 14, intelligence 1, glamcocks 0, finance 0 closed). The embedding condition of the
+# original was NOT checked at selection (the connector cannot read it): a record without a vector or text stays in and counts as not scored; none is swapped. Fixed before any score.
+V2_ANCHORS_GAMMA = (
+    "ENC-TSK-025", "DVP-TSK-345", "FLY-TSK-006", "ENC-TSK-A91", "DVP-TSK-042", "DVP-TSK-030", "ENC-TSK-H64", "ENC-TSK-137", "ENC-TSK-806",
+    "ENC-TSK-126", "ENC-TSK-534", "DVP-TSK-321", "ENC-TSK-G23", "ENC-TSK-824", "ENC-TSK-E94", "MOD-TSK-209", "ENC-TSK-816", "ENC-TSK-144",
+    "ENC-TSK-362", "ENC-TSK-B93", "ENC-TSK-F41", "ENC-TSK-263", "ENC-TSK-468", "ENC-TSK-425", "ENC-TSK-G20", "ENC-TSK-A36", "ENC-TSK-041",
+    "JAP-TASK-296", "ENC-TSK-802", "MOD-TSK-097", "DVP-TSK-032", "ENC-TSK-140", "ENC-TSK-831", "ENC-TSK-C43", "ENC-TSK-C11", "ENC-TSK-E60",
+    "ENC-TSK-009", "ENC-TSK-303", "JAP-TASK-328", "ENC-TSK-C39",
+)
 def is_live_key(graph: str) -> bool:
     return graph in LIVE_GRAPH_KEYS
 
@@ -3344,15 +3362,44 @@ def _hot_verdict(canon: Any, rule: str, ref: Dict[str, Any], other: Dict[str, An
             **({"missing_in_falkordb": out["missing_in_falkordb"], "extra_in_falkordb": out["extra_in_falkordb"]} if "missing_in_falkordb" in out else {})}
 
 
+def _maxrss_mb() -> float:
+    """The process's peak resident memory in MB (ru_maxrss is bytes on macOS and kilobytes on Linux)."""
+    import resource
+
+    v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(v / (1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0), 1)
+
+
 def hot_path_set_check(fn: Optional["GraphFunction"], graph: Any, falkordb_docs: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
-                       neo4j_statements: Optional[Dict[str, Any]] = None, neo4j_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       neo4j_statements: Optional[Dict[str, Any]] = None, neo4j_meta: Optional[Dict[str, Any]] = None,
+                       proof_graph: Optional[Callable[[], Any]] = None, proof_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """``graph`` is the evaluator graph of the export under test, or a function that builds it (then it is freed before the proof export's graph is built).
+    ENC-TSK-T86: when the export under test is not the digest's own night, ``proof_graph`` builds the evaluator graph of the Neo4j export that lies next after the
+    digest's event time, the evaluator runs over THAT against the digest, and this is the evaluator_proof; the comparison of the tested export stays as it is.
+    ``proof_info`` names the proof export (or says why there is none: then the evaluator is not proven and passed is false)."""
     canon, mod, listed = _canon_module(), _evaluator_module(), read_statements()
     ids = list(mod.HOT_PATH_IDS) + list(mod.HELPER_IDS)
+    if callable(graph):
+        graph = graph()
     ev = mod.Evaluator(graph, listed)
     t0 = time.perf_counter()
     ref = mod.evaluate_statements(ev, listed, canon, ids)
     mixed = {k: len(v) for k, v in ev.mixed_pairs.items()}
     ref_ms = int((time.perf_counter() - t0) * 1000)
+    proof_ref, proof_run = ref, (proof_info if proof_info is not None else {})
+    if proof_graph is not None:
+        # free the first model before the second one is built: only the digests of the evaluator's answers (ref) are kept
+        del ev, graph
+        gc.collect()
+        proof_run["maxrss_mb_before_proof_model"] = _maxrss_mb()
+        t1 = time.perf_counter()
+        pg = proof_graph()
+        proof_ev = mod.Evaluator(pg, listed)
+        proof_ref = mod.evaluate_statements(proof_ev, listed, canon, ids)
+        del proof_ev, pg
+        gc.collect()
+        proof_run["seconds"] = round(time.perf_counter() - t1, 1)
+        proof_run["maxrss_mb_after_proof_model"] = _maxrss_mb()
     covered = [i for i in ids if "not_covered" not in ref[i]]
     if falkordb_docs is None:
         health = fn._invoke({"op": "health"}) if fn is not None else {}
@@ -3376,22 +3423,26 @@ def hot_path_set_check(fn: Optional["GraphFunction"], graph: Any, falkordb_docs:
             if n is None or n.get("text_sha256") != canon.statement_text_sha256(listed[i]["statement"]):
                 stale.append(i)
                 continue
-            out = canon.compare_statement(canon.rule_of(listed[i]), n, ref[i])
+            out = canon.compare_statement(canon.rule_of(listed[i]), n, proof_ref[i])
             rows.append({"id": i, "result": out["result"], "digest_rows": out["n_neo4j"], "evaluator_rows": out["n_falkordb"],
                          "differing": out.get("differing", [])[:10]})
         wrong = [r["id"] for r in rows if r["result"] not in HOT_PATH_OK]
-        proof = {"proven": bool(rows) and not wrong and not stale, "digest": neo4j_meta or {}, "statements": rows, "differing": wrong,
-                 "not_comparable_text_or_missing": stale,
+        proof = {"proven": bool(rows) and not wrong and not stale and not proof_run.get("unavailable"), "digest": neo4j_meta or {}, "statements": rows, "differing": wrong,
+                 "not_comparable_text_or_missing": stale, "proof_export": proof_run or {"same_export_as_the_test": True},
                  "note": "the digest is of one night and the export of one run; a record written between them can show as a difference"}
+        if proof_run.get("unavailable"):
+            proof["reason"] = "no proof export: " + str(proof_run["unavailable"])
     agrees = bool(covered) and not bad
     status = "passed" if agrees and proof["proven"] else ("agrees, evaluator not proven here" if agrees else "differs")
     return {"statement_ids": ids, "covered": covered, "not_covered": not_covered, "covers": f"{len(covered)} of {len(ids)}", "statements": per,
             "differing": bad, "evaluator_ms": ref_ms, "evaluator_proof": proof, "hot_path_status": status,
-            "mixed_shortest_path_pairs": dict(mixed, note="pairs of R03/R16 that have shortest paths both through the Project hub and not: Neo4j returns ONE of "
-                                              "them and then filters it, so it may return no row where the evaluator returns one; a difference on such a pair is this case. No rule is widened."),
-            "note": ("passed means: nothing differs AND the evaluator proved itself in THIS run against the Neo4j digest. On an older export no digest of "
-                     "that night exists, so the status stays 'agrees, evaluator not proven here' and passed is false by itself; the evidence of the "
-                     "proving run (tonight's final export, same night as the digest) is what the older results cite."),
+            "mixed_shortest_path_pairs": dict(mixed, note="pairs of R03/R16 whose unrestricted shortest path runs through a Project node while the path that avoids Project nodes is longer "
+                                              "or absent. Both engines search the shortest path that avoids Project nodes and the evaluator does the same (corrected against Neo4j's own digest, "
+                                              "ENC-TSK-T86); the count is informative only and no rule or limit is widened for it."),
+            "note": ("passed means: nothing differs AND the evaluator proved itself in THIS run against the Neo4j digest. The proof runs the evaluator over the Neo4j "
+                     "export that lies next after the digest's event time (at most 2 hours after it), also when the export under test is an older or later one "
+                     "(evaluator_proof.proof_export names it, with its sha256 checks, the seconds it took and the runner's memory). No such export, or a "
+                     "difference in the proof, means not proven and passed false."),
             "passed": status == "passed"}
 
 
@@ -3877,10 +3928,91 @@ def _load_keyword_scorer() -> Callable[[Dict[str, Dict[str, Any]]], Any]:
     return mod.KeywordIndex
 
 
+PROOF_WINDOW_H = 2   # the evaluator proves itself on the Neo4j export that lies next after the digest's event time, at most this many hours after it
+
+
+def _proof_graph(loader: Callable[[], Tuple[Dict[str, Any], bytes, bytes]], info: Optional[Dict[str, Any]]) -> Any:
+    block, nodes_raw, rels_raw = loader()
+    if info is not None:
+        info["integrity"] = block.get("integrity")
+        info["sha256_checked"] = bool(block.get("integrity")) and all(
+            (block["integrity"].get(n) or {}).get("size_matches") and (block["integrity"].get(n) or {}).get("sha256_matches") for n in ("nodes", "relationships"))
+    return export_evaluator_graph(nodes_raw, rels_raw)
+
+
+# The deploy role holds no s3:ListBucket on the backup bucket, so the proof export of a digest is first looked up in this small fixed table (digest run id -> run_ts of
+# the Neo4j export next after it, read in the backup function's log by the lead); the listing is only the fallback. An entry still has to pass the rule in code.
+PROOF_EXPORT_TABLE: Dict[str, str] = {"a6af34fb2820efe0369d7b813ac4732f": "20261226T043847Z"}
+
+
+def _manifest_engine(s3: Any, bucket: str, prefix: str, ts: str) -> str:
+    raw = s3.get_object(Bucket=bucket, Key=f"{prefix}{ts[:4]}/{ts[4:6]}/{ts[6:8]}/{ts}/manifest.json")["Body"].read()
+    return str(json.loads(raw).get("engine") or "neo4j")
+
+
+def find_proof_export_run(s3: Any, bucket: str, prefix: str, event_time: str, digest_run_id: str = "", table: Optional[Dict[str, str]] = None
+                          ) -> Tuple[Optional[str], str, str]:
+    """(run_ts, note, source): the Neo4j export that lies next after ``event_time`` (the digest's), at most PROOF_WINDOW_H hours after it, found FIRST in the fixed
+    table (digest run id -> run_ts) and only then by listing the day prefixes. Whatever the source, the rule is checked in code: after the event time, at most
+    PROOF_WINDOW_H hours later, manifest engine not falkordb; an entry that fails it is unavailable (no fallback). A FalkorDB export is skipped in the listing.
+    No export, an unknown digest id with a listing that is denied, or a bad entry: (None, why, source) and the evaluator is not proven."""
+    try:
+        when = datetime.datetime.strptime(event_time, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        return None, f"the digest's event_time {event_time!r} is not a time", "none"
+    end = when + datetime.timedelta(hours=PROOF_WINDOW_H)
+
+    def minutes(ts: str) -> int:
+        return int((datetime.datetime.strptime(ts, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc) - when).total_seconds() // 60)
+
+    entry = (PROOF_EXPORT_TABLE if table is None else table).get(digest_run_id) if digest_run_id else None
+    if entry:
+        try:
+            t = datetime.datetime.strptime(entry, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+            if not RUN_TS_RE.match(entry) or not (when < t <= end):
+                return None, f"the table's export {entry} is not within {PROOF_WINDOW_H} hours after the digest ({event_time})", "table"
+            if _manifest_engine(s3, bucket, prefix, entry) == "falkordb":
+                return None, f"the table's export {entry} is a FalkorDB export", "table"
+        except Exception as exc:  # noqa: BLE001
+            return None, f"the table's export {entry} could not be checked ({type(exc).__name__}: {str(exc)[:120]})", "table"
+        return entry, f"the Neo4j export next after the digest ({event_time}), {minutes(entry)} minutes later", "table"
+    found: List[str] = []
+    try:
+        for day in sorted({when.date(), end.date()}):
+            day_prefix = f"{prefix}{day:%Y}/{day:%m}/{day:%d}/"
+            token = None
+            while True:
+                kw = {"Bucket": bucket, "Prefix": day_prefix, "Delimiter": "/"}
+                if token:
+                    kw["ContinuationToken"] = token
+                page = s3.list_objects_v2(**kw)
+                for cp in page.get("CommonPrefixes") or []:
+                    ts = cp["Prefix"][len(day_prefix):].strip("/")
+                    if RUN_TS_RE.match(ts):
+                        t = datetime.datetime.strptime(ts, "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+                        if when < t <= end:
+                            found.append(ts)
+                token = page.get("NextContinuationToken") if page.get("IsTruncated") else None
+                if not token:
+                    break
+    except Exception as exc:  # noqa: BLE001
+        return None, f"the digest run id is not in the table and the export runs after the digest could not be listed ({type(exc).__name__}: {str(exc)[:120]})", "listing"
+    for ts in sorted(found):
+        try:
+            if _manifest_engine(s3, bucket, prefix, ts) == "falkordb":
+                continue
+        except Exception:  # noqa: BLE001 - a run without a readable manifest is not an export to prove on
+            continue
+        return ts, f"the Neo4j export next after the digest ({event_time}), {minutes(ts)} minutes later", "listing"
+    return None, f"no Neo4j export lies within {PROOF_WINDOW_H} hours after the digest ({event_time})", "listing"
+
+
 def prove_v2(fn: "GraphFunction", export: Tuple[Dict[str, Any], bytes, bytes], run_id: str, keyword_reference: Optional[Dict[str, Any]],
              keyword_where: Optional[Dict[str, Any]] = None, neo4j_statements: Optional[Dict[str, Any]] = None, neo4j_meta: Optional[Dict[str, Any]] = None,
              index_labels: Optional[List[str]] = None, scorer_index_factory: Optional[Callable[..., Any]] = None,
-             export_relationship_rows: Optional[int] = None, falkordb_docs: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None) -> Dict[str, Any]:
+             export_relationship_rows: Optional[int] = None, falkordb_docs: Optional[Callable[[List[str]], Dict[str, Dict[str, Any]]]] = None,
+             proof_export: Optional[Callable[[], Tuple[Dict[str, Any], bytes, bytes]]] = None, proof_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """``proof_export`` loads the Neo4j export that the evaluator proves itself on (see hot_path_set_check); ``proof_info`` describes it, or says why there is none."""
     block, nodes_raw, rels_raw = export
     if is_live_key(fn.graph):
         raise EmptyRefused(f"{fn.graph!r} is the live key: V2 is proven on rehearsal keys only")
@@ -3888,10 +4020,11 @@ def prove_v2(fn: "GraphFunction", export: Tuple[Dict[str, Any], bytes, bytes], r
     rel_rows = export_relationship_rows if export_relationship_rows is not None else len(model["edges"]) + model["edges_without_loadable_end"]
     labels = index_labels if index_labels is not None else [l for l, _p, _d in derived_index_spec()]
     parts = {
-        "hot_path": hot_path_set_check(fn, export_evaluator_graph(nodes_raw, rels_raw), falkordb_docs, neo4j_statements, neo4j_meta),
-        "vector_top10": vector_top_check(fn, model, V2_ANCHORS, labels),
-        "keyword_top20": keyword_top_check(model, keyword_reference, scorer_index_factory or _load_keyword_scorer(), V2_ANCHORS, keyword_where),
-        "shortest_paths": shortest_paths_check(fn, model, V2_ANCHORS),
+        "hot_path": hot_path_set_check(fn, lambda: export_evaluator_graph(nodes_raw, rels_raw), falkordb_docs, neo4j_statements, neo4j_meta,
+                                       (lambda: _proof_graph(proof_export, proof_info)) if proof_export is not None else None, proof_info),
+        "vector_top10": vector_top_check(fn, model, V2_ANCHORS_GAMMA, labels),
+        "keyword_top20": keyword_top_check(model, keyword_reference, scorer_index_factory or _load_keyword_scorer(), list(V2_ANCHORS_GAMMA), keyword_where),
+        "shortest_paths": shortest_paths_check(fn, model, V2_ANCHORS_GAMMA),
         "edge_list": edge_list_check(fn, model, rel_rows),
     }
     cap_note = ("The canon's 10,000-row limit is left as it is: 'fails_cap_or_size' is the honest result on a production-size export, not decided and not passed. "
@@ -3899,7 +4032,7 @@ def prove_v2(fn: "GraphFunction", export: Tuple[Dict[str, Any], bytes, bytes], r
                 "and R04, R17, R19, R20 for a broad search word. For ENC-TSK-T85-1C only the keyword part counts; the hot-path part is not part of that "
                 "proof. A production proof needs its own way (per hop or paged), noted for ENC-PLN-112.")
     return {"command": "compare-graphs", "part": "v2", "cap_note": cap_note, "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
-            "export_integrity": block.get("integrity"), "anchors": len(V2_ANCHORS), "thresholds": {"vector_mean_overlap": V2_VECTOR_MIN,
+            "export_integrity": block.get("integrity"), "anchors": len(V2_ANCHORS_GAMMA), "thresholds": {"vector_mean_overlap": V2_VECTOR_MIN,
             "keyword_mean_overlap": V2_KEYWORD_MIN}, **parts, "passed": all(p.get("passed") for p in parts.values())}
 
 
@@ -6219,7 +6352,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         n_meta, n_stmts = _neo4j_digest(s3c, a.bucket, a.prefix.rstrip("/") + "/")
                     except Exception as exc:  # noqa: BLE001
                         n_meta, n_stmts = {"unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}, None
-                    evidence_v2 = prove_v2(fn, v2_export, v2_run_id, kw_ref, kw_where, n_stmts, n_meta)
+                    proof_loader, proof_info = None, None
+                    if n_stmts is not None:    # ENC-TSK-T86: the evaluator proves itself on the Neo4j export next after the digest, in this same run
+                        tested_ts = str((v2_export[0].get("latest") or {}).get("run_ts") or a.run_ts or "")
+                        p_ts, p_note, p_source = find_proof_export_run(s3c, a.bucket, a.prefix.rstrip("/") + "/", str(n_meta.get("event_time") or ""),
+                                                                      str(n_meta.get("run_id") or ""))
+                        if p_ts is None:
+                            proof_info = {"unavailable": p_note, "source": p_source}
+                        elif p_ts == tested_ts:
+                            proof_info = {"run_ts": p_ts, "same_export_as_the_test": True, "note": p_note, "source": p_source}
+                        else:
+                            proof_info = {"run_ts": p_ts, "note": p_note, "source": p_source, "tested_export": tested_ts or "latest"}
+                            proof_loader = lambda ts=p_ts: read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", ts)  # noqa: E731
+                    evidence_v2 = prove_v2(fn, v2_export, v2_run_id, kw_ref, kw_where, n_stmts, n_meta, proof_export=proof_loader, proof_info=proof_info)
                     evidence_v2["run_id"], evidence_v2["parent_run_id"] = v2_run_id, run_id    # the id printed is the id written
                 except Exception as exc:  # noqa: BLE001
                     evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": v2_run_id, "parent_run_id": run_id, "graph": a.graph,
