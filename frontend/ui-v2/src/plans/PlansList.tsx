@@ -1,5 +1,5 @@
 /**
- * ENC-TSK-U94, board E8: Plans on a phone. One row per plan: id, project, age, title, how many of its tasks are closed,
+ * ENC-TSK-U94, board E8: Plans on a phone. One row per plan: id, project, age, title, how many of its tasks are finished,
  * and its status. A row opens the plan; its waves over time are on that page (PlanTimeline.tsx), so this list asks for no
  * times. The project filter stands at the end, where the board does not reach.
  */
@@ -70,7 +70,7 @@ export function PlansList({ corpus, now, loading, error, project, onProjectChang
 }
 
 function PlanRow({ plan, age }: { plan: PlanView; age: string }) {
-  const { nClosed, nTasks } = plan.stats
+  const { nFinished, nSuperseded, nTasks } = plan.stats
   const body = (
     <>
       <span className="ev2-rc__feed-top">
@@ -84,12 +84,12 @@ function PlanRow({ plan, age }: { plan: PlanView; age: string }) {
       <span className="ev2-rc__feed-title">{plan.title}</span>
       <span className="ev2-pls__progress">
         <span
-          className="ev2-pls__bar" role="progressbar" aria-valuemin={0} aria-valuemax={nTasks} aria-valuenow={nClosed}
-          aria-label={`${nClosed} of ${nTasks} tasks closed`}
+          className="ev2-pls__bar" role="progressbar" aria-valuemin={0} aria-valuemax={nTasks} aria-valuenow={nFinished}
+          aria-label={nSuperseded > 0 ? `${nFinished} of ${nTasks} tasks finished, ${nSuperseded} superseded` : `${nFinished} of ${nTasks} tasks closed`}
         >
-          <span style={{ width: `${nTasks > 0 ? (100 * nClosed) / nTasks : 0}%` }} />
+          <span style={{ width: `${nTasks > 0 ? (100 * nFinished) / nTasks : 0}%` }} />
         </span>
-        <span className="ev2-pls__count">{nClosed} of {nTasks}</span>
+        <span className="ev2-pls__count">{nFinished} of {nTasks}</span>
       </span>
       <span className="ev2-rc__feed-chips"><StatusPill status={plan.status} kind="plan" /></span>
     </>

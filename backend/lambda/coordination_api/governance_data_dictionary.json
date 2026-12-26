@@ -5530,7 +5530,7 @@
       }
     },
     "feed_query.status_normalization": {
-      "description": "Feed query Lambda status normalization whitelists controlling which lifecycle states are preserved in the live feed API response. Previously collapsed many task states to open. Now preserves all governed lifecycle states including coding_complete, committed, pushed, pr, merged_main, deploy_init, deploy_success, coding_updates. Feature states now include production and deprecated. Lesson records added with draft/active/graduated/deprecated statuses (ENC-TSK-A55).",
+      "description": "Feed query Lambda status normalization whitelists controlling which lifecycle states are preserved in the live feed API response. Previously collapsed many task states to open. Now preserves all governed lifecycle states including coding_complete, committed, pushed, pr, merged_main, deploy_init, deploy_success, coding_updates, and since ENC-TSK-V20 superseded. Feature states now include production and deprecated. Lesson records added with draft/active/graduated/deprecated statuses (ENC-TSK-A55).",
       "fields": {
         "task_statuses": {
           "type": "set",
@@ -5547,7 +5547,8 @@
             "deploy_init",
             "deploy_success",
             "coding_updates",
-            "deployed"
+            "deployed",
+            "superseded"
           ],
           "definition": "Whitelist of valid task status values preserved by feed_query _normalize_status. Values not in this set default to open."
         },
@@ -5568,7 +5569,8 @@
           "enum": [
             "open",
             "in_progress",
-            "closed"
+            "closed",
+            "superseded"
           ],
           "definition": "Whitelist of valid issue status values."
         },
@@ -10668,6 +10670,13 @@
           "required": false,
           "definition": "Task rows, plan scope ONLY, omitted when the task has none. The instant of the task's most recent close (ENC-TSK-S96-0A; the W1 backfill dates historical tasks). Read from the raw item by the plan-scope overlay. Absent from corpus and delta rows per ruling D-26. closed_at_unknown is not carried: a task with no closed_at draws as any row without stamps.",
           "usage_guidance": "Ends a task's bar on the Plans time scale."
+        },
+        "attrs.superseded_at": {
+          "type": "string",
+          "source_field": "superseded_at",
+          "required": false,
+          "definition": "ENC-TSK-V20. Task rows, plan scope ONLY, omitted when the task has none. ISO-8601 UTC. The instant tracker_mutation marked the task superseded (_apply_supersession, ENC-TSK-I07); such a task has status superseded and no closed_at. Read from the raw item by the plan-scope overlay. Absent from plan rows and from every corpus and delta row (D-26).",
+          "usage_guidance": "Ends a superseded task's bar on the Plans time scale. A supersession does not advance version_seq, so a delta does not carry it; the Plans page takes the status superseded from this read as well."
         },
         "attrs.checkout_count": {
           "type": "integer",

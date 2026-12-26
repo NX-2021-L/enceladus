@@ -646,3 +646,21 @@ describe('order from the corpus, one POST per page, and the paint gate (ENC-TSK-
     })
   })
 })
+
+describe('ENC-TSK-V19: a device copy that still says open is repaired by the plan-scoped read', () => {
+  const taskRow = (updated_at: string) => row('ENC-TSK-A', 'task', { project_id: 'enceladus', status: 'open', parent: 'ENC-PLN-1', updated_at })
+  const read = async (updated_at: string) => {
+    corpusState.rows = [corpusState.rows[0], taskRow(updated_at)]
+    planScope.mockResolvedValue({ times: new Map([['ENC-TSK-A', { superseded: true, superseded_at: '2026-12-24T22:17:19Z', updated_at: '2026-12-25T00:00:00Z' }]]), generatedAt: null })
+    await mount()
+    const r = seen?.rows.find((x) => x.item_id === 'ENC-TSK-A')
+    return [r?.status, r?.superseded_at ?? null]
+  }
+  it('takes superseded and its time from the read', async () => {
+    expect(await read('2026-12-24T03:00:00Z')).toEqual(['superseded', '2026-12-24T22:17:19Z'])
+    expect(await read('2026-12-25T00:00:00Z')).toEqual(['superseded', '2026-12-24T22:17:19Z'])
+  })
+  it('leaves a row with a later write alone: the supersession was reverted', async () => {
+    expect(await read('2026-12-25T01:00:00Z')).toEqual(['open', null])
+  })
+})

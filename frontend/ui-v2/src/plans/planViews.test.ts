@@ -64,6 +64,7 @@ describe('rowSignature covers exactly what the lens reads', () => {
     ['created_at', { created_at: '2026-11-09T00:00:00Z' }],
     ['first_checked_out_at', { first_checked_out_at: '2026-11-09T00:00:00Z' }],
     ['closed_at', { closed_at: '2026-11-09T00:00:00Z' }],
+    ['superseded_at', { superseded_at: '2026-11-09T00:00:00Z' }],
     ['checkout_count', { checkout_count: 2 }],
     ['transition_type', { transition_type: 'no_code' }],
     ['updated_at', { updated_at: '2026-11-09T00:00:00Z' }],
