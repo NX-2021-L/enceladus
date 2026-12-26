@@ -4,7 +4,7 @@
  */
 import type { GateCard } from '@io-kit/gates'
 
-export type EscalationBucket = 'pending' | 'approved' | 'denied' | 'all'
+export type EscalationBucket = 'pending' | 'deploys' | 'approved' | 'denied' | 'all'
 
 export interface EscalationRow {
   key: string
@@ -21,7 +21,9 @@ export interface EscalationRow {
   expiresLabel: string
   createdAt: string | undefined
   ageLabel: string
-  bucket: Exclude<EscalationBucket, 'all'> | 'closed'
+  bucket: Exclude<EscalationBucket, 'all' | 'deploys'> | 'closed'
+  /** A deploy that waits at GitHub. io approves it there, so it has a tab of its own (ENC-TSK-V26). */
+  waitingDeploy: boolean
   decidable: boolean
   /** Filing-time drift (hub diff.filed_against, ENC-TSK-R50). Informational: it never blocks a verdict. */
   filedAgainst: FiledAgainst | undefined
@@ -88,6 +90,11 @@ export function bucketOf(card: GateCard): EscalationRow['bucket'] {
   return 'closed'
 }
 
+/** The hub builds these cards from GitHub's own list of paused runs; there is no record to decide here. */
+function isWaitingDeploy(card: GateCard): boolean {
+  return bucketOf(card) === 'pending' && cardId(card).startsWith('DRV-PA-')
+}
+
 export function cardId(card: GateCard): string {
   return card.id ?? card.item_id ?? card.title ?? card.subject.record_id
 }
@@ -112,6 +119,7 @@ export function toEscalationRows(cards: readonly GateCard[], now: number = Date.
       createdAt: card.createdAt,
       ageLabel: ageLabel(card.createdAt, now),
       bucket: bucketOf(card),
+      waitingDeploy: isWaitingDeploy(card),
       decidable:
         (card.state === 'pending' || card.state === 'snoozed') &&
         card.etag !== undefined && card.id !== undefined && card.project_id !== undefined,
@@ -133,11 +141,14 @@ export function toEscalationRows(cards: readonly GateCard[], now: number = Date.
 }
 
 export function countByBucket(rows: readonly EscalationRow[]): Record<EscalationBucket, number> {
-  const c: Record<EscalationBucket, number> = { pending: 0, approved: 0, denied: 0, all: rows.length }
-  for (const r of rows) if (r.bucket === 'pending' || r.bucket === 'approved' || r.bucket === 'denied') c[r.bucket] += 1
+  const c: Record<EscalationBucket, number> = { pending: 0, deploys: 0, approved: 0, denied: 0, all: rows.length }
+  for (const r of rows) if (r.waitingDeploy) c.deploys += 1
+  else if (r.bucket === 'pending' || r.bucket === 'approved' || r.bucket === 'denied') c[r.bucket] += 1
   return c
 }
 
 export function filterRows(rows: readonly EscalationRow[], bucket: EscalationBucket): EscalationRow[] {
-  return bucket === 'all' ? [...rows] : rows.filter((r) => r.bucket === bucket)
+  if (bucket === 'all') return [...rows]
+  if (bucket === 'deploys') return rows.filter((r) => r.waitingDeploy)
+  return rows.filter((r) => r.bucket === bucket && !r.waitingDeploy)
 }

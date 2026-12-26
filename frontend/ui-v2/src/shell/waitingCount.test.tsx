@@ -117,4 +117,10 @@ describe('the Escalations count in the phone bubble', () => {
     act(() => { client.setQueryData(PAGE_KEY, feed(5)) })
     expect(shown()).toBe('1')
   })
+
+  it('counts waiting deploys too, though the page lists them in a tab of their own (ENC-TSK-V26)', async () => {
+    fetchCockpitFeed.mockResolvedValue({ cards: [card('C-1'), card('DRV-PA-1')], terminalError: null })
+    await show()
+    expect(shown()).toBe('2')
+  })
 })

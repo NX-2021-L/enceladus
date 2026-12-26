@@ -155,6 +155,13 @@
 .ev2-bubble__space {
   flex: 1;
 }
+/* What a list says about its selection, beside the button that clears it. */
+.ev2-bubble__said {
+  color: var(--text);
+  font-family: var(--font-heading);
+  font-size: var(--text-base);
+  white-space: nowrap;
+}
 .ev2-bubble__slot {
   flex: 1 0 auto;
   display: flex;
