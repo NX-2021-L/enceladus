@@ -753,6 +753,166 @@ def _open_gap_reader(budget_s):
     return graph_repo.FunctionReadRepository(fn, os.environ.get("GRAPH_DUAL_WRITE_GRAPH", "").strip(), read_timeout_s=25.0, budget_s=budget_s)
 
 
+# ---------------------------------------------------------------------------
+# Gamma-only additions to the Neo4j primary export (ENC-TSK-T87-1D). Both run only when the environment is gamma AND the engine is Neo4j; on any
+# other environment, and on a FalkorDB export, neither statement is issued and neither file is written. Neither can stop the export.
+#  (1) before the export: the ordinary lookup indexes the record lookups need (fixed list below), CREATE INDEX IF NOT EXISTS, a short wait for
+#      ONLINE, one log line, and the before/after states under <prefix><env>/ensure-indexes/latest.json (read by the graph-plane ensure-indexes
+#      command). The export's schema.json, collected afterwards, then shows them.
+#  (2) after the export: keyword-reference.json in the run prefix (listed in manifest.files as keyword_reference): Neo4j's native fulltext top 20
+#      for the 40 anchor records of the v5 canary set, with production's query text (tools/aura_capture.py: tokens of two or more characters,
+#      title 3 / intent 2 / description 1, the same Cypher). Ids and scores only; the anchor itself is not removed.
+# ---------------------------------------------------------------------------
+
+NEO4J_LOOKUP_INDEXES = (("Task", "record_id"), ("Issue", "record_id"), ("Feature", "record_id"), ("Plan", "record_id"),
+                        ("Lesson", "record_id"), ("Document", "record_id"), ("Project", "project_id"))
+LOOKUP_INDEX_WAIT_S = 30
+KEYWORD_INDEX = "governed_record_text_ft"
+KEYWORD_TOP = 20
+KEYWORD_ASKED = KEYWORD_TOP + 1          # the anchor takes one place itself: ask for 21 so 20 others remain; said in the document's "top"
+KEYWORD_BUDGET_S = 45                    # the whole reference, in total; the rest is marked 'not read: time'
+KEYWORD_CALL_TIMEOUT_S = 10              # one statement, by transaction timeout, in a plain session (no retry)
+INDEX_CALL_TIMEOUT_S = 15
+INDEX_STEP_BUDGET_S = 60
+_now = time.monotonic                    # the clock of both budgets (tests replace it)
+KEYWORD_FIELD_BOOSTS = (("title", 3), ("intent", 2), ("description", 1))
+_LUCENE_SPECIAL = set('+-&|!(){}[]^"~*?:\\/')
+KEYWORD_PROJECTS = {"ENC": "enceladus", "DVP": "devops", "INT": "intelligence", "HFY": "harrisonfamily", "MOD": "mod", "FLY": "travel",
+                    "GLC": "glamcocks", "FIN": "finance", "JAP": "jobapps"}
+KEYWORD_ANCHORS = (
+    "MOD-TSK-122", "DVP-TSK-671", "INT-TSK-388", "ENC-TSK-Q15", "ENC-TSK-D32", "ENC-TSK-009", "ENC-TSK-546", "ENC-TSK-Q14-0A", "ENC-TSK-378",
+    "ENC-TSK-A78", "ENC-TSK-L19", "INT-TSK-125", "HFY-TSK-216", "ENC-TSK-507", "INT-TSK-131", "ENC-TSK-P42", "ENC-TSK-S43", "DVP-TSK-626",
+    "DVP-TSK-807", "HFY-TSK-398", "DVP-TSK-848", "ENC-TSK-R79", "ENC-TSK-307", "ENC-TSK-R22", "MOD-TSK-083", "DVP-TSK-482", "FLY-TSK-008",
+    "GLC-TSK-131", "ENC-TSK-206", "ENC-TSK-N28", "GLC-TSK-106", "FIN-TSK-245", "ENC-TSK-441", "JAP-TSK-477", "DVP-TSK-086", "ENC-TSK-724",
+    "DVP-TSK-A52", "FLY-TSK-060", "DVP-TSK-020", "DVP-TSK-631",
+)
+KEYWORD_NODE_STATEMENT = ("MATCH (n {record_id: $rid, project_id: $pid}) RETURN n.title AS title, n.intent AS intent, n.updated_at AS updated_at LIMIT 1")
+KEYWORD_STATEMENT = ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
+                     "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
+
+
+def _gamma_neo4j_extras(cfg, fk):
+    return cfg.get("env") == "gamma" and not fk
+
+
+def _timed_query(text, seconds):
+    """The statement with a transaction timeout, so one slow call cannot hold the export (the driver's Query object); plain text where the driver is absent."""
+    try:
+        from neo4j import Query
+        return Query(text, timeout=seconds)
+    except Exception:  # noqa: BLE001
+        return text
+
+
+def _lucene_query(text):
+    """The production keyword query (tools/aura_capture.py lucene_query): tokens of two or more characters, boosted per field."""
+    tokens = list(dict.fromkeys(t for t in text.lower().split() if len(t) >= 2))
+    plain = " OR ".join("".join("\\" + c if c in _LUCENE_SPECIAL else c for c in t) for t in tokens)
+    return " OR ".join("%s:(%s)^%s" % (field, plain, boost) for field, boost in KEYWORD_FIELD_BOOSTS) if plain else ""
+
+
+def _index_name(label, prop):
+    return "enc_%s_%s" % (label.lower(), prop)
+
+
+def _covering(rows, label, prop):
+    """The index row that serves a lookup of `label`.`prop`: a RANGE (or the older BTREE) index on exactly that one property."""
+    for r in rows:
+        if r.get("type") in ("RANGE", "BTREE") and list(r.get("labelsOrTypes") or []) == [label] and list(r.get("properties") or []) == [prop]:
+            return r
+    return None
+
+
+def _show_indexes(session):
+    result = session.run(_timed_query("SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state", INDEX_CALL_TIMEOUT_S))
+    return [{"name": r["name"], "type": r["type"], "entityType": r["entityType"], "labelsOrTypes": list(r["labelsOrTypes"] or []),
+             "properties": list(r["properties"] or []), "state": r["state"]} for r in result]
+
+
+def _ensure_lookup_indexes(driver, database, cfg, s3=None, now=None):
+    """Create the missing lookup indexes (IF NOT EXISTS), wait briefly for ONLINE, log one line, write the state document. Never raises."""
+    try:
+        session_kwargs = {"database": database} if database else {}
+        with driver.session(**session_kwargs) as session:
+            before = _show_indexes(session)
+            targets, created = [], []
+            for label, prop in NEO4J_LOOKUP_INDEXES:
+                row = _covering(before, label, prop)
+                targets.append({"label": label, "property": prop, "name": row["name"] if row else _index_name(label, prop),
+                                "before": ("exists:" + row["state"]) if row else "missing"})
+            began = _now()
+            for t in targets:
+                if t["before"] == "missing":
+                    if _now() - began > INDEX_STEP_BUDGET_S:
+                        raise TimeoutError("index step budget of %d s used up" % INDEX_STEP_BUDGET_S)
+                    # the names come from the fixed list above: the statement text carries no outside value
+                    session.run(_timed_query("CREATE INDEX %s IF NOT EXISTS FOR (n:`%s`) ON (n.`%s`)" % (t["name"], t["label"], t["property"]), INDEX_CALL_TIMEOUT_S)).consume()
+                    created.append(t["name"])
+            if created:
+                try:
+                    session.run("CALL db.awaitIndexes(%d)" % LOOKUP_INDEX_WAIT_S).consume()
+                except Exception as exc:  # noqa: BLE001 - the states read below are the evidence either way
+                    logger.warning("[WARN] db.awaitIndexes did not return cleanly: %s", type(exc).__name__)
+            after = _show_indexes(session)
+        for t in targets:
+            row = _covering(after, t["label"], t["property"])
+            t["after"] = ("exists:" + row["state"]) if row else "missing"
+            t["created"] = t["name"] in created
+        at = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        all_online = all(t["after"] == "exists:ONLINE" for t in targets)
+        document = {"mode": "ensure_indexes", "engine": "neo4j", "env": cfg["env"], "apply": True, "at": at, "targets": targets,
+                    "created": created, "all_online": all_online, "index_count_before": len(before), "index_count_after": len(after)}
+        _put_json(s3 or _get_s3(), cfg["bucket"], "%s%s/ensure-indexes/latest.json" % (cfg["prefix"], cfg["env"]), document)
+        logger.info("[ENSURE-INDEXES] %s", ", ".join("%s=%s" % (t["name"], t["after"]) for t in targets))
+        return document
+    except Exception as exc:  # noqa: BLE001 - a failure here must never stop the export
+        logger.warning("[WARN] ensure lookup indexes failed: %s: %s", type(exc).__name__, str(exc)[:200])
+        return None
+
+
+def _keyword_reference(driver, database, run_ts, now=None):
+    """Neo4j's native fulltext top 20 (asked as 21, the anchor taking one place) for each anchor, with production's query text. Plain reads in one
+    session with a transaction timeout and no retry; the whole reference has KEYWORD_BUDGET_S, anchors not reached are marked 'not read: time'.
+    A failed anchor is recorded in its own entry."""
+    session_kwargs = {"database": database} if database else {}
+    anchors = {}
+    began = _now()
+    with driver.session(**session_kwargs) as session:
+        def read(text, params):
+            return [dict(rec) for rec in session.run(_timed_query(text, KEYWORD_CALL_TIMEOUT_S), **params)]
+
+        for rid in KEYWORD_ANCHORS:
+            pid = KEYWORD_PROJECTS.get(rid.split("-", 1)[0], "")
+            entry = {"query": None, "text": None, "project_id": pid, "updated_at": None, "results": []}
+            if _now() - began > KEYWORD_BUDGET_S:
+                entry["error"] = "not read: time"
+                anchors[rid] = entry
+                continue
+            try:
+                rows = read(KEYWORD_NODE_STATEMENT, {"rid": rid, "pid": pid})
+                if not rows:
+                    entry["error"] = "anchor not found"
+                else:
+                    title, intent = rows[0].get("title") or "", rows[0].get("intent")
+                    entry["updated_at"] = None if rows[0].get("updated_at") is None else str(rows[0]["updated_at"])
+                    text = " ".join(("%s %s" % (title, intent if isinstance(intent, str) else "")).split())[:300].strip()
+                    entry["text"] = text      # the plain title plus intent, cut to 300 characters, exactly what goes into _lucene_query
+                    entry["query"] = _lucene_query(text)
+                    hits = read(KEYWORD_STATEMENT, {"index": KEYWORD_INDEX, "q": entry["query"], "pid": pid, "limit": KEYWORD_ASKED})
+                    best, stamp = {}, {}
+                    for h in hits:
+                        if h.get("rid") and h["score"] > best.get(h["rid"], float("-inf")):
+                            best[h["rid"]] = h["score"]
+                            stamp[h["rid"]] = None if h.get("updated_at") is None else str(h["updated_at"])
+                    ordered = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:KEYWORD_ASKED]
+                    entry["results"] = [{"record_id": r, "score": sc, "updated_at": stamp[r]} for r, sc in ordered]
+            except Exception as exc:  # noqa: BLE001
+                entry["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+            anchors[rid] = entry
+    return {"export_run_ts": run_ts, "as_of": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"), "index": KEYWORD_INDEX,
+            "top": KEYWORD_ASKED, "anchors": anchors}
+
+
 def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
     """The node and relationship files of one attempt. With the engine at neo4j this is the code that always ran, in the same order and
     with the same stage names; with FalkorDB it also reads the counts before and after and returns the consistency verdict."""
@@ -813,6 +973,9 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
     attempts = []
     time_limit_s = time_left_s() if (fk and time_left_s) else None  # what the invocation had when the export began
     gap = gap_report.Collector() if (emit_metric and _gap_report_wanted(fk, cfg)) else None  # ENC-TSK-T87-0H criterion 4
+    if _gamma_neo4j_extras(cfg, fk):
+        stage.set("ensure_indexes")
+        _ensure_lookup_indexes(driver, database, cfg, s3)
     while True:
         t_attempt = time.monotonic()
         data = _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap)
@@ -843,6 +1006,12 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
     schema_doc = dict(schema, export_version=EXPORT_VERSION, env=cfg["env"])
     stage.set("upload_schema")
     files["schema"] = _put_json(s3, bucket, run_prefix + "schema.json", schema_doc)
+    if _gamma_neo4j_extras(cfg, fk):
+        try:
+            stage.set("keyword_reference")
+            files["keyword_reference"] = _put_json(s3, bucket, run_prefix + "keyword-reference.json", _keyword_reference(driver, database, run_ts))
+        except Exception as exc:  # noqa: BLE001 - never stops the export; the manifest then lists no such file
+            logger.warning("[WARN] keyword reference not written: %s: %s", type(exc).__name__, str(exc)[:200])
 
     stage.set("manifest")
     finished = datetime.now(timezone.utc)
