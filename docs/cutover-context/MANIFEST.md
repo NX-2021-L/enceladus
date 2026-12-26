@@ -99,5 +99,3 @@ note: >
   trailing-newline/whitespace byte (size 2851 vs. reported 2850); content is otherwise a
   verbatim transcription of the fetched document body. Added mid-task per coordinator
   instruction (ENC-SES-0EG), replacing the originally-planned offline-protocol-PLACEHOLDER.md.
-
-Refusal test line, ENC-TSK-U27-0E. Never merged.
