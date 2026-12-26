@@ -223,13 +223,6 @@
   .ev2-esc__runlink {
     min-height: 44px;
   }
-  .ev2-esc__bulkbar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    margin-bottom: var(--space-3);
-  }
   /* Board E6: a small sheet. No grab bar and no cross, Cancel closes it; every part 10px from the next. */
   .ev2-esc__notesheet :is(.io-sheet__close, .ev2-psheet__handle) {
     display: none;
@@ -297,4 +290,60 @@
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--accent);
+}
+
+/* ENC-TSK-V26: Approve and Deny above the list, and one card in their dialog. Own rules: the look came from the component registry's stylesheet,
+   which is only there once that page has been opened. */
+.ev2-esc__bulkbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+.ev2-esc__bulknote {
+  font-size: var(--text-xs);
+  opacity: 0.75;
+}
+.ev2-esc__bulkitem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+/* ENC-TSK-V26: under Home's list, what it does not show. */
+.ev2-esc__more {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-5);
+  margin-top: var(--space-2);
+}
+.ev2-esc__more > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: var(--text-sm);
+  color: var(--accent);
+}
+.ev2-esc__notice {
+  scroll-margin-block: 6rem;
+}
+/* Stacked rows: the box has a word beside it and the whole line takes the tap (board E9). */
+@media (max-width: 42.99rem) {
+  .ev2-esc__list .ev2-table .ev2-table__sel > span {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    width: 100%;
+    min-height: 44px;
+    font-size: var(--text-base);
+    color: var(--text);
+  }
+  .ev2-esc__list .ev2-table .ev2-table__sel > span::after {
+    content: 'Select';
+  }
+  .ev2-esc__list .ev2-table .ev2-table__row--sel .ev2-table__sel > span::after {
+    content: 'Selected';
+  }
 }

@@ -53,6 +53,9 @@ interface PhoneShellState {
   /** The bubble holds this page's actions, also while its search covers them: the page must not show its own. */
   actionsInBubble: boolean
   setActionsInBubble: (held: boolean) => void
+  /** Rows of the page's list are selected: the bubble gives its place to what can be done with them. */
+  selecting: boolean
+  setSelecting: (selecting: boolean) => void
   detailSlots: DetailSlots | null
   setDetailSlots: (slots: DetailSlots | null) => void
   /** The menu's icons by address; empty until the bubble has loaded. */
@@ -69,6 +72,8 @@ export const usePhoneShellStore = create<PhoneShellState>((set) => ({
   setResultCount: (resultCount) => set({ resultCount }),
   actionsInBubble: false,
   setActionsInBubble: (actionsInBubble) => set({ actionsInBubble }),
+  selecting: false,
+  setSelecting: (selecting) => set({ selecting }),
   detailSlots: null,
   setDetailSlots: (detailSlots) => set({ detailSlots }),
   menuIcons: {},

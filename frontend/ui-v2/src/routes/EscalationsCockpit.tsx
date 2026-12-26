@@ -8,7 +8,8 @@
  */
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { Check, Copy } from 'lucide-react'
+import { Check, Copy, X } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { allowedVerdicts, approve, cardFromConflict, deny, type DecideReceipt, type Verdict } from '@io-kit/gates'
 import { DiffView, ProposedCallPreview } from '@io-kit/gates/react'
@@ -32,7 +33,7 @@ import { countByBucket, filterRows, toEscalationRows, type EscalationBucket, typ
 import type { DeliveryLeasePanel as LeasePanelType } from './DeliveryLeasePanel'
 import { EscalationPushNudge } from '../notifications/EscalationPushNudge'
 import { notifyApi } from '../notifications/notifyApi'
-import { loadOrFallback, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
+import { loadOrFallback, usePhoneShell, usePhoneShellStore, type DetailSlots } from '../shell/phoneShell'
 import { PhoneSheet } from '../shell/PhoneSheet'
 import { copyText } from '../utils/copyText'
 import './escalations.css'
@@ -62,7 +63,8 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
   phonePage?: boolean
 }) {
   const queryClient = useQueryClient()
-  const [bucket, setBucket] = useState<EscalationBucket>('pending')
+  const [bucket, setBucket] = useState<EscalationBucket>(() =>
+    !compact && new URLSearchParams(window.location.search).get('tab') === 'deploys' ? 'deploys' : 'pending')
   const [openKey, setOpenKey] = useState<string | null>(null)
   const [note, setNote] = useState('')
   const [candidateId, setCandidateId] = useState<string | undefined>(undefined)
@@ -97,24 +99,39 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
   const loaded = feedQuery.data !== undefined
   useEffect(() => { if (loaded) onPendingCount?.(pendingCount) }, [loaded, pendingCount, onPendingCount])
   const visibleRows = compact ? filterRows(rows, 'pending').slice(0, COMPACT_LIMIT) : filterRows(rows, bucket)
+  const notShown = compact ? pendingCount - visibleRows.length : 0
   const focusRow = focusId ? (rows.find((r) => r.id === focusId) ?? null) : null
   const openRow = openKey ? (rows.find((r) => r.key === openKey) ?? null) : null
-  const bulkOn = !compact && bucket === 'pending'
+  const bulkOn = bucket === 'pending' && !phonePage
+  const selectable = bulkOn ? visibleRows.filter((r) => bulkEligible(r, canDecide)) : []
   const selectedRows = rows.filter((r) => selectedKeys.has(r.key) && bulkEligible(r, canDecide))
   const approveRows = selectedRows.filter((r) => bulkEligible(r, canDecide, 'approve'))
   const denyRows = selectedRows.filter((r) => bulkEligible(r, canDecide, 'reject'))
   const bulkRows = bulkVerdict === 'approve' ? approveRows : bulkVerdict === 'reject' ? denyRows : []
+  const allSelected = selectable.length > 0 && selectable.every((r) => selectedKeys.has(r.key))
+  const phone = usePhoneShell()
+  const selecting = phone && bulkOn && (selectedRows.length > 0 || bulkRunning)
+  const setSelecting = usePhoneShellStore((s) => s.setSelecting)
+  useEffect(() => {
+    setSelecting(selecting)
+    return () => setSelecting(false)
+  }, [selecting, setSelecting])
+  const resultsRef = useRef<HTMLDivElement>(null)
   const notesComplete = denyRows.length > 0 && denyRows.every((r) => (notes[r.key] ?? '').trim() !== '')
 
   function onSelectionChange(picked: EscalationRow[]) {
     const eligible = picked.filter((r) => bulkEligible(r, canDecide))
     // ds2 Table's select-all toggles on "every row selected", which ineligible rows never are: a second
     // select-all over an already complete eligible selection clears it instead of re-selecting.
-    const pendingEligible = visibleRows.filter((r) => bulkEligible(r, canDecide))
     const toggleAll = picked.length === visibleRows.length && visibleRows.length > 0
-    const clear = toggleAll && pendingEligible.length > 0 && pendingEligible.every((r) => selectedKeys.has(r.key))
+    const clear = toggleAll && allSelected
     setSelectedKeys(clear ? new Set() : new Set(eligible.map((r) => r.key)))
     setDropped(clear ? 0 : picked.length - eligible.length)
+  }
+
+  function clearSelection() {
+    setSelectedKeys(new Set())
+    setDropped(0)
   }
 
   function openBulk(v: BulkVerdict) {
@@ -161,6 +178,7 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
       bulkRunningRef.current = false
       setBulkProgress(null)
       setDropped(0)
+      resultsRef.current?.scrollIntoView?.({ block: 'nearest' })
       void queryClient.invalidateQueries({ queryKey: [FEED_KEY] })
     }
   }
@@ -224,12 +242,13 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
   const recentMissing = Boolean(feedQuery.data?.terminalError)
   const emptyText = feedQuery.isPending ? 'Loading escalations…'
     : feedQuery.isError ? 'The escalations did not load.'
+    : bucket === 'deploys' ? 'No deploy waits for your approval.'
     : compact || bucket === 'pending' ? 'Nothing awaiting your decision.'
     : recentMissing ? 'The recent decisions did not load.'
     : 'No escalations in this bucket.'
 
   const table = (items: EscalationRow[]) => (
-    <Table
+    <div className="ev2-esc__list"><Table
       columnDefinitions={columnDefinitions}
       items={feedQuery.isPending ? [] : items}
       trackBy="key"
@@ -239,30 +258,61 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
         selectedItems: selectedRows,
         onSelectionChange: ({ detail }: { detail: { selectedItems: EscalationRow[] } }) => onSelectionChange(detail.selectedItems),
       } : {})}
-    />
+    /></div>
   )
 
-  const bulkBar = bulkOn && (
-    <div className="ev2-queue__bar ev2-esc__bulkbar" data-testid="bulk-bar">
-      <Button variant="primary" disabled={!canDecide || bulkRunning || approveRows.length === 0} onClick={() => openBulk('approve')}>
-        Approve{approveRows.length > 0 ? ` (${approveRows.length})` : ''}
-      </Button>
-      <Button variant="normal" disabled={!canDecide || bulkRunning || denyRows.length === 0} onClick={() => openBulk('reject')}>
-        Deny{denyRows.length > 0 ? ` (${denyRows.length})` : ''}
-      </Button>
-      {bulkProgress && <span>Deciding {bulkProgress.done} of {bulkProgress.total}…</span>}
+  // On phones the selected rows' actions are in the bubble; a phone whose bubble did not load keeps them here.
+  const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
+  const showActions = !phone || (selecting && !phoneSlots)
+  const bulkBar = bulkOn && (selectable.length > 0 || (!compact && !phone) || dropped > 0) && (
+    <div className="ev2-esc__bulkbar" data-testid="bulk-bar">
+      {phone && selectable.length > 0 && (
+        <Button variant="normal" disabled={bulkRunning} onClick={() => (allSelected ? clearSelection() : onSelectionChange(visibleRows))}>
+          {allSelected ? 'Select none' : `Select all (${selectable.length})`}
+        </Button>
+      )}
+      {showActions && (
+        <>
+          <Button variant="primary" disabled={!canDecide || bulkRunning || approveRows.length === 0} onClick={() => openBulk('approve')}>
+            Approve{approveRows.length > 0 ? ` (${approveRows.length})` : ''}
+          </Button>
+          <Button variant="normal" disabled={!canDecide || bulkRunning || denyRows.length === 0} onClick={() => openBulk('reject')}>
+            Deny{denyRows.length > 0 ? ` (${denyRows.length})` : ''}
+          </Button>
+          {bulkProgress && <span>Deciding {bulkProgress.done} of {bulkProgress.total}…</span>}
+        </>
+      )}
       {dropped > 0 && (
-        <span className="ev2-queue__sug" data-testid="bulk-dropped">
+        <span className="ev2-esc__bulknote" data-testid="bulk-dropped">
           {dropped} {dropped === 1 ? 'row needs' : 'rows need'} the single-card flow (candidates, acknowledge-only, derived, destructive or step-up)
         </span>
       )}
-      {!canDecide && <span className="ev2-queue__sug">Deciding needs execute permission.</span>}
+      {!canDecide && <span className="ev2-esc__bulknote">Deciding needs execute permission.</span>}
     </div>
+  )
+  const bubbleSelection = selecting && phoneSlots && createPortal(
+    <>
+      <button type="button" className="ev2-bubble__btn" aria-label="Clear the selection" disabled={bulkRunning} onClick={clearSelection}>
+        <X className="ev2-bubble__small" aria-hidden="true" />
+      </button>
+      <span className="ev2-bubble__said" role="status">
+        {bulkProgress ? `Deciding ${bulkProgress.done} of ${bulkProgress.total}…` : `${selectedRows.length} selected`}
+      </span>
+      <span className="ev2-bubble__space" />
+      {!bulkRunning && (
+        <>
+          <button type="button" className="ev2-bubble__btn ev2-bubble__pill" aria-haspopup="dialog" disabled={denyRows.length === 0} onClick={() => openBulk('reject')}>Deny</button>
+          <button type="button" className="ev2-bubble__btn ev2-bubble__pill ev2-bubble__pill--main" aria-haspopup="dialog" disabled={approveRows.length === 0} onClick={() => openBulk('approve')}>Approve</button>
+        </>
+      )}
+    </>,
+    phoneSlots.bar,
   )
 
   const tabs = (
     [
       { id: 'pending', label: 'Pending', count: counts.pending },
+      { id: 'deploys', label: 'Deploys', count: counts.deploys },
       { id: 'approved', label: 'Approved', count: counts.approved },
       { id: 'denied', label: 'Denied', count: counts.denied },
       { id: 'all', label: 'All', count: counts.all },
@@ -285,7 +335,6 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
   const focusCanAct = Boolean(focusRow?.decidable && canDecide)
   // ENC-TSK-U41: on phones the decision sits in the bottom bubble; false and null everywhere else.
   const inBubble = usePhoneShellStore((s) => s.actionsInBubble)
-  const phoneSlots = usePhoneShellStore((s) => s.detailSlots)
 
   const noticeAlert = notice && (
     <div className="ev2-esc__notice">
@@ -401,8 +450,9 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
       {bubbleDecision}
       {/* With a card open the notice renders inside the modal (a 412 keeps it open), else here. */}
       {openRow === null && noticeAlert}
-      {!compact && bulkFlash.length > 0 && (
-        <div className="ev2-esc__notice" data-testid="bulk-results">
+      {bubbleSelection}
+      {bulkFlash.length > 0 && (
+        <div ref={resultsRef} className="ev2-esc__notice" data-testid="bulk-results">
           <Flashbar items={bulkFlash} />
         </div>
       )}
@@ -418,7 +468,20 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
       )}
 
       {compact ? (
-        table(visibleRows)
+        <>
+          {bulkBar}
+          {table(visibleRows)}
+          {(notShown > 0 || counts.deploys > 0) && (
+            <div className="ev2-esc__more">
+              {notShown > 0 && <Link to="/escalations">{notShown} more to decide</Link>}
+              {counts.deploys > 0 && (
+                <Link to="/escalations" search={{ tab: 'deploys' }}>
+                  {counts.deploys === 1 ? '1 deploy waits' : `${counts.deploys} deploys wait`} for your approval in GitHub
+                </Link>
+              )}
+            </div>
+          )}
+        </>
       ) : (
         <Tabs
           tabs={tabs}
@@ -472,38 +535,36 @@ export function EscalationsCockpit({ compact = false, onPendingCount, focusId, p
         )}
       </Modal>
 
-      {!compact && (
-        <Modal
-          visible={bulkVerdict !== null}
-          header={`${bulkVerdict === 'approve' ? 'Approve' : 'Deny'} ${bulkRows.length} escalation${bulkRows.length === 1 ? '' : 's'}`}
-          size="large"
-          onDismiss={() => setBulkVerdict(null)}
-          footer={(
-            <div className="ev2-esc__actions">
-              <Button variant="normal" onClick={() => setBulkVerdict(null)}>Cancel</Button>
-              {bulkVerdict === 'approve' ? (
-                <Button variant="primary" disabled={bulkRows.length === 0} onClick={() => void runBulk('approve')}>Approve &amp; apply each</Button>
-              ) : (
-                <Button variant="primary" disabled={!notesComplete} onClick={() => void runBulk('reject')}>Deny each</Button>
-              )}
-            </div>
-          )}
-        >
-          <p className="ev2-esc__prose">Each escalation is decided on its own, with its own request.</p>
-          {bulkVerdict === 'reject' && <p className="ev2-esc__prose">Each needs a guidance note. It is recorded on the receipt and returned to the requesting session.</p>}
-          <div data-testid="bulk-review">
-            {reviewOrder(bulkRows).map((row) => (
-              <BulkReviewItem
-                key={row.key}
-                row={row}
-                note={bulkVerdict === 'reject' ? (notes[row.key] ?? '') : undefined}
-                onNote={(v) => setNotes((cur) => ({ ...cur, [row.key]: v }))}
-                onCopyToAll={() => setNotes((cur) => Object.fromEntries(bulkRows.map((r) => [r.key, cur[row.key] ?? ''])))}
-              />
-            ))}
+      <Modal
+        visible={bulkVerdict !== null}
+        header={`${bulkVerdict === 'approve' ? 'Approve' : 'Deny'} ${bulkRows.length} escalation${bulkRows.length === 1 ? '' : 's'}`}
+        size="large"
+        onDismiss={() => setBulkVerdict(null)}
+        footer={(
+          <div className="ev2-esc__actions">
+            <Button variant="normal" onClick={() => setBulkVerdict(null)}>Cancel</Button>
+            {bulkVerdict === 'approve' ? (
+              <Button variant="primary" disabled={bulkRows.length === 0} onClick={() => void runBulk('approve')}>Approve &amp; apply each</Button>
+            ) : (
+              <Button variant="primary" disabled={!notesComplete} onClick={() => void runBulk('reject')}>Deny each</Button>
+            )}
           </div>
-        </Modal>
-      )}
+        )}
+      >
+        <p className="ev2-esc__prose">Each escalation is decided on its own, with its own request.</p>
+        {bulkVerdict === 'reject' && <p className="ev2-esc__prose">Each needs a guidance note. It is recorded on the receipt and returned to the requesting session.</p>}
+        <div data-testid="bulk-review">
+          {reviewOrder(bulkRows).map((row) => (
+            <BulkReviewItem
+              key={row.key}
+              row={row}
+              note={bulkVerdict === 'reject' ? (notes[row.key] ?? '') : undefined}
+              onNote={(v) => setNotes((cur) => ({ ...cur, [row.key]: v }))}
+              onCopyToAll={() => setNotes((cur) => Object.fromEntries(bulkRows.map((r) => [r.key, cur[row.key] ?? ''])))}
+            />
+          ))}
+        </div>
+      </Modal>
     </>
   )
 }
@@ -621,7 +682,7 @@ function BulkReviewItem({ row, note, onNote, onCopyToAll }: {
   const card = row.card
   const calls = card.proposedCalls ?? []
   return (
-    <div className="ev2-queue__item ev2-esc__bulkitem" data-testid="bulk-item" data-key={row.key}>
+    <div className="ev2-esc__bulkitem" data-testid="bulk-item" data-key={row.key}>
       <div className="ev2-esc__focus-head">
         <RecordId id={row.id} className="ev2-esc__mono" /> <Tag code>{row.projectId}</Tag> <Tag>{row.kind.replace('_', ' ')}</Tag> <UrgencyBadge value={row.risk} title="Gate risk" />
       </div>
