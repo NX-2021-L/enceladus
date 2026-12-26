@@ -3530,8 +3530,89 @@ def _cut_first_fast(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: List
     return [(rid, -ns) for ns, _pos, rid, pid, sup in top if pid == project_id and sup is None and rid != drop_rid]
 
 
+def _engine_block(items: List[Tuple[str, List[Tuple[str, float]], List[Tuple[str, float]]]], component: Optional[set], top: int
+                  ) -> Tuple[Dict[str, Any], Dict[str, Any], List[str], Dict[str, Dict[str, int]]]:
+    """(rid, exact list, one engine's list) per node -> per class and total numbers of _list_stats, the nodes with a beyond difference, and the sums inside
+    and outside the largest component. The lowest score of each list is the lowest over the nodes of the group."""
+    keys = ("exact_n", "index_n", "common", "missing_ties", "extra_ties")
+    agg: Dict[str, Dict[str, Any]] = {c: {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0,
+                                          "max_score_diff": 0.0, "lowest_score_exact": None, "lowest_score_index": None, "shares": []} for c in ("full", "partial", "none")}
+    side: Dict[str, Dict[str, int]] = {w: {"nodes": 0, "missing_beyond": 0, "extra_beyond": 0, "missing_ties": 0, "extra_ties": 0, "common": 0, "exact_n": 0}
+                                       for w in ("inside", "outside")}
+    beyond_nodes: List[str] = []
+    for rid, exact, other in items:
+        st = _list_stats(exact, other, None, top)
+        a = agg[_vector_class(exact)]
+        a["nodes"] += 1
+        for key in keys:
+            a[key] += st[key]
+        a["missing_beyond"] += st["missing_beyond_ties"]
+        a["extra_beyond"] += st["extra_beyond_ties"]
+        a["max_score_diff"] = max(a["max_score_diff"], st["max_score_diff"] or 0.0)
+        for name, src in (("lowest_score_exact", "lowest_exact"), ("lowest_score_index", "lowest_index")):
+            if st[src] is not None:
+                a[name] = st[src] if a[name] is None else min(a[name], st[src])
+        if st["share_found"] is not None:
+            a["shares"].append(st["share_found"])
+        if (st["missing_beyond_ties"] or st["extra_beyond_ties"]) and len(beyond_nodes) < 20:
+            beyond_nodes.append(rid)
+        if component is not None:
+            sd = side["inside" if rid in component else "outside"]
+            sd["nodes"] += 1
+            sd["missing_beyond"] += st["missing_beyond_ties"]
+            sd["extra_beyond"] += st["extra_beyond_ties"]
+            sd["missing_ties"] += st["missing_ties"]
+            sd["extra_ties"] += st["extra_ties"]
+            sd["common"] += st["common"]
+            sd["exact_n"] += st["exact_n"]
+    total: Dict[str, Any] = {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0, "max_score_diff": 0.0}
+    classes: Dict[str, Any] = {}
+    for c, a in agg.items():
+        shares = a.pop("shares")
+        classes[c] = dict(a, mean_share_found=round(sum(shares) / len(shares), 4) if shares else None, max_score_diff=round(a["max_score_diff"], 6))
+        for key in total:
+            total[key] = max(total[key], a[key]) if key == "max_score_diff" else total[key] + a[key]
+    total["max_score_diff"] = round(total["max_score_diff"], 6)
+    return classes, total, beyond_nodes, side
+
+
+def _read_only_rows(fn: Any, cypher: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+    body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": cypher, "params": params, "read_only": True})
+    if not isinstance(body, dict) or "rows" not in body:
+        raise RuntimeError("unexpected reply of op query: %s" % str(body)[:120])
+    cols = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in body.get("header") or []]
+    return [dict(zip(cols, row)) for row in body["rows"]]
+
+
+FALKOR_INDEX_BUDGET_S = 60.0
+
+
+def falkordb_index_lists(fn: Any, label: str, rids: List[str], project_id: str = "enceladus", asked: int = 145, kept: int = 25, budget_s: float = FALKOR_INDEX_BUDGET_S,
+                         clock: Callable[[], float] = time.monotonic) -> Tuple[Dict[str, List[Tuple[str, float]]], Dict[str, Any]]:
+    """FalkorDB's own vector index list for each node, with the reader's rule (read only): the index asked for ``asked`` candidates, the filters (other node, same
+    project, not superseded), the first ``kept`` by score. A time budget for the whole read: nodes not reached are counted, never silently dropped."""
+    lab = _ident(label).strip("`")
+    text = VECTOR_TOPK_INDEX_READ.format(label=lab)
+    lists: Dict[str, List[Tuple[str, float]]] = {}
+    errors: List[Dict[str, str]] = []
+    left_out = 0
+    t0 = clock()
+    for rid in rids:
+        if clock() - t0 > budget_s:
+            left_out += 1
+            continue
+        try:
+            rows = _read_only_rows(fn, text, {"rid": rid, "pid": project_id, "fetch": asked})
+            lists[rid] = sorted(((r["b"], float(r["s"])) for r in rows), key=lambda t: (-t[1], t[0]))[:kept]
+        except Exception as exc:  # noqa: BLE001 - recorded per node
+            errors.append({"node": rid, "error": f"{type(exc).__name__}: {str(exc)[:120]}"})
+    return lists, {"asked": asked, "kept": kept, "nodes_read": len(lists), "left_out_by_budget": left_out, "budget_s": budget_s, "with_error": len(errors),
+                   "errors": errors[:10], "ms_total": round((clock() - t0) * 1000.0, 1)}
+
+
 def vector_reference_check(label_nodes: List[Tuple[int, str, Any, Any, List[float]]], reference: Optional[Dict[str, Any]], where: Optional[Dict[str, Any]] = None,
-                           project_id: str = "enceladus", top: int = VECTOR_REFERENCE_TOP, component: Optional[set] = None) -> Dict[str, Any]:
+                           project_id: str = "enceladus", top: int = VECTOR_REFERENCE_TOP, component: Optional[set] = None,
+                           falkor_lists: Optional[Dict[str, List[Tuple[str, float]]]] = None, falkor_note: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Neo4j's own vector index list (vector-reference.json: for each node of the stored sample, the index's top k filtered to other, same-project, live
     nodes, by score) against the exact list from the export's vectors with the same rule (the nearest k over ALL nodes of the label, cut first, then the
     filters), per class (full, partial, none) and in total: overlap, ties and beyond for the missing and the extra, the lowest score of each list and the
@@ -3546,11 +3627,7 @@ def vector_reference_check(label_nodes: List[Tuple[int, str, Any, Any, List[floa
     by_rid = {rid: (pos, pid, sup, u) for pos, rid, pid, sup, u in label_nodes}
     queried = [r for r in (reference.get("queried_ids") or list(reference["nodes"])) if r in reference["nodes"]]
     skipped: List[Dict[str, str]] = []
-    agg: Dict[str, Dict[str, Any]] = {c: {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0,
-                                          "max_score_diff": 0.0, "shares": []} for c in ("full", "partial", "none")}
-    beyond_nodes: List[str] = []
-    side: Dict[str, Dict[str, int]] = {"inside": {"nodes": 0, "missing_beyond": 0, "extra_beyond": 0, "missing_ties": 0, "extra_ties": 0, "common": 0, "exact_n": 0},
-                                       "outside": {"nodes": 0, "missing_beyond": 0, "extra_beyond": 0, "missing_ties": 0, "extra_ties": 0, "common": 0, "exact_n": 0}}
+    items: List[Tuple[str, List[Tuple[str, float]], List[Tuple[str, float]]]] = []
     for rid in queried:
         entry = reference["nodes"][rid]
         if not isinstance(entry, dict) or entry.get("error") or not isinstance(entry.get("results"), list):
@@ -3562,35 +3639,17 @@ def vector_reference_check(label_nodes: List[Tuple[int, str, Any, Any, List[floa
         exact = _cut_first_fast(label_nodes, by_rid[rid][3], k, project_id, rid)[:top]
         other = sorted(((r["record_id"], float(r.get("score") or 0.0)) for r in entry["results"] if isinstance(r, dict) and r.get("record_id") and r["record_id"] != rid),
                        key=lambda t: (-t[1], t[0]))[:top]
-        st = _list_stats(exact, other, None, top)
-        a = agg[_vector_class(exact)]
-        a["nodes"] += 1
-        for key in ("exact_n", "index_n", "common", "missing_ties", "extra_ties"):
-            a[key] += st[key]
-        a["missing_beyond"] += st["missing_beyond_ties"]
-        a["extra_beyond"] += st["extra_beyond_ties"]
-        a["max_score_diff"] = max(a["max_score_diff"], st["max_score_diff"] or 0.0)
-        if st["share_found"] is not None:
-            a["shares"].append(st["share_found"])
-        if (st["missing_beyond_ties"] or st["extra_beyond_ties"]) and len(beyond_nodes) < 20:
-            beyond_nodes.append(rid)
-        if component is not None:
-            sd = side["inside" if rid in component else "outside"]
-            sd["nodes"] += 1
-            sd["missing_beyond"] += st["missing_beyond_ties"]
-            sd["extra_beyond"] += st["extra_beyond_ties"]
-            sd["missing_ties"] += st["missing_ties"]
-            sd["extra_ties"] += st["extra_ties"]
-            sd["common"] += st["common"]
-            sd["exact_n"] += st["exact_n"]
-    total = {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0, "max_score_diff": 0.0}
-    classes: Dict[str, Any] = {}
-    for c, a in agg.items():
-        shares = a.pop("shares")
-        classes[c] = dict(a, mean_share_found=round(sum(shares) / len(shares), 4) if shares else None, max_score_diff=round(a["max_score_diff"], 6))
-        for key in total:
-            total[key] = max(total[key], a[key]) if key == "max_score_diff" else total[key] + a[key]
-    total["max_score_diff"] = round(total["max_score_diff"], 6)
+        items.append((rid, exact, other))
+    classes, total, beyond_nodes, side = _engine_block(items, component, top)
+    falkor_block: Optional[Dict[str, Any]] = None
+    if falkor_lists is not None:
+        f_items = [(rid, exact, falkor_lists[rid]) for rid, exact, _o in items if rid in falkor_lists]
+        f_classes, f_total, f_beyond, f_side = _engine_block(f_items, component, top)
+        falkor_block = {"nodes_compared": f_total["nodes"], "nodes_without_a_list": len(items) - len(f_items), "classes": f_classes, "total": f_total,
+                        "nodes_with_beyond_differences": f_beyond, "read": falkor_note or {},
+                        "largest_component": ({"size": len(component), "sampled_inside": f_side["inside"]["nodes"], "sampled_outside": f_side["outside"]["nodes"],
+                                               "inside": f_side["inside"], "outside": f_side["outside"]} if component is not None else {"available": False}),
+                        "rule": "FalkorDB's own index with the reader's rule: db.idx.vector.queryNodes asked for the file's 'asked' candidates, the filters, the first 'kept', read only"}
     return {"reference_found": True, "where": where, "informative": True, "k": k, "top": top, "reference_as_of": reference.get("as_of"), "index": reference.get("index"),
             "index_options": reference.get("index_options"), "sample_rule": reference.get("sample_rule"), "queried": len(queried), "nodes_compared": total["nodes"],
             "skipped_count": len(skipped), "skipped": skipped[:20], "classes": classes, "total": total, "nodes_with_beyond_differences": beyond_nodes,
@@ -3598,14 +3657,26 @@ def vector_reference_check(label_nodes: List[Tuple[int, str, Any, Any, List[floa
             "tie_rule": f"a miss or an extra is a tie when its score is within {VECTOR_TOPK_TIE} of the lowest score of the other list",
             "largest_component": ({"size": len(component), "sampled_inside": side["inside"]["nodes"], "sampled_outside": side["outside"]["nodes"], "inside": side["inside"],
                                    "outside": side["outside"], "from": "the exact pair graph of the function vectors (pair_set_exact), at the threshold"}
-                                  if component is not None else {"available": False, "reason": "the exact pair set was not computed in this run"})}
+                                  if component is not None else {"available": False, "reason": "the exact pair set was not computed in this run"}),
+            "falkordb_index": falkor_block if falkor_block is not None else {"available": False, "reason": "FalkorDB's own index was not asked in this run"},
+            "side_by_side": ({c: {"exact_n": classes[c]["exact_n"], "neo4j": {"mean_share_found": classes[c]["mean_share_found"], "missing_beyond": classes[c]["missing_beyond"],
+                                                                              "extra_beyond": classes[c]["extra_beyond"], "lowest_score_index": classes[c]["lowest_score_index"],
+                                                                              "max_score_diff": classes[c]["max_score_diff"]},
+                                  "falkordb": {"mean_share_found": falkor_block["classes"][c]["mean_share_found"], "missing_beyond": falkor_block["classes"][c]["missing_beyond"],
+                                               "extra_beyond": falkor_block["classes"][c]["extra_beyond"], "lowest_score_index": falkor_block["classes"][c]["lowest_score_index"],
+                                               "max_score_diff": falkor_block["classes"][c]["max_score_diff"]}} for c in classes} if falkor_block is not None else None)}
 
 
-def vector_reference_evidence(s3: Any, bucket: str, prefix: str, run_ts: str, component: Optional[set] = None) -> Dict[str, Any]:
+def vector_reference_evidence(s3: Any, bucket: str, prefix: str, run_ts: str, component: Optional[set] = None, fn: Any = None) -> Dict[str, Any]:
     block = read_export(s3, bucket, prefix, "gamma", run_ts)[0]
     ref, where = find_vector_reference(s3, bucket, prefix, block)
     nodes = export_label_nodes(s3, bucket, prefix, ["Task"], run_ts)["Task"]
-    return vector_reference_check(nodes, ref, where, component=component)
+    lists, note = None, None
+    if fn is not None and ref and isinstance(ref.get("nodes"), dict):
+        # FalkorDB's own index for the SAME stored ids, with the reader's rule, in the time budget; what the budget left out is counted
+        ids = [r for r in (ref.get("queried_ids") or list(ref["nodes"])) if r in ref["nodes"]]
+        lists, note = falkordb_index_lists(fn, "Task", ids, asked=int(ref.get("asked") or 145), kept=int(ref.get("kept") or ref.get("k") or 25))
+    return vector_reference_check(nodes, ref, where, component=component, falkor_lists=lists, falkor_note=note)
 
 
 def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]], scorer_index_factory: Callable[[Dict[str, Dict[str, Any]]], Any],
@@ -5466,14 +5537,16 @@ def _neighbors_two_step(execute: Callable[[str, Dict[str, Any]], Tuple[List[str]
         if missing:
             raise RuntimeError(f"R02: {len(missing)} neighbour id(s) read by the walk are gone when read by id (the graph changed under the run)")
     runs = []
+    canonical = 0
     for label, params, ids in walked:
         start = {"$graph": "node", "id": -1, "labels": [], "properties": {"record_id": params["record_id"]}}
         rows = [{"neighbor": nodes[i], "start": start} for i in ids]
+        canonical += canonical_bytes_of(canon, "neighbors", ["neighbor", "start", "path_lists"], rows)
         run = canon.digest_run("neighbors", ["neighbor", "start", "path_lists"], rows)
         run["label"] = label
         runs.append(run)
     doc = {"id": stmt["id"], "rule": canon.rule_of(stmt), "runs": runs, "n": sum(r["n"] for r in runs), "d": canon._h([r["d"] for r in runs]),
-           "text_sha256": canon.statement_text_sha256(NEIGHBOR_WALK + "\n" + NEIGHBOR_NODE_KEYS)}
+           "text_sha256": canon.statement_text_sha256(NEIGHBOR_WALK + "\n" + NEIGHBOR_NODE_KEYS), "canonical_bytes": canonical}
     if capped:
         doc["capped"] = capped
     return doc
@@ -5524,6 +5597,34 @@ class FalkorForms:
         return listed
 
 
+def canonical_bytes_of(canon: Any, rule: str, columns: List[str], rows: List[Dict[str, Any]]) -> int:
+    """The length in bytes of the canonical text of one answer: what read_compare_canon.digest_run hashes, row by row, as compact JSON (the cells of a row; for
+    a nodeset each DISTINCT node; for the special rules the cells of _special_row). Two answers with the same digest have the same canonical text, so this is
+    one number for both engines. It is NOT the size of a reply."""
+    dump = canon._dump
+    if rule in canon.SPECIAL_RULES:
+        return sum(len(dump(canon._special_row(rule, r)[1]).encode()) for r in rows)
+    if rule == "flow" and list(columns) == ["total"]:
+        return len(dump(["flow-total", int(rows[0]["total"]) if rows else 0]).encode())
+    total = 0
+    seen: set = set()
+    for row in rows:
+        cells = [canon.canon(row[c]) for c in columns]
+        if rule in ("edges", "flow"):
+            cells = [c for c, name in zip(cells, columns) if name not in canon.INFORMATIVE_COLUMNS]
+        if rule == "nodeset":
+            nodes = [c for c in cells if isinstance(c, list) and c and c[0] == "N"]
+            nodes += [n for c in cells if isinstance(c, list) and c and c[0] == "P" for n in c[1]]
+            for n in nodes:
+                text = dump(n)
+                if text not in seen:
+                    seen.add(text)
+                    total += len(text.encode())
+            continue
+        total += len(dump(cells).encode())
+    return total
+
+
 def _falkordb_execute(fn: GraphFunction, stats: Dict[str, int]) -> Callable[[str, Dict[str, Any]], Tuple[List[str], List[Dict[str, Any]]]]:
     def execute(text: str, params: Dict[str, Any]) -> Tuple[List[str], List[Dict[str, Any]]]:
         body = fn._invoke({"op": "query", "graph": fn.graph, "cypher": text, "params": params, "read_only": True})
@@ -5555,9 +5656,15 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
         before = stats["bytes"]
         try:
             extra = listed[i].get("falkordb_params_added") or {}
-            run_execute = (lambda text, params, _x=extra: execute(text, dict(params, **_x)))
+            seen_answers: List[Tuple[List[str], List[Dict[str, Any]]]] = []
+
+            def _record(cr: Tuple[List[str], List[Dict[str, Any]]], _acc: Any = seen_answers) -> Tuple[List[str], List[Dict[str, Any]]]:
+                _acc.append(cr)
+                return cr
+
+            run_execute = (lambda text, params, _x=extra: _record(execute(text, dict(params, **_x))))
             if canon.rule_of(listed[i]) == "count":     # R58: sum() comes back as a float on FalkorDB (see whole_floats_to_ints)
-                run_execute = (lambda text, params, _x=extra: (lambda cr: (cr[0], whole_floats_to_ints(cr[1])))(execute(text, dict(params, **_x))))
+                run_execute = (lambda text, params, _x=extra: _record((lambda cr: (cr[0], whole_floats_to_ints(cr[1])))(execute(text, dict(params, **_x)))))
             if i == "R02":
                 forms.text(listed[i])                    # records where the form came from
                 doc = _neighbors_two_step(execute, canon, listed[i], row_cap)
@@ -5569,6 +5676,11 @@ def _falkordb_side(fn: GraphFunction, canon: Any, listed: Dict[str, Dict[str, An
         except Exception as exc:  # noqa: BLE001 - an engine refusal of a RUN statement is a result, not a crash
             doc = {"id": i, "rule": canon.rule_of(listed[i]), "runs": [], "n": 0, "d": "", "error": str(exc)[:300]}
         doc["ms"] = int((time.perf_counter() - t0) * 1000)
+        if "canonical_bytes" not in doc and not doc.get("error"):
+            try:
+                doc["canonical_bytes"] = sum(canonical_bytes_of(canon, canon.rule_of(listed[i]), cols, rows) for cols, rows in seen_answers)
+            except Exception:  # noqa: BLE001 - a size is informative; it never fails a statement
+                doc["canonical_bytes"] = None
         doc["bytes"] = stats["bytes"] - before
         if i in forms.source:
             doc["form_from"] = forms.source[i]
@@ -5599,6 +5711,16 @@ def _neo4j_digest(s3: Any, bucket: str, prefix: str, now: Optional[datetime.date
     if doc.get("engine") != "neo4j" or doc.get("env") != "gamma" or doc.get("run_id") != latest["run_id"]:
         raise RuntimeError("the digest document is not the gamma Neo4j read comparison latest.json names")
     return dict(latest, age_h=round(age_h, 2)), doc["statements"]
+
+
+def _neo4j_canonical(neo_doc: Dict[str, Any], fal_doc: Dict[str, Any]) -> Dict[str, Any]:
+    """The canonical text size of Neo4j's answer. The Neo4j digest file stores hashes (a stable key, a row hash and field hashes per row), not rows, and no size.
+    Where the two digests are equal the canonical text of both answers is the same, so its length is a fact for both engines. Where they differ the size is not
+    computed from the digest file (it holds no rows) and is left null: never a guess."""
+    same = bool(neo_doc.get("d")) and neo_doc.get("d") == fal_doc.get("d") and fal_doc.get("canonical_bytes") is not None
+    if same:
+        return {"canonical_bytes": fal_doc["canonical_bytes"], "canonical_bytes_note": "equal digest, same canonical text"}
+    return {"canonical_bytes": None, "canonical_bytes_note": "the digests differ and the Neo4j digest file stores hashes, not rows: its canonical size is not known"}
 
 
 def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, now: Optional[datetime.datetime] = None) -> Dict[str, Any]:
@@ -5661,8 +5783,9 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
                                        **({"falkordb_form_from": fal[i]["form_from"]} if fal[i].get("form_from") else {}),
                                        # ENC-TSK-T87-0H criterion 1: per statement and engine the time, row count, reply size and digest. The Neo4j digest
                                        # file holds no reply size (the backup function writes rows, ms, digest and text hash only): reply_bytes is null there.
-                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms"), "reply_bytes": neo[i].get("bytes"), "digest": neo[i].get("d")},
-                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes"), "digest": fal[i].get("d")},
+                                       "neo4j": dict({"rows": neo[i]["n"], "ms": neo[i].get("ms"), "reply_bytes": neo[i].get("bytes"), "digest": neo[i].get("d")}, **_neo4j_canonical(neo[i], fal[i])),
+                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes"), "digest": fal[i].get("d"),
+                                                    "canonical_bytes": fal[i].get("canonical_bytes")},
                                        "runs": len(fal[i]["runs"]), **res})
     for i, s in sorted(listed.items()):
         if s["class"] == "REFUSED":
@@ -6139,7 +6262,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence["pair_set_exact"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             try:  # ENC-TSK-T87-0Q criterion 3: Neo4j's own index list (vector-reference.json) against the exact list from the export's vectors; informative.
                 # After the pair set: its largest component says which sampled nodes lie inside and outside it.
-                evidence["vector_reference"] = vector_reference_evidence(s3c, a.bucket, a.prefix.rstrip("/") + "/", export_run_ts, components.get("Task"))
+                evidence["vector_reference"] = vector_reference_evidence(s3c, a.bucket, a.prefix.rstrip("/") + "/", export_run_ts, components.get("Task"), fn)
             except Exception as exc:  # noqa: BLE001
                 evidence["vector_reference"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             try:  # ENC-TSK-T87-0S: the largest real answer of the reader's chunked node read; informative, read only

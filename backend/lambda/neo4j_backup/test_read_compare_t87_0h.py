@@ -468,6 +468,16 @@ def test_each_statement_carries_both_digests_and_both_reply_sizes_and_says_the_n
             assert s["neo4j"]["digest"] == s["falkordb"]["digest"], s["id"]
         assert s["neo4j"]["reply_bytes"] is None
     assert ev["neo4j_reply_size_in_digest"] is False and "no reply size" in ev["neo4j_reply_size_note"]
+    # canonical text size: a fact for both engines where the digests are equal (same canonical text), null with the reason where they are not
+    equal_digest = [s for s in ev["statements"] if s["neo4j"]["digest"] == s["falkordb"]["digest"]]
+    assert equal_digest
+    for s in equal_digest:
+        assert isinstance(s["falkordb"]["canonical_bytes"], int), s["id"]
+        assert s["neo4j"]["canonical_bytes"] == s["falkordb"]["canonical_bytes"], s["id"]
+        assert s["neo4j"]["canonical_bytes_note"] == "equal digest, same canonical text"
+    for s in ev["statements"]:
+        if s["neo4j"]["digest"] != s["falkordb"]["digest"]:
+            assert s["neo4j"]["canonical_bytes"] is None and "not known" in s["neo4j"]["canonical_bytes_note"], s["id"]
 
 
 def test_a_difference_that_stays_on_the_second_read_is_reported_with_the_record_and_field_names():
