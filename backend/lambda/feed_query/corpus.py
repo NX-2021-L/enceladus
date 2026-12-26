@@ -429,6 +429,10 @@ PLAN_CORPUS_TIMESTAMP_ATTRS = ("created_at",)
 # and delta rows never carry them (D-26 / D-30 seed size).
 PLAN_SCOPE_TASK_FACT_ATTRS = ("checkout_count", "transition_type")
 
+# ENC-TSK-V20: a superseded task has no closed_at; this is where its bar on the Plans page ends. TASK rows at plan scope
+# only, when the record carries it, for the same reasons as the facts above.
+PLAN_SCOPE_TASK_TIMESTAMP_ATTRS = ("superseded_at",)
+
 
 def lens_attrs(
     record_type: str,
@@ -452,7 +456,7 @@ def lens_attrs(
     (ENC-TSK-T05), which asks for LENS_SCOPE_PLAN. At that scope the same three attributes above are present and, on
     plan and task rows, each of the three timestamps is added when the record carries a non-empty value. Since
     ENC-TSK-T55 a TASK row at plan scope also carries checkout_count and transition_type when the record has them
-    (PLAN_SCOPE_TASK_FACT_ATTRS). One row contract, two scopes: the scope selects which attributes are present, never
+    (PLAN_SCOPE_TASK_FACT_ATTRS), and since ENC-TSK-V20 superseded_at. One row contract, two scopes: the scope selects which attributes are present, never
     a different row shape.
 
     The corpus builder, the /feed/delta builder and the plan-scoped read all call this, so the paths cannot drift. The
@@ -490,6 +494,10 @@ def lens_attrs(
         arc = record.get("transition_type")
         if isinstance(arc, str) and arc.strip():
             out["transition_type"] = arc.strip()
+        for key in PLAN_SCOPE_TASK_TIMESTAMP_ATTRS:
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                out[key] = value.strip()
     return out
 
 
