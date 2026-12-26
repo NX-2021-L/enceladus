@@ -5897,13 +5897,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence = compare_graphs(fn, s3c, a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
                                           run_ts=a.run_ts)
             if not parity and not is_live_key(a.graph):  # ENC-TSK-T86-0A to 0D: a rehearsal key also proves V2, as its own evidence document
-                v2_export = read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", a.run_ts)
-                kw_ref, kw_where = find_keyword_reference(s3c, a.bucket, a.prefix.rstrip("/") + "/", v2_export[0])
-                try:  # the Neo4j digest of the same night proves the evaluator once; absent or stale it is said, never guessed
-                    n_meta, n_stmts = _neo4j_digest(s3c, a.bucket, a.prefix.rstrip("/") + "/")
+                # The comparison's evidence is written first, always: whatever the V2 part does, it cannot take a finished comparison with it.
+                # An exception in the V2 part is a V2 document with passed false and the error type, and the run ends red.
+                try:
+                    v2_export = read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", a.run_ts)
+                    kw_ref, kw_where = find_keyword_reference(s3c, a.bucket, a.prefix.rstrip("/") + "/", v2_export[0])
+                    try:  # the Neo4j digest of the same night proves the evaluator once; absent or stale it is said, never guessed
+                        n_meta, n_stmts = _neo4j_digest(s3c, a.bucket, a.prefix.rstrip("/") + "/")
+                    except Exception as exc:  # noqa: BLE001
+                        n_meta, n_stmts = {"unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}, None
+                    evidence_v2 = prove_v2(fn, v2_export, run_id + "-v2", kw_ref, kw_where, n_stmts, n_meta)
                 except Exception as exc:  # noqa: BLE001
-                    n_meta, n_stmts = {"unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}, None
-                evidence_v2 = prove_v2(fn, v2_export, run_id + "-v2", kw_ref, kw_where, n_stmts, n_meta)
+                    evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": run_id + "-v2", "graph": a.graph, "passed": False,
+                                   "could_not_run": True, "error_type": type(exc).__name__}
         elif a.cmd == "ensure-vector-indexes":
             try:
                 set_name, set_options = vector_set_for_key(a.graph)

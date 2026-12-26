@@ -272,5 +272,44 @@ class KeywordParity(unittest.TestCase):
         cg.assert_called_once()
 
 
+class ComparisonEvidenceFirst(unittest.TestCase):
+    """The comparison's evidence is written first, always; an exception in the V2 part is a V2 document with passed false and the error type."""
+
+    def run_it(self, v2_raises):
+        emitted = []
+        real = ops.GraphFunction
+        argv = ["compare-graphs", "--plane", "gamma", "--graph", "rehearsal-12345678", "--run-ts", "20261225T032049Z", "--evidence-sink", "stdout"]
+        with mock.patch.object(ops, "GraphFunction", side_effect=lambda p, g: real(p, g, invoke=lambda x: {})), \
+                mock.patch.object(ops, "compare_graphs", return_value={"command": "compare-graphs", "passed": True, "part": "comparison"}), \
+                mock.patch.object(ops, "read_export", **v2_raises.get("read_export", {"return_value": ({}, b"", b"")})), \
+                mock.patch.object(ops, "find_keyword_reference", return_value=(None, {})), mock.patch.object(ops, "_neo4j_digest", side_effect=RuntimeError("no")), \
+                mock.patch.object(ops, "prove_v2", **v2_raises.get("prove_v2", {"return_value": {"command": "compare-graphs", "part": "v2", "passed": True}})), \
+                mock.patch.object(ops, "emit", side_effect=lambda cmd, rid, ev, *a, **k: emitted.append((rid, ev))), \
+                mock.patch.dict(sys.modules, {"boto3": mock.MagicMock()}), contextlib.redirect_stderr(io.StringIO()):
+            code = ops.main(argv)
+        return code, emitted
+
+    def test_an_exception_in_prove_v2_keeps_the_comparison_and_ends_red(self):
+        code, emitted = self.run_it({"prove_v2": {"side_effect": ValueError("secret text")}})
+        self.assertEqual(code, 1)
+        self.assertEqual([e[1].get("part") for e in emitted], ["comparison", "v2"])         # the comparison first
+        v2 = emitted[1][1]
+        self.assertFalse(v2["passed"])
+        self.assertEqual(v2["error_type"], "ValueError")
+        self.assertNotIn("secret text", json.dumps(v2))                                       # the type only
+        self.assertTrue(emitted[1][0].endswith("-v2"))
+
+    def test_an_exception_in_reading_the_export_for_v2_is_the_same(self):
+        code, emitted = self.run_it({"read_export": {"side_effect": KeyError("NoSuchKey")}})
+        self.assertEqual(code, 1)
+        self.assertEqual([e[1].get("part") for e in emitted], ["comparison", "v2"])
+        self.assertEqual(emitted[1][1]["error_type"], "KeyError")
+
+    def test_without_an_exception_both_documents_are_written_and_the_run_is_green(self):
+        code, emitted = self.run_it({})
+        self.assertEqual(code, 0)
+        self.assertEqual([e[1].get("part") for e in emitted], ["comparison", "v2"])
+
+
 if __name__ == "__main__":
     unittest.main()
