@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.77",
-  "updated_at": "2026-12-26T15:20:32Z",
-  "last_change_summary": "ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
+  "version": "2026-12-24.80",
+  "updated_at": "2026-12-26T17:30:00Z",
+  "last_change_summary": "ENC-TSK-V27 (ENC-ISS-A42): FEED_ANALYTICS_SYNC_ENABLED added to feed_publisher.public_list_files; false stops the analytics sync-stage copy and its SNS and EventBridge signals. ENC-TSK-V27 (ENC-ISS-A42): new entity feed_publisher.public_list_files; with FEED_S3_PUBLISH_ENABLED=false the mobile/v1 list files, the deploy-pending feed and the reference copies are not built, measured or published; the analytics sync-stage write is unchanged. ENC-TSK-V25 (production leg of ENC-TSK-V24): new entity feed_publisher.publish_state (full_reread, full_reread_at); a honored full_reread is removed also when the project stays dirty. ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5417,6 +5417,32 @@
         "position": {
           "type": "string",
           "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
+        }
+      }
+    },
+    "feed_publisher.public_list_files": {
+      "description": "Public list files of the feed publisher under mobile/v1 (tasks, issues, features, lessons, plans, projects, documents, deploy-pending) and its copies of the reference documents. The signed-in web app reads the feed_query API, not these files.",
+      "fields": {
+        "FEED_S3_PUBLISH_ENABLED": {
+          "type": "string",
+          "definition": "Environment variable of the publisher. Default true. false: the files are not built, measured or published, and no CloudFront invalidation is made. Files already in the bucket are left as they are."
+        },
+        "FEED_ANALYTICS_SYNC_ENABLED": {
+          "type": "string",
+          "definition": "Environment variable of the publisher. Default true. false: no analytics sync-stage copy is written and no SNS or EventBridge signal is sent for it. Stage files, tables, the topic and rules are left as they are."
+        }
+      }
+    },
+    "feed_publisher.publish_state": {
+      "description": "Feed publisher state row per project (table enceladus-feed-publish-state). A scheduled sweep that read a project in full and stored its snapshot removes full_reread also when the project stays dirty, unless the flag was set again during the sweep.",
+      "fields": {
+        "full_reread": {
+          "type": "boolean",
+          "definition": "The next sweep reads the project in full."
+        },
+        "full_reread_at": {
+          "type": "number",
+          "definition": "Epoch microseconds of the last setting of full_reread. Absent on flags set before ENC-TSK-V24."
         }
       }
     },
