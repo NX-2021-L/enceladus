@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.81",
-  "updated_at": "2026-12-26T11:38:00Z",
-  "last_change_summary": "ENC-TSK-T87-1V (ENC-PLN-111 W2.5): graph_query_api answers the same hybrid search results with less CPU and fewer function calls: the corroboration counts (rank_cpu_ms, about 400 ms of Python per search on gamma) are computed with one dot product per pair of candidates instead of one per ordered pair plus repeated norms, with bit-identical similarities and equal counts; the keyword index cold load on the function engine reads pages of 1,000 to 2,500 rows sized from the bytes per row (reply size rule 4.5 MB) instead of 500, so a new container makes about 4 reads instead of about 16 for the same rows. No request, response or error shape changes. cost_class C0.",
+  "version": "2026-12-26.82",
+  "updated_at": "2026-12-26T12:30:00Z",
+  "last_change_summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13619,6 +13619,11 @@
       "version": "2026-12-26.81",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1V (ENC-PLN-111 W2.5): graph_query_api answers the same hybrid search results with less CPU and fewer function calls: the corroboration counts (rank_cpu_ms, about 400 ms of Python per search on gamma) are computed with one dot product per pair of candidates instead of one per ordered pair plus repeated norms, with bit-identical similarities and equal counts; the keyword index cold load on the function engine reads pages of 1,000 to 2,500 rows sized from the bytes per row (reply size rule 4.5 MB) instead of 500, so a new container makes about 4 reads instead of about 16 for the same rows. No request, response or error shape changes. cost_class C0."
+    },
+    {
+      "version": "2026-12-26.82",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
   ]
 }
