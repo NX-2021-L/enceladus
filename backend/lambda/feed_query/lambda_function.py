@@ -130,8 +130,9 @@ _STATUS_TASK = {
     "coding_complete", "committed", "pushed", "pr",
     "merged_main", "deploy_init", "deploy_success",
     "coding_updates", "deployed",
+    "superseded",  # ENC-TSK-V20: terminal; before this it went out as "open"
 }
-_STATUS_ISSUE = {"open", "in_progress", "closed"}
+_STATUS_ISSUE = {"open", "in_progress", "closed", "superseded"}  # superseded: ENC-TSK-V20, as for tasks
 _STATUS_FEATURE = {"planned", "in_progress", "completed", "closed", "production", "deprecated"}
 _VALID_PRIORITIES = {"P0", "P1", "P2", "P3"}
 _VALID_SEVERITIES = {"low", "medium", "high", "critical"}
@@ -3020,12 +3021,12 @@ _task_parent_cache_at: float = 0.0
 def _plan_scope_overlay(raw_item: Dict[str, Any], transformed: Dict[str, Any]) -> None:
     """Copy what the shared transforms deliberately do not carry, for the plan scope only.
 
-    first_checked_out_at, closed_at and (ENC-TSK-T55) checkout_count are read here, from the raw item, rather than added
+    first_checked_out_at, closed_at, superseded_at (ENC-TSK-V20) and checkout_count (ENC-TSK-T55) are read here, from the raw item, rather than added
     to _transform_task_from_ddb: that transform also feeds GET /api/v1/feed and /feed/tasks.json, whose bytes must not
     change. version_seq is what
     the corpus loader stamps (ENC-TSK-Q34) so a plan-scope row has the same fields as a corpus row.
     """
-    for key in ("first_checked_out_at", "closed_at"):
+    for key in ("first_checked_out_at", "closed_at", "superseded_at"):
         value = _ddb_str(raw_item, key)
         if value:
             transformed[key] = value
