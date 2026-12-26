@@ -40,7 +40,10 @@ Environment variables:
   FEED_INCREMENTAL   "false" (default) | "true": SWEEP re-reads only the record keys the DynamoDB stream
                      reported changed (strongly consistent BatchGetItem) and merges them into a per-project
                      raw-item snapshot in S3, with a full re-read every FEED_FULL_REREAD_SECONDS (default
-                     86400) and on any overflow / missing snapshot / merge error (ENC-TSK-R41, FR-22)
+                     86400) and on any overflow / missing snapshot / merge error (ENC-TSK-R41, FR-22).
+                     ENC-TSK-U45-0B: projects are handled one at a time (snapshot streamed, saved as soon
+                     as the project is read, record model kept in /tmp), and documents are read from a
+                     stored updated_at position.
   FEED_CLAIM_GRACE_SECONDS   safety margin subtracted from a sweep's claim time before the
                      clear-dirty comparison (default: 5; covers GSI propagation lag)
 """
@@ -52,7 +55,10 @@ import hashlib
 import json
 import logging
 import os
+import pickle
+import shutil
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -265,11 +271,13 @@ try:
         publish_sync_message,
         publish_eventbridge_event,
         write_analytics_sync_stage,
-        group_project_items,
-        query_project_items,
+        ProjectGrouper,
+        SnapshotWriter,
+        snapshot_open,
+        iter_project_items,
+        query_documents_since,
         batch_get_tracker_items,
-        snapshot_encode,
-        snapshot_decode,
+        _ddb_deserialize_item,
         reset_read_units,
         read_units_total,
         DEFAULT_TRACKER_TABLE,
@@ -1293,7 +1301,7 @@ class SweepContext:
     _sweep_ctx so _publish_all keeps its single-argument signature). ``plans`` holds, per claimed
     project, the change ids owned by this sweep and what was done with them."""
 
-    __slots__ = ("incremental", "plans", "modes", "snapshots", "bytes_published", "published_at")
+    __slots__ = ("incremental", "plans", "modes", "failed_saves", "records_read", "documents_read", "bytes_published", "published_at")
 
     def __init__(self, incremental: bool) -> None:
         self.incremental = incremental
@@ -1302,7 +1310,9 @@ class SweepContext:
         self.published_at: Optional[Dict[str, float]] = None
         self.plans: Dict[str, Dict[str, Any]] = {}
         self.modes: Dict[str, str] = {}
-        self.snapshots: Dict[str, Dict[str, Any]] = {}
+        self.failed_saves: Set[str] = set()
+        self.records_read = 0
+        self.documents_read = 0
         self.bytes_published = 0
 
 
@@ -1342,120 +1352,281 @@ def _snapshot_key(project: str) -> str:
     return f"{SNAPSHOT_PREFIX}{project}.json.gz"
 
 
-def _load_snapshot(project: str) -> Optional[Dict[str, Any]]:
-    """Prior per-project snapshot, or None (missing / unreadable / wrong project -> full re-read)."""
+def _open_snapshot(key_name: str, project: str):
+    """(header, item iterator) of a stored snapshot, or None (missing / unreadable / wrong project ->
+    full re-read). The object is spooled to /tmp first so the S3 connection is not held while merging."""
+    spool = tempfile.TemporaryFile()
     try:
-        body = _snapshot_s3().get_object(Bucket=SNAPSHOT_BUCKET, Key=_snapshot_key(project))["Body"].read()
+        body = _snapshot_s3().get_object(Bucket=SNAPSHOT_BUCKET, Key=_snapshot_key(key_name))["Body"]
+        shutil.copyfileobj(body, spool)
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code", "") not in ("NoSuchKey", "404"):
-            logger.warning("feed_publisher: snapshot read failed project=%s: %s; full re-read", project, exc)
+            logger.warning("feed_publisher: snapshot read failed project=%s: %s; full re-read", key_name, exc)
         return None
     except Exception as exc:  # noqa: BLE001
-        logger.warning("feed_publisher: snapshot read failed project=%s: %s; full re-read", project, exc)
+        logger.warning("feed_publisher: snapshot read failed project=%s: %s; full re-read", key_name, exc)
         return None
-    snap = snapshot_decode(body, project)
-    if snap is None:
-        logger.warning("feed_publisher: snapshot for project=%s is invalid; full re-read", project)
-    return snap
+    spool.seek(0)
+    opened = snapshot_open(spool, project)
+    if opened is None:
+        logger.warning("feed_publisher: snapshot for project=%s is invalid; full re-read", key_name)
+    return opened
+
+
+def _load_snapshot(project: str) -> Optional[Dict[str, Any]]:
+    """A whole snapshot as a dict (tests and inspection; the sweep streams it)."""
+    opened = _open_snapshot(project, project)
+    if opened is None:
+        return None
+    header, items = opened
+    try:
+        return {"items": dict(items), "full_read_at": header["full_read_at"], "saved_at": header["saved_at"]}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _SnapshotSink:
+    """A new snapshot being built in /tmp. Nothing is stored until save(); a failure on the way makes
+    save() return False, which keeps the project dirty with its change ids."""
+
+    def __init__(self, key_name: str, project: str, full_read_at: float, position: str = "") -> None:
+        self.key_name = key_name
+        self.failed = False
+        try:
+            self._file = tempfile.TemporaryFile()
+            self._writer = SnapshotWriter(self._file, project, full_read_at, time.time(), position)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+
+    def _fail(self, exc: Exception) -> None:
+        self.failed = True
+        logger.error("feed_publisher: snapshot save failed project=%s: %s; project stays dirty", self.key_name, exc)
+
+    def write(self, record_id: str, raw: Dict) -> None:
+        if not self.failed:
+            try:
+                self._writer.write(record_id, raw)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(exc)
+
+    def save(self) -> bool:
+        if self.failed:
+            return False
+        try:
+            self._writer.close()
+            self._file.seek(0)
+            _snapshot_s3().put_object(
+                Bucket=SNAPSHOT_BUCKET, Key=_snapshot_key(self.key_name), Body=self._file,
+                ContentType="application/gzip",
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._fail(exc)
+            return False
 
 
 def _save_snapshot(project: str, items: Dict[str, Dict], full_read_at: float) -> bool:
-    try:
-        blob = snapshot_encode(project, items, full_read_at, time.time())
-        _snapshot_s3().put_object(
-            Bucket=SNAPSHOT_BUCKET, Key=_snapshot_key(project), Body=blob, ContentType="application/gzip",
-        )
-        return True
-    except Exception as exc:  # noqa: BLE001 - the project then stays dirty and keeps its ids
-        logger.error("feed_publisher: snapshot save failed project=%s: %s; project stays dirty", project, exc)
+    sink = _SnapshotSink(project, project, full_read_at)
+    for record_id, raw in items.items():
+        sink.write(record_id, raw)
+    return sink.save()
+
+
+class _ProjectSpool:
+    """The per-project record models of one sweep, kept in /tmp and loaded one at a time, so memory
+    holds one project whatever the number of projects (ENC-ISS-990)."""
+
+    def __init__(self) -> None:
+        # One fixed directory per container, emptied first: a run that timed out leaves no pile-up.
+        self._dir = os.path.join(tempfile.gettempdir(), "feed-model")
+        self.close()
+        os.makedirs(self._dir, exist_ok=True)
+        self._paths: Dict[str, str] = {}
+
+    def __setitem__(self, name: str, value: Dict[str, Any]) -> None:
+        path = os.path.join(self._dir, str(len(self._paths)))
+        with open(path, "wb") as fh:
+            pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        self._paths[name] = path
+
+    def get(self, name: str, default: Any = None) -> Any:
+        if name not in self._paths:
+            return default
+        with open(self._paths[name], "rb") as fh:
+            return pickle.load(fh)
+
+    def values(self):
+        return (self.get(name) for name in self._paths)
+
+    def close(self) -> None:
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+
+def _trusted_header(name: str, header: Dict[str, Any], ctx: SweepContext) -> bool:
+    if (time.time() - header["full_read_at"]) >= FEED_FULL_REREAD_SECONDS:
         return False
+    published = ctx.published_at.get(name) if ctx.published_at is not None else None
+    if ctx.published_at is None or (published is not None and header["saved_at"] < published - SNAPSHOT_STALE_GRACE_SECONDS):
+        logger.info(
+            "feed_publisher: project=%s snapshot saved_at=%s predates last_published_at=%s; full re-read",
+            name, header["saved_at"], published,
+        )
+        return False
+    return True
 
 
-def _apply_delta(items: Dict[str, Dict], changed: Set[str], removed: Set[str], project: str) -> bool:
-    """Merge the current state of exactly the changed keys into ``items`` (in place): a key that
-    exists is inserted/replaced, a key that comes back absent is a deletion. A record removed and then
-    re-created inside the window therefore survives. True when anything actually changed."""
-    wanted = set(changed) | set(removed)
-    found = batch_get_tracker_items(project, sorted(wanted), TRACKER_TABLE, TRACKER_REGION)
-    mutated = False
-    for rid in wanted:
-        raw = found.get(rid)
-        if raw is None:
-            if items.pop(rid, None) is not None:
-                mutated = True
-        elif items.get(rid) != raw:
-            items[rid] = raw
-            mutated = True
-    return mutated
+def _merge_snapshot(
+    name: str, opened: Any, found: Dict[str, Dict], wanted: Set[str], full_read_at: float,
+) -> Tuple[Dict[str, Any], int, bool]:
+    """Stream the old snapshot, replacing or dropping exactly ``wanted``, into the record model and a
+    new snapshot. A record removed and re-created inside the window survives (``found`` is its current
+    state). Returns (model, record count, saved)."""
+    grouper = ProjectGrouper()
+    sink = _SnapshotSink(name, name, full_read_at)
+    count = 0
+    pending = dict(found)
+    for record_id, raw in opened[1]:
+        if record_id in wanted:
+            raw = pending.pop(record_id, None)
+            if raw is None:
+                continue
+        grouper.add(record_id, raw)
+        sink.write(record_id, raw)
+        count += 1
+    for record_id, raw in pending.items():
+        grouper.add(record_id, raw)
+        sink.write(record_id, raw)
+        count += 1
+    return grouper.result(), count, sink.save()
 
 
 def _build_project_model(entry: FeedProjectEntry, ctx: SweepContext) -> Dict[str, Any]:
     """Per-project record model for one SWEEP when FEED_INCREMENTAL is on. Same shape as
-    fetch_from_dynamodb returns. Records are ordered by record_id in every mode so an incremental merge and
-    a full re-read of the same data are byte-identical."""
+    fetch_from_dynamodb returns, ordered by record_id in every mode so an incremental merge and a full
+    re-read of the same data are byte-identical.
+
+    The project's snapshot is saved HERE, before anything else is read, so a sweep that later fails or
+    runs out of time still leaves every finished project incremental for the next one. That is safe:
+    the change ids are cleared only after the publish, and merging them a second time is harmless."""
     name = entry.name
     plan = ctx.plans.get(name)
     changed: Set[str] = plan["changed"] if plan else set()
     removed: Set[str] = plan["removed"] if plan else set()
-    overflow = len(changed | removed) > FEED_INCREMENTAL_MAX_IDS
-    snap = _load_snapshot(name)
-    now = time.time()
-    fresh = snap is not None and (now - snap["full_read_at"]) < FEED_FULL_REREAD_SECONDS
-    if snap is not None and fresh:
-        published = ctx.published_at.get(name) if ctx.published_at is not None else None
-        if ctx.published_at is None or (published is not None and snap["saved_at"] < published - SNAPSHOT_STALE_GRACE_SECONDS):
-            logger.info(
-                "feed_publisher: project=%s snapshot saved_at=%s predates last_published_at=%s; full re-read",
-                name, snap["saved_at"], published,
-            )
-            fresh = False
-    trusted = fresh and not (plan is not None and (plan["full"] or overflow))
-    items: Optional[Dict[str, Dict]] = None
+    wanted = set(changed) | set(removed)
+    overflow = len(wanted) > FEED_INCREMENTAL_MAX_IDS
+    full_forced = plan is not None and (plan["full"] or overflow)
+    result: Optional[Tuple[Dict[str, Any], int]] = None
+    saved = True
     mode = "full"
-    full_read_at = now
-    save = True
-    if trusted:
-        items = dict(snap["items"])
-        full_read_at = snap["full_read_at"]
-        if changed or removed:
+    full_read_at = time.time()
+    opened = None if full_forced else _open_snapshot(name, name)
+    if opened is not None and _trusted_header(name, opened[0], ctx):
+        try:
+            if not wanted and plan is None:
+                grouper = ProjectGrouper()
+                count = 0
+                for record_id, raw in opened[1]:
+                    grouper.add(record_id, raw)
+                    count += 1
+                result, mode = (grouper.result(), count), "reuse"
+            else:
+                found = batch_get_tracker_items(name, sorted(wanted), TRACKER_TABLE, TRACKER_REGION) if wanted else {}
+                # A project this sweep publishes (its clear advances last_published_at) always refreshes
+                # its snapshot, or the next sweep would see a stale saved_at.
+                grouped, count, saved = _merge_snapshot(name, opened, found, wanted, opened[0]["full_read_at"])
+                result, mode = (grouped, count), "incremental" if wanted else "reuse"
+                ctx.records_read += len(found)
+            full_read_at = opened[0]["full_read_at"]
+        except Exception as exc:  # noqa: BLE001 - any merge error self-heals with a full re-read
+            logger.warning("feed_publisher: incremental merge failed project=%s: %s; full re-read", name, exc)
+            result, saved, mode, full_read_at = None, True, "full", time.time()
+    if result is None:
+        # The GSI is eventually consistent; overlay the keys the stream reported with a strong read so
+        # the snapshot a later incremental run trusts is never older than the writes it clears.
+        overlay: Dict[str, Dict] = {}
+        overlaid: Set[str] = set()
+        if wanted and not full_forced:
             try:
-                save = _apply_delta(items, changed, removed, name)
-                mode = "incremental"
-            except Exception as exc:  # noqa: BLE001 - any merge error self-heals with a full re-read
-                logger.warning("feed_publisher: incremental merge failed project=%s: %s; full re-read", name, exc)
-                items = None
-        else:
-            mode, save = "reuse", False
-    if items is None:
-        mode, full_read_at, save = "full", now, True
-        items = query_project_items(name, TRACKER_TABLE, TRACKER_REGION)
-        if plan is not None and not plan["full"] and not overflow and (changed or removed):
-            # The GSI is eventually consistent; overlay the keys the stream reported with a strong read so
-            # the snapshot a later incremental run trusts is never older than the writes it clears.
-            try:
-                _apply_delta(items, changed, removed, name)
+                overlay = batch_get_tracker_items(name, sorted(wanted), TRACKER_TABLE, TRACKER_REGION)
+                overlaid = wanted
             except Exception as exc:  # noqa: BLE001
                 logger.warning("feed_publisher: change-id overlay failed project=%s: %s", name, exc)
-    # A project this sweep publishes (claimed -> its clear advances last_published_at) ALWAYS refreshes its
-    # snapshot, even when the merge changed nothing, or the next sweep would see a stale saved_at.
-    save = save or plan is not None
+        grouper = ProjectGrouper()
+        sink = _SnapshotSink(name, name, full_read_at)
+        count = 0
+        for record_id, raw in iter_project_items(name, TRACKER_TABLE, TRACKER_REGION):
+            ctx.records_read += 1
+            if record_id in overlaid:
+                raw = overlay.pop(record_id, None)
+                if raw is None:
+                    continue
+            grouper.add(record_id, raw)
+            sink.write(record_id, raw)
+            count += 1
+        for record_id, raw in overlay.items():
+            grouper.add(record_id, raw)
+            sink.write(record_id, raw)
+            count += 1
+        saved = sink.save()
+        result = (grouper.result(), count)
+    if not saved:
+        ctx.failed_saves.add(name)
     ctx.modes[name] = mode
-    ctx.snapshots[name] = {"items": items, "full_read_at": full_read_at, "save": save}
     if plan is not None:
         plan.update(
             mode=mode, full_read_at=full_read_at, processed_changed=set(changed), processed_removed=set(removed),
             full_honored=bool(mode == "full" and plan["full"]),
         )
-    logger.info("feed_publisher: project=%s tracker model mode=%s records=%d ids=%d", name, mode, len(items), len(changed | removed))
-    return group_project_items([items[k] for k in sorted(items)])
+    logger.info("feed_publisher: project=%s tracker model mode=%s records=%d ids=%d", name, mode, result[1], len(wanted))
+    return result[0]
 
 
-def _save_snapshots(ctx: SweepContext, degraded_projects: Set[str]) -> None:
-    """Persist the snapshots the publish was built from. A failed save leaves the project dirty with
-    its ids (the OLD snapshot plus those ids is still a correct merge input), never cleared."""
-    for name, snap in sorted(ctx.snapshots.items()):
-        if snap["save"] and not _save_snapshot(name, snap["items"], snap["full_read_at"]):
-            degraded_projects.add(name)
+# ENC-TSK-U45-0B: documents carry no change ids from the stream, so their stored position is the newest
+# updated_at already merged; the overlap covers the eventual consistency of the index.
+DOCUMENTS_OVERLAP_SECONDS = 300.0
+
+
+def _document_position(updated_at: str) -> str:
+    us = _ts_to_us(updated_at) if updated_at else None
+    if us is None:
+        return ""
+    return _iso_from_us(us - int(DOCUMENTS_OVERLAP_SECONDS * 1_000_000))
+
+
+def _build_project_documents(entry: FeedProjectEntry, ctx: SweepContext) -> List[Dict[str, Any]]:
+    """The project's documents, newest first, from its document snapshot plus what changed since the
+    stored position. A full read when there is no usable snapshot, and every FEED_FULL_REREAD_SECONDS
+    (which is what removes a hard-deleted document)."""
+    name = entry.name
+    key_name = f"documents/{name}"
+    docs: Dict[str, Dict] = {}
+    full_read_at = time.time()
+    position = ""
+    opened = _open_snapshot(key_name, name)
+    if opened is not None and (time.time() - opened[0]["full_read_at"]) < FEED_FULL_REREAD_SECONDS:
+        try:
+            docs = dict(opened[1])
+            full_read_at = opened[0]["full_read_at"]
+            position = str(opened[0].get("position") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("feed_publisher: document snapshot unusable project=%s: %s; full re-read", name, exc)
+            docs, position = {}, ""
+    read = query_documents_since(name, position, DOCUMENTS_TABLE, DOCUMENTS_REGION)
+    ctx.documents_read += len(read)
+    changed = False
+    for raw in read:
+        doc_id = (raw.get("document_id") or {}).get("S")
+        if doc_id and docs.get(doc_id) != raw:
+            docs[doc_id] = raw
+            changed = True
+    ordered = sorted(docs.items(), key=lambda pair: ((pair[1].get("updated_at") or {}).get("S") or "", pair[0]), reverse=True)
+    if changed or not position:
+        newest = (ordered[0][1].get("updated_at") or {}).get("S", "") if ordered else ""
+        sink = _SnapshotSink(key_name, name, full_read_at, _document_position(newest))
+        for doc_id, raw in ordered:
+            sink.write(doc_id, raw)
+        sink.save()  # a failed save only means this project's documents are read again next sweep
+    return [_ddb_deserialize_item(raw) for _, raw in ordered]
 
 
 def _emit_sweep_metrics(ctx: SweepContext) -> None:
@@ -1613,8 +1784,12 @@ def _stage_fingerprint() -> str:
 def _stage_digest(project_data: Dict[str, Any]) -> Optional[str]:
     """Digest of the records a project's sync-stage write would contain; None if not computable."""
     try:
-        payload = {a: project_data.get(a, []) for a in ("tasks", "issues", "features")}
-        return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256()
+        for artifact in ("tasks", "issues", "features"):
+            digest.update(artifact.encode("utf-8") + b"\x1d")
+            for record in project_data.get(artifact, []):
+                digest.update(json.dumps(record, sort_keys=True, default=str).encode("utf-8") + b"\x1e")
+        return digest.hexdigest()
     except Exception as exc:  # noqa: BLE001 - an unhashable record means "changed", never "skip"
         logger.warning("feed_publisher: sync-stage digest unavailable: %s", exc)
         return None
@@ -1702,7 +1877,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     generated_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     all_entries = _all_project_entries()
     ddb = _ddb_client()
-    all_project_data: Dict[str, Dict[str, Any]] = {}
+    all_project_data: Any = {}
     # ENC-TSK-R26: projects whose source read failed (the loops below publish an EMPTY
     # feed for them, as per_batch always has). The SWEEP must not clear dirty for these.
     degraded_projects: Set[str] = set()
@@ -1710,6 +1885,8 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     # ENC-TSK-R41: set only by a coalesced SWEEP (None for per_batch and direct calls -> unchanged path).
     sweep = _sweep_ctx
     model_ctx = sweep if (sweep is not None and sweep.incremental) else None
+    if model_ctx is not None:
+        all_project_data = _ProjectSpool()
 
     for entry in all_entries:
         try:
@@ -1730,6 +1907,9 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     all_documents_data: Dict[str, List[Dict[str, Any]]] = {}
     for entry in all_entries:
         try:
+            if model_ctx is not None:
+                all_documents_data[entry.name] = _build_project_documents(entry, model_ctx)
+                continue
             all_documents_data[entry.name] = fetch_documents_from_dynamodb(
                 entry,
                 table=DOCUMENTS_TABLE,
@@ -1739,6 +1919,16 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
             logger.error("feed_publisher: documents DynamoDB fetch failed for project=%s: %s", entry.name, exc)
             degraded_projects.add(entry.name)
             all_documents_data[entry.name] = []
+
+    if model_ctx is not None:
+        degraded_projects |= model_ctx.failed_saves
+        logger.info(
+            "feed_publisher: sweep read tracker_records=%d documents=%d full_projects=%s incremental_projects=%d reused_projects=%d",
+            model_ctx.records_read, model_ctx.documents_read,
+            sorted(n for n, m in model_ctx.modes.items() if m == "full"),
+            sum(1 for m in model_ctx.modes.values() if m == "incremental"),
+            sum(1 for m in model_ctx.modes.values() if m == "reuse"),
+        )
 
     # 3. Generate mobile feeds locally in /tmp
     feed_dir = FEED_TEMP_DIR
@@ -1939,7 +2129,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
             # Non-fatal: continue with remaining projects
 
     if model_ctx is not None:
-        _save_snapshots(model_ctx, degraded_projects)
+        all_project_data.close()  # a publish that raises leaves it for the next sweep to empty
 
     return PublishResult(
         generated_at=generated_at,
