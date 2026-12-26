@@ -6077,6 +6077,60 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
     return evidence
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-2B: the reads the readers really send (reader_texts.py), on gamma's FalkorDB only; informative, read only, own 240 s budget
+# ------------------------------------------------------------------------------------------------
+def _reader_texts_module() -> Any:
+    import importlib.util
+
+    if "reader_texts" in sys.modules:
+        return sys.modules["reader_texts"]
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reader_texts.py")
+    spec = importlib.util.spec_from_file_location("reader_texts", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules["reader_texts"] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def reader_texts_evidence(fn: Any, s3: Any, bucket: str, prefix: str, export_run_ts: str, project_id: str = "enceladus",
+                          clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+    """Part 1 always (FalkorDB against FalkorDB on the key); part 2 only when the key names the export it was loaded from (run_ts_from_key, or --run-ts): the
+    expected rows come from that export. Nothing is written; record ids and counts only."""
+    rt = _reader_texts_module()
+    t0 = clock()
+    canon, listed = _canon_module(), read_statements()
+    stats = {"bytes": 0}
+    execute = _falkordb_execute(fn, stats)
+    forms = FalkorForms(execute, canon)
+    wf = _falkordb_forms()
+    degrees = {str(r["rid"]): int(r["deg"]) for r in fn.query(walk_degree_statement(wf), {"pid": project_id}) if r.get("rid")}
+    best = [a["rid"] for a in walk_check_anchors(degrees, best=rt.BEST_CONNECTED, sample=0)]
+    anchors = best + [a for a in canon.ANCHORS[:6] if a not in best]
+    graph = None
+    if export_run_ts:
+        _block, nodes_raw, rels_raw = read_export(s3, bucket, prefix.rstrip("/") + "/", "gamma", export_run_ts)
+        graph = export_evaluator_graph(nodes_raw, rels_raw)
+        del nodes_raw, rels_raw
+
+    def memory_ok() -> Tuple[bool, str]:
+        try:
+            mem = fn.memory()
+            free = (1.0 - (mem["used_memory_rss"] / mem["total_system_memory"]) if mem.get("total_system_memory") and mem.get("used_memory_rss") else None)
+        except Exception as exc:  # noqa: BLE001 - without the number no read is started
+            return False, f"engine memory not read: {type(exc).__name__}"
+        if free is None:
+            return False, "engine memory not measured"
+        return (free >= LARGEST_MIN_FREE_SHARE), f"free engine memory {round(free, 4)} below {LARGEST_MIN_FREE_SHARE}"
+
+    ctx = rt.Ctx(fn, rt.load_readers(), listed, canon, execute, forms.text, anchors, clock() + rt.BLOCK_BUDGET_S, graph, clock, memory_ok,
+                 extras={"NEIGHBOR_WALK": NEIGHBOR_WALK, "NEIGHBOR_NODE_KEYS": NEIGHBOR_NODE_KEYS})
+    out = rt.run_block(ctx, t0)
+    out["export_run_ts"] = export_run_ts or None
+    out["function_reply_bytes_listed_texts"] = stats["bytes"]
+    return out
+
+
 # The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the seven DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
 ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
                           "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
@@ -6554,10 +6608,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                 evidence["largest_answer_read"] = largest_answer_evidence(fn, "enceladus")
             except Exception as exc:  # noqa: BLE001
                 evidence["largest_answer_read"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            walk_t0 = time.monotonic()
             try:  # ENC-TSK-T87-1W: the present weighted walk beside its fixed-length form, same engine, same time; informative, read only
                 evidence["walk_fixed_vs_present"] = walk_fixed_evidence(fn, "enceladus")
             except Exception as exc:  # noqa: BLE001
                 evidence["walk_fixed_vs_present"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            walk_seconds = round(time.monotonic() - walk_t0, 1)
+            texts_t0 = time.monotonic()
+            try:  # ENC-TSK-T87-2B: the reads the readers really send, against the listed texts and against the export the key was loaded from; informative, read only
+                evidence["reader_texts"] = reader_texts_evidence(fn, s3c, a.bucket, a.prefix, export_run_ts)
+            except Exception as exc:  # noqa: BLE001
+                evidence["reader_texts"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            evidence["informative_block_seconds"] = {"walk_fixed_vs_present": walk_seconds, "reader_texts": round(time.monotonic() - texts_t0, 1),
+                                                     "sum": round(walk_seconds + (time.monotonic() - texts_t0), 1)}
         else:
             fn.health()
             import boto3
