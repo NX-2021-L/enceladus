@@ -230,10 +230,16 @@ class KeywordReference(unittest.TestCase):
         self.assertEqual(out["reference_records_total"], 3)
         self.assertIn("equal in the reference", out["unchanged_check"])
 
-    def test_without_updated_at_the_weaker_rule_is_used_and_said(self):
+    def test_without_updated_at_the_weaker_rule_only_beside_this_very_export(self):
         res = [{"record_id": A[1], "score": 5}, {"record_id": A[2], "score": 4}]
-        out = ops.keyword_top_check(self.model, self.ref(res), self.Index, A[:1])
-        self.assertIn("weak for 2", out["unchanged_check"])
+        beside = ops.keyword_top_check(self.model, self.ref(res), self.Index, A[:1], {"found": "beside the export", "same_export": True})
+        self.assertIn("weak for 2", beside["unchanged_check"])
+        self.assertEqual(beside["per_anchor"][A[0]]["reference_kept"], 2)
+        older = ops.keyword_top_check(self.model, self.ref(res), self.Index, A[:1], {"found": "beside the latest export", "same_export": False})
+        self.assertEqual(older["records_dropped_no_updated_at_not_beside_this_export"], 2)   # dropped and counted
+        self.assertEqual(older["records_dropped"], 2)
+        self.assertNotIn("weak for", older["unchanged_check"])
+        self.assertIn("not beside this export", older["unchanged_check"])
 
     def test_threshold_is_fixed_at_point_eight(self):
         res = [{"record_id": f"X-{i}", "score": 1, "updated_at": None} for i in range(5)]
@@ -288,9 +294,11 @@ class KeywordReference(unittest.TestCase):
         old = {"manifest": {"files": {"nodes": {"key": "run/old/nodes.ndjson.gz"}}}}
         got, where = ops.find_keyword_reference(S3(), "b", "prefix/", old)
         self.assertEqual(where["found"], "beside the latest export")       # none beside the old export: the newest reference is used
+        self.assertFalse(where["same_export"])
         new = {"manifest": {"files": {"nodes": {"key": "run/new/nodes.ndjson.gz"}}}}
         got, where = ops.find_keyword_reference(S3(), "b", "prefix/", new)
         self.assertEqual(where["found"], "beside the export")
+        self.assertTrue(where["same_export"])
         files["run/new/keyword-reference.json"] = None
         got, where = ops.find_keyword_reference(S3(), "b", "prefix/", new)
         self.assertIsNone(got)

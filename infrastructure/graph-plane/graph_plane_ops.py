@@ -3310,7 +3310,8 @@ def find_keyword_reference(s3: Any, bucket: str, prefix: str, block: Dict[str, A
             tried.append({"where": where, "error": type(exc).__name__})
             continue
         if isinstance(doc, dict) and isinstance(doc.get("anchors"), dict):
-            return doc, {"found": where, "key": key, "as_of": doc.get("as_of"), "index": doc.get("index")}
+            same = bool(nodes_key) and "/" in nodes_key and key.rsplit("/", 1)[0] == nodes_key.rsplit("/", 1)[0]
+            return doc, {"found": where, "key": key, "as_of": doc.get("as_of"), "index": doc.get("index"), "same_export": same}
         tried.append({"where": where, "error": "not a keyword reference (no anchors map)"})
     return None, {"found": None, "tried": tried}
 
@@ -3330,7 +3331,7 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
     index = scorer_index_factory(rows)
     per: Dict[str, Any] = {}
     dropped_anchors: List[Dict[str, str]] = []
-    dropped_records = weak = ref_total = 0
+    dropped_records = weak = ref_total = no_stamp_dropped = 0
     for a in anchors:
         entry = reference["anchors"].get(a)
         row = rows.get(a)
@@ -3351,6 +3352,10 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
                     keep.append(rid)
                 else:
                     dropped_records += 1
+            elif not (where or {}).get("same_export"):
+                # no updated_at and the reference is not beside THIS export: "not updated after as_of" catches nothing on an older export; dropped, counted
+                dropped_records += 1
+                no_stamp_dropped += 1
             else:
                 weak += 1
                 if as_of and str(cur.get("updated_at") or "") > as_of:
@@ -3374,8 +3379,10 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
             **({} if enough else {"reason": "too few comparable records"}), "reference_as_of": as_of or None, "index": reference.get("index"), "top": V2_KEYWORD_TOP,
             "threshold_mean_overlap": V2_KEYWORD_MIN, "anchors_scored": len(vals), "anchors_dropped": len(dropped_anchors), "dropped_anchors": dropped_anchors,
             "records_dropped": dropped_records, "reference_records_total": ref_total,
-            "unchanged_check": "updated_at equal in the reference and the export" if not weak else
-            f"weak for {weak} record(s): the reference has no updated_at there, so 'not updated after as_of' was used",
+            "records_dropped_no_updated_at_not_beside_this_export": no_stamp_dropped,
+            "unchanged_check": ("updated_at equal in the reference and the export" if not weak else
+                                f"weak for {weak} record(s): no updated_at in the reference, which lies beside this very export, so 'not updated after as_of' was used")
+            + (f"; {no_stamp_dropped} record(s) without updated_at dropped because the reference is not beside this export" if no_stamp_dropped else ""),
             "mean_overlap": round(mean, 4) if mean is not None else None, "per_anchor": per, "passed": enough and mean >= V2_KEYWORD_MIN}
 
 
@@ -3512,7 +3519,11 @@ def prove_v2(fn: "GraphFunction", export: Tuple[Dict[str, Any], bytes, bytes], r
         "shortest_paths": shortest_paths_check(fn, model, V2_ANCHORS),
         "edge_list": edge_list_check(fn, model, rel_rows),
     }
-    return {"command": "compare-graphs", "part": "v2", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
+    cap_note = ("The canon's 10,000-row limit is left as it is: 'fails_cap_or_size' is the honest result on a production-size export, not decided and not passed. "
+                "Expected to hit it on a production-size export (15.6k nodes, Project hub): R02, R24 and R63 (neighbours within two or three hops through the hub), "
+                "and R04, R17, R19, R20 for a broad search word. For ENC-TSK-T85-1C only the keyword part counts; the hot-path part is not part of that "
+                "proof. A production proof needs its own way (per hop or paged), noted for ENC-PLN-112.")
+    return {"command": "compare-graphs", "part": "v2", "cap_note": cap_note, "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
             "export_integrity": block.get("integrity"), "anchors": len(V2_ANCHORS), "thresholds": {"vector_mean_overlap": V2_VECTOR_MIN,
             "keyword_mean_overlap": V2_KEYWORD_MIN}, **parts, "passed": all(p.get("passed") for p in parts.values())}
 
