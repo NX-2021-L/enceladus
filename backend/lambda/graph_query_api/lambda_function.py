@@ -2116,6 +2116,36 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
         return 0
 
 
+def _walk_fixed_enabled(driver) -> bool:
+    """ENC-TSK-T87-1W: GRAPH_WALK_FIXED (1, true, on, yes) AND an engine that is not Neo4j."""
+    if os.environ.get("GRAPH_WALK_FIXED", "").strip().lower() not in ("1", "true", "on", "yes"):
+        return False
+    return getattr(_graph_repo.as_repository(driver), "engine_name", "neo4j") != "neo4j"
+
+
+def _walk_fixed_ranks(driver, project_id: str, anchor_record_id: str, top_n: int, max_hops: int) -> List[Dict[str, Any]]:
+    """The same candidates and scores as the variable-length walk (falkordb_forms.walk_fixed_cypher: one fixed-length pattern per hop, per endpoint
+    record id the sum over its trails of (type weight x flow weight) x decay ^ length), the hops added here, then sorted by score descending (ties by
+    record id: the engine's own order for tied scores is not fixed) and cut at ``top_n``."""
+    forms = _FORMS()
+    repo = _graph_repo.as_repository(driver)
+    sums: Dict[str, float] = {}
+    try:
+        for length in range(1, int(max_hops) + 1):
+            for rec in repo.query(forms.walk_fixed_cypher(length), rid=anchor_record_id, project_id=project_id):
+                rid = rec.get("rid")
+                if not rid:
+                    continue
+                sums[rid] = sums.get(rid, 0.0) + float(rec.get("score") or 0.0)
+    except _graph_repo.GraphEngineBusy:
+        raise
+    except Exception:
+        logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
+        return []
+    ordered = sorted(sums.items(), key=lambda kv: (-kv[1], kv[0]))[:int(top_n)]
+    return [{"record_id": rid, "score": score, "rank": i} for i, (rid, score) in enumerate(ordered, start=1)]
+
+
 def _hybrid_graph_ranks_cypher_fallback(
     driver,
     project_id: str,
@@ -2139,6 +2169,11 @@ def _hybrid_graph_ranks_cypher_fallback(
         max_hops = FALLBACK_HUB_HOPS
     if hop_info is not None:
         hop_info["hop_bound"] = max_hops
+
+    # ENC-TSK-T87-1W: with GRAPH_WALK_FIXED set (off by default) and a function-backed engine, one fixed-length aggregation per hop replaces the one
+    # variable-length match below. With the setting off, or on Neo4j, nothing below changes: not one statement.
+    if _walk_fixed_enabled(driver):
+        return _walk_fixed_ranks(driver, project_id, anchor_record_id, top_n, max_hops)
 
     # Cypher-side weight CASE for edge types.
     weight_case_parts = []
