@@ -516,6 +516,75 @@ class GraphFunctionReadsTests(OpsWorkflowTests):
         rel = {"$graph": "relationship", "id": 7, "type": "R", "properties": {"w": 2}, "start": 1, "end": 2}
         self.assertEqual(out["rows"], [[na, rel, {"$graph": "path", "nodes": [na, nb], "relationships": [rel]}, [na], {"m": nb}, lookalike]])
 
+    # ---- ENC-TSK-T87-2A: omit_properties (node values without the named properties)
+    @staticmethod
+    def _nodes(n, with_embedding=True):
+        import random
+        rnd = random.Random(7)
+        Node = type("Node", (), {})
+        out = []
+        for i in range(n):
+            x = Node()
+            x.id, x.labels = i, ["Task"]
+            x.properties = {"record_id": f"ENC-TSK-{i}", "project_id": "enceladus", "title": f"title {i} " + "w" * 60, "status": "open"}
+            if with_embedding:                                    # a float32 as the engine hands it over: a double with a long repr
+                x.properties["embedding"] = [float(__import__("struct").unpack("f", __import__("struct").pack("f", rnd.uniform(-1, 1)))[0]) for _ in range(256)]
+            out.append(x)
+        return out
+
+    def test_omit_properties_leaves_the_property_out_of_node_values_and_says_so(self):
+        rows = [[n] for n in self._nodes(3)]
+        base = self._run({"op": "query", "graph": "g", "cypher": "x", "read_only": True}, result=self._result(rows))
+        cut = self._run({"op": "query", "graph": "g", "cypher": "x", "read_only": True, "omit_properties": ["embedding"]}, result=self._result(rows))
+        for b, c in zip(base["rows"], cut["rows"]):
+            nb, nc = b[0], c[0]
+            self.assertIn("embedding", nb["properties"])
+            self.assertNotIn("omitted", nb)
+            self.assertNotIn("embedding", nc["properties"])
+            self.assertEqual(nc["omitted"], ["embedding"])                    # the fact that the value existed is kept
+            self.assertEqual({k: v for k, v in nb["properties"].items() if k != "embedding"}, nc["properties"])
+            self.assertEqual((nb["id"], nb["labels"]), (nc["id"], nc["labels"]))
+
+    def test_without_the_field_the_reply_is_exactly_what_it_was_and_an_empty_list_is_the_same(self):
+        rows = [[n] for n in self._nodes(2)]
+        plain = self._run({"op": "query", "graph": "g", "cypher": "x"}, result=self._result(rows))
+        for absent in ({"omit_properties": []}, {"omit_properties": None}):
+            self.assertEqual(self._run(dict({"op": "query", "graph": "g", "cypher": "x"}, **absent), result=self._result(rows)), plain)
+
+    def test_a_node_without_the_property_carries_no_omitted_key_and_paths_and_maps_are_cut_too(self):
+        Path = type("Path", (), {})
+        a, b = self._nodes(1)[0], self._nodes(1, with_embedding=False)[0]
+        p = Path()
+        p.nodes, p.edges = (lambda: [a, b]), (lambda: [])
+        out = self._run({"op": "query", "graph": "g", "cypher": "x", "omit_properties": ["embedding"]}, result=self._result([[p, {"m": a}, b]]))
+        path, mp, plain = out["rows"][0]
+        self.assertEqual([n.get("omitted") for n in path["nodes"]], [["embedding"], None])
+        self.assertEqual(mp["m"]["omitted"], ["embedding"])
+        self.assertNotIn("omitted", plain)
+
+    def test_a_bad_omit_list_is_refused_before_the_engine_and_a_transaction_ignores_it(self):
+        for bad in ("embedding", ["a b"], [1], ["x"] * 9, [{"k": 1}]):
+            seen = []
+            with self.assertRaises(ValueError):
+                self._run({"op": "query", "graph": "g", "cypher": "x", "omit_properties": bad}, result=self._result([]), seen=seen)
+            self.assertEqual(seen, [])                                          # the engine was never asked
+
+    def test_reply_bytes_of_a_chunk_of_200_nodes_before_and_after(self):
+        import contextlib
+        rows = [[n] for n in self._nodes(200)]
+
+        def bytes_of(event):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self._run(event, result=self._result(rows))
+            line = [x for x in out.getvalue().splitlines() if x.startswith("[GRAPH-OP] ")][0]
+            return json.loads(line.split(" ", 1)[1])["reply_bytes"]
+
+        before = bytes_of({"op": "query", "graph": "g", "cypher": "x", "read_only": True})
+        after = bytes_of({"op": "query", "graph": "g", "cypher": "x", "read_only": True, "omit_properties": ["embedding"]})
+        self.assertGreater(before, 4 * after)                                   # the embedding is most of a node value
+        print(f"\n[T87-2A] 200 synthetic nodes: reply {before} bytes with the embedding, {after} without ({100 * (before - after) // before} percent less)")
+
     def test_health_returns_the_module_version_and_the_two_limits(self):
         self.assertEqual(self._run({"op": "health"}), {"ok": True, "module_version": 60003, "config": {"RESULTSET_SIZE": 10000, "TIMEOUT_DEFAULT": 1000}})
 

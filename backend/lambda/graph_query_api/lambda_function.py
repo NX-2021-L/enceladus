@@ -32,6 +32,7 @@ Environment variables:
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import logging
@@ -879,6 +880,12 @@ NODE_READ_MAX_SECONDS = 8.0         # the connector and ELR stop waiting at 20 s
 _NODE_FETCH_CHUNK = 200            # nodes per function reply: 200 x (embedding 5.6 KB + text 3 KB) stays under 2 MB
 
 
+# ENC-TSK-T87-2A: BOTH release orders are safe. A new function with an old caller (no field): the reply is what it always was. A new caller with an old
+# function (the field is unknown and ignored): the reply still carries the embedding and the answer is the same, only the wire is as big as before.
+# Here graph_query_api goes first (its merge releases it); the graph function follows by Graph Plane Deploy.
+_NODE_READ_OMIT = ("embedding",)
+
+
 class _LazyNodes:
     """Nodes of a function-backed engine by engine id, read a chunk at a time and only when the answer being built asks for the next
     one: when the answer is full (size) or the time is up, no further chunk is requested. ``ids`` is the order in which the answer
@@ -903,7 +910,12 @@ class _LazyNodes:
             chunk = self._ids[self._pos:self._pos + _NODE_FETCH_CHUNK]
             self._pos += len(chunk)
             self.chunks += 1
-            for r in self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True):
+            # ENC-TSK-T87-2A: these nodes go through _node_to_dict, which drops the embedding: the function leaves it out of the reply
+            # (a FunctionEngine only; any other engine, and a function that does not know the field, still answer as before)
+            _omit = self._engine.omitting(*_NODE_READ_OMIT) if isinstance(self._engine, _graph_repo.FunctionEngine) else contextlib.nullcontext()
+            with _omit:
+                _rows = self._engine.query(_FORMS().NODES_BY_ENGINE_IDS_CYPHER, {"ids": chunk}, read_only=True)
+            for r in _rows:
                 self._cache[r["nid"]] = r["n"]
             for i in chunk:                                     # an id of a chunk that was read is read, also when its node is gone
                 self._cache.setdefault(i, None)
@@ -1114,7 +1126,9 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     edges = []
     seen_ids: set = set()
     seen_edges: set = set()
-    with _graph_repo.as_repository(driver).session() as session:
+    _nb_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    with (_nb_fe.omitting(*_NODE_READ_OMIT) if _nb_fe is not None else contextlib.nullcontext()), \
+            _graph_repo.as_repository(driver).session() as session:
         # ENC-TSK-T87-1Z: one row past the cap is read (the statement text is unchanged, only the parameter) so a cut is known, not guessed
         _rows = list(session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS + 1))
         _neighbors_cut = len(_rows) > MAX_RESULTS
@@ -4856,6 +4870,15 @@ def _parse_egress_record_ids(event: Dict) -> List[str]:
     return ordered
 
 
+# ENC-TSK-T87-2A: the statement of the embeddings_for egress as a module constant (it was built inside the handler, which needs a signed-in event), so the
+# plane's read-compare block can run the reader's own text. The text is unchanged.
+_EMBEDDINGS_FOR_CYPHER = (
+    "MATCH (n) WHERE n.project_id = $project_id AND n.record_id IN $record_ids "
+    f"RETURN n.record_id AS record_id, n.`{_EMBEDDING_PROPERTY}` AS embedding, "
+    "labels(n) AS labels"
+)
+
+
 def _handle_embeddings_for(event: Dict) -> Dict:
     """Handle GET /api/v1/tracker/graphsearch?search_type=embeddings_for.
 
@@ -4887,11 +4910,7 @@ def _handle_embeddings_for(event: Dict) -> Dict:
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
                       code="GRAPH_UNAVAILABLE", retryable=True)
 
-    cypher = (
-        "MATCH (n) WHERE n.project_id = $project_id AND n.record_id IN $record_ids "
-        f"RETURN n.record_id AS record_id, n.`{_EMBEDDING_PROPERTY}` AS embedding, "
-        "labels(n) AS labels"
-    )
+    cypher = _EMBEDDINGS_FOR_CYPHER
 
     start = time.time()
     found: Dict[str, Dict[str, Any]] = {}
