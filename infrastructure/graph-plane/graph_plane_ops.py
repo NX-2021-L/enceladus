@@ -3199,6 +3199,350 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
 
 
 # ------------------------------------------------------------------------------------------------
+# V2 proof inside compare-graphs (ENC-TSK-T86-0A to 0D): on a rehearsal key (any key that is not the live key) compare-graphs also proves V2 from the
+# SAME export it compares with, and emits it as its own evidence document (command compare-graphs, part "v2"). No new command, no new input.
+# Failures are failures: the thresholds are fixed here and are never an argument.
+#   1 hot-path query set: ids AND order equal to the reference computed from the export
+#   2 vector top 10 of the 40 anchors (DOC-C4F5107E1651) against exact cosine over the export's vectors: mean overlap >= 0.9
+#   3 keyword top 20 against the stored Neo4j lists of a nightly digest: mean overlap >= 0.8, over records present and unchanged in the export only
+#   4 shortest paths of length 1 to 3 in both statement forms (the Neo4j form and the WITH-bound form), with timings per statement
+#   5 edge-list export: its number of edges equals the relationships of the export; ranking never reads it
+# ------------------------------------------------------------------------------------------------
+LIVE_GRAPH_KEYS = ("enceladus",)  # the dual-write key (GRAPH_DUAL_WRITE_GRAPH on gamma); every other key is a rehearsal or scratch key
+V2_VECTOR_TOP, V2_VECTOR_MIN = 10, 0.9
+V2_KEYWORD_TOP, V2_KEYWORD_MIN = 20, 0.8
+V2_PATH_LENGTHS = (1, 2, 3)
+V2_PATH_PAIRS_PER_LENGTH = 10
+V2_ANCHORS = ("MOD-TSK-122 DVP-TSK-671 INT-TSK-388 ENC-TSK-Q15 ENC-TSK-D32 ENC-TSK-009 ENC-TSK-546 ENC-TSK-Q14-0A "
+              "ENC-TSK-378 ENC-TSK-A78 ENC-TSK-L19 INT-TSK-125 HFY-TSK-216 ENC-TSK-507 INT-TSK-131 ENC-TSK-P42 "
+              "ENC-TSK-S43 DVP-TSK-626 DVP-TSK-807 HFY-TSK-398 DVP-TSK-848 ENC-TSK-R79 ENC-TSK-307 ENC-TSK-R22 "
+              "MOD-TSK-083 DVP-TSK-482 FLY-TSK-008 GLC-TSK-131 ENC-TSK-206 ENC-TSK-N28 GLC-TSK-106 FIN-TSK-245 "
+              "ENC-TSK-441 JAP-TSK-477 DVP-TSK-086 ENC-TSK-724 DVP-TSK-A52 FLY-TSK-060 DVP-TSK-020 DVP-TSK-631").split()
+# The nightly digest that carries the stored Neo4j keyword lists: {"as_of": "<UTC ISO>", "keyword": {anchor_id: [record ids, rank 1 first]}}.
+# Its S3 location is fixed here (no new input); None until the digest's location is named, and the evidence then says so.
+KEYWORD_DIGEST_KEY: Optional[str] = None
+
+
+def is_live_key(graph: str) -> bool:
+    return graph in LIVE_GRAPH_KEYS
+
+
+def _export_model(nodes_raw: bytes, rels_raw: bytes) -> Dict[str, Any]:
+    """The export as plain structures: nodes by key (record_id, else project_id) with labels and properties; edges as (type, start key, end key)."""
+    nodes: Dict[str, Dict[str, Any]] = {}
+    eid_key: Dict[str, str] = {}
+    label_of: Dict[str, List[str]] = {}
+    for row in _read_ndjson_gz(nodes_raw):
+        eid, labels, props = _node_fields(row)
+        _lk, key = _node_key(labels, props.get("record_id"), props.get("project_id"))
+        if key is None:
+            continue
+        eid_key[eid] = key
+        nodes[key] = {"labels": labels, "props": props}
+        label_of[key] = labels
+    edges: List[Tuple[str, str, str]] = []
+    dropped = 0
+    for row in _read_ndjson_gz(rels_raw):
+        rtype, start, end, _p = _rel_fields(row)
+        if start in eid_key and end in eid_key:
+            edges.append((rtype, eid_key[start], eid_key[end]))
+        else:
+            dropped += 1
+    return {"nodes": nodes, "edges": edges, "edges_without_loadable_end": dropped}
+
+
+def _timing_summary(ms: List[float]) -> Dict[str, Any]:
+    s = sorted(ms)
+    return {"calls": len(s), "ms_total": round(sum(s), 1), "ms_p50": round(s[len(s) // 2], 1) if s else None, "ms_max": round(s[-1], 1) if s else None}
+
+
+def _timed(fn: "GraphFunction", cypher: str, params: Dict[str, Any], sink: List[float]) -> List[Dict[str, Any]]:
+    t0 = time.perf_counter()
+    try:
+        return fn.query(cypher, params)
+    finally:
+        sink.append((time.perf_counter() - t0) * 1000.0)
+
+
+# --- 1 hot-path query set --------------------------------------------------------------------------------------------------------
+# Two read statements with a total order, so ids AND order are comparable: the ancestors by CHILD_OF up to two hops, and the neighbours
+# by any edge. Reference: the same walk over the export's edges, ordered the same way.
+HOT_ANCESTORS_CYPHER = ("MATCH (s {record_id: $rid})-[:CHILD_OF*1..2]->(n) WITH DISTINCT n.record_id AS id RETURN id ORDER BY id")
+HOT_NEIGHBORS_CYPHER = ("MATCH (s {record_id: $rid})-[]-(n) WITH DISTINCT coalesce(n.record_id, n.project_id) AS id RETURN id ORDER BY id")
+
+
+def reference_ancestors(model: Dict[str, Any], rid: str) -> List[str]:
+    out: set = set()
+    frontier = {rid}
+    for _ in range(2):
+        nxt = {e for t, s, e in model["edges"] if t == "CHILD_OF" and s in frontier}
+        out |= nxt
+        frontier = nxt
+    return sorted(out)
+
+
+def reference_neighbors(model: Dict[str, Any], rid: str) -> List[str]:
+    out = {e for _t, s, e in model["edges"] if s == rid} | {s for _t, s, e in model["edges"] if e == rid}
+    out.discard(rid)
+    return sorted(out)
+
+
+def hot_path_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[str]) -> Dict[str, Any]:
+    ms: Dict[str, List[float]] = {"ancestors": [], "neighbors": []}
+    diffs: List[Dict[str, Any]] = []
+    checked = 0
+    for a in anchors:
+        if a not in model["nodes"]:
+            continue
+        for name, cypher, ref in (("ancestors", HOT_ANCESTORS_CYPHER, reference_ancestors(model, a)),
+                                  ("neighbors", HOT_NEIGHBORS_CYPHER, reference_neighbors(model, a))):
+            got = [r["id"] for r in _timed(fn, cypher, {"rid": a}, ms[name]) if r.get("id") is not None]
+            checked += 1
+            if got != ref:
+                diffs.append({"anchor": a, "statement": name, "engine_count": len(got), "reference_count": len(ref),
+                              "same_set": sorted(got) == sorted(ref), "first_difference_at": next((i for i, (x, y) in enumerate(zip(got, ref)) if x != y), min(len(got), len(ref)))})
+    return {"statements": {"ancestors": HOT_ANCESTORS_CYPHER, "neighbors": HOT_NEIGHBORS_CYPHER}, "checked": checked, "differences": diffs,
+            "timing": {k: _timing_summary(v) for k, v in ms.items()}, "passed": checked > 0 and not diffs}
+
+
+# --- 2 vector top 10 -------------------------------------------------------------------------------------------------------------
+def _cosine(a: List[float], b: List[float]) -> float:
+    import math
+
+    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+    return (sum(x * y for x, y in zip(a, b)) / (na * nb)) if na and nb else 0.0
+
+
+def exact_vector_top(model: Dict[str, Any], anchor: str, label: str, k: int) -> List[str]:
+    """The k nearest by exact cosine among the export's nodes of the same label, the anchor removed, ties by record id."""
+    vec = (model["nodes"][anchor]["props"]).get("embedding")
+    if not _is_vector(vec):
+        return []
+    scored = []
+    for key, n in model["nodes"].items():
+        v = n["props"].get("embedding")
+        if key != anchor and label in n["labels"] and _is_vector(v) and len(v) == len(vec):
+            scored.append((-_cosine(vec, v), key))
+    return [key for _s, key in sorted(scored)[:k]]
+
+
+def vector_top_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[str], index_labels: List[str]) -> Dict[str, Any]:
+    ms: List[float] = []
+    per: Dict[str, Any] = {}
+    not_scored: List[Dict[str, str]] = []
+    for a in anchors:
+        n = model["nodes"].get(a)
+        if n is None:
+            not_scored.append({"anchor": a, "why": "not in the export"})
+            continue
+        label = next((l for l in n["labels"] if l in index_labels), None)
+        if label is None or not _is_vector(n["props"].get("embedding")):
+            not_scored.append({"anchor": a, "why": "no label with a vector index, or no vector in the export"})
+            continue
+        cypher = (f"MATCH (m:{_ident(label)} {{record_id: $rid}}) CALL db.idx.vector.queryNodes('{label}', 'embedding', {V2_VECTOR_TOP + 1}, m.embedding) "
+                  "YIELD node, score RETURN node.record_id AS id, score ORDER BY score ASC, id ASC")
+        rows = _timed(fn, cypher, {"rid": a}, ms)
+        got = [r["id"] for r in rows if r.get("id") and r["id"] != a][:V2_VECTOR_TOP]
+        ref = exact_vector_top(model, a, label, V2_VECTOR_TOP)
+        per[a] = {"label": label, "overlap": (len(set(got) & set(ref)) / len(ref)) if ref else None, "engine_returned": len(got), "reference": len(ref)}
+    vals = [v["overlap"] for v in per.values() if v["overlap"] is not None]
+    mean = sum(vals) / len(vals) if vals else None
+    return {"top": V2_VECTOR_TOP, "threshold_mean_overlap": V2_VECTOR_MIN, "anchors_scored": len(vals), "not_scored": not_scored,
+            "mean_overlap": round(mean, 4) if mean is not None else None, "min_overlap": round(min(vals), 4) if vals else None,
+            "anchors_below_threshold": sorted(a for a, v in per.items() if v["overlap"] is not None and v["overlap"] < V2_VECTOR_MIN),
+            "per_anchor": per, "timing": _timing_summary(ms),
+            "passed": bool(vals) and not not_scored and mean >= V2_VECTOR_MIN}
+
+
+# --- 3 keyword top 20 ------------------------------------------------------------------------------------------------------------
+def keyword_top_check(model: Dict[str, Any], digest: Optional[Dict[str, Any]], scorer_index_factory: Callable[[Dict[str, Dict[str, Any]]], Any],
+                      anchors: List[str]) -> Dict[str, Any]:
+    """The in-process keyword scorer (keyword_scorer.py) over the export's rows against the Neo4j lists stored in the digest. Counted only over
+    records present in the export AND not changed since the digest (updated_at not after the digest's as_of); anchors and records that drop out
+    are counted, never silently ignored. A digest without keyword lists is said so and fails."""
+    if not digest or not isinstance(digest.get("keyword"), dict) or not digest["keyword"]:
+        return {"digest_found": bool(digest), "digest_holds_keyword_lists": False, "passed": False,
+                "reason": "the digest holds no keyword lists" if digest else "no digest was read (its location is not set or the read failed)"}
+    as_of = str(digest.get("as_of") or "")
+    rows: Dict[str, Dict[str, Any]] = {}
+    for key, n in model["nodes"].items():
+        p = n["props"]
+        if p.get("record_id") and any(l in n["labels"] for l in ("Task", "Issue", "Feature", "Plan", "Lesson", "Document", "Recipe", "RecipeRun")):
+            rows[key] = {"record_id": key, "project_id": p.get("project_id") or "", "labels": n["labels"], "title": p.get("title"),
+                         "intent": p.get("intent"), "description": p.get("description"), "updated_at": p.get("updated_at")}
+    index = scorer_index_factory(rows)
+    per: Dict[str, Any] = {}
+    dropped_anchors: List[Dict[str, str]] = []
+    dropped_records = 0
+    ref_total = 0
+    for a in anchors:
+        stored = digest["keyword"].get(a)
+        row = rows.get(a)
+        if stored is None or row is None:
+            dropped_anchors.append({"anchor": a, "why": "not in the digest" if stored is None else "not in the export"})
+            continue
+        if as_of and str(row.get("updated_at") or "") > as_of:
+            dropped_anchors.append({"anchor": a, "why": "changed after the digest"})
+            continue
+        keep = [r for r in stored if r != a and r in rows and not (as_of and str(rows[r].get("updated_at") or "") > as_of)]
+        dropped_records += len([r for r in stored if r != a]) - len(keep)
+        ref_total += len(stored)
+        intent = row.get("intent") if isinstance(row.get("intent"), str) else ""
+        query = " ".join(f"{row.get('title') or ''} {intent}".split())[:300].strip()
+        ours = [r for r, _s in index.search(query, str(row.get("project_id") or ""), limit=V2_KEYWORD_TOP + 1) if r != a][:V2_KEYWORD_TOP]
+        per[a] = {"overlap": (len(set(ours) & set(keep)) / len(keep)) if keep else None, "reference_kept": len(keep)}
+    vals = [v["overlap"] for v in per.values() if v["overlap"] is not None]
+    mean = sum(vals) / len(vals) if vals else None
+    return {"digest_found": True, "digest_holds_keyword_lists": True, "digest_as_of": as_of or None, "top": V2_KEYWORD_TOP,
+            "threshold_mean_overlap": V2_KEYWORD_MIN, "anchors_scored": len(vals), "anchors_dropped": len(dropped_anchors), "dropped_anchors": dropped_anchors,
+            "records_dropped": dropped_records, "reference_records_total": ref_total,
+            "mean_overlap": round(mean, 4) if mean is not None else None, "per_anchor": per,
+            "passed": bool(vals) and mean >= V2_KEYWORD_MIN}
+
+
+# --- 4 shortest paths of length 1 to 3 in both forms -----------------------------------------------------------------------------
+def path_edge_types(model: Dict[str, Any]) -> List[str]:
+    """The relationship types that never touch a Project node: the hub every record belongs to makes any two records two hops apart."""
+    project = {k for k, n in model["nodes"].items() if "Project" in n["labels"]}
+    touching = {t for t, s, e in model["edges"] if s in project or e in project}
+    return sorted({t for t, _s, _e in model["edges"]} - touching)
+
+
+def bfs_distances(model: Dict[str, Any], start: str, types: List[str], limit: int = 3) -> Dict[str, int]:
+    adj: Dict[str, List[str]] = collections.defaultdict(list)
+    for t, s, e in model["edges"]:
+        if t in types:
+            adj[s].append(e)
+            adj[e].append(s)
+    dist = {start: 0}
+    frontier = [start]
+    for d in range(1, limit + 1):
+        nxt = []
+        for u in frontier:
+            for v in sorted(adj.get(u, [])):
+                if v not in dist:
+                    dist[v] = d
+                    nxt.append(v)
+        frontier = sorted(nxt)
+    return dist
+
+
+def path_statements(types: List[str]) -> Dict[str, str]:
+    union = "|".join(_ident(t) for t in types)
+    return {
+        "neo4j_form": f"MATCH (a {{record_id: $a}}), (b {{record_id: $b}}), p = shortestPath((a)-[:{union}*..3]-(b)) RETURN length(p) AS hops",
+        "with_bound_form": f"MATCH (a {{record_id: $a}}), (b {{record_id: $b}}) WITH a, b, shortestPath((a)-[:{union}*..3]-(b)) AS p "
+                           "WHERE p IS NOT NULL RETURN length(p) AS hops",
+    }
+
+
+def shortest_paths_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[str]) -> Dict[str, Any]:
+    types = path_edge_types(model)
+    if not types:
+        return {"edge_types": [], "passed": False, "reason": "the export has no relationship type that avoids the Project hub"}
+    stmts = path_statements(types)
+    ms: Dict[str, Dict[int, List[float]]] = {f: {n: [] for n in V2_PATH_LENGTHS} for f in stmts}
+    pairs: Dict[int, List[Tuple[str, str]]] = {n: [] for n in V2_PATH_LENGTHS}
+    for a in anchors:
+        if a not in model["nodes"]:
+            continue
+        dist = bfs_distances(model, a, types)
+        for n in V2_PATH_LENGTHS:
+            if len(pairs[n]) < V2_PATH_PAIRS_PER_LENGTH:
+                far = sorted(k for k, d in dist.items() if d == n)
+                if far:
+                    pairs[n].append((a, far[0]))
+    result: Dict[str, Any] = {"edge_types": types, "statements": stmts, "pairs": {str(n): len(p) for n, p in pairs.items()}, "forms": {}}
+    wrong: List[Dict[str, Any]] = []
+    for form, cypher in stmts.items():
+        outcome = {"equal": 0, "different": 0, "rejected": 0, "first_error": None}
+        for n, plist in pairs.items():
+            for a, b in plist:
+                try:
+                    rows = _timed(fn, cypher, {"a": a, "b": b}, ms[form][n])
+                except Exception as exc:  # noqa: BLE001 - the Neo4j form may be refused by the engine (DIALECT): counted, said
+                    outcome["rejected"] += 1
+                    outcome["first_error"] = outcome["first_error"] or type(exc).__name__ + ": " + str(exc)[:160]
+                    continue
+                hops = rows[0].get("hops") if rows else None
+                if hops == n:
+                    outcome["equal"] += 1
+                else:
+                    outcome["different"] += 1
+                    wrong.append({"form": form, "length": n, "anchor": a, "engine_hops": hops})
+        outcome["timing_by_length"] = {str(n): _timing_summary(v) for n, v in ms[form].items()}
+        result["forms"][form] = outcome
+    total = sum(len(p) for p in pairs.values())
+    wb, nf = result["forms"]["with_bound_form"], result["forms"]["neo4j_form"]
+    result["wrong_answers"] = wrong
+    # the WITH-bound form is the one FalkorDB runs: it must be right for every pair, at every length; the Neo4j form is right or refused by
+    # the engine (a refusal is the documented answer of the DIALECT class and is counted, not hidden); a WRONG answer in either form fails
+    result["passed"] = bool(total) and all(len(p) > 0 for p in pairs.values()) and wb["equal"] == total and not wrong
+    result["neo4j_form_note"] = "refused by the engine" if nf["rejected"] == total else ("answers" if nf["rejected"] == 0 else "partly refused")
+    return result
+
+
+# --- 5 edge-list export ----------------------------------------------------------------------------------------------------------
+EDGE_LIST_CYPHER = "MATCH (a)-[r]->(b) RETURN id(r) AS i ORDER BY i SKIP $skip LIMIT $n"
+
+
+def edge_list_count(fn: "GraphFunction", page: int = COMPARE_PAGE) -> Tuple[int, Dict[str, Any]]:
+    timing: Dict[str, Any] = {"calls": 0, "ms_total": 0, "ms_max_call": 0, "page": page}
+    n = sum(1 for _ in _paged(fn, EDGE_LIST_CYPHER, page, timing, "edge list"))
+    return n, timing
+
+
+def edge_list_check(fn: "GraphFunction", model: Dict[str, Any], export_relationship_rows: int) -> Dict[str, Any]:
+    got, timing = edge_list_count(fn)
+    loadable = len(model["edges"])
+    return {"edges_in_engine_edge_list": got, "relationships_in_export": export_relationship_rows, "of_which_with_both_ends": loadable,
+            "export_rows_without_a_loadable_end": model["edges_without_loadable_end"], "timing": timing,
+            "ranking_reads_the_edge_list": False,
+            "passed": got == loadable}
+
+
+def _load_keyword_scorer() -> Callable[[Dict[str, Dict[str, Any]]], Any]:
+    import importlib.util
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.normpath(os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "keyword_scorer.py"))
+    spec = importlib.util.spec_from_file_location("keyword_scorer", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod.KeywordIndex
+
+
+def read_keyword_digest(s3: Any, bucket: str, key: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not key:
+        return None
+    try:
+        return json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+    except Exception:  # noqa: BLE001 - said in the evidence as "no digest was read"
+        return None
+
+
+def prove_v2(fn: "GraphFunction", export: Tuple[Dict[str, Any], bytes, bytes], run_id: str, digest: Optional[Dict[str, Any]],
+             index_labels: Optional[List[str]] = None, scorer_index_factory: Optional[Callable[..., Any]] = None,
+             export_relationship_rows: Optional[int] = None) -> Dict[str, Any]:
+    block, nodes_raw, rels_raw = export
+    if is_live_key(fn.graph):
+        raise EmptyRefused(f"{fn.graph!r} is the live key: V2 is proven on rehearsal keys only")
+    model = _export_model(nodes_raw, rels_raw)
+    rel_rows = export_relationship_rows if export_relationship_rows is not None else len(model["edges"]) + model["edges_without_loadable_end"]
+    labels = index_labels if index_labels is not None else [l for l, _p, _d in derived_index_spec()]
+    parts = {
+        "hot_path": hot_path_check(fn, model, V2_ANCHORS),
+        "vector_top10": vector_top_check(fn, model, V2_ANCHORS, labels),
+        "keyword_top20": keyword_top_check(model, digest, scorer_index_factory or _load_keyword_scorer(), V2_ANCHORS),
+        "shortest_paths": shortest_paths_check(fn, model, V2_ANCHORS),
+        "edge_list": edge_list_check(fn, model, rel_rows),
+    }
+    return {"command": "compare-graphs", "part": "v2", "run_id": run_id, "graph": fn.graph, "run_prefix": block.get("run_prefix"),
+            "export_integrity": block.get("integrity"), "anchors": len(V2_ANCHORS), "thresholds": {"vector_mean_overlap": V2_VECTOR_MIN,
+            "keyword_mean_overlap": V2_KEYWORD_MIN}, **parts, "passed": all(p.get("passed") for p in parts.values())}
+
+
+# ------------------------------------------------------------------------------------------------
 # repair-from-export (ENC-TSK-T85-0R): the last VERIFIED export is the truth; nodes and relationships that are missing from, or differ
 # in, the loaded graph are written from it. Only what is missing or different is written. "Extra" is counted, never deleted (a delete
 # is not in this command; it needs the lead's word per run and its own change). Anything that changed after the START of the export is
@@ -5216,8 +5560,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
+            s3c = boto3.client("s3")
+            evidence = compare_graphs(fn, s3c, a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
                                       run_ts=a.run_ts)
+            if not is_live_key(a.graph):  # ENC-TSK-T86-0A to 0D: a rehearsal key also proves V2, as its own evidence document
+                v2_export = read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", a.run_ts)
+                evidence_v2 = prove_v2(fn, v2_export, run_id + "-v2", read_keyword_digest(s3c, a.bucket, KEYWORD_DIGEST_KEY))
         elif a.cmd == "ensure-vector-indexes":
             try:
                 set_name, set_options = vector_set_for_key(a.graph)
@@ -5282,6 +5630,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception as exc:  # noqa: BLE001 - the result was printed; a lost sink is an inability to report
         print(f"evidence sink failed: {exc}", file=sys.stderr)
         return 2
+    if a.cmd == "compare-graphs" and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
+        try:
+            emit(a.cmd, run_id + "-v2", evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
+                 sink=a.evidence_sink, fn=fn)
+        except Exception as exc:  # noqa: BLE001
+            print(f"evidence sink failed (V2): {exc}", file=sys.stderr)
+            return 2
+        if not evidence_v2.get("passed"):
+            return 1
     return 0 if evidence.get("passed") in (True, None) else 1
 
 
