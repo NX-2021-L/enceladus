@@ -4555,7 +4555,12 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Use a smaller depth or a narrower filter (an edge_type or edge_types filter, a record_type, or a more specific query); "
                            "the same request will end the same way.")
-    except Exception:
+    except Exception as exc:
+        if _graph_repo.is_engine_busy(exc):
+            # ENC-TSK-T87-1S: a busy engine behind another class (the layer's ValueError "no vector index ..." raised from the refusal)
+            logger.warning("[WARNING] Graph engine busy (behind %s): search_type=%s project_id=%s", type(exc).__name__, search_type, project_id)
+            return _error(503, "The graph engine is busy (its queue of pending queries is full). Repeat the request.",
+                          code="GRAPH_BUSY", retryable=True, search_type=search_type, cause="GraphEngineBusy")
         logger.exception("[ERROR] Graph query failed: search_type=%s project_id=%s", search_type, project_id)
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
                        code="GRAPH_UNAVAILABLE", retryable=True)

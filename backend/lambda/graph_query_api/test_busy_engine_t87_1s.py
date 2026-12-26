@@ -134,6 +134,25 @@ class _Mixin(base._HandlerMixin):
             status, body = self.call(*HYBRID)
         self.assertEqual((status, (body.get("error_envelope") or {}).get("code")), (503, "GRAPH_BUSY"), body)
 
+    def test_a_value_error_raised_from_the_refusal_still_answers_graph_busy(self):
+        # the layer words a refused vector query as ValueError("no vector index on X.embedding: ...") from the refusal
+        def worded(*_a, **_k):
+            try:
+                raise gr.GraphEngineBusy("the engine's queue is full")
+            except gr.GraphEngineBusy as busy:
+                raise ValueError("no vector index on Task.embedding: queue full") from busy
+
+        with mock.patch.object(gr._FunctionRepositoryMixin, "vector_search", worded):
+            status, body = self.call(*HYBRID)
+        self.assertEqual((status, (body.get("error_envelope") or {}).get("code")), (503, "GRAPH_BUSY"), body)
+        self.assertTrue(body["error_envelope"]["retryable"])
+        # a ValueError that was NOT raised from the refusal stays a swallowed missing label (as before)
+        def plain(*_a, **_k):
+            raise ValueError("no vector index on Task.embedding")
+
+        with mock.patch.object(gr._FunctionRepositoryMixin, "vector_search", plain):
+            self.assertEqual(self.call(*HYBRID)[0], 200)
+
     def test_neighbors_path_traversal_and_keyword_answer_503_graph_busy_too(self):
         for name, needle in (("neighbors", "path_lists"), ("path", "db.relationshipTypes"), ("traversal", "RETURN DISTINCT id(n) AS nid"),
                              ("keyword", "nbrs")):
