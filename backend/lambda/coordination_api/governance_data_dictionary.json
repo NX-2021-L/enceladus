@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.78",
-  "updated_at": "2026-12-26T09:18:27Z",
-  "last_change_summary": "ENC-TSK-T87-1P (ENC-PLN-111 W2.5): on the function-backed FalkorDB engine, io-kit's layer (iokit_graph) raises refusal classes of its own that carry this repository's names (iokit_graph.seam.UnsupportedOnEngine from require_gds and prepare, iokit_graph.repository.UnbatchableStatement, iokit_graph.truncation.ResultTruncated); graph_query_api caught only graph_repo's class, so every hybrid search answered GRAPH_UNAVAILABLE and the graph health probe said unavailable. graph_repo.refusals(name) now returns this module's class and, only while the layer is already loaded in sys.modules, the layer's class of the same refusal; graph_query_api's _gds_repo and its result-cap handler catch that tuple. Nothing is imported at module load, Neo4j and dual-write paths are unchanged. cost_class C0.",
+  "version": "2026-12-26.79",
+  "updated_at": "2026-12-26T10:40:58Z",
+  "last_change_summary": "ENC-TSK-T87-1S (ENC-PLN-111 W2.5): graph_query_api answers 503 with error_envelope.code GRAPH_BUSY and retryable true when the graph engine refuses a statement because its queue of pending queries is full ('Max pending queries exceeded'); before, such a refusal was swallowed at several sites and the search came back as 200 with a short or empty answer. The refusal is graph_repo.GraphEngineBusy (a GraphFunctionError); a caller should repeat the request. graph_repo.FunctionEngine keeps the module version and the vector index list per container for at most 300 s (a failed or refused read is never kept) and reads the index list again once when a vector query reports a missing index. cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13609,6 +13609,11 @@
       "version": "2026-12-24.78",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1P (ENC-PLN-111 W2.5): on the function-backed FalkorDB engine, io-kit's layer (iokit_graph) raises refusal classes of its own that carry this repository's names (iokit_graph.seam.UnsupportedOnEngine from require_gds and prepare, iokit_graph.repository.UnbatchableStatement, iokit_graph.truncation.ResultTruncated); graph_query_api caught only graph_repo's class, so every hybrid search answered GRAPH_UNAVAILABLE and the graph health probe said unavailable. graph_repo.refusals(name) now returns this module's class and, only while the layer is already loaded in sys.modules, the layer's class of the same refusal; graph_query_api's _gds_repo and its result-cap handler catch that tuple. Nothing is imported at module load, Neo4j and dual-write paths are unchanged. cost_class C0."
+    },
+    {
+      "version": "2026-12-26.79",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1S (ENC-PLN-111 W2.5): graph_query_api answers 503 with error_envelope.code GRAPH_BUSY and retryable true when the graph engine refuses a statement because its queue of pending queries is full ('Max pending queries exceeded'); before, such a refusal was swallowed at several sites and the search came back as 200 with a short or empty answer. The refusal is graph_repo.GraphEngineBusy (a GraphFunctionError); a caller should repeat the request. graph_repo.FunctionEngine keeps the module version and the vector index list per container for at most 300 s (a failed or refused read is never kept) and reads the index list again once when a vector query reports a missing index. cost_class C0."
     }
   ]
 }
