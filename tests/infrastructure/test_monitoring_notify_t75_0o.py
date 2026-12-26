@@ -58,7 +58,7 @@ class MonitoringNotifyTest(unittest.TestCase):
 
     def test_every_production_alarm_has_exactly_the_one_default_action(self):
         alarms = _alarms("")
-        self.assertEqual(len(alarms), 14)
+        self.assertEqual(len(alarms), 13)
         want = [f"arn:aws:sns:us-west-2:{r.DEFAULT_ACCOUNT_ID}:{TOPIC_NAME}"]
         for name, props in alarms.items():
             self.assertEqual(props.get("AlarmActions"), want, name)

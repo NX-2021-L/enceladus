@@ -684,29 +684,6 @@ Resources:
         - [!Ref SnsTopicArn]
         - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
 
-  # MCP cold-start baseline — dashboard: MCP-cold-start panel.
-  MCPColdStartAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: IsProd  # ENC-TSK-T75-0M: gamma twin removed (no alarm action, nobody notified); production keeps it
-    Properties:
-      AlarmName: !Sub "enceladus-prod-mcp-cold-start${EnvironmentSuffix}"
-      AlarmDescription: >
-        Triggers when the production health monitor's Lambda cold-start
-        baseline sample reports an unhealthy (non-Active/non-Successful)
-        function state.
-      Namespace: Enceladus/Prod
-      MetricName: MCPColdStart
-      Statistic: Maximum
-      Period: 900
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: !If
-        - HasSnsTopic
-        - [!Ref SnsTopicArn]
-        - [!Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:coordination-dead-letter${EnvironmentSuffix}"]
-
   # ---------------------------------------------------------------------------
   # ENC-TSK-K78 / ENC-PLN-067 — Gamma MCP edge synthetic monitor.
   # Self-contained synthetic canary that periodically probes the gamma MCP
