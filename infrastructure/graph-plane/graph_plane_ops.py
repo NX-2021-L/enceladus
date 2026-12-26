@@ -6134,13 +6134,36 @@ def reader_texts_evidence(fn: Any, s3: Any, bucket: str, prefix: str, export_run
 
 
 def read_compare_public_view(evidence: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
-    """The read-compare evidence as the public job log gets it (ENC-TSK-T87-2C): the reader_texts block without its id lists and error texts; everything else as it was."""
-    block = evidence.get("reader_texts")
-    if not isinstance(block, dict):
-        return evidence, []
-    public_block, withheld = _reader_texts_module().public_reader_texts(block)
+    """The read-compare evidence as the public job log gets it (ENC-TSK-T87-2C): the reader_texts block without its id lists and error texts; statements[].differing
+    (the keys of the rows that differ: a listed text such as R02 has no project filter on the neighbour) as {entries, ids: withheld}; differing_statements when it
+    carries anything but statement ids; the per-anchor error text of walk_fixed_vs_present as the exception type. Everything else as it was."""
     public = dict(evidence)
-    public["reader_texts"] = public_block
+    withheld: List[str] = []
+    block = evidence.get("reader_texts")
+    if isinstance(block, dict):
+        public_block, w = _reader_texts_module().public_reader_texts(block)
+        public["reader_texts"] = public_block
+        withheld.extend(w)
+    if isinstance(evidence.get("statements"), list):
+        stmts = []
+        for st in evidence["statements"]:
+            if isinstance(st, dict) and isinstance(st.get("differing"), list):
+                st = dict(st, differing={"entries": len(st["differing"]), "ids": "withheld"})
+                withheld.append(f"{st.get('id')}.differing")
+            stmts.append(st)
+        public["statements"] = stmts
+    ds = evidence.get("differing_statements")
+    if isinstance(ds, list) and not all(isinstance(x, str) and re.fullmatch(r"R\d+", x) for x in ds):
+        public["differing_statements"] = {"entries": len(ds), "ids": "withheld"}
+        withheld.append("differing_statements")
+    walk = evidence.get("walk_fixed_vs_present")
+    if isinstance(walk, dict) and isinstance(walk.get("anchors"), list):
+        anchors = []
+        for row in walk["anchors"]:
+            if isinstance(row, dict) and isinstance(row.get("error"), str):
+                row = dict(row, error=row["error"].split(":", 1)[0][:80])
+            anchors.append(row)
+        public["walk_fixed_vs_present"] = dict(walk, anchors=anchors)
     return public, withheld
 
 
@@ -6212,7 +6235,7 @@ def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], l
         doc["early_comparison_document"] = True
         doc["parent_run_id"] = run_id
         doc["run_id"] = rid
-        (emitter or emit)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
+        (emitter or emit_read_compare)(command, rid, doc, log_group, stream=(stream + EARLY_COMPARISON_SUFFIX) if stream else None, sink=sink, fn=fn)
         return {"ok": True, "run_id": rid, "parent_run_id": run_id}
     except Exception as exc:  # noqa: BLE001 - recorded, never stops the run
         return {"ok": False, "run_id": rid, "parent_run_id": run_id, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}

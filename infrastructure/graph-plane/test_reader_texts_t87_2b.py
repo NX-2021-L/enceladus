@@ -451,6 +451,48 @@ def test_with_another_sink_the_withheld_lists_are_written_nowhere_and_one_line_s
     assert err.getvalue().count("\n") == 1 and "withheld" in err.getvalue() and "--evidence-sink function" in err.getvalue()
 
 
+def evidence_with_a_differing_r02_row():
+    key = f"{FOREIGN}|CHILD_OF|ENC-TSK-C64"
+    return {"command": "read-compare", "passed": False, "differing_statements": ["R02"],
+            "statements": [{"id": "R02", "result": "differs", "n_neo4j": 5, "n_falkordb": 4,
+                            "differing": [{"fields": [], "key": key, "run": "ENC-TSK-C64", "side": "neo4j_only"}]},
+                           {"id": "R01", "result": "equal", "n_neo4j": 3, "n_falkordb": 3}],
+            "walk_fixed_vs_present": {"anchors": [{"record_id": "ENC-TSK-C64", "error": f"RuntimeError: a value {FOREIGN} in a message"}, {"record_id": "ENC-TSK-D68", "present_ms": {"min": 1}}]}}
+
+
+def test_a_differing_statement_row_with_a_foreign_neighbour_key_is_withheld_from_stdout_and_kept_in_the_function_sink():
+    fn, docs = sink_fn()
+    out, err = io.StringIO(), io.StringIO()
+    ops.emit_read_compare("read-compare", "b" * 32, evidence_with_a_differing_r02_row(), None, None, "function", fn, out=out, err=err)
+    pub = json.loads(out.getvalue())
+    assert FOREIGN not in out.getvalue()
+    r02 = [s for s in pub["statements"] if s["id"] == "R02"][0]
+    assert r02["differing"] == {"entries": 1, "ids": "withheld"} and r02["n_neo4j"] == 5 and r02["result"] == "differs"
+    assert [s for s in pub["statements"] if s["id"] == "R01"][0] == {"id": "R01", "result": "equal", "n_neo4j": 3, "n_falkordb": 3}      # an equal statement is unchanged
+    assert pub["differing_statements"] == ["R02"] and pub["passed"] is False                                                                # statement ids only: kept
+    assert pub["walk_fixed_vs_present"]["anchors"][0]["error"] == "RuntimeError" and pub["walk_fixed_vs_present"]["anchors"][1] == {"record_id": "ENC-TSK-D68", "present_ms": {"min": 1}}
+    full = json.loads("".join(docs))
+    assert FOREIGN in json.dumps(full) and full["statements"][0]["differing"][0]["key"].startswith(FOREIGN)
+    assert full["walk_fixed_vs_present"]["anchors"][0]["error"].startswith("RuntimeError: a value")
+
+
+def test_differing_statements_that_carry_keys_are_withheld():
+    pub, w = ops.read_compare_public_view({"differing_statements": ["R02", f"{FOREIGN}|X"], "statements": []})
+    assert pub["differing_statements"] == {"entries": 2, "ids": "withheld"} and "differing_statements" in w
+
+
+def test_the_early_comparison_document_goes_out_through_the_same_public_view():
+    import contextlib
+    fn, docs = sink_fn()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        res = ops.early_comparison_emit("read-compare", "c" * 32, evidence_with_a_differing_r02_row(), None, "s", "function", fn)
+    assert res["ok"] is True
+    printed = buf.getvalue()
+    assert FOREIGN not in printed.split("[EARLY-COMPARISON]", 1)[1].split("\n", 1)[1]                  # the id line, then the document: no foreign key in it
+    assert FOREIGN in "".join(docs)
+
+
 def test_the_exit_code_rule_is_unchanged_and_read_compare_uses_the_public_emit():
     src = open(os.path.join(HERE, "graph_plane_ops.py"), encoding="utf-8").read()
     assert 'elif a.cmd == "read-compare":\n            emit_read_compare(' in src
