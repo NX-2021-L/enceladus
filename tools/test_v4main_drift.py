@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -100,6 +101,55 @@ class V4MainDriftTest(unittest.TestCase):
         self.git("checkout", "-q", "v4")
         self.git("merge", "-q", "--no-ff", "-m", "sync", "main")
         self.assertEqual(self.guard()[0], 0)
+
+    def two_merge_bases(self):
+        """Two branches of main, each merged into v4 by its head, not by main's merge."""
+        self.commit("docs/a.md", "a\n", "main")
+        self.git("branch", "root")
+        self.git("checkout", "-q", "-b", "older", "root")
+        # git lists the later-dated merge base first: make that the one without
+        # main's change, the one a plain `git merge-base` returned on v4/main.
+        with mock.patch.dict(os.environ, {"GIT_COMMITTER_DATE": "2040-01-01T00:00:00Z"}):
+            self.commit("docs/older.md", "older\n")
+        self.git("checkout", "-q", "-b", "newer", "root")
+        self.commit(LAMBDA, "from main\n")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "pr older", "older")
+        self.git("merge", "-q", "--no-ff", "-m", "pr newer", "newer")
+        self.git("checkout", "-q", "v4")
+        self.commit(LAMBDA, "v4 text\n")
+        self.git("merge", "-q", "--no-ff", "-m", "sync older", "older")
+        # v4 keeps its own text for the file.
+        self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "sync newer", "newer")
+
+    def test_two_merge_bases_without_new_main_work_pass(self):
+        self.two_merge_bases()
+        bases = drift.merge_bases("main", "v4")
+        self.assertEqual(len(bases), 2)
+        plain = subprocess.run(
+            ["git", "merge-base", "main", "v4"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        older = subprocess.run(
+            ["git", "rev-parse", "older"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        self.assertEqual(plain, older)
+        self.assertEqual(self.paths(), [])
+        self.assertEqual(self.guard()[0], 0)
+
+    def test_two_merge_bases_with_new_main_change_block(self):
+        self.two_merge_bases()
+        self.commit(LAMBDA, "new on main\n", "main")
+        code, out = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn(LAMBDA, out)
+
+    def test_unrelated_histories_fail_closed(self):
+        self.git("checkout", "-q", "--orphan", "other")
+        self.commit(LAMBDA, "unrelated\n")
+        self.git("branch", "-f", "v4", "other")
+        code, out = self.guard()
+        self.assertEqual(code, 1)
+        self.assertIn("no merge base", out)
 
     def test_unknown_ref_fails_closed(self):
         out = io.StringIO()
