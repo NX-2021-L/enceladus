@@ -115,7 +115,8 @@ Resources:
       Runtime: python3.12
       Architectures: [arm64]
       Handler: index.handler
-      MemorySize: 256
+      # ENC-TSK-T87-1R: 1769 MB is one full processor; with a fraction of one a large reply took over 100 s and a burst queued up in the engine.
+      MemorySize: 1769
       Timeout: 30
       Role: !GetAtt FunctionRole.Arn
       Layers: [!Ref ClientLayerArn]
@@ -140,15 +141,19 @@ Resources:
       #                  isolation, NO rollback: a failed statement does not undo or stop the others. Reply {"results": [{header, rows, counters}
       #                  | {"error": text}, ...], "failed_index": <first failed index or null>}; the function does not raise for a failed statement.
       #   evidence, memory as before.
+      # A query the engine refuses at admission ("Max pending queries exceeded") has not run and is sent again for up to 5 s; a transaction
+      # list is never sent twice. [GRAPH-OP] "retries" counts the repeats; "engine_ms" is the time inside query and transaction calls to the
+      # engine (send, wait, the wire reply read), so ms minus it is the function's own work on the reply plus any retry waits (ENC-TSK-T87-1R).
       # A reply over 5,500,000 characters is {"error": "reply_too_large", "bytes": n}, never a cut result (a transaction's writes have happened).
       Code:
         ZipFile: |
           import json
           import os
+          import random
           import re
           import time
 
-          # Imports and the S3 client are built here, in the start phase (more CPU than a 256 MB invoke gets); the secret read and the
+          # Imports and the S3 client are built here, in the start phase; the secret read and the
           # connection stay lazy, so an unreachable host cannot break the start. Their milliseconds go out in one [GRAPH-COLD] line.
           _T0 = time.time()
           import boto3
@@ -163,6 +168,7 @@ Resources:
           # Must equal the ops script's EVIDENCE_COMMANDS and the workflow's command options (a test compares the three).
           _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
           _COUNTERS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
+          _QUEUE_FULL = "Max pending queries exceeded"  # the engine's refusal at admission, exact text
 
 
           def _db():
@@ -182,9 +188,42 @@ Resources:
               return _state["db"]
 
 
-          def _served(op, graph, ok, t0, err=""):
+          def _retrying(graph, t0, retries):
+              # ENC-TSK-T87-1R. The engine refuses a query before it queues it, so sending that one command again is safe, for a write too. The
+              # repeat sits on the single command, not on query(): reading a reply can send a second query (the schema names) after a write has
+              # run. A command inside MULTI/EXEC runs inline and is never refused, and the pipeline does not come through here.
+              send = getattr(graph, "execute_command", None)
+              if send is None:
+                  return graph
+
+              def execute(*command):
+                  step = 0.02
+                  while True:
+                      try:
+                          sent = time.time()
+                          try:
+                              return send(*command)
+                          finally:
+                              retries["engine"] += time.time() - sent  # before the wait below, which is not engine time
+                      except Exception as exc:
+                          if type(exc).__name__ != "ResponseError" or str(exc) != _QUEUE_FULL:
+                              raise
+                          wait = step * random.uniform(0.5, 1.0)
+                          # 5 s of waiting per call of the function, and none past second 20 of its 30
+                          if retries["waited"] + wait > 5.0 or time.time() - t0 + wait > 20:
+                              raise
+                          time.sleep(wait)
+                          retries["waited"] += wait
+                          retries["n"] += 1
+                          step = min(step * 2, 0.25)
+
+              graph.execute_command = execute
+              return graph
+
+
+          def _served(op, graph, ok, t0, err="", retries=0, engine=0.0):
               # The function's own record of every op it served: never parameters, never rows.
-              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err}))
+              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries, "engine_ms": int(engine * 1000)}))
 
 
           def _value(x):
@@ -226,16 +265,18 @@ Resources:
               return out
 
 
-          def _transaction(db, graph_name, statements):
+          def _transaction(db, graph_name, statements, t0, retries):
               # One MULTI/EXEC with the engine's own order and isolation. The engine does not roll a failed list back: statements before and after a
               # failed one are kept. Every statement runs; each answer is its rows and counters, or its error text; failed_index names the first failure.
               from falkordb.query_result import QueryResult
 
-              graph = db.select_graph(graph_name)
+              graph = _retrying(db.select_graph(graph_name), t0, retries)
               pipe = db.connection.pipeline(transaction=True)
               for q, params in statements:
                   pipe.execute_command("GRAPH.QUERY", graph.name, graph._build_params_header(params) + q, "--compact")
+              sent = time.time()
               replies = pipe.execute(raise_on_error=False)
+              retries["engine"] += time.time() - sent
               results, failed = [], None
               for i, reply in enumerate(replies):
                   try:
@@ -270,6 +311,7 @@ Resources:
                   return {"ok": True}
               t0 = time.time()
               graph = str(event.get("graph", ""))[:80] if op in ("query", "transaction") else ""
+              retries = {"n": 0, "waited": 0.0, "engine": 0.0}
               try:
                   db = _db()
                   if op == "health":
@@ -294,22 +336,23 @@ Resources:
                       info = db.connection.info("memory")
                       out = {k: int(info.get(k) or 0) for k in ("used_memory", "used_memory_rss", "used_memory_peak", "maxmemory", "total_system_memory")}
                   elif op == "query":
-                      g = db.select_graph(event["graph"])
+                      g = _retrying(db.select_graph(event["graph"]), t0, retries)
                       run = g.ro_query if event.get("read_only") else g.query
                       out = _result(run(event["cypher"], event.get("params") or {}))
                   elif op == "transaction":
-                      out = _transaction(db, event["graph"], _statements(event.get("statements")))
+                      out = _transaction(db, event["graph"], _statements(event.get("statements")), t0, retries)
                   else:
                       raise ValueError("unknown op: %s" % op)
-                  out = json.loads(json.dumps(out, default=str))
-                  size = len(json.dumps(out))
-                  if size > _MAX_REPLY:
+                  text = json.dumps(out, default=str)  # once, for the size and for the value
+                  if len(text) > _MAX_REPLY:
                       # Never a cut result. A transaction's writes have already happened when this fires.
-                      out = {"error": "reply_too_large", "bytes": size}
+                      out = {"error": "reply_too_large", "bytes": len(text)}
+                  else:
+                      out = json.loads(text)
               except Exception as exc:
-                  _served(op, graph, False, t0, type(exc).__name__)
+                  _served(op, graph, False, t0, type(exc).__name__, retries["n"], retries["engine"])
                   raise
-              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "")
+              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "", retries["n"], retries["engine"])
               return out
       Tags:
         - { Key: plane, Value: !Ref Plane }
