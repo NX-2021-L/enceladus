@@ -166,3 +166,40 @@ def test_the_dedup_node_read_in_pages_returns_every_id_once(cap):
 
 def test_the_neo4j_dedup_node_statement_is_unchanged():
     assert dd._NODES_CYPHER.format(label="Task").endswith("RETURN n.record_id AS rid") and "ORDER BY" not in dd._NODES_CYPHER
+
+
+# ---- ENC-TSK-T87-1G: the seed of the giant-component sample names the relationship on the function engine only -----------------------
+
+class _RecordingSession(_Session):
+    seeds = []
+
+    def run(self, cypher, **params):
+        if "RETURN n.record_id AS seed" in cypher:
+            _RecordingSession.seeds.append(cypher)
+        return super().run(cypher, **params)
+
+
+def test_the_seed_names_and_counts_the_relationship_on_the_function_engine_and_the_neo4j_text_is_unchanged():
+    _RecordingSession.seeds = []
+    with mock.patch.object(lf._graph_repo, "as_repository", return_value=_Repo(object(), _RecordingSession(GRAPH))):
+        lf._laplacian_giant_component_sample(object(), "enceladus", 50)
+    neo4j_seed = _RecordingSession.seeds[-1]
+    assert neo4j_seed == ("MATCH (n)-[]-(m) WHERE n.project_id = $project_id AND m.project_id = $project_id "
+                          "AND coalesce(n.is_placeholder, false) = false AND coalesce(m.is_placeholder, false) = false "
+                          "AND n.record_id IS NOT NULL RETURN n.record_id AS seed, count(m) AS d ORDER BY d DESC, seed LIMIT 1")
+    eng = _Engine(_hop_handler, cap=10000)
+    with mock.patch.object(lf._graph_repo, "as_repository", return_value=_Repo(eng, _RecordingSession(GRAPH))):
+        lf._laplacian_giant_component_sample(object(), "enceladus", 50)
+    fal = _RecordingSession.seeds[-1]
+    assert "-[r]-" in fal and "count(r) AS d" in fal and "count(m)" not in fal and "-[]-" not in fal
+
+
+def test_the_reader_form_is_the_plane_form_of_read_compare_r05():
+    import importlib.util
+    import pathlib
+    import falkordb_forms as ff
+    ops_path = pathlib.Path(__file__).resolve().parents[3] / "infrastructure" / "graph-plane" / "graph_plane_ops.py"
+    spec = importlib.util.spec_from_file_location("graph_plane_ops_for_1f", ops_path)
+    ops = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops)
+    assert ff.LAPLACIAN_SEED_CYPHER == ops.R05_FALKORDB_FORM
