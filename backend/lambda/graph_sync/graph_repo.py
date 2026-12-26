@@ -1434,6 +1434,15 @@ class _FunctionRepositoryMixin:
     def verify_connectivity(self) -> None:
         self.engine.ping()
 
+    def close(self) -> None:
+        """io-kit's close() drops the pooled connection through ``engine.db``, which a FunctionEngine does not have (it raised
+        AttributeError, so a caller that closes in a finally block reported its own probe as failed: ENC-TSK-T87-1Y). Here: flush the
+        staged writes, then release the engine (no connection to drop)."""
+        try:
+            self.flush()
+        finally:
+            self.engine.close()
+
     def health(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
         t0 = time.perf_counter()
         try:
