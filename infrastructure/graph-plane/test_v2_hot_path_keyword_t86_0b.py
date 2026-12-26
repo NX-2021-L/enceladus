@@ -342,5 +342,72 @@ class KeywordReference(unittest.TestCase):
         self.assertTrue(where["tried"])
 
 
+class BoundedReplies(unittest.TestCase):
+    """ENC-TSK-T87-1E reads R02 on FalkorDB in two bounded steps (ids per anchor, then nodes by id in chunks of 500). The V2 hot-path run reaches that code
+    through the shared _falkordb_side; this proves that an anchor with thousands of neighbours never gets one reply with thousands of whole nodes."""
+
+    N = 3000
+
+    def setUp(self):
+        nodes = [("p", ["Project"], {"project_id": PID}), (A[0], ["Task"], {"record_id": A[0], "project_id": PID, "title": "hub anchor", "status": "open"})]
+        rels = []
+        for i in range(self.N):
+            nodes.append((f"N{i}", ["Task"], {"record_id": f"ENC-TSK-N{i}", "project_id": PID, "title": f"neighbour {i}", "status": "open",
+                                              "embedding": [0.1] * 256}))
+            rels.append(("RELATED_TO", A[0], f"N{i}", {}))
+        self.g = graph_of(nodes, rels)
+        self.ids = {e: i for i, e in enumerate(self.g.nodes)}
+        self.by_id = {i: e for e, i in self.ids.items()}
+        self.node_reply_rows, self.walk_headers, self.calls = [], [], []
+
+    def invoke(self, payload):
+        if payload.get("op") == "health":
+            return {"config": {"RESULTSET_SIZE": 20000}}
+        text, params = payload["cypher"], payload["params"]
+        self.calls.append(text)
+        if text == ops.NEIGHBOR_WALK:
+            starts = self.g.anchors(params["record_id"], params["project_id"])
+            seen = {}
+            for s in starts:
+                for _r, nodes in self.g.trails(s, None, "both", 1, 2):
+                    seen[nodes[-1]] = None
+            self.walk_headers.append(["nid"])
+            return {"header": ["nid"], "rows": [[self.ids[e]] for e in list(seen)[:params["limit"]]]}
+        if text == ops.NEIGHBOR_NODE_KEYS:
+            rows = []
+            for i in params["ids"]:
+                n = self.g.nodes[self.by_id[i]]
+                pr = n["properties"]
+                rows.append([i, n["labels"], pr.get("record_id"), pr.get("doc_id"), pr.get("id"), pr.get("item_id"), pr.get("project_id")])
+            self.node_reply_rows.append(len(rows))
+            return {"header": ["nid", "labels", "record_id", "doc_id", "id", "item_id", "project_id"], "rows": rows}
+        raise AssertionError("unexpected statement for this test: " + text[:60])
+
+    def test_an_anchor_with_thousands_of_neighbours_gets_bounded_replies_through_the_hot_path_run(self):
+        fn = mock.MagicMock()
+        fn.graph = "rehearsal-test"
+        fn._invoke = self.invoke
+        ev = mod.Evaluator(self.g, LISTED)
+
+        def docs(want):
+            out = mod.evaluate_statements(ev, LISTED, canon, want)          # every other statement: the evaluator stands in for the engine
+            out["R02"] = ops._falkordb_side(fn, canon, LISTED, ["R02"], 20000)["R02"]   # R02: the shared FalkorDB side, over the fake function
+            return out
+
+        res = ops.hot_path_set_check(fn, self.g, docs)
+        r02 = next(s for s in res["statements"] if s["id"] == "R02")
+        self.assertEqual(r02["result"], "equal", r02)
+        self.assertEqual(r02["falkordb_rows"], r02["reference_rows"])
+        self.assertGreaterEqual(r02["falkordb_rows"], self.N)
+        # bounded: no node reply above the chunk size, the walk replies carry ids only, the chunks add up to the neighbours read once
+        self.assertTrue(self.node_reply_rows)
+        self.assertLessEqual(max(self.node_reply_rows), ops.NEIGHBOR_CHUNK)
+        self.assertEqual(sum(self.node_reply_rows), self.N)                             # each neighbour node read exactly once
+        self.assertGreaterEqual(len(self.node_reply_rows), self.N // ops.NEIGHBOR_CHUNK)
+        self.assertTrue(all(h == ["nid"] for h in self.walk_headers))
+        self.assertEqual(self.calls.count(ops.NEIGHBOR_WALK), len(canon.ANCHORS))      # one walk per anchor, ids only
+        self.assertNotIn(LISTED["R02"]["statement"], self.calls)                       # the whole-node form is never sent
+
+
 if __name__ == "__main__":
     unittest.main()
