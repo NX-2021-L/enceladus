@@ -132,7 +132,7 @@ _STATUS_TASK = {
     "coding_updates", "deployed",
     "superseded",  # ENC-TSK-V20: terminal; before this it went out as "open"
 }
-_STATUS_ISSUE = {"open", "in_progress", "closed"}
+_STATUS_ISSUE = {"open", "in_progress", "closed", "superseded"}  # superseded: ENC-TSK-V20, as for tasks
 _STATUS_FEATURE = {"planned", "in_progress", "completed", "closed", "production", "deprecated"}
 _VALID_PRIORITIES = {"P0", "P1", "P2", "P3"}
 _VALID_SEVERITIES = {"low", "medium", "high", "critical"}

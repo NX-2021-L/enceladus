@@ -60,6 +60,13 @@ def test_the_shared_transform_keeps_the_status_and_an_unknown_one_is_still_open(
     assert feed_query._transform_task_from_ddb(t05._task_item("ENC-TSK-Z", status="nonsense"), "enceladus")["status"] == "open"
 
 
+def test_a_superseded_issue_keeps_its_status_too():
+    """tracker_mutation supersedes tasks and issues (_SUPERSEDABLE_TYPES), no other type."""
+    item = {**t05._issue_item("ENC-ISS-A", "ENC-TSK-B"), "status": {"S": "superseded"}}
+    assert feed_query._transform_issue_from_ddb(item, "enceladus")["status"] == "superseded"
+    assert feed_query._delta_corpus_entry(item, "enceladus")["attrs"]["status"] == "superseded"
+
+
 @pytest.mark.parametrize("bad", [None, "", "  ", 7])
 def test_a_missing_or_malformed_time_is_left_out(bad):
     assert "superseded_at" not in corpus.lens_attrs("task", "T-1", {"superseded_at": bad}, "plan")
