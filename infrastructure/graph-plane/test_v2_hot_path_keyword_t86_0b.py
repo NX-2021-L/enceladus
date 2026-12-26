@@ -121,7 +121,10 @@ class HotPathSet(unittest.TestCase):
 
     def test_equal_graphs_pass_and_the_uncovered_statement_is_listed_not_passed(self):
         out = ops.hot_path_set_check(None, self.g, self.engine_docs(graph_of(self.nodes, self.rels)))
-        self.assertTrue(out["passed"], out["differing"])
+        self.assertEqual(out["differing"], [])
+        self.assertEqual(out["hot_path_status"], "agrees, evaluator not proven here")
+        self.assertFalse(out["passed"])                        # nothing differs, but the evaluator is not proven in this run: not passed
+        self.assertIn("older export", out["note"])
         self.assertEqual([n["id"] for n in out["not_covered"]], ["R26"])
         self.assertNotIn("R26", [s["id"] for s in out["statements"]])
         self.assertEqual(out["covers"], "17 of 18")
@@ -132,6 +135,7 @@ class HotPathSet(unittest.TestCase):
         other = graph_of(self.nodes, [r for r in self.rels if not (r[0] == "CHILD_OF" and r[1] == A[1])])   # one edge less on the engine side
         out = ops.hot_path_set_check(None, self.g, self.engine_docs(other))
         self.assertFalse(out["passed"])
+        self.assertEqual(out["hot_path_status"], "differs")
         self.assertIn("R01", out["differing"])
 
     def test_a_refusal_by_the_engine_is_a_failure_not_a_skip(self):
@@ -151,6 +155,8 @@ class HotPathSet(unittest.TestCase):
         good = {i: d for i, d in digest.items() if "not_covered" not in d}
         out = ops.hot_path_set_check(None, self.g, self.engine_docs(self.g), good, {"event_time": "2026-12-26T04:20:00Z"})
         self.assertTrue(out["evaluator_proof"]["proven"], out["evaluator_proof"])
+        self.assertEqual(out["hot_path_status"], "passed")
+        self.assertTrue(out["passed"])
         # a digest from a statement text that is not this checkout's list is not comparable
         stale = {i: dict(d, text_sha256="0" * 64) for i, d in good.items()}
         out2 = ops.hot_path_set_check(None, self.g, self.engine_docs(self.g), stale)
@@ -204,6 +210,8 @@ class KeywordReference(unittest.TestCase):
                {"record_id": "GONE-1", "score": 3, "updated_at": "2026-12-20T00:00:00Z"},    # not in the export: dropped
                {"record_id": A[0], "score": 9, "updated_at": "2026-12-20T00:00:00Z"}]        # the anchor itself: removed on both sides
         out = ops.keyword_top_check(self.model, self.ref(res), self.Index, A[:3])
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["reason"], "too few comparable records")     # one anchor scored: not a quality verdict
         self.assertEqual(out["anchors_scored"], 1)
         self.assertEqual(out["anchors_dropped"], 2)
         self.assertEqual(out["records_dropped"], 2)
@@ -221,6 +229,39 @@ class KeywordReference(unittest.TestCase):
         out = ops.keyword_top_check(self.model, self.ref(res), self.Index, A[:1])
         self.assertEqual(out["threshold_mean_overlap"], 0.8)
         self.assertFalse(out["passed"])
+
+    def big_model(self):
+        anchors = ops.V2_ANCHORS
+        nodes = [{"eid": a, "labels": ["Task"], "properties": {"record_id": a, "project_id": PID, "title": f"t {a}", "updated_at": "2026-12-20T00:00:00Z"}} for a in anchors]
+        nodes += [{"eid": f"ENC-TSK-X{i}", "labels": ["Task"], "properties": {"record_id": f"ENC-TSK-X{i}", "project_id": PID, "title": "x",
+                                                                           "updated_at": "2026-12-20T00:00:00Z"}} for i in range(30)]
+        return ops._export_model(_gz(nodes), _gz([]))
+
+    def big_ref(self, n_anchors, kept):
+        res = [{"record_id": f"ENC-TSK-X{i}", "score": 1, "updated_at": "2026-12-20T00:00:00Z"} for i in range(kept)]
+        return {"as_of": "2026-12-26T03:20:00Z", "index": "i", "anchors": {a: {"query": "x", "project_id": PID, "results": res} for a in ops.V2_ANCHORS[:n_anchors]}}
+
+    class XIndex:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def search(self, q, pid, limit=21):
+            return [(f"ENC-TSK-X{i}", 1.0) for i in range(30)][:limit]
+
+    def test_floor_32_of_40_anchors_with_10_kept_each(self):
+        model = self.big_model()
+        ok = ops.keyword_top_check(model, self.big_ref(40, 12), self.XIndex, list(ops.V2_ANCHORS))
+        self.assertTrue(ok["passed"], ok.get("reason"))
+        self.assertEqual(ok["comparable_anchors"], 40)
+        edge = ops.keyword_top_check(model, self.big_ref(32, 12), self.XIndex, list(ops.V2_ANCHORS))
+        self.assertTrue(edge["passed"])                                       # exactly 32 comparable anchors is enough
+        few = ops.keyword_top_check(model, self.big_ref(31, 12), self.XIndex, list(ops.V2_ANCHORS))
+        self.assertFalse(few["passed"])
+        self.assertEqual(few["reason"], "too few comparable records")
+        short = ops.keyword_top_check(model, self.big_ref(40, 9), self.XIndex, list(ops.V2_ANCHORS))   # 9 kept per anchor: under the 10 floor
+        self.assertFalse(short["passed"])
+        self.assertEqual(short["reason"], "too few comparable records")
+        self.assertEqual(short["comparable_anchors"], 0)
 
     def test_find_keyword_reference_beside_the_export_then_beside_the_latest(self):
         doc = self.ref([])

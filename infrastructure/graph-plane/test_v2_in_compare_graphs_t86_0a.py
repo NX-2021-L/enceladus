@@ -168,6 +168,44 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(out["forms"]["neo4j_form"]["rejected"], 30)
         self.assertIn("Unknown function", out["forms"]["neo4j_form"]["first_error"])
 
+    def test_both_forms_flag_is_derived_from_the_counts(self):
+        out = ops.shortest_paths_check(FakeEngine(self.nodes, self.rels), self.model, list(ANCHORS))
+        self.assertTrue(out["both_forms_ran_on_the_engine"])
+        # the engine answers nothing at all for a form: counts do not add up to the pairs, the flag is false
+        fn = FakeEngine(self.nodes, self.rels)
+        real = fn.query
+
+        def q(cypher, params=None):
+            if cypher.startswith("MATCH (a {record_id: $a}), (b {record_id: $b}), p ="):
+                return []
+            return real(cypher, params)
+
+        fn.query = q
+        out2 = ops.shortest_paths_check(fn, self.model, list(ANCHORS))
+        self.assertEqual(out2["forms"]["neo4j_form"]["different"], 30)
+        self.assertFalse(out2["passed"])
+
+    def test_production_still_sends_the_with_bound_form_to_falkordb(self):
+        """Reads graph_query_api's source: the path search and the pathway walk send the shortestPath bound in a WITH clause to every engine but neo4j."""
+        import os
+        import re
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "backend", "lambda", "graph_query_api", "lambda_function.py")
+        src = open(path, encoding="utf-8").read()
+        p = src[src.index("def _query_path("):]
+        p = p[:p.index("paths = []")]
+        neo, other = p.split("    else:", 1)
+        self.assertIn('== "neo4j"', neo)
+        self.assertRegex(neo, r"path = shortestPath\(")                       # the Neo4j branch binds the path in MATCH
+        self.assertRegex(other, r"WITH a, b, shortestPath\(")                  # every other engine binds it in WITH
+        self.assertNotRegex(other, r"path = shortestPath\(")
+        w = src[src.index("    def _walk():"):]
+        w = w[:w.index("_pex = concurrent.futures")]
+        w_neo, w_other = w.split("# Other engines:", 1)
+        self.assertRegex(w_neo, r"MATCH path = shortestPath\(")
+        self.assertRegex(w_other, r"WITH anchor, target, ")
+        self.assertNotRegex(w_other, r"MATCH path = shortestPath\(")
+        self.assertTrue(ops.shortest_paths_check(FakeEngine(self.nodes, self.rels), self.model, list(ANCHORS))["production_sends_to_falkordb"]["with_bound_form"])
+
     def test_edge_list_equals_the_relationships_of_the_export(self):
         fn = FakeEngine(self.nodes, self.rels)
         out = ops.edge_list_check(fn, self.model, len(self.rels))
