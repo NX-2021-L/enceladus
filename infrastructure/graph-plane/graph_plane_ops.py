@@ -4248,8 +4248,8 @@ def _timed_lookup(fn: "GraphFunction", label: str, prop: str, value: Any, repeat
     return {"cypher": cypher, "ms_each": times, "ms_min": min(times), "ms_median": sorted(times)[len(times) // 2]}
 
 
-# ENC-TSK-T87-1D: the gamma backup function's ensure_indexes mode writes the Neo4j lookup indexes' before and after states to the backup prefix; this
-# job holds no right to invoke it and only reads that document.
+# ENC-TSK-T87-1D: before each gamma Neo4j primary export the backup function creates the lookup indexes and writes their before and after states to the
+# backup prefix (ensure-indexes/latest.json); this job holds no right to invoke that function and only reads that document.
 NEO4J_INDEX_DOC = "ensure-indexes/latest.json"
 NEO4J_INDEX_MAX_AGE_H = 30
 
