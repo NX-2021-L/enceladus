@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.85",
-  "updated_at": "2026-12-26T12:45:30Z",
-  "last_change_summary": "ENC-TSK-T87-2A: the node reads of graph_query_api whose answer drops the embedding anyway (traversal and keyword node chunks, neighbors) ask the graph function to leave it out of the reply: the function's query op takes an optional omit_properties (a list of at most 8 property names, default none) and a node that had one carries omitted: [names]. No request, response or error shape of graphsearch changes (the answer never carried the embedding); with the field absent the function's reply is exactly what it was, an older function ignores the field and answers with the embedding as before. Both release orders are safe; graph_query_api goes first here (a merge releases it), the graph function follows by Graph Plane Deploy. Reads that use the vector (hybrid corroboration) never send it. The embeddings_for statement moves from the handler into the module constant _EMBEDDINGS_FOR_CYPHER (text unchanged). cost_class C0.",
+  "version": "2026-12-26.87",
+  "updated_at": "2026-12-26T17:30:00Z",
+  "last_change_summary": "ENC-TSK-V27 (ENC-ISS-A42): FEED_ANALYTICS_SYNC_ENABLED added to feed_publisher.public_list_files; false stops the analytics sync-stage copy and its SNS and EventBridge signals. ENC-TSK-V27 (ENC-ISS-A42): new entity feed_publisher.public_list_files; with FEED_S3_PUBLISH_ENABLED=false the mobile/v1 list files, the deploy-pending feed and the reference copies are not built, measured or published; the analytics sync-stage write is unchanged. ENC-TSK-T87-2A: the node reads of graph_query_api whose answer drops the embedding anyway (traversal and keyword node chunks, neighbors) ask the graph function to leave it out of the reply: the function's query op takes an optional omit_properties (a list of at most 8 property names, default none) and a node that had one carries omitted: [names]. No request, response or error shape of graphsearch changes (the answer never carried the embedding); with the field absent the function's reply is exactly what it was, an older function ignores the field and answers with the embedding as before. Both release orders are safe; graph_query_api goes first here (a merge releases it), the graph function follows by Graph Plane Deploy. Reads that use the vector (hybrid corroboration) never send it. The embeddings_for statement moves from the handler into the module constant _EMBEDDINGS_FOR_CYPHER (text unchanged). cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5526,6 +5526,19 @@
         "position": {
           "type": "string",
           "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
+        }
+      }
+    },
+    "feed_publisher.public_list_files": {
+      "description": "Public list files of the feed publisher under mobile/v1 (tasks, issues, features, lessons, plans, projects, documents, deploy-pending) and its copies of the reference documents. The signed-in web app reads the feed_query API, not these files.",
+      "fields": {
+        "FEED_S3_PUBLISH_ENABLED": {
+          "type": "string",
+          "definition": "Environment variable of the publisher. Default true. false: the files are not built, measured or published, and no CloudFront invalidation is made. Files already in the bucket are left as they are."
+        },
+        "FEED_ANALYTICS_SYNC_ENABLED": {
+          "type": "string",
+          "definition": "Environment variable of the publisher. Default true. false: no analytics sync-stage copy is written and no SNS or EventBridge signal is sent for it. Stage files, tables, the topic and rules are left as they are."
         }
       }
     },
