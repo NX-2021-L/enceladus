@@ -280,6 +280,18 @@ class KeywordReference(unittest.TestCase):
         self.assertEqual(short["reason"], "too few comparable records")
         self.assertEqual(short["comparable_anchors"], 0)
 
+    def test_an_anchor_entry_with_an_error_or_a_changed_anchor_is_dropped_and_counted(self):
+        good = [{"record_id": A[1], "score": 5, "updated_at": "2026-12-20T00:00:00Z"}]
+        ref = {"as_of": "2026-12-26T03:20:00Z", "index": "governed_record_text_ft", "top": 21, "anchors": {
+            A[0]: {"query": "alpha", "project_id": PID, "updated_at": "2026-12-20T00:00:00Z", "results": good},
+            A[1]: {"query": "alpha", "project_id": PID, "updated_at": None, "results": [], "error": "not read: time"},
+            A[2]: {"query": "alpha", "project_id": PID, "updated_at": "2026-12-25T00:00:00Z", "results": good}}}
+        out = ops.keyword_top_check(self.model, ref, self.Index, A[:3])
+        whys = {d["anchor"]: d["why"] for d in out["dropped_anchors"]}
+        self.assertIn("not read: time", whys[A[1]])
+        self.assertEqual(whys[A[2]], "the anchor changed since the reference")
+        self.assertEqual(out["anchors_scored"], 1)
+
     def test_find_keyword_reference_beside_the_export_then_beside_the_latest(self):
         doc = self.ref([])
         files = {"run/old/keyword-reference.json": None, "run/new/keyword-reference.json": json.dumps(doc).encode(),
