@@ -64,11 +64,20 @@ class SetByKeyTests(unittest.TestCase):
         self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixc"), ("ixc", {"M": 32, "efConstruction": 400, "efRuntime": 500}))
         self.assertEqual(ops.vector_set_for_key("rehearsal-20261226-ixd"), ("ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}))
 
+    def test_the_live_key_takes_ixd_and_no_other_key_does_by_that_name_alone(self):
+        self.assertEqual(ops.LIVE_GRAPH_KEY, "enceladus")
+        self.assertEqual(ops.vector_set_for_key("enceladus"), ("ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}))
+        self.assertEqual(ops.VECTOR_SETS["ixc"], {"M": 32, "efConstruction": 400, "efRuntime": 500})
+        self.assertEqual(ops.VECTOR_SETS["ixb"], {"efRuntime": 500})            # the experiment's ixb is not the live set (it missed the limits)
+        self.assertEqual(ops.vector_set_for_key("enceladus-staging"), ("default", {}))
+        self.assertEqual(ops.vector_set_for_key("rehearsal-20261226T043847Z-ixa"), ("ixa", {}))
+        self.assertEqual(ops.vector_set_for_key("rehearsal-20261226T043847Z-ixb"), ("ixb", {"efRuntime": 500}))
+
     def test_an_unknown_ending_is_refused_and_other_keys_keep_the_default(self):
         with self.assertRaises(ops.VectorSetRefused):
             ops.vector_set_for_key("rehearsal-20261226-ixz")
-        self.assertEqual(ops.vector_set_for_key("enceladus"), ("default", {}))
-        self.assertEqual(ops.LIVE_VECTOR_SET, "default")                       # the live key keeps the default until the lead's word
+        self.assertEqual(ops.vector_set_for_key("enceladus"), ("ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}))
+        self.assertEqual(ops.LIVE_VECTOR_SET, "ixd")                           # ENC-TSK-T87-1M: the live key takes the tuned set; the way back sets this constant to "default"
         self.assertEqual(ops.vector_set_for_key("enceladus-t83-0d-0123abcd"), ("default", {}))
         self.assertEqual(ops.vector_set_for_key("some-key-ix"), ("default", {}))   # no -ix<word> ending, no set
 
@@ -121,11 +130,11 @@ class EnsureVectorIndexesTests(unittest.TestCase):
         self.assertEqual({k: ev["engine_reported_options"]["Task"][k] for k in ("M", "efConstruction", "efRuntime")}, {"M": 32, "efConstruction": 400, "efRuntime": 2000})
         self.assertEqual(ev["vector_set"]["name"], "ixd")
 
-    def test_ixd_is_not_the_live_set_and_ixb_and_ixc_are_unchanged(self):
-        self.assertEqual(ops.LIVE_VECTOR_SET, "default")                       # the builder owns that line; this change does not touch it
+    def test_ixb_and_ixc_are_unchanged_and_ixd_is_the_live_set(self):
+        self.assertEqual(ops.LIVE_VECTOR_SET, "ixd")                           # ENC-TSK-T87-1M
         self.assertEqual(ops.VECTOR_SETS["ixb"], {"efRuntime": 500})
         self.assertEqual(ops.VECTOR_SETS["ixc"], {"M": 32, "efConstruction": 400, "efRuntime": 500})
-        self.assertEqual(ops.vector_set_for_key("enceladus"), ("default", {}))
+        self.assertEqual(ops.vector_set_for_key("enceladus"), ("ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}))
         with self.assertRaises(ops.VectorSetRefused):
             ops.vector_set_for_key("rehearsal-20261226-ixe")                    # an ending that names no set is still refused
 
@@ -271,3 +280,42 @@ class ExportRunOfAKeyTests(unittest.TestCase):
         finally:
             ops.read_export, ops._read_ndjson_gz = orig, orig_nd
         self.assertEqual(seen, ["20261226T043847Z", "20261226T043847Z", ""])
+
+
+class LiveKeyIxdRunTests(unittest.TestCase):
+    """ENC-TSK-T87-1M: the live run as the task text names it, against an engine double holding the six default indexes of the seam."""
+
+    def engine(self):
+        e = FakeEngine()
+        for label, _prop, _dim in ops.derived_index_spec():
+            e.add(label)
+        return e
+
+    def test_the_dry_run_says_would_rebuild_for_the_six_vector_indexes_and_changes_nothing(self):
+        e = self.engine()
+        name, opts = ops.vector_set_for_key(ops.LIVE_GRAPH_KEY)
+        self.assertEqual(name, "ixd")
+        out = ops.vector_option_section(e, name, opts, False)
+        spec = ops.derived_index_spec()
+        self.assertEqual(len(spec), 6)
+        self.assertEqual(sorted(out["rebuild_needed"]), sorted(l for l, _p, _d in spec))
+        self.assertTrue(all(i["action"] == "would rebuild" and i["differs"] == ["M", "efConstruction", "efRuntime"] for i in out["indexes"]))
+        self.assertFalse([s for s in e.statements if s.startswith(("DROP", "CREATE VECTOR"))])
+
+    def test_apply_rebuilds_the_six_with_m_32_ef_construction_400_ef_runtime_2000_as_the_engine_reports_it(self):
+        e = self.engine()
+        name, opts = ops.vector_set_for_key(ops.LIVE_GRAPH_KEY)
+        out = ops.vector_option_section(e, name, opts, True, wait_s=5.0, sleep=lambda s: None)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(out["rebuilt"]), 6)
+        for r in out["rebuilt"]:
+            self.assertEqual({k: r["reported_after"][k] for k in ("M", "efConstruction", "efRuntime")}, {"M": 32, "efConstruction": 400, "efRuntime": 2000})
+        again = ops.vector_option_section(e, name, opts, True, wait_s=5.0, sleep=lambda s: None)
+        self.assertEqual(again["rebuild_needed"], [])                          # a second run changes nothing
+
+    def test_the_way_back_to_default_rebuilds_the_six_to_the_engine_defaults(self):
+        e = self.engine()
+        ops.vector_option_section(e, "ixd", {"M": 32, "efConstruction": 400, "efRuntime": 2000}, True, wait_s=5.0, sleep=lambda s: None)
+        back = ops.vector_option_section(e, "default", {}, True, wait_s=5.0, sleep=lambda s: None)
+        self.assertTrue(back["ok"], back)
+        self.assertTrue(all({k: r["reported_after"][k] for k in ("M", "efConstruction", "efRuntime")} == {"M": 16, "efConstruction": 200, "efRuntime": 10} for r in back["rebuilt"]))
