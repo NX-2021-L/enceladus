@@ -74,7 +74,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('.pl-tools .pl-filter .ev2-select__value', head).textContent).toBe('All projects')
   })
 
-  it('draws the legend as a labelled list of nine marks, the bar colours by status (ENC-TSK-T55)', () => {
+  it('draws the legend as a labelled list of ten marks, the bar colours by status (ENC-TSK-T55)', () => {
     show(buildDemoCorpus(), createWaveOverrideStore(() => null))
     const legend = q('ul.pl-legend')
     expect(legend.getAttribute('aria-label')).toBe('How to read a lane')
@@ -87,10 +87,11 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
       'Coding updates',
       'Checked out to closed',
       'Closed',
+      'Superseded',
       'Wave window',
       'Folded idle gap',
     ])
-    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-work', 'pl-work', 'pl-z', 'pl-band', 'pl-gap'])
+    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-work', 'pl-work', 'pl-z', 'pl-z', 'pl-band', 'pl-gap'])
     // The not-started key is the dashed (open) wait line, as on a lane.
     expect(q('.pl-key > .pl-wait').dataset.open).toBe('true')
     expect(qa('.pl-key > .pl-work').map((m) => [m.dataset.role, m.dataset.open])).toEqual([
