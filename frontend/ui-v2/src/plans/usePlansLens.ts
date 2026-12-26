@@ -79,6 +79,7 @@ function toLensRow(row: { id: string; type?: string; title?: string | null; fiel
     created_at: text(f.created_at),
     first_checked_out_at: text(f.first_checked_out_at),
     closed_at: text(f.closed_at),
+    superseded_at: text(f.superseded_at),
     // ENC-TSK-T60: every corpus row carries updated_at, and a live event moves it.
     updated_at: text(f.updated_at),
   }
@@ -126,11 +127,14 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
   const arc = times?.transition_type ?? null
   // ENC-TSK-T60: updated_at only moves forward, so the newer of the corpus row and the plan-scoped read wins.
   const updated = newest(times?.updated_at, row.updated_at)
+  // ENC-TSK-V19: the read's `superseded` holds until the corpus row reports a later write (a supersession can be reverted).
+  const superseded = times?.superseded === true && updated === (times.updated_at ?? null)
   if (
     created === (row.created_at ?? null) &&
     firstOut === (row.first_checked_out_at ?? null) &&
     closed === (row.closed_at ?? null) &&
     updated === (row.updated_at ?? null) &&
+    !superseded &&
     count === null &&
     arc === null
   ) {
@@ -142,6 +146,7 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
     first_checked_out_at: firstOut,
     closed_at: closed,
     updated_at: updated,
+    ...(superseded ? { status: 'superseded', superseded_at: times.superseded_at ?? row.superseded_at ?? null } : {}),
     ...(count !== null ? { checkout_count: count } : {}),
     ...(arc !== null ? { transition_type: arc } : {}),
   }
