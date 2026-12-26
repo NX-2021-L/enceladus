@@ -646,6 +646,7 @@ def statement_run(fn: GraphFunction, run_id: str) -> Dict[str, Any]:
         checks.extend(node_id_read_checks(fn, forms))  # ENC-TSK-T87-0P: the reader's ids-then-nodes form
         checks.append(node_vector_projection_check(fn, forms))  # ENC-TSK-T87-0P: informative, the same read without the vector
         checks.extend(neighbour_cut_checks(fn))  # ENC-ISS-A36: the reader's neighbour and vector_search statements, run once for real
+        checks.extend(vector_index_drop_checks(fn))  # ENC-TSK-T87-1F: options reported by the engine, the drop statement it accepts, the rebuild
         checks.extend(flow_weight_check(fn, forms))  # ENC-TSK-T85-0K
         checks.append(lookup_cost_check(fn, forms))  # informative, not required
         checks.append(_check(
@@ -1393,9 +1394,9 @@ def vector_top_k_evidence(fn: Any, label: str = "Task", project_id: str = "encel
     return out
 
 
-def export_vectors_for(s3: Any, bucket: str, prefix: str, label: str, project_id: str) -> Dict[str, List[float]]:
+def export_vectors_for(s3: Any, bucket: str, prefix: str, label: str, project_id: str, run_ts: str = "") -> Dict[str, List[float]]:
     """rid -> vector of the Neo4j export's nodes with this label and project that are not superseded (read only; the export is already read by the plane)."""
-    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", "")
+    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", run_ts)
     out: Dict[str, List[float]] = {}
     for row in _read_ndjson_gz(nodes_raw):
         _, labels, props = _node_fields(row)
@@ -1836,10 +1837,10 @@ def reader_pair_rows(fn: Any, label: str, project_id: str, k: int, threshold: fl
     return list(repo.vector_neighbors(label, "embedding", int(k), float(threshold), project_id=project_id))
 
 
-def export_label_nodes(s3: Any, bucket: str, prefix: str, labels: List[str]) -> Dict[str, List[Tuple[int, str, Any, Any, List[float]]]]:
+def export_label_nodes(s3: Any, bucket: str, prefix: str, labels: List[str], run_ts: str = "") -> Dict[str, List[Tuple[int, str, Any, Any, List[float]]]]:
     """label -> ALL nodes of the Neo4j export with an embedding (all projects, superseded included) as (position, record id, project, superseded_by,
     unit vector); the position stands in for an engine id (the export has none). Read only; the export is already read by the plane."""
-    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", "")
+    _, nodes_raw, _ = read_export(s3, bucket, prefix, "gamma", run_ts)
     out: Dict[str, List[Tuple[int, str, Any, Any, List[float]]]] = {lab: [] for lab in labels}
     for pos, row in enumerate(_read_ndjson_gz(nodes_raw)):
         _, node_labels, props = _node_fields(row)
@@ -2371,16 +2372,146 @@ def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[D
     return None
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T87-1F: named option sets of the vector index (ENC-ISS-A36: the live index missed neighbours beyond ties). The set is chosen by the ENDING of
+# the graph key, so no workflow input is needed: a key ending -ixa, -ixb or -ixc takes that set; any other ending of the form -ix<word> is REFUSED; the live
+# key keeps LIVE_VECTOR_SET (default) until the lead changes that constant in a reviewed pull request. The evidence shows the options the ENGINE reports.
+#   default / ixa: no options beyond dimension and similarity (what a fresh build gives)          ixb: efRuntime 500, the rest default
+#   ixc: M 32, efConstruction 400, efRuntime 500
+# ------------------------------------------------------------------------------------------------
+VECTOR_DEFAULT_OPTIONS = {"M": 16, "efConstruction": 200, "efRuntime": 10}      # the engine's own defaults, as the live index reports them
+VECTOR_SETS: Dict[str, Dict[str, int]] = {"default": {}, "ixa": {}, "ixb": {"efRuntime": 500}, "ixc": {"M": 32, "efConstruction": 400, "efRuntime": 500}}
+VECTOR_KEY_ENDING_RE = re.compile(r"-(ix[a-z0-9]+)$")
+LIVE_GRAPH_KEY = "enceladus"
+LIVE_VECTOR_SET = "default"       # the lead's word changes this line (and the way back changes it again)
+VECTOR_OPTION_KEYS = ("dimension", "similarityFunction", "M", "efConstruction", "efRuntime")
+
+
+KEY_RUN_TS_RE = re.compile(r"(?<![0-9A-Za-z])(\d{8}T\d{6}Z)(?![0-9A-Za-z])")
+
+
+def run_ts_from_key(graph: str) -> str:
+    """The export run a rehearsal key was loaded from, when the key NAMES it (rehearsal-20261226T043847Z-ixb): read-compare then takes the export vectors of
+    vector_top_k and pair_set_exact from that run, not from the latest one. No workflow input is needed (the workflow refuses run_ts for read-compare)."""
+    m = KEY_RUN_TS_RE.search(graph)
+    return m.group(1) if m else ""
+
+
+class VectorSetRefused(Exception):
+    """A key ending -ix<word> that names no set: nothing is read or written."""
+
+
+def vector_set_for_key(graph: str) -> Tuple[str, Dict[str, int]]:
+    m = VECTOR_KEY_ENDING_RE.search(graph)
+    if m:
+        if m.group(1) not in VECTOR_SETS:
+            raise VectorSetRefused(f"the key ending -{m.group(1)} names no vector option set (known: {', '.join(sorted(k for k in VECTOR_SETS if k.startswith('ix')))})")
+        return m.group(1), dict(VECTOR_SETS[m.group(1)])
+    name = LIVE_VECTOR_SET if graph == LIVE_GRAPH_KEY else "default"
+    return name, dict(VECTOR_SETS[name])
+
+
+def vector_options_clause(dim: int, options: Dict[str, int]) -> str:
+    extra = "".join(f", {k}: {int(v)}" for k, v in options.items())
+    return f"OPTIONS {{dimension: {int(dim)}, similarityFunction: 'cosine'{extra}}}"
+
+
+def engine_vector_options(row: Optional[Dict[str, Any]], prop: str) -> Optional[Dict[str, Any]]:
+    """The options the ENGINE reports for the vector index of this property (db.indexes() row, `options` by property or flat, a map or its JSON text);
+    only the known option names, matched without regard to case. None when the engine reports none."""
+    if not row:
+        return None
+    opts = row.get("options")
+    if isinstance(opts, str):
+        try:
+            opts = json.loads(opts)
+        except ValueError:
+            return None
+    if isinstance(opts, dict) and isinstance(opts.get(prop), dict):
+        opts = opts[prop]
+    if not isinstance(opts, dict):
+        return None
+    lowered = {str(k).lower(): v for k, v in opts.items()}
+    out = {k: lowered[k.lower()] for k in VECTOR_OPTION_KEYS if k.lower() in lowered}
+    return out or None
+
+
+def vector_options_differ(reported: Optional[Dict[str, Any]], options: Dict[str, int]) -> List[str]:
+    """The option names whose reported value is not the wanted one (wanted = the engine defaults overlaid with the set's own). Nothing reported = all differ."""
+    wanted = {**VECTOR_DEFAULT_OPTIONS, **options}
+    if reported is None:
+        return sorted(wanted)
+    # an option the engine does not report is only a difference when the set asked for it by name: a default is never rebuilt on a missing word
+    return sorted(k for k, v in wanted.items() if (reported.get(k) != v if k in reported else k in options))
+
+
+VECTOR_DROP_CANDIDATES = ("DROP VECTOR INDEX FOR (n:{label}) ON (n.{prop})", "DROP INDEX FOR (n:{label}) ON (n.{prop})", "DROP INDEX ON :{label}({prop})")
+
+
+def drop_vector_index(fn: "GraphFunction", label: str, prop: str) -> Dict[str, Any]:
+    """Drop one vector index with the first statement the engine accepts (the drop is not documented for vector indexes: every candidate tried is
+    named with the engine's word, and the index must be gone from db.indexes() afterwards)."""
+    tried: List[Dict[str, str]] = []
+    for form in VECTOR_DROP_CANDIDATES:
+        text = form.format(label=_ident(label) if "{label}" in form and "FOR" in form else label, prop=_ident(prop) if "FOR" in form else prop)
+        try:
+            fn.query(text)
+        except Exception as exc:  # noqa: BLE001
+            tried.append({"statement": text, "error": str(exc)[:200]})
+            continue
+        gone = _vector_row(fn.query("CALL db.indexes()"), label, prop) is None
+        tried.append({"statement": text, "accepted": True, "gone": gone})
+        if gone:
+            return {"statement": text, "gone": True, "tried": tried}
+    return {"statement": None, "gone": False, "tried": tried}
+
+
+DRP_LABEL = "DrpT"
+
+
+def vector_index_drop_checks(fn: "GraphFunction", wait_s: Optional[float] = None, sleep: Callable[[float], None] = time.sleep,
+                             clock: Callable[[], float] = time.monotonic) -> List[Dict[str, Any]]:
+    """ENC-TSK-T87-1F, on the scratch key only: create a 4-dimension vector index WITH options, read the options the engine reports, drop it with the
+    statement the engine accepts, prove it gone, create it again with other options and read them again (the rebuild the live key would go through)."""
+    def run() -> List[Dict[str, Any]]:
+        fn.query(f"CREATE (:{DRP_LABEL} {{record_id: 'D1', embedding: vecf32([0.5, 0.25, 0.125, 1.0])}})")
+
+        def build(opts: Dict[str, int]) -> Optional[Dict[str, Any]]:
+            fn.query(f"CREATE VECTOR INDEX FOR (n:{DRP_LABEL}) ON (n.embedding) " + vector_options_clause(4, opts))
+
+            def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                r = _vector_row(rows, DRP_LABEL, "embedding")
+                return [] if r is not None and str(r.get("status", "")).upper() == "OPERATIONAL" else [{"label": DRP_LABEL, "status": _status_text(r)}]
+
+            rows, pending, waited = wait_until_operational(fn, not_ready, INDEX_WAIT_S if wait_s is None else wait_s, sleep=sleep, clock=clock)
+            if pending:
+                raise RuntimeError(f"index not operational: {pending}")
+            return engine_vector_options(_vector_row(rows, DRP_LABEL, "embedding"), "embedding")
+
+        first = build({"efRuntime": 77})
+        dropped = drop_vector_index(fn, DRP_LABEL, "embedding")
+        second = build({"M": 24, "efConstruction": 300, "efRuntime": 55}) if dropped["gone"] else None
+        return [{"first_reported": first, "drop": dropped, "second_reported": second}]
+
+    def expect(rows: List[Dict[str, Any]]) -> bool:
+        r = rows[0]
+        return bool(r["first_reported"] and r["first_reported"].get("efRuntime") == 77 and r["drop"]["gone"] and r["second_reported"]
+                    and r["second_reported"].get("M") == 24 and r["second_reported"].get("efConstruction") == 300 and r["second_reported"].get("efRuntime") == 55)
+
+    return [_check("vector_index_options_and_drop", "CREATE VECTOR INDEX ... OPTIONS {M, efConstruction, efRuntime}; DROP; CREATE", run, expect, required=False)]
+
+
 def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, str, int]]] = None,
                           wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
-                          clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+                          clock: Callable[[], float] = time.monotonic, set_name: str = "default", options: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """Idempotent: create each cosine vector index, report created / already_existed / error per label, then read the engine's list
-    until every wanted index is OPERATIONAL (an index still under construction answers a search with no hits and no error)."""
+    until every wanted index is OPERATIONAL (an index still under construction answers a search with no hits and no error). ENC-TSK-T87-1F: the
+    options of the named set (none for default and ixa) are part of the CREATE, and the evidence names the options the ENGINE reports per label."""
     spec = spec if spec is not None else derived_index_spec()
+    options = dict(options or {})
     results: List[Dict[str, Any]] = []
     for label, prop, dim in spec:
-        cypher = (f"CREATE VECTOR INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)}) "
-                  f"OPTIONS {{dimension: {int(dim)}, similarityFunction: 'cosine'}}")
+        cypher = (f"CREATE VECTOR INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)}) " + vector_options_clause(dim, options))
         row: Dict[str, Any] = {"label": label, "property": prop, "dimension": dim, "similarity": "cosine"}
         try:
             fn.query(cypher)
@@ -2393,7 +2524,8 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
                 row["error"] = msg[:300]
         results.append(row)
     evidence: Dict[str, Any] = {"command": "ensure-vector-indexes", "graph": fn.graph, "indexes": results,
-                                "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS"}
+                                "derived_from": "graph_repo.VECTOR_INDEXES and embedding.EMBEDDING_DIMENSIONS",
+                                "vector_set": {"name": set_name, "asked": {**VECTOR_DEFAULT_OPTIONS, **options} if options else "engine defaults (nothing asked)"}}
 
     def not_ready(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out = []
@@ -2411,8 +2543,16 @@ def ensure_vector_indexes(fn: "GraphFunction", spec: Optional[List[Tuple[str, st
     except Exception as exc:  # noqa: BLE001 - without the list nothing can be proven ready
         evidence["engine_index_list"] = f"unavailable: {str(exc)[:150]}"
         evidence["not_operational_after_wait"] = [{"label": l, "property": p, "status": "(the list could not be read)"} for l, p, _d in spec]
+    # the options the ENGINE reports, per label, beside what was asked
+    reported: Dict[str, Any] = {}
+    if isinstance(evidence.get("engine_index_list"), list):
+        for label, prop, _dim in spec:
+            reported[label] = engine_vector_options(_vector_row(evidence["engine_index_list"], label, prop), prop)
+    evidence["engine_reported_options"] = reported
+    mismatch = {l: vector_options_differ(r, options) for l, r in reported.items() if options and vector_options_differ(r, options)}
+    evidence["options_mismatch"] = mismatch
     evidence["passed"] = (bool(results) and all(r["outcome"] in ("created", "already_existed") for r in results)
-                          and not evidence["not_operational_after_wait"])
+                          and not evidence["not_operational_after_wait"] and not mismatch)
     return evidence
 
 
@@ -4248,9 +4388,72 @@ def _timed_lookup(fn: "GraphFunction", label: str, prop: str, value: Any, repeat
     return {"cypher": cypher, "ms_each": times, "ms_min": min(times), "ms_median": sorted(times)[len(times) // 2]}
 
 
+def vector_option_section(fn: "GraphFunction", set_name: str, options: Dict[str, int], apply: bool, wait_s: float = INDEX_WAIT_S,
+                          sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                          spec: Optional[List[Tuple[str, str, int]]] = None) -> Dict[str, Any]:
+    """ENC-TSK-T87-1F, the live key's path: the options the ENGINE reports for each vector index against the named set of this key. A dry run reports
+    only. With apply, an index whose reported options differ is dropped, created again with the set's options, waited for until OPERATIONAL, and
+    read again. An index that does not exist, or whose options the engine does not report, is never touched. The way back is the same command with the
+    set changed back to default (LIVE_VECTOR_SET). While an index is rebuilt a vector search on this key answers nothing."""
+    spec = spec if spec is not None else derived_index_spec()
+    rows = fn.query("CALL db.indexes()")
+    items: List[Dict[str, Any]] = []
+    todo: List[Tuple[str, str, int]] = []
+    for label, prop, dim in spec:
+        row = _vector_row(rows, label, prop)
+        reported = engine_vector_options(row, prop)
+        if row is None:
+            item = {"label": label, "reported": None, "action": "no such index: ensure-vector-indexes creates it"}
+        elif reported is None:
+            item = {"label": label, "reported": None, "action": "the engine reports no options: not touched"}
+        else:
+            diff = vector_options_differ(reported, options)
+            item = {"label": label, "reported": reported, "differs": diff, "action": ("would rebuild" if diff else "as wanted")}
+            if diff:
+                todo.append((label, prop, dim))
+        items.append(item)
+    out: Dict[str, Any] = {"set": set_name, "asked": {**VECTOR_DEFAULT_OPTIONS, **options}, "indexes": items, "rebuild_needed": [t[0] for t in todo]}
+    if not apply or not todo:
+        out["applied"] = False
+        return out
+    out["applied"] = True
+    results: List[Dict[str, Any]] = []
+    for label, prop, dim in todo:
+        res: Dict[str, Any] = {"label": label}
+        drop = drop_vector_index(fn, label, prop)
+        res["drop"] = drop
+        if drop["gone"]:
+            try:
+                fn.query(f"CREATE VECTOR INDEX FOR (n:{_ident(label)}) ON (n.{_ident(prop)}) " + vector_options_clause(dim, options))
+                res["created"] = True
+            except Exception as exc:  # noqa: BLE001
+                res["created"] = False
+                res["error"] = str(exc)[:300]
+        results.append(res)
+    wanted = [(t[0], t[1]) for t in todo]
+
+    def not_ready(rs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        bad = []
+        for label, prop in wanted:
+            r = _vector_row(rs, label, prop)
+            if r is None or str(r.get("status", "")).upper() != "OPERATIONAL":
+                bad.append({"label": label, "status": _status_text(r)})
+        return bad
+
+    after_rows, pending, waited = wait_until_operational(fn, not_ready, wait_s, sleep=sleep, clock=clock)
+    out["wait"] = waited
+    out["not_operational_after_wait"] = pending
+    for res, (label, prop, _d) in zip(results, todo):
+        res["reported_after"] = engine_vector_options(_vector_row(after_rows, label, prop), prop)
+        res["differs_after"] = vector_options_differ(res["reported_after"], options)
+    out["rebuilt"] = results
+    out["ok"] = (not pending and all(r.get("created") and not r["differs_after"] for r in results))
+    return out
+
+
 def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_summary: Optional[Dict[str, Any]] = None,
                    apply: bool = False, wait_s: float = INDEX_WAIT_S, sleep: Callable[[float], None] = time.sleep,
-                   clock: Callable[[], float] = time.monotonic) -> Dict[str, Any]:
+                   clock: Callable[[], float] = time.monotonic, vector_set: Optional[Tuple[str, Dict[str, int]]] = None) -> Dict[str, Any]:
     """Dry run (default) lists what would be created and what exists. --apply creates what is missing (idempotent: an index that
     exists is not an error), waits until every wanted index is OPERATIONAL, and reads CALL db.indexes() as proof. A MATCH by key is
     timed before and after, when the graph holds data.
@@ -4283,6 +4486,11 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
         ev["timing_before"] = None
     missing = [k for k in sorted(wanted) if _covers(before_rows, k[0], k[1]) is None]
     ev["missing_before"] = [{"label": k[0], "property": k[1]} for k in missing]
+    if vector_set is not None:
+        try:
+            ev["vector"] = vector_option_section(fn, vector_set[0], vector_set[1], False)
+        except Exception as exc:  # noqa: BLE001 - the report of a dry run never fails the command
+            ev["vector"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
     if not apply:
         ev["passed"] = None  # a dry run reports
         return ev
@@ -4316,6 +4524,14 @@ def ensure_indexes(fn: "GraphFunction", shapes: List[Dict[str, Any]], source_sum
     if probe_key:
         ev["timing_after"] = {"key": list(probe_key), **_timed_lookup(fn, probe_key[0], probe_key[1], probe_value)}
     ev["passed"] = (not pending and all(r["outcome"] in ("created", "already_existed") for r in results) and bool(wanted))
+    if vector_set is not None:      # ENC-TSK-T87-1F: last, because an ordinary index on a label can set its vector row back under construction
+        try:
+            ev["vector"] = vector_option_section(fn, vector_set[0], vector_set[1], True)
+            if ev["vector"].get("applied") and not ev["vector"].get("ok"):
+                ev["passed"] = False
+        except Exception as exc:  # noqa: BLE001
+            ev["vector"] = {"error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+            ev["passed"] = False
     return ev
 
 
@@ -4936,6 +5152,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.choices["export-load"].add_argument("--prefix", default="neo4j-backups/gamma/")
     sub.choices["export-load"].add_argument("--dry-run", action="store_true")
     sub.choices["export-load"].add_argument("--run-ts", default="", help="load this stored run (YYYYMMDDTHHMMSSZ) instead of the latest one")
+    sub.choices["read-compare"].add_argument("--run-ts", default="", help="ENC-TSK-T87-1F: take the export vectors of vector_top_k and pair_set_exact from this stored run (YYYYMMDDTHHMMSSZ) "
+                                             "instead of the latest one: a rehearsal key loaded from that run is judged against the same vectors")
     sub.choices["export-load"].add_argument("--vectors", default="", choices=["", "vecf32", "plain", "skip"],
                                             help="what to do with embedding-like properties; required when present")
     a = p.parse_args(argv)
@@ -4960,6 +5178,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif a.cmd == "probe":
             evidence = probe(fn, run_id)
         elif a.cmd == "ensure-indexes":
+            try:
+                vset = vector_set_for_key(a.graph)
+            except VectorSetRefused as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 2
             fn.health()
             golden = os.path.join(os.path.dirname(os.path.abspath(__file__)), GOLDEN_REL)
             summary = None
@@ -4967,7 +5190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 import boto3
 
                 summary = read_source_schema(boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", "gamma")
-            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply)
+            evidence = ensure_indexes(fn, load_shapes(golden), summary, apply=a.apply, vector_set=vset)
             evidence["run_id"] = run_id
         elif a.cmd == "repair-from-export":
             if a.apply:
@@ -4996,8 +5219,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             evidence = compare_graphs(fn, boto3.client("s3"), a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
                                       run_ts=a.run_ts)
         elif a.cmd == "ensure-vector-indexes":
+            try:
+                set_name, set_options = vector_set_for_key(a.graph)
+            except VectorSetRefused as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 2
             fn.health()
-            evidence = ensure_vector_indexes(fn)
+            evidence = ensure_vector_indexes(fn, set_name=set_name, options=set_options)
             evidence["run_id"] = run_id
         elif a.cmd == "statement-run":
             fn.health()
@@ -5007,12 +5235,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             import boto3
 
             s3c = boto3.client("s3")
+            export_run_ts = a.run_ts or run_ts_from_key(a.graph)      # ENC-TSK-T87-1F
             evidence = read_compare(fn, s3c, a.bucket, a.prefix, run_id)
+            evidence["export_run_for_vectors"] = export_run_ts or "latest"
             evidence["early_comparison_emit"] = early_comparison_emit(a.cmd, run_id, evidence, a.evidence_log_group or None, a.evidence_stream or None, a.evidence_sink, fn)
             read_cache: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
                 read_cache["Task"] = read_label_nodes(fn, "Task", "enceladus")        # read once, used by vector_top_k and by the pair set below
-                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus"),
+                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus", export_run_ts),
                                                                  nodes_read=read_cache["Task"])
             except Exception as exc:  # noqa: BLE001
                 evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
@@ -5020,7 +5250,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:  # ENC-TSK-T87-0U: the exact pair set of every label against the reader's own pairs and the export's; informative, own budget
                 evidence["pair_set_exact"] = pair_set_evidence(
                     fn, "enceladus", fn_nodes=read_cache,
-                    export_nodes=export_label_nodes(s3c, a.bucket, a.prefix.rstrip("/") + "/", list(_dedup_module().DEFAULT_LABEL_VECTOR_INDEXES)))
+                    export_nodes=export_label_nodes(s3c, a.bucket, a.prefix.rstrip("/") + "/", list(_dedup_module().DEFAULT_LABEL_VECTOR_INDEXES), export_run_ts))
             except Exception as exc:  # noqa: BLE001
                 evidence["pair_set_exact"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             try:  # ENC-TSK-T87-0S: the largest real answer of the reader's chunked node read; informative, read only
