@@ -913,6 +913,67 @@ def _keyword_reference(driver, database, run_ts, now=None):
             "top": KEYWORD_ASKED, "anchors": anchors}
 
 
+# ---------------------------------------------------------------------------
+# Vector reference (ENC-TSK-T87-1H, for ENC-TSK-T87-0Q criterion 3): Neo4j's OWN vector index top 25 for a fixed sample, written beside the export as
+# vector-reference.json and listed in manifest.files as vector_reference. Same guards as the keyword reference (gamma, Neo4j primary export only; a
+# failure is logged and never stops the export). The sample is a simple rule the plane and the seam can repeat, and the queried ids are stored in the
+# file, so a reader takes the ids from the file and never has to repeat the rule: the first VECTOR_REF_POOL record ids, ordered by sha1 of the id, of the live
+# nodes (no superseded_by) of VECTOR_REF_LABEL in VECTOR_REF_PROJECT that have an embedding: the pool vector_top_k draws its full, partial and none classes
+# from. Per node: the index is asked for VECTOR_REF_ASKED (145) candidates, the filters of the reader are applied (other node, same project, not superseded),
+# and the nearest VECTOR_REF_K (25) are kept, as record_id, score and updated_at: the shape vector_top_k asks the FalkorDB index. Never a vector. A transaction timeout per query, a total budget, no retry.
+# ---------------------------------------------------------------------------
+
+VECTOR_REF_LABEL = "Task"
+VECTOR_REF_PROJECT = "enceladus"
+VECTOR_REF_POOL = 150
+VECTOR_REF_ASKED = 145     # candidates asked of the index (VECTOR_TOPK_FETCH of the plane: the function engine's shape), filtered afterwards
+VECTOR_REF_K = 25          # kept after the filters: the nearest 25 others
+VECTOR_REF_BUDGET_S = 60
+VECTOR_REF_CALL_TIMEOUT_S = 5
+VECTOR_REF_IDS_STATEMENT = ("MATCH (n:`%s`) WHERE n.project_id = $pid AND n.superseded_by IS NULL AND n.embedding IS NOT NULL RETURN n.record_id AS rid" % VECTOR_REF_LABEL)
+VECTOR_REF_INDEX_STATEMENT = ("SHOW VECTOR INDEXES YIELD name, labelsOrTypes, properties, options WHERE labelsOrTypes = ['%s'] AND properties = ['embedding'] "
+                              "RETURN name, options" % VECTOR_REF_LABEL)
+VECTOR_REF_QUERY_STATEMENT = ("MATCH (n:`%s` {record_id: $rid, project_id: $pid}) CALL db.index.vector.queryNodes($index, $asked, n.embedding) YIELD node AS m, score "
+                              "WHERE m.record_id <> n.record_id AND m.project_id = $pid AND m.superseded_by IS NULL "
+                              "RETURN m.record_id AS rid, score, m.updated_at AS updated_at ORDER BY score DESC LIMIT $k" % VECTOR_REF_LABEL)
+
+
+def _vector_ref_pool(ids):
+    """The fixed sample: the first VECTOR_REF_POOL distinct ids ordered by the sha1 of the id."""
+    return sorted({str(i) for i in ids if i}, key=lambda r: hashlib.sha1(r.encode()).hexdigest())[:VECTOR_REF_POOL]
+
+
+def _vector_reference(driver, database, run_ts, now=None):
+    session_kwargs = {"database": database} if database else {}
+    began = _now()
+    nodes = {}
+    with driver.session(**session_kwargs) as session:
+        def read(text, **params):
+            return [dict(rec) for rec in session.run(_timed_query(text, VECTOR_REF_CALL_TIMEOUT_S), **params)]
+
+        idx = read(VECTOR_REF_INDEX_STATEMENT)
+        if not idx:
+            raise RuntimeError("no vector index on %s.embedding" % VECTOR_REF_LABEL)
+        index_name, options = idx[0]["name"], idx[0].get("options")
+        pool = _vector_ref_pool(r["rid"] for r in read(VECTOR_REF_IDS_STATEMENT, pid=VECTOR_REF_PROJECT))
+        for rid in pool:
+            entry = {"results": []}
+            if _now() - began > VECTOR_REF_BUDGET_S:
+                entry["error"] = "not read: time"
+            else:
+                try:
+                    hits = read(VECTOR_REF_QUERY_STATEMENT, rid=rid, pid=VECTOR_REF_PROJECT, index=index_name, asked=VECTOR_REF_ASKED, k=VECTOR_REF_K)
+                    entry["results"] = [{"record_id": h["rid"], "score": float(h["score"]),
+                                         "updated_at": None if h.get("updated_at") is None else str(h["updated_at"])} for h in hits]
+                except Exception as exc:  # noqa: BLE001
+                    entry["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
+            nodes[rid] = entry
+    return {"export_run_ts": run_ts, "as_of": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"), "label": VECTOR_REF_LABEL,
+            "project_id": VECTOR_REF_PROJECT, "index": index_name, "index_options": options, "asked": VECTOR_REF_ASKED, "kept": VECTOR_REF_K, "k": VECTOR_REF_K, "pool": VECTOR_REF_POOL,
+            "sample_rule": "the first %d record ids ordered by sha1 of the id among the live %s nodes of project %s that have an embedding" % (VECTOR_REF_POOL, VECTOR_REF_LABEL, VECTOR_REF_PROJECT),
+            "queried_ids": list(nodes), "nodes": nodes}
+
+
 def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
     """The node and relationship files of one attempt. With the engine at neo4j this is the code that always ran, in the same order and
     with the same stage names; with FalkorDB it also reads the counts before and after and returns the consistency verdict."""
@@ -1012,6 +1073,11 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
             files["keyword_reference"] = _put_json(s3, bucket, run_prefix + "keyword-reference.json", _keyword_reference(driver, database, run_ts))
         except Exception as exc:  # noqa: BLE001 - never stops the export; the manifest then lists no such file
             logger.warning("[WARN] keyword reference not written: %s: %s", type(exc).__name__, str(exc)[:200])
+        try:
+            stage.set("vector_reference")
+            files["vector_reference"] = _put_json(s3, bucket, run_prefix + "vector-reference.json", _vector_reference(driver, database, run_ts))
+        except Exception as exc:  # noqa: BLE001 - never stops the export; the manifest then lists no such file
+            logger.warning("[WARN] vector reference not written: %s: %s", type(exc).__name__, str(exc)[:200])
 
     stage.set("manifest")
     finished = datetime.now(timezone.utc)

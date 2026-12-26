@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.72",
+  "version": "2026-12-24.73",
   "updated_at": "2026-12-26T05:30:00Z",
-  "last_change_summary": "ENC-TSK-U45-0B (ENC-ISS-990): new entity feed_publisher.sweep_snapshot (per-project tracker and document snapshots, format v2, stored document position); feed_publisher now publishes the status superseded for tasks and issues instead of open.",
+  "last_change_summary": "ENC-TSK-T87-1H (ENC-PLN-111 W2.5, for ENC-TSK-T87-0Q criterion 3): in the same gamma-only, Neo4j-primary-only step as keyword-reference.json, the neo4j_backup export writes vector-reference.json in the run prefix, listed in manifest.files as vector_reference with its sha256: Neo4j's own vector index nearest 25 (db.index.vector.queryNodes asked for 145 candidates, then the Neo4j reader's filters, ORDER BY score DESC, LIMIT 25: the shape vector_top_k asks the FalkorDB index; both numbers, asked 145 and kept 25, are in the file) as record_id, score and updated_at for a fixed sample of Task nodes (the first 150 live record ids of project enceladus with an embedding, ordered by sha1 of the id), plus the index name and options, k, as_of and the queried ids. No vector is written. A transaction timeout of 5 seconds per query, a 60 second total budget, no retry; nodes not reached are marked not read: time; a failure is logged and never stops the export and leaves no manifest entry. On any other environment and on a FalkorDB export nothing is asked or written.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13581,6 +13581,11 @@
       "version": "2026-12-24.71",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1G (ENC-PLN-111 W2.5): on the function-backed engine only, the seed statement of the giant-component sample in graph_query_api (_laplacian_giant_component_sample) names the relationship and counts it (MATCH (n)-[r]-(m) ... count(r)), because FalkorDB does not multiply parallel edges when the relationship is not named in the pattern and Neo4j does; the text lives in falkordb_forms.LAPLACIAN_SEED_CYPHER and equals the form the plane's read comparison uses for R05. The Neo4j statement is byte for byte unchanged. The other counts in the readers either name the relationship (the anchor degree, the relationship total) or are existence checks (isolated nodes) or DISTINCT reads (the hop), which the limitation does not touch."
+    },
+    {
+      "version": "2026-12-24.73",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1H (ENC-PLN-111 W2.5, for ENC-TSK-T87-0Q criterion 3): in the same gamma-only, Neo4j-primary-only step as keyword-reference.json, the neo4j_backup export writes vector-reference.json in the run prefix, listed in manifest.files as vector_reference with its sha256: Neo4j's own vector index nearest 25 (db.index.vector.queryNodes asked for 145 candidates, then the Neo4j reader's filters, ORDER BY score DESC, LIMIT 25: the shape vector_top_k asks the FalkorDB index; both numbers, asked 145 and kept 25, are in the file) as record_id, score and updated_at for a fixed sample of Task nodes (the first 150 live record ids of project enceladus with an embedding, ordered by sha1 of the id), plus the index name and options, k, as_of and the queried ids. No vector is written. A transaction timeout of 5 seconds per query, a 60 second total budget, no retry; nodes not reached are marked not read: time; a failure is logged and never stops the export and leaves no manifest entry. On any other environment and on a FalkorDB export nothing is asked or written."
     }
   ]
 }
