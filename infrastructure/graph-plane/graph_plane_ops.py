@@ -3204,13 +3204,15 @@ def compare_graphs(fn: "GraphFunction", s3: Any, bucket: str, prefix: str, run_i
 # Failures are failures: the thresholds are fixed here and are never an argument.
 #   1 hot-path query set: ids AND order equal to the reference computed from the export
 #   2 vector top 10 of the 40 anchors (DOC-C4F5107E1651) against exact cosine over the export's vectors: mean overlap >= 0.9
-#   3 keyword top 20 against the stored Neo4j lists of a nightly digest: mean overlap >= 0.8, over records present and unchanged in the export only
+#   3 keyword top 20 against keyword-reference.json (Neo4j's native fulltext lists, written beside the export): mean overlap >= 0.8, over records present and
+#     unchanged in the export only, with at least V2_KEYWORD_MIN_ANCHORS anchors comparable
 #   4 shortest paths of length 1 to 3 in both statement forms (the Neo4j form and the WITH-bound form), with timings per statement
 #   5 edge-list export: its number of edges equals the relationships of the export; ranking never reads it
 # ------------------------------------------------------------------------------------------------
 LIVE_GRAPH_KEYS = ("enceladus",)  # the dual-write key (GRAPH_DUAL_WRITE_GRAPH on gamma); every other key is a rehearsal or scratch key
 V2_VECTOR_TOP, V2_VECTOR_MIN = 10, 0.9
 V2_KEYWORD_TOP, V2_KEYWORD_MIN = 20, 0.8
+V2_KEYWORD_MIN_ANCHORS, V2_KEYWORD_MIN_KEPT = 32, 10   # fewer comparable records is 'too few comparable records', not a quality verdict
 V2_PATH_LENGTHS = (1, 2, 3)
 V2_PATH_PAIRS_PER_LENGTH = 10
 V2_ANCHORS = ("MOD-TSK-122 DVP-TSK-671 INT-TSK-388 ENC-TSK-Q15 ENC-TSK-D32 ENC-TSK-009 ENC-TSK-546 ENC-TSK-Q14-0A "
@@ -3339,29 +3341,49 @@ def hot_path_set_check(fn: Optional["GraphFunction"], graph: Any, falkordb_docs:
         proof = {"proven": bool(rows) and not wrong and not stale, "digest": neo4j_meta or {}, "statements": rows, "differing": wrong,
                  "not_comparable_text_or_missing": stale,
                  "note": "the digest is of one night and the export of one run; a record written between them can show as a difference"}
+    agrees = bool(covered) and not bad
+    status = "passed" if agrees and proof["proven"] else ("agrees, evaluator not proven here" if agrees else "differs")
     return {"statement_ids": ids, "covered": covered, "not_covered": not_covered, "covers": f"{len(covered)} of {len(ids)}", "statements": per,
-            "differing": bad, "evaluator_ms": ref_ms, "evaluator_proof": proof, "passed": bool(covered) and not bad}
+            "differing": bad, "evaluator_ms": ref_ms, "evaluator_proof": proof, "hot_path_status": status,
+            "note": ("passed means: nothing differs AND the evaluator proved itself in THIS run against the Neo4j digest. On an older export no digest of "
+                     "that night exists, so the status stays 'agrees, evaluator not proven here' and passed is false by itself; the evidence of the "
+                     "proving run (tonight's final export, same night as the digest) is what the older results cite."),
+            "passed": status == "passed"}
 
 
 # --- 2 vector top 10 -------------------------------------------------------------------------------------------------------------
-def _cosine(a: List[float], b: List[float]) -> float:
+def _unit_vectors(model: Dict[str, Any], label: str, dim: int) -> Dict[str, Any]:
+    """Every vector of the label as a unit vector in a compact double array, each norm computed once (cached on the model)."""
     import math
+    from array import array
 
-    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
-    return (sum(x * y for x, y in zip(a, b)) / (na * nb)) if na and nb else 0.0
+    cache = model.setdefault("_unit_vectors", {})
+    if (label, dim) not in cache:
+        out: Dict[str, Any] = {}
+        for key, n in model["nodes"].items():
+            v = n["props"].get("embedding")
+            if label in n["labels"] and _is_vector(v) and len(v) == dim:
+                norm = math.sqrt(sum(x * x for x in v))
+                if norm:
+                    out[key] = array("d", [x / norm for x in v])
+        cache[(label, dim)] = out
+    return cache[(label, dim)]
 
 
 def exact_vector_top(model: Dict[str, Any], anchor: str, label: str, k: int) -> List[str]:
     """The k nearest by exact cosine among the export's nodes of the same label, the anchor removed, ties by record id."""
+    import heapq
+    from operator import mul
+
     vec = (model["nodes"][anchor]["props"]).get("embedding")
     if not _is_vector(vec):
         return []
-    scored = []
-    for key, n in model["nodes"].items():
-        v = n["props"].get("embedding")
-        if key != anchor and label in n["labels"] and _is_vector(v) and len(v) == len(vec):
-            scored.append((-_cosine(vec, v), key))
-    return [key for _s, key in sorted(scored)[:k]]
+    units = _unit_vectors(model, label, len(vec))
+    u = units.get(anchor)
+    if u is None:
+        return []
+    scored = ((-sum(map(mul, u, w)), key) for key, w in units.items() if key != anchor)
+    return [key for _s, key in heapq.nsmallest(k, scored)]
 
 
 def vector_top_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[str], index_labels: List[str]) -> Dict[str, Any]:
@@ -3482,12 +3504,16 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
         per[a] = {"overlap": (len(set(ours) & set(keep)) / len(keep)) if keep else None, "reference_kept": len(keep)}
     vals = [v["overlap"] for v in per.values() if v["overlap"] is not None]
     mean = sum(vals) / len(vals) if vals else None
-    return {"reference_found": True, "where": where, "reference_as_of": as_of or None, "index": reference.get("index"), "top": V2_KEYWORD_TOP,
+    comparable = sum(1 for v in per.values() if v["overlap"] is not None and v["reference_kept"] >= V2_KEYWORD_MIN_KEPT)
+    enough = comparable >= V2_KEYWORD_MIN_ANCHORS
+    return {"reference_found": True, "where": where, "comparable_anchors": comparable, "required_comparable_anchors": V2_KEYWORD_MIN_ANCHORS,
+            "required_kept_records_per_anchor": V2_KEYWORD_MIN_KEPT,
+            **({} if enough else {"reason": "too few comparable records"}), "reference_as_of": as_of or None, "index": reference.get("index"), "top": V2_KEYWORD_TOP,
             "threshold_mean_overlap": V2_KEYWORD_MIN, "anchors_scored": len(vals), "anchors_dropped": len(dropped_anchors), "dropped_anchors": dropped_anchors,
             "records_dropped": dropped_records, "reference_records_total": ref_total,
             "unchanged_check": "updated_at equal in the reference and the export" if not weak else
             f"weak for {weak} record(s): the reference has no updated_at there, so 'not updated after as_of' was used",
-            "mean_overlap": round(mean, 4) if mean is not None else None, "per_anchor": per, "passed": bool(vals) and mean >= V2_KEYWORD_MIN}
+            "mean_overlap": round(mean, 4) if mean is not None else None, "per_anchor": per, "passed": enough and mean >= V2_KEYWORD_MIN}
 
 
 # --- 4 shortest paths of length 1 to 3 in both forms -----------------------------------------------------------------------------
@@ -3569,7 +3595,7 @@ def shortest_paths_check(fn: "GraphFunction", model: Dict[str, Any], anchors: Li
     # to Neo4j only. A form production sends must answer every pair right (a refusal is a failure); a form it does not send is recorded, not decided on.
     result["production_sends_to_falkordb"] = {"with_bound_form": True, "neo4j_form": False,
                                               "source": "graph_query_api/lambda_function.py: the non-Neo4j branch of the path search and of the pathway walk"}
-    result["both_forms_ran_on_the_engine"] = True
+    result["both_forms_ran_on_the_engine"] = bool(total) and all(f["equal"] + f["different"] + f["rejected"] == total for f in result["forms"].values())
     sent_ok = all(result["forms"][f]["equal"] == total for f, sends in result["production_sends_to_falkordb"].items() if sends is True)
     result["passed"] = bool(total) and all(len(p) > 0 for p in pairs.values()) and sent_ok and not wrong
     result["neo4j_form_note"] = "refused by the engine" if nf["rejected"] == total else ("answers" if nf["rejected"] == 0 else "partly refused")
