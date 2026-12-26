@@ -4265,9 +4265,12 @@ Resources:
         Variables:
           TRACKER_TABLE: !Sub "devops-project-tracker${EnvironmentSuffix}"
           PROJECTS_TABLE: !Sub "projects${EnvironmentSuffix}"
-          CLOUDWATCH_NAMESPACE: Enceladus/ArcWalk
+          # ENC-TSK-U45-0A: gamma publishes apart, so the dashboard's Enceladus/ArcWalk is production's only.
+          CLOUDWATCH_NAMESPACE: !If [IsGamma, Enceladus/ArcWalkGamma, Enceladus/ArcWalk]
           DYNAMODB_REGION: !Ref "AWS::Region"
           PROJECT_ID: enceladus
+          # ENC-TSK-U45-0A: without this the gamma function asks for production's table name.
+          ARC_WALK_STATE_TABLE: !Sub "enceladus-feed-publish-state${EnvironmentSuffix}"
       Tags:
         - Key: Project
           Value: enceladus

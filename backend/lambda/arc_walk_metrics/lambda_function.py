@@ -33,11 +33,10 @@ Environment variables:
   PROJECT_ID           default: enceladus               (CloudWatch ProjectId dimension)
   ARC_WALK_STATE_TABLE default: enceladus-feed-publish-state (stream-less state table; one row)
   ARC_WALK_LEGACY_SCAN "1" = rollback: full tracker scan every run, no state read or written
-  ARC_WALK_RESEED_DAYS default: 7  (re-run the full scan this often to bound drift; 0 = never)
   ARC_WALK_SETTLE_SECONDS default: 120 (history newer than now-settle waits for the next run)
-  ARC_WALK_MAX_DELTA   default: 5000 (more changed records than this in one run -> reseed)
+  ARC_WALK_MAX_DELTA   default: 5000 (more changed records than this in one run -> the run fails)
 
-ENC-TSK-T76 (ENC-PLN-110 E-B3 part a) — BOUNDED READ.
+ENC-TSK-T76 (ENC-PLN-110 E-B3 part a) / ENC-TSK-U45-0A — BOUNDED READ.
 The hourly full-table scan is replaced by an incremental read. The three event counters
 (auto-advances by gate_class, opt-out latch events, opt-out clear events) are CUMULATIVE; the
 convergence backlog / gates-short / opt-out-latched-records are point-in-time STATE. A state row
@@ -48,14 +47,14 @@ convergence backlog / gates-short / opt-out-latched-records are point-in-time ST
   candidates         id -> [transition_type, project_id, status] of non-opted-out tasks that are a
                      mechanical gate short under EITHER deploy policy (distance is recomputed every
                      run with the CURRENT policy, so a policy change still moves the figure)
-SEED: if no state row exists (first run, or the weekly reseed is due) the run does ONE legacy scan,
-publishes exactly what the legacy path would, and writes the state row from that scan. History is
-counted up to the watermark (now - settle) only; entries newer than that are counted by the next
-incremental run, so nothing is dropped or double counted. Incremental run: Query type-updated-index
-for updated_at >= watermark per record type, BatchGetItem only those records, count history
-entries with watermark < ts <= new watermark, and refresh their opt-out / candidate membership.
-Any failure reading or writing state falls back to the legacy scan for that run (never publishes
-a zero or a partial figure).
+SEED: the function never creates the row. An operator writes it once from a point-in-time export
+of the tracker table (tools/arc_walk_seed.py, which counts with the functions in this module).
+Each run: Query type-updated-index for updated_at >= watermark per record type, BatchGetItem only
+those records, count history entries with watermark < ts <= new watermark, and refresh their
+opt-out / candidate membership.
+A missing row, too many changed records, or any read or write failure FAILS the run and publishes
+nothing. No path reads the whole table unless ARC_WALK_LEGACY_SCAN=1 is set by hand. A record
+deleted from the table stays in optout_ids / candidates until the row is seeded again.
 """
 
 from __future__ import annotations
@@ -547,41 +546,19 @@ def _legacy_aggregate(policy_for, upto: Optional[datetime] = None):
 
 
 def compute_agg(now: datetime, policy_for) -> Tuple[Dict[str, Any], str]:
-    """Return (aggregate, mode) where mode is legacy | seed | incremental."""
+    """Return (aggregate, mode) where mode is legacy | incremental. Raises instead of scanning."""
     if _legacy_mode():
         return _legacy_aggregate(policy_for)[1], "legacy"
-    settle = _env_int("ARC_WALK_SETTLE_SECONDS", 120)
-    watermark = now - timedelta(seconds=settle)
-    reseed_days = _env_int("ARC_WALK_RESEED_DAYS", 7)
-    try:
-        state = _read_state()
-        if state is not None and reseed_days > 0:
-            seeded = _parse_ts(state.get("seeded_at"))
-            if seeded is None or now - seeded >= timedelta(days=reseed_days):
-                state = None
-        if state is not None:
-            try:
-                keys = _changed_keys(state["watermark"], _env_int("ARC_WALK_MAX_DELTA", 5000))
-                recs = _deser_records(_batch_get(keys)) if keys else []
-            except OverflowError:
-                logger.warning("[INFO] arc-walk delta too large; reseeding")
-                state = None
-        if state is not None:
-            incremental_update(state, recs, watermark)
-            _write_state(state, now)
-            return _state_to_agg(state, policy_for, {"records_changed": len(recs)}), "incremental"
-    except Exception:  # noqa: BLE001
-        logger.warning("[ERROR] arc-walk state path failed; falling back to full scan this run",
-                       exc_info=True)
-        return _legacy_aggregate(policy_for)[1], "legacy"
-    # SEED (no state row, or the periodic reseed): one legacy scan, then persist state.
-    records, agg = _legacy_aggregate(policy_for, upto=watermark)
-    state = _build_state(records, agg, watermark, now)
-    try:
-        _write_state(state, now)
-    except Exception:  # noqa: BLE001
-        logger.warning("[ERROR] arc-walk seed state write failed; will reseed next run", exc_info=True)
-    return agg, "seed"
+    watermark = now - timedelta(seconds=_env_int("ARC_WALK_SETTLE_SECONDS", 120))
+    state = _read_state()
+    if state is None:
+        raise RuntimeError(
+            f"no usable state row {STATE_KEY} in {STATE_TABLE}; seed it (tools/arc_walk_seed.py)")
+    keys = _changed_keys(state["watermark"], _env_int("ARC_WALK_MAX_DELTA", 5000))
+    recs = _deser_records(_batch_get(keys)) if keys else []
+    incremental_update(state, recs, watermark)
+    _write_state(state, now)
+    return _state_to_agg(state, policy_for, {"records_changed": len(recs)}), "incremental"
 
 
 def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:  # noqa: ANN001
@@ -612,5 +589,5 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:  # noqa: ANN
             }),
         }
     except Exception as exc:  # noqa: BLE001
-        logger.error("[ERROR] arc-walk metrics failed: %s", exc, exc_info=True)
-        return {"statusCode": 500, "body": json.dumps({"success": False, "error": str(exc)})}
+        logger.error("[ERROR] arc-walk metrics failed, nothing published: %s", exc, exc_info=True)
+        raise
