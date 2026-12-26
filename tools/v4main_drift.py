@@ -11,8 +11,10 @@ leaves main one merge commit ahead of v4/main with nothing in it; counting that
 as drift would block gamma after every promote and make sync and promote PRs
 trigger each other forever.
 
-A path has drifted when main changed it since the merge-base AND it still
-differs at the v4/main commit (so a change already ported over is not drift).
+A path has drifted when main changed it since EVERY best merge base AND it
+still differs at the v4/main commit (so a change already ported over is not
+drift). Two syncs that each carried a different branch of main leave two best
+merge bases, and main has nothing to port that one of them already holds.
 
 Stdlib only; shells out to `git`. Needs full history.
 """
@@ -26,7 +28,11 @@ from typing import List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tools.promote_preflight import DEPLOYABLE_PATH_PREFIXES, run_git  # noqa: E402
+from tools.promote_preflight import (  # noqa: E402
+    DEPLOYABLE_PATH_PREFIXES,
+    merge_bases,
+    run_git,
+)
 
 
 def _git(args: List[str]) -> str:
@@ -44,9 +50,10 @@ def _changed(a: str, b: str) -> List[str]:
 
 
 def drifted_paths(main_ref: str, v4_ref: str) -> List[str]:
-    base = _git(["merge-base", main_ref, v4_ref]).strip()
-    differs_now = set(_changed(v4_ref, main_ref))
-    return sorted(p for p in _changed(base, main_ref) if p in differs_now)
+    drifted = set(_changed(v4_ref, main_ref))
+    for base in merge_bases(main_ref, v4_ref):
+        drifted &= set(_changed(base, main_ref))
+    return sorted(drifted)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
