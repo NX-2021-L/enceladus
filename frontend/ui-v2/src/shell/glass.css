@@ -194,14 +194,6 @@
     width: 1rem;
     height: 1rem;
   }
-  /* The component queue sizes every span in the cell for the thumb, the drawn box too; the outer one is enough. */
-  :root .ev2-table .ev2-table__cb {
-    min-width: 0;
-    min-height: 0;
-  }
-  :root .ev2-table .ev2-table__sel > span {
-    justify-content: flex-start;
-  }
   /* Small controls that sit outside the button component: the thumb gets 44px, the drawing stays where it was. */
   :root .ev2-header__actions > button:not([class]),
   :root .ev2-alert .ev2-alert__dismiss,
