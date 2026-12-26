@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.67",
-  "updated_at": "2026-12-26T02:10:10Z",
-  "last_change_summary": "ENC-TSK-V20: feed_query.status_normalization task_statuses and issue_statuses gain superseded (it was served as open on every feed route); feed_query.plan_scope gains attrs.superseded_at on task rows, plan scope only. No new read, no change to corpus or delta row attributes.",
+  "version": "2026-12-24.72",
+  "updated_at": "2026-12-26T05:30:00Z",
+  "last_change_summary": "ENC-TSK-U45-0B (ENC-ISS-990): new entity feed_publisher.sweep_snapshot (per-project tracker and document snapshots, format v2, stored document position); feed_publisher now publishes the status superseded for tasks and issues instead of open.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5400,6 +5400,23 @@
         "note_task_parent_is_not_plan_composition": {
           "type": "string",
           "definition": "tracker.task.parent is a same-record-type pointer (task -> task only, per plan-derived task hierarchy convention, ENC-FTR-040) and is NOT how a plan composes its objectives. Plan-to-task composition happens exclusively via objectives_set; task.parent only expresses task-to-task phase/step nesting within a plan capture, and is not enforced by the tracker API."
+        }
+      }
+    },
+    "feed_publisher.sweep_snapshot": {
+      "description": "Feed publisher scheduled sweep (FEED_INCREMENTAL): per-project snapshots in the content bucket under feed-snapshots/v1/, gzip with one JSON line for the header and one per item (format v2). Projects are read one at a time and each snapshot is saved as soon as the project is read, so a run that dies keeps its progress. The log line 'feed_publisher: sweep read tracker_records=N documents=M ...' counts what was read from DynamoDB. Task and issue status superseded is published as superseded.",
+      "fields": {
+        "full_read_at": {
+          "type": "number",
+          "definition": "Epoch seconds of the last full read behind the snapshot; older than FEED_FULL_REREAD_SECONDS forces a full read."
+        },
+        "saved_at": {
+          "type": "number",
+          "definition": "Epoch seconds the snapshot was written; older than the state row's last_published_at (minus 5 s) means it is not trusted."
+        },
+        "position": {
+          "type": "string",
+          "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
         }
       }
     },

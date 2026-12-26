@@ -133,7 +133,7 @@ def env(monkeypatch):
                 patch.object(fp, "FEED_S3_PUBLISH_ENABLED", False),
                 patch.object(fp, "_record_project_activity", MagicMock(return_value=0)),
                 patch.object(fp, "_all_project_entries", return_value=[SimpleNamespace(name=PROJECT)]),
-                patch.object(fp, "fetch_documents_from_dynamodb", return_value=[]),
+                patch.object(fp, "query_documents_since", return_value=[]),
                 patch.object(fp, "generate_documents_feed"),
                 patch.object(fp, "_generate_deploy_pending_feed"),
                 patch.object(fp, "check_freshness_sla"),
@@ -296,7 +296,7 @@ def test_delta_merge_update_insert_and_remove(env):
         env.clock.advance(60)
         calls = []
         real_batch = fp.batch_get_tracker_items
-        with patch.object(fp, "query_project_items", side_effect=AssertionError("incremental must not re-query the project")), \
+        with patch.object(fp, "iter_project_items", side_effect=AssertionError("incremental must not re-query the project")), \
                 patch.object(fp, "batch_get_tracker_items", side_effect=lambda *a, **k: (calls.append(a[1]), real_batch(*a, **k))[1]):
             out = _sweep(env, tmp)
         assert out["status"] == "published" and out["cleared"] == [PROJECT]
@@ -336,7 +336,7 @@ def test_unchanged_clean_projects_reuse_the_snapshot_without_any_tracker_read(en
         _first_full_publish(env, tmp)
         _mark(env, _rec("task#A"))
         env.clock.advance(60)
-        with patch.object(fp, "query_project_items", side_effect=AssertionError("no full read")):
+        with patch.object(fp, "iter_project_items", side_effect=AssertionError("no full read")):
             _sweep(env, tmp)
         assert env.published[-1] == ["A", "B"]
 
@@ -356,7 +356,7 @@ def test_nothing_advances_when_the_publish_fails_then_it_does_on_success(env):
         row = _row(env)
         assert _dirty(env) and _ss(env, "changed_ids") == {"task#A"}
         assert "read_watermark" not in row and "last_published_at" not in row and "last_full_reread_at" not in row
-        assert fp._load_snapshot(PROJECT) is None, "snapshot is only saved after the publish step"
+        assert fp._load_snapshot(PROJECT) is not None, "progress is saved as soon as a project is read (ENC-ISS-990)"
         env.clock.advance(60)
         out = _sweep(env, tmp)
         assert out["cleared"] == [PROJECT]
@@ -368,7 +368,7 @@ def test_failed_snapshot_save_keeps_the_project_dirty_with_its_ids(env):
         _put(env, _tracker_item("task#A", "a"))
         _mark(env, _rec("task#A"))
         env.clock.advance(60)
-        with patch.object(fp, "_save_snapshot", return_value=False):
+        with patch.object(fp._SnapshotSink, "save", return_value=False):
             out = _sweep(env, tmp)
         assert out["retained"] == [PROJECT] and out["cleared"] == []
         assert _dirty(env) and _ss(env, "changed_ids") == {"task#A"}
@@ -383,7 +383,7 @@ def test_snapshot_older_than_24h_forces_a_full_reread_and_resets_the_clock(env):
         _mark(env, _rec("task#N"))
         env.clock.advance(60)
         with patch.object(fp, "batch_get_tracker_items", side_effect=AssertionError("must reconcile with a full read")) as bg, \
-                patch.object(fp, "query_project_items", wraps=fp.query_project_items) as q:
+                patch.object(fp, "iter_project_items", wraps=fp.iter_project_items) as q:
             # the strong overlay also uses batch_get; allow it to fail softly (it is best effort)
             bg.side_effect = RuntimeError("overlay unavailable")
             _sweep(env, tmp)
@@ -401,7 +401,7 @@ def test_full_reread_flag_overrides_a_fresh_snapshot_and_is_cleared_when_honored
             _mark(env, _rec("task#N"), _rec("task#A"))  # 2 ids > cap 1 -> full_reread
         assert _row(env)["full_reread"]["BOOL"] is True
         env.clock.advance(60)
-        with patch.object(fp, "query_project_items", wraps=fp.query_project_items) as q:
+        with patch.object(fp, "iter_project_items", wraps=fp.iter_project_items) as q:
             _sweep(env, tmp)
         assert q.call_count == 1 and env.published[-1] == ["A", "B", "N"]
         assert "full_reread" not in _row(env) and not _dirty(env)
@@ -414,7 +414,7 @@ def test_merge_error_self_heals_with_a_full_reread(env):
         _mark(env, _rec("task#N"))
         env.clock.advance(60)
         with patch.object(fp, "batch_get_tracker_items", side_effect=RuntimeError("throttled")), \
-                patch.object(fp, "query_project_items", wraps=fp.query_project_items) as q:
+                patch.object(fp, "iter_project_items", wraps=fp.iter_project_items) as q:
             out = _sweep(env, tmp)
         assert out["cleared"] == [PROJECT] and q.call_count == 1
         assert env.published[-1] == ["A", "B", "N"]
@@ -584,7 +584,7 @@ def test_flag_toggled_off_publish_then_on_forces_a_full_reread(env):
         _put(env, _tracker_item("task#N", "n"))
         _mark(env, _rec("task#N"))
         env.clock.advance(60)
-        with patch.object(fp, "query_project_items", wraps=fp.query_project_items) as q:
+        with patch.object(fp, "iter_project_items", wraps=fp.iter_project_items) as q:
             _sweep(env, tmp)
         assert q.call_count == 1, "snapshot older than last_published_at -> full re-read"
         assert env.published[-1] == ["A", "B", "N"]
@@ -597,7 +597,7 @@ def test_unreadable_last_published_stamp_means_no_snapshot_is_trusted(env):
         _mark(env, _rec("task#A"))
         env.clock.advance(60)
         with patch.object(fp, "_scan_last_published", return_value=None), patch.object(
-            fp, "query_project_items", wraps=fp.query_project_items
+            fp, "iter_project_items", wraps=fp.iter_project_items
         ) as q:
             _sweep(env, tmp)
         assert q.call_count == 1
@@ -606,7 +606,7 @@ def test_unreadable_last_published_stamp_means_no_snapshot_is_trusted(env):
 def test_back_to_back_incremental_sweeps_do_not_false_positive_the_staleness_check(env):
     with tempfile.TemporaryDirectory() as tmp:
         _first_full_publish(env, tmp)
-        with patch.object(fp, "query_project_items", side_effect=AssertionError("must stay incremental")):
+        with patch.object(fp, "iter_project_items", side_effect=AssertionError("must stay incremental")):
             for i in range(3):
                 _put(env, _tracker_item(f"task#S{i}", f"s{i}"))
                 _mark(env, _rec(f"task#S{i}"))
