@@ -883,7 +883,7 @@ def _keyword_reference(driver, database, run_ts, now=None):
 
         for rid in KEYWORD_ANCHORS:
             pid = KEYWORD_PROJECTS.get(rid.split("-", 1)[0], "")
-            entry = {"query": None, "project_id": pid, "updated_at": None, "results": []}
+            entry = {"query": None, "text": None, "project_id": pid, "updated_at": None, "results": []}
             if _now() - began > KEYWORD_BUDGET_S:
                 entry["error"] = "not read: time"
                 anchors[rid] = entry
@@ -896,6 +896,7 @@ def _keyword_reference(driver, database, run_ts, now=None):
                     title, intent = rows[0].get("title") or "", rows[0].get("intent")
                     entry["updated_at"] = None if rows[0].get("updated_at") is None else str(rows[0]["updated_at"])
                     text = " ".join(("%s %s" % (title, intent if isinstance(intent, str) else "")).split())[:300].strip()
+                    entry["text"] = text      # the plain title plus intent, cut to 300 characters, exactly what goes into _lucene_query
                     entry["query"] = _lucene_query(text)
                     hits = read(KEYWORD_STATEMENT, {"index": KEYWORD_INDEX, "q": entry["query"], "pid": pid, "limit": KEYWORD_ASKED})
                     best, stamp = {}, {}

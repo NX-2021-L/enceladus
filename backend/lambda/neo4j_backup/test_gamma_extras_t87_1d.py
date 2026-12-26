@@ -155,7 +155,8 @@ def test_the_keyword_reference_has_the_agreed_shape_for_the_40_anchors_with_prod
     assert set(doc) == {"export_run_ts", "as_of", "index", "top", "anchors"} and doc["top"] == 21 and doc["index"] == "governed_record_text_ft"   # asked as 21: the anchor itself takes one place
     assert list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS)
     one = doc["anchors"]["ENC-TSK-Q15"]
-    assert set(one) == {"query", "project_id", "updated_at", "results"} and one["project_id"] == "enceladus" and one["updated_at"] == "A1"
+    assert set(one) == {"query", "text", "project_id", "updated_at", "results"} and one["project_id"] == "enceladus" and one["updated_at"] == "A1"
+    assert one["text"] == "Fix the (graph) read: path/to [x] make it work" and one["query"] == lf._lucene_query(one["text"]) and "title:(" in one["query"]
     assert doc["anchors"]["DVP-TSK-671"]["project_id"] == "devops" and doc["anchors"]["FLY-TSK-008"]["project_id"] == "travel"
     assert one["results"] == [{"record_id": "R-C", "score": 5.5, "updated_at": "t3"}, {"record_id": "R-A", "score": 2.0, "updated_at": "t1"}, {"record_id": "R-B", "score": 2.0, "updated_at": "t2"}]   # best score per id, rank order, ties by id
     assert all(set(r) == {"record_id", "score", "updated_at"} for r in one["results"])                                                    # ids, scores and the stored updated_at only
