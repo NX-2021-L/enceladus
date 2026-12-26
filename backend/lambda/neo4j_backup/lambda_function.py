@@ -782,7 +782,7 @@ KEYWORD_ANCHORS = (
 )
 KEYWORD_NODE_STATEMENT = ("MATCH (n {record_id: $rid, project_id: $pid}) RETURN n.title AS title, n.intent AS intent LIMIT 1")
 KEYWORD_STATEMENT = ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
-                     "RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit")
+                     "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
 
 
 def _gamma_neo4j_extras(cfg, fk):
@@ -874,12 +874,13 @@ def _keyword_reference(driver, database, run_ts, now=None):
                     text = " ".join(("%s %s" % (title, intent if isinstance(intent, str) else "")).split())[:300].strip()
                     entry["query"] = _lucene_query(text)
                     hits = read(KEYWORD_STATEMENT, {"index": KEYWORD_INDEX, "q": entry["query"], "pid": pid, "limit": KEYWORD_TOP})
-                    best = {}
+                    best, stamp = {}, {}
                     for h in hits:
                         if h.get("rid") and h["score"] > best.get(h["rid"], float("-inf")):
                             best[h["rid"]] = h["score"]
+                            stamp[h["rid"]] = None if h.get("updated_at") is None else str(h["updated_at"])
                     ordered = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:KEYWORD_TOP]
-                    entry["results"] = [{"record_id": r, "score": sc} for r, sc in ordered]
+                    entry["results"] = [{"record_id": r, "score": sc, "updated_at": stamp[r]} for r, sc in ordered]
             except Exception as exc:  # noqa: BLE001
                 entry["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
             anchors[rid] = entry

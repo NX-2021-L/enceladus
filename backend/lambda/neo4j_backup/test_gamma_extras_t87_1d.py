@@ -137,7 +137,7 @@ class KwSession:
                 if self.fail_for and params.get("q") and self.fail_for in params["q"]:
                     raise RuntimeError("index missing")
                 pid = params["pid"]
-                return [{"rid": "R-B", "score": 2.0}, {"rid": "R-A", "score": 2.0}, {"rid": "R-C", "score": 5.5}, {"rid": "R-A", "score": 1.0}][: params["limit"]]
+                return [{"rid": "R-B", "score": 2.0, "updated_at": "t2"}, {"rid": "R-A", "score": 2.0, "updated_at": "t1"}, {"rid": "R-C", "score": 5.5, "updated_at": "t3"}, {"rid": "R-A", "score": 1.0, "updated_at": "old"}][: params["limit"]]
         return fn(Tx())
 
 
@@ -158,8 +158,8 @@ def test_the_keyword_reference_has_the_agreed_shape_for_the_40_anchors_with_prod
     one = doc["anchors"]["ENC-TSK-Q15"]
     assert set(one) == {"query", "project_id", "results"} and one["project_id"] == "enceladus"
     assert doc["anchors"]["DVP-TSK-671"]["project_id"] == "devops" and doc["anchors"]["FLY-TSK-008"]["project_id"] == "travel"
-    assert one["results"] == [{"record_id": "R-C", "score": 5.5}, {"record_id": "R-A", "score": 2.0}, {"record_id": "R-B", "score": 2.0}]   # best score per id, rank order, ties by id
-    assert all(set(r) == {"record_id", "score"} for r in one["results"])                                                                  # ids and scores only
+    assert one["results"] == [{"record_id": "R-C", "score": 5.5, "updated_at": "t3"}, {"record_id": "R-A", "score": 2.0, "updated_at": "t1"}, {"record_id": "R-B", "score": 2.0, "updated_at": "t2"}]   # best score per id, rank order, ties by id
+    assert all(set(r) == {"record_id", "score", "updated_at"} for r in one["results"])                                                    # ids, scores and the stored updated_at only
     assert [t for t, p in s.statements if t == lf.KEYWORD_STATEMENT and p["limit"] == 20] and len([1 for t, _ in s.statements if t == lf.KEYWORD_STATEMENT]) == 40
 
 
@@ -172,8 +172,9 @@ def test_the_query_text_and_the_statements_are_the_production_ones():
         assert lf._lucene_query(text) == ac.lucene_query(text)
     assert (lf.KEYWORD_INDEX, lf.KEYWORD_TOP, lf.KEYWORD_FIELD_BOOSTS) == (ac.KEYWORD_INDEX, ac.KEYWORD_TOP, ac.FIELD_BOOSTS)
     assert lf.KEYWORD_PROJECTS == {k: v for k, v in lf.KEYWORD_PROJECTS.items()} and all(ac.project_of(a) == lf.KEYWORD_PROJECTS[a.split("-", 1)[0]] for a in lf.KEYWORD_ANCHORS)
+    # production's statement plus one extra returned column (updated_at); the match, filter, order and limit are the same
     assert lf.KEYWORD_STATEMENT == ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
-                                    "RETURN node.record_id AS rid, score ORDER BY score DESC LIMIT $limit")
+                                    "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
 
 
 def test_a_missing_anchor_or_a_failing_query_is_recorded_in_its_own_entry_only():
