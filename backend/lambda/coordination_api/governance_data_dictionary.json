@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.67",
-  "updated_at": "2026-12-26T02:10:10Z",
-  "last_change_summary": "ENC-TSK-V20: feed_query.status_normalization task_statuses and issue_statuses gain superseded (it was served as open on every feed route); feed_query.plan_scope gains attrs.superseded_at on task rows, plan scope only. No new read, no change to corpus or delta row attributes.",
+  "version": "2026-12-24.70",
+  "updated_at": "2026-12-26T03:05:00Z",
+  "last_change_summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): on gamma only, and only for the Neo4j primary export, neo4j_backup (1) before the export creates the ordinary lookup indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (CREATE INDEX IF NOT EXISTS, a 30 second wait for ONLINE, one log line, before and after states in gamma/ensure-indexes/latest.json under the backup prefix); the export's schema.json then shows them; and (2) after the export writes keyword-reference.json in the run prefix, listed in manifest.files as keyword_reference with its sha256: Neo4j's native fulltext top 20 (ids and scores only) for the 40 anchor records of the v5 canary set, with the production keyword query text. A failure of either is logged and never stops the export. On any other environment and on a FalkorDB export neither statement is issued and neither file is written, so those exports are unchanged. No new event key, mode, schedule, resource or right.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13554,6 +13554,11 @@
       "version": "2026-12-24.66",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
+    },
+    {
+      "version": "2026-12-24.70",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): on gamma only, and only for the Neo4j primary export, neo4j_backup (1) before the export creates the ordinary lookup indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (CREATE INDEX IF NOT EXISTS, a 30 second wait for ONLINE, one log line, before and after states in gamma/ensure-indexes/latest.json under the backup prefix); the export's schema.json then shows them; and (2) after the export writes keyword-reference.json in the run prefix, listed in manifest.files as keyword_reference with its sha256: Neo4j's native fulltext top 20 (ids and scores only) for the 40 anchor records of the v5 canary set, with the production keyword query text. A failure of either is logged and never stops the export. On any other environment and on a FalkorDB export neither statement is issued and neither file is written, so those exports are unchanged. No new event key, mode, schedule, resource or right."
     }
   ]
 }
