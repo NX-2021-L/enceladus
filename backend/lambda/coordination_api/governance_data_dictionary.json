@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.72",
-  "updated_at": "2026-12-26T05:30:00Z",
-  "last_change_summary": "ENC-TSK-U45-0B (ENC-ISS-990): new entity feed_publisher.sweep_snapshot (per-project tracker and document snapshots, format v2, stored document position); feed_publisher now publishes the status superseded for tasks and issues instead of open.",
+  "version": "2026-12-24.76",
+  "updated_at": "2026-12-26T06:40:00Z",
+  "last_change_summary": "ENC-TSK-T84-1J, production leg of ENC-TSK-T84-0B and ENC-TSK-T84-1H (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. It reads at most 5 pages of request rows, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. Read-only; nothing new is written and no version is assigned.",
   "owners": [
     "enceladus-platform"
   ],
@@ -1744,7 +1744,7 @@
         "record_only": {
           "type": "boolean",
           "default": false,
-          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'."
+          "description": "ENC-ISS-916. Marks the submission as RETROSPECTIVE telemetry for a deploy that already completed, not a request to deploy. When true the row is stored with status 'recorded' rather than 'pending' and no SQS trigger is sent on any path, regardless of the project's deploy state. Strict, fail-closed coercion: only boolean True or the strings 'true'/'1'. Deploy history (GET /api/v1/deploy/history) lists these rows beside deploy# rows, with record_type 'request' and no version (ENC-TSK-T84-0B). At most 5 pages of request# rows are read for them; the answer then carries recorded_only_page_cap_hit=true (ENC-TSK-T84-1H)."
         }
       }
     },
@@ -13296,6 +13296,11 @@
       "version": "2026-12-24.66",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
+    },
+    {
+      "version": "2026-12-24.76",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T84-1J, production leg of ENC-TSK-T84-0B and ENC-TSK-T84-1H (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. It reads at most 5 pages of request rows, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. Read-only; nothing new is written and no version is assigned."
     }
   ]
 }
