@@ -1,6 +1,6 @@
 {
   "version": "2026-12-24.78",
-  "updated_at": "2026-12-26T09:30:00Z",
+  "updated_at": "2026-12-26T09:18:27Z",
   "last_change_summary": "ENC-TSK-T87-1P (ENC-PLN-111 W2.5): on the function-backed FalkorDB engine, io-kit's layer (iokit_graph) raises refusal classes of its own that carry this repository's names (iokit_graph.seam.UnsupportedOnEngine from require_gds and prepare, iokit_graph.repository.UnbatchableStatement, iokit_graph.truncation.ResultTruncated); graph_query_api caught only graph_repo's class, so every hybrid search answered GRAPH_UNAVAILABLE and the graph health probe said unavailable. graph_repo.refusals(name) now returns this module's class and, only while the layer is already loaded in sys.modules, the layer's class of the same refusal; graph_query_api's _gds_repo and its result-cap handler catch that tuple. Nothing is imported at module load, Neo4j and dual-write paths are unchanged. cost_class C0.",
   "owners": [
     "enceladus-platform"
