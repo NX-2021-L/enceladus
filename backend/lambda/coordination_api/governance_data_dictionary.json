@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.74",
-  "updated_at": "2026-12-26T07:00:00Z",
-  "last_change_summary": "ENC-TSK-T86 (ENC-PLN-111 W2.5, V2 proof): (1) the plain-Python evaluator of the hot path (R03, R16) searches the shortest path that AVOIDS Project nodes, as both engines do, instead of dropping a shortest path that runs through one (corrected against Neo4j's own digest; no rule or limit moved); (2) the V2 proof on gamma uses its own fixed list of 40 anchors, the original derivation (closed tasks with a title over 15 characters, sorted by record_id, shuffled with Random(1), first 40) applied to the gamma tracker on 2026-12-26 (2271 candidates), in the neo4j_backup function (KEYWORD_ANCHORS_GAMMA, the keyword reference of the gamma Neo4j export) and in the plane script (V2_ANCHORS_GAMMA); the 40 production ids stay for production; (3) the vector_top_k node entries carry the score difference of every common pair as record id and number (no vector); (4) the evaluator proves itself in the same run against the Neo4j digest on the Neo4j export that lies next after the digest's event time (at most 2 hours), also when the export under test is another one; no such export or a difference means not proven and passed false. cost_class C0.",
+  "version": "2026-12-24.77",
+  "updated_at": "2026-12-26T07:10:00Z",
+  "last_change_summary": "ENC-TSK-V24: new entity feed_publisher.publish_state (full_reread, full_reread_at); a honored full_reread is removed also when the project stays dirty. ENC-TSK-T86 (ENC-PLN-111 W2.5, V2 proof): (1) the plain-Python evaluator of the hot path (R03, R16) searches the shortest path that AVOIDS Project nodes, as both engines do, instead of dropping a shortest path that runs through one (corrected against Neo4j's own digest; no rule or limit moved); (2) the V2 proof on gamma uses its own fixed list of 40 anchors, the original derivation (closed tasks with a title over 15 characters, sorted by record_id, shuffled with Random(1), first 40) applied to the gamma tracker on 2026-12-26 (2271 candidates), in the neo4j_backup function (KEYWORD_ANCHORS_GAMMA, the keyword reference of the gamma Neo4j export) and in the plane script (V2_ANCHORS_GAMMA); the 40 production ids stay for production; (3) the vector_top_k node entries carry the score difference of every common pair as record id and number (no vector); (4) the evaluator proves itself in the same run against the Neo4j digest on the Neo4j export that lies next after the digest's event time (at most 2 hours), also when the export under test is another one; no such export or a difference means not proven and passed false. cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5526,6 +5526,19 @@
         "position": {
           "type": "string",
           "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
+        }
+      }
+    },
+    "feed_publisher.publish_state": {
+      "description": "Feed publisher state row per project (table enceladus-feed-publish-state). A scheduled sweep that read a project in full and stored its snapshot removes full_reread also when the project stays dirty, unless the flag was set again during the sweep.",
+      "fields": {
+        "full_reread": {
+          "type": "boolean",
+          "definition": "The next sweep reads the project in full."
+        },
+        "full_reread_at": {
+          "type": "number",
+          "definition": "Epoch microseconds of the last setting of full_reread. Absent on flags set before ENC-TSK-V24."
         }
       }
     },
