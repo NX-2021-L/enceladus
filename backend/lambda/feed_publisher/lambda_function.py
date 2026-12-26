@@ -27,6 +27,7 @@ Environment variables:
   EVENT_BUS          EventBridge bus name (default: default)
   ANALYTICS_BUCKET   S3 bucket for analytics sync-stage JSON (default: devops-agentcli-compute)
   ANALYTICS_REGION   AWS region for analytics bucket (default: us-west-2)
+  FEED_ANALYTICS_SYNC_ENABLED  Set to "false" to stop the analytics copy and its SNS/EventBridge signals
   PROJECTS_TABLE     DynamoDB table for project registry (default: projects)
   PROJECTS_REGION    AWS region for projects table (default: us-west-2)
   DRY_RUN            Set to "true" to skip S3/CF/SNS/EB writes (for testing)
@@ -313,6 +314,11 @@ CF_DISTRIBUTION = os.environ.get("CF_DISTRIBUTION", DEFAULT_MOBILE_CF_DISTRIBUTI
 # snapshot from the AUTHENTICATED feed_query API (GET /api/v1/feed/tasks.json).
 FEED_S3_PUBLISH_ENABLED = (
     os.environ.get("FEED_S3_PUBLISH_ENABLED", "true").strip().lower() != "false"
+)
+# ENC-TSK-V27 (ENC-ISS-A42): default true. Only the literal "false" stops the analytics sync-stage copy and
+# the SNS / EventBridge signals that announce it. Stage files, topic and rules stay as they are.
+FEED_ANALYTICS_SYNC_ENABLED = (
+    os.environ.get("FEED_ANALYTICS_SYNC_ENABLED", "true").strip().lower() != "false"
 )
 SNS_TOPIC = os.environ.get("SNS_TOPIC", DEFAULT_SNS_TOPIC)
 EVENT_BUS = os.environ.get("EVENT_BUS", DEFAULT_EVENT_BUS)
@@ -2021,7 +2027,10 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
             # Non-fatal: continue without reference docs
 
     # ENC-TSK-R34: content-hash diffing state (coalesced SWEEP only; flags default off).
-    diff_active = _content_diff_active() and not DRY_RUN
+    # With both products off there is nothing to compare, so the hash map is not read.
+    diff_active = (
+        _content_diff_active() and not DRY_RUN and (FEED_S3_PUBLISH_ENABLED or FEED_ANALYTICS_SYNC_ENABLED)
+    )
     state_ddb: Any = None
     hash_state: Dict[str, Any] = {}
     full_refresh = False
@@ -2086,43 +2095,49 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
 
     # 5b. Write analytics sync-stage JSON for Trino/Superset pipeline
     analytics_stage_prefixes = {}  # project_name -> {artifact -> s3_prefix_uri}
-    stage_fp = _stage_fingerprint()
-    stage_prev: Dict[str, str] = (
-        dict(hash_state.get("stage_hashes") or {})
-        if diff_active and not full_refresh and hash_state.get("stage_fingerprint") == stage_fp
-        else {}
-    )
-    new_stage_hashes: Dict[str, str] = {}
-    try:
-        for entry in all_entries:
-            project_data = all_project_data.get(entry.name, {})
-            digest = _stage_digest(project_data) if diff_active else None
-            if digest is not None and stage_prev.get(entry.name) == digest:
-                # ENC-TSK-R34 (FR-20): nothing in this project's records changed -> no sync-stage write.
-                new_stage_hashes[entry.name] = digest
-                continue
-            stage_prefixes = write_analytics_sync_stage(
-                project_name=entry.name,
-                project_data=project_data,
-                bucket=ANALYTICS_BUCKET,
-                region=ANALYTICS_REGION,
-                dry_run=DRY_RUN,
-            )
-            if stage_prefixes:
-                analytics_stage_prefixes[entry.name] = stage_prefixes
-            if digest is not None:
-                new_stage_hashes[entry.name] = digest
-        logger.info(
-            "feed_publisher: wrote analytics sync-stage for %d projects",
-            len(analytics_stage_prefixes),
+    if FEED_ANALYTICS_SYNC_ENABLED:
+        stage_fp = _stage_fingerprint()
+        stage_prev: Dict[str, str] = (
+            dict(hash_state.get("stage_hashes") or {})
+            if diff_active and not full_refresh and hash_state.get("stage_fingerprint") == stage_fp
+            else {}
         )
-    except Exception as exc:
-        logger.error("feed_publisher: analytics sync-stage write failed: %s", exc)
-        # Non-fatal: mobile feeds are already published
-    finally:
-        if diff_active:
-            # Only projects whose stage write returned (or was unchanged) are in the map.
-            _save_hash_state(state_ddb, stage_hashes=new_stage_hashes, stage_fingerprint=stage_fp, **refreshed_at_kw)
+        new_stage_hashes: Dict[str, str] = {}
+        try:
+            for entry in all_entries:
+                project_data = all_project_data.get(entry.name, {})
+                digest = _stage_digest(project_data) if diff_active else None
+                if digest is not None and stage_prev.get(entry.name) == digest:
+                    # ENC-TSK-R34 (FR-20): nothing in this project's records changed -> no sync-stage write.
+                    new_stage_hashes[entry.name] = digest
+                    continue
+                stage_prefixes = write_analytics_sync_stage(
+                    project_name=entry.name,
+                    project_data=project_data,
+                    bucket=ANALYTICS_BUCKET,
+                    region=ANALYTICS_REGION,
+                    dry_run=DRY_RUN,
+                )
+                if stage_prefixes:
+                    analytics_stage_prefixes[entry.name] = stage_prefixes
+                if digest is not None:
+                    new_stage_hashes[entry.name] = digest
+            logger.info(
+                "feed_publisher: wrote analytics sync-stage for %d projects",
+                len(analytics_stage_prefixes),
+            )
+        except Exception as exc:
+            logger.error("feed_publisher: analytics sync-stage write failed: %s", exc)
+            # Non-fatal: mobile feeds are already published
+        finally:
+            if diff_active:
+                # Only projects whose stage write returned (or was unchanged) are in the map.
+                _save_hash_state(state_ddb, stage_hashes=new_stage_hashes, stage_fingerprint=stage_fp, **refreshed_at_kw)
+    else:
+        logger.info(
+            "feed_publisher: analytics sync-stage disabled "
+            "(FEED_ANALYTICS_SYNC_ENABLED=false); skipping copy + signals"
+        )
 
     # 6. CloudFront invalidation (only when we actually published — K98).
     # ENC-TSK-R26: FEED_INVALIDATE=false drops the call; freshness then rides the object TTL.
@@ -2140,21 +2155,22 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
             # Non-fatal: feeds are published even if invalidation fails
 
     # 7. SNS signal for Trino/Superset pipeline
-    try:
-        today = dt.date.today()
-        # ENC-TSK-R34: with diffing on, signal only the projects that were actually (re)staged.
-        sns_entries = [e for e in all_entries if e.name in analytics_stage_prefixes] if diff_active else all_entries
-        for entry in sns_entries:
-            publish_sync_message(
-                project_name=entry.name,
-                sync_date=today,
-                artifact_names=["tasks", "issues", "features"],
-                sns_topic=SNS_TOPIC,
-                dry_run=DRY_RUN,
-            )
-    except Exception as exc:
-        logger.error("feed_publisher: SNS publish failed: %s", exc)
-        # Non-fatal
+    if FEED_ANALYTICS_SYNC_ENABLED:
+        try:
+            today = dt.date.today()
+            # ENC-TSK-R34: with diffing on, signal only the projects that were actually (re)staged.
+            sns_entries = [e for e in all_entries if e.name in analytics_stage_prefixes] if diff_active else all_entries
+            for entry in sns_entries:
+                publish_sync_message(
+                    project_name=entry.name,
+                    sync_date=today,
+                    artifact_names=["tasks", "issues", "features"],
+                    sns_topic=SNS_TOPIC,
+                    dry_run=DRY_RUN,
+                )
+        except Exception as exc:
+            logger.error("feed_publisher: SNS publish failed: %s", exc)
+            # Non-fatal
 
     # 8. Per-project EventBridge events for Trino/Superset pipeline
     for project_name, stage_prefixes in analytics_stage_prefixes.items():
