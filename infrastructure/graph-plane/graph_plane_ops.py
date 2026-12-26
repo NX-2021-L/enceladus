@@ -1873,6 +1873,7 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
     exact_union: Dict[Tuple[str, str], float] = {}
     reader_union: Dict[Tuple[str, str], float] = {}
     export_union: Dict[Tuple[str, str], float] = {}
+    union_ex: Dict[str, Any] = {"pairs": {}, "kth": {}, "live": {}}      # the exact sets of all labels as ONE set, for the union's own tie/edge/beyond split
     for label in labels:
         row: Dict[str, Any] = {}
         out["labels"][label] = row
@@ -1902,6 +1903,12 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
             row.update(classify_pair_difference(ex, reader, thr))
             for key, info in ex["pairs"].items():
                 exact_union[key] = max(exact_union.get(key, 0.0), info["score"])
+                old = union_ex["pairs"].get(key)
+                union_ex["pairs"][key] = dict(info) if old is None else {"score": max(old["score"], info["score"]), "boundary": old["boundary"] and info["boundary"]}
+            for rid, kscore in ex["kth"].items():
+                union_ex["kth"].setdefault(rid, kscore)
+            for rid, unit in ex["live"].items():
+                union_ex["live"].setdefault(rid, unit)
             for key, sc in reader.items():
                 reader_union[key] = max(reader_union.get(key, 0.0), sc)
             if export_nodes is not None:
@@ -1922,6 +1929,10 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
     incomplete = [lab for lab, r in out["labels"].items() if "skipped" in r or "error" in r]
     out["union"] = {"complete": not incomplete, "labels_missing": incomplete, "exact_pairs_function_vectors": len(eu), "reader_pairs": len(ru), "common": len(eu & ru), "missing": len(eu - ru), "extra": len(ru - eu),
                     "examples_missing": [list(p) for p in sorted(eu - ru)[:PAIR_EXAMPLES]], "examples_extra": [list(p) for p in sorted(ru - eu)[:PAIR_EXAMPLES]]}
+    # ENC-TSK-T87-0U criterion 2, the union too: the same split of missing and extra into ties, edge scores and beyond, up to 20 pairs of the beyond kind, and the
+    # records with a twin on one side only, over all labels read. (The labels skipped or failed are named in labels_missing: the union is of the rest.)
+    out["union"].update(classify_pair_difference(union_ex, reader_union, thr))
+    out["union"]["exact_pairs"] = len(eu)
     if export_nodes is not None:
         xu = set(export_union)
         out["union"].update(exact_pairs_export_vectors=len(xu), export_exact_vs_function_exact={"common": len(eu & xu), "only_export": len(xu - eu), "only_function": len(eu - xu)})
@@ -5511,8 +5522,10 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
             res = dict(second_pass[i], read_twice="differs on both FalkorDB reads")
         evidence["statements"].append({"id": i, "class": listed[i]["class"], "rule": canon.rule_of(listed[i]), "callers": listed[i]["callers"],
                                        **({"falkordb_form_from": fal[i]["form_from"]} if fal[i].get("form_from") else {}),
-                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms")},
-                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes")},
+                                       # ENC-TSK-T87-0H criterion 1: per statement and engine the time, row count, reply size and digest. The Neo4j digest
+                                       # file holds no reply size (the backup function writes rows, ms, digest and text hash only): reply_bytes is null there.
+                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms"), "reply_bytes": neo[i].get("bytes"), "digest": neo[i].get("d")},
+                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes"), "digest": fal[i].get("d")},
                                        "runs": len(fal[i]["runs"]), **res})
     for i, s in sorted(listed.items()):
         if s["class"] == "REFUSED":
@@ -5522,6 +5535,9 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
             evidence["dialect"].append(_dialect_rejection(fn, i, s, canon))
     bad = canon.decide(evidence["statements"])
     unexpected = [d["id"] for d in evidence["dialect"] if d["result"] != "rejected_as_expected"]
+    evidence["neo4j_reply_size_in_digest"] = any("bytes" in neo[i] for i in run_ids)
+    if not evidence["neo4j_reply_size_in_digest"]:
+        evidence["neo4j_reply_size_note"] = "the Neo4j digest file holds no reply size per statement; its reply_bytes is null (the backup function is not changed for it)"
     evidence.update({"differing_statements": bad["differing_statements"],
                      "dialect_forms_compared": True, "dialect_unexpected": unexpected,
                      "passed": bool(bad["passed"] and not unexpected)})
