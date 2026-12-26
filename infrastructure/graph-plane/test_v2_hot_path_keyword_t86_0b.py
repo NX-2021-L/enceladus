@@ -169,6 +169,17 @@ class HotPathSet(unittest.TestCase):
         self.assertFalse(out3["evaluator_proof"]["proven"])
         self.assertTrue(out3["evaluator_proof"]["differing"])
 
+    def test_pairs_with_both_kinds_of_shortest_path_are_counted(self):
+        # A0-A1-A2 (clean) and A0-P-A2 (through the Project hub) are both 2 hops: a mixed pair
+        ev = mod.Evaluator(self.g, LISTED)
+        ev.execute(LISTED["R03"]["statement"], {"from_id": A[0], "to_id": A[2], "project_id": PID})
+        self.assertEqual(ev.mixed_pairs["R03"], {(A[0], A[2])})
+        ev.execute(LISTED["R03"]["statement"], {"from_id": A[0], "to_id": A[1], "project_id": PID})   # one hop: only the clean path
+        self.assertEqual(len(ev.mixed_pairs["R03"]), 1)
+        out = ops.hot_path_set_check(None, self.g, lambda want: mod.evaluate_statements(mod.Evaluator(self.g, LISTED), LISTED, canon, want))
+        self.assertIn("R03", out["mixed_shortest_path_pairs"])
+        self.assertIsInstance(out["mixed_shortest_path_pairs"]["R03"], int)
+
     def test_the_sixteen_listed_ids_are_the_leads_set(self):
         self.assertEqual(mod.HOT_PATH_IDS, ("R01", "R02", "R03", "R04", "R13", "R14", "R15", "R16", "R17", "R19", "R20", "R21", "R23", "R24", "R25", "R26"))
         for i in mod.HOT_PATH_IDS + mod.HELPER_IDS:

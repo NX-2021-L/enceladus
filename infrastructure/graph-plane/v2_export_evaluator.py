@@ -148,6 +148,7 @@ class Evaluator:
         self.g = graph
         self.by_text = {s["statement"]: i for i, s in listed.items()}
         self.union_cache: Dict[str, frozenset] = {}
+        self.mixed_pairs: Dict[str, set] = {"R03": set(), "R16": set()}   # pairs whose shortest paths are BOTH through the Project hub and not
 
     def covered(self, stmt_id: str) -> bool:
         return stmt_id in HOT_PATH_IDS + HELPER_IDS and stmt_id not in NOT_COVERED
@@ -203,22 +204,26 @@ class Evaluator:
         return ["target", "hops"], rows[:p["limit"]]
 
     # -- shortest paths ---------------------------------------------------------------------------------------------------------
-    def _path(self, p, max_len):
+    def _path(self, sid, p, max_len):
         rows = []
         for a in self.g.anchors(p["from_id"], p["project_id"]):
             for b in self.g.anchors(p["to_id"], p["project_id"]):
                 found = self.g.shortest(a, b, None, max_len)
                 # Neo4j returns ONE shortest path and the statement then filters it with NONE(Project): a path through the Project hub gives no row
                 clean = [x for x in found if not any("Project" in self.g.nodes[n]["labels"] for n in x[1])]
+                if clean and len(clean) < len(found):
+                    # Neo4j returns ONE shortest path and filters it: with both kinds present it may return no row, the evaluator returns one.
+                    # Counted so that a difference on such a pair is recognised as this case (no rule is widened for it).
+                    self.mixed_pairs[sid].add((p["from_id"], p["to_id"]))
                 if clean:
                     rows.append({"path": self.g.path_object(*clean[0])})
         return ["path"], rows
 
     def _R03(self, text, p):
-        return self._path(p, 2)
+        return self._path("R03", p, 2)
 
     def _R16(self, text, p):
-        return self._path(p, 5)
+        return self._path("R16", p, 5)
 
     def _R62(self, text, p):
         types = self.union_cache.setdefault(text, _union(text))
