@@ -51,6 +51,7 @@ Environment variables:
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import logging
@@ -1867,6 +1868,14 @@ class PublishResult:
         self.global_degraded = global_degraded
 
 
+def _stop_if_disk_full(exc: Exception) -> None:
+    """A full /tmp ends the run before the publish, so the last published files stay. Without this the
+    step's own handler would publish an empty project or a cut-off file (ENC-ISS-990)."""
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        logger.error("feed_publisher: /tmp is full; nothing is published and the last published files stay")
+        raise exc
+
+
 def _publish_all(affected_projects: Set[str]) -> PublishResult:
     """Regenerate and publish the feeds for ALL projects (unchanged from the pre-R26 handler).
 
@@ -1899,6 +1908,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
                     region=TRACKER_REGION,
                 )
         except Exception as exc:
+            _stop_if_disk_full(exc)
             logger.error("feed_publisher: DynamoDB fetch failed for project=%s: %s", entry.name, exc)
             degraded_projects.add(entry.name)
             all_project_data[entry.name] = {"tasks": [], "issues": [], "features": [], "lessons": [], "plans": []}
@@ -1916,6 +1926,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
                 region=DOCUMENTS_REGION,
             )
         except Exception as exc:
+            _stop_if_disk_full(exc)
             logger.error("feed_publisher: documents DynamoDB fetch failed for project=%s: %s", entry.name, exc)
             degraded_projects.add(entry.name)
             all_documents_data[entry.name] = []
@@ -1946,6 +1957,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     try:
         generate_documents_feed(all_entries, all_documents_data, generated_at, feed_dir, **documents_gen_kwargs)
     except Exception as exc:
+        _stop_if_disk_full(exc)
         logger.error("feed_publisher: generate_documents_feed failed: %s", exc)
         global_degraded = True
         # Non-fatal: tracker feeds are already generated
@@ -1954,6 +1966,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     try:
         _generate_deploy_pending_feed(generated_at, feed_dir, ddb)
     except Exception as exc:
+        _stop_if_disk_full(exc)
         logger.error("feed_publisher: generate_deploy_pending_feed failed: %s", exc)
         # Non-fatal: approval banner falls back to direct API polling
 
@@ -1965,6 +1978,7 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
         s3_client = boto3.client("s3", region_name="us-east-1")
         generate_reference_docs_from_s3(all_entries, feed_dir, ddb, table=TRACKER_TABLE, s3_client=s3_client)
     except Exception as exc:
+        _stop_if_disk_full(exc)
         logger.error("feed_publisher: generate_reference_docs_from_s3 failed: %s", exc)
         # Non-fatal: continue without reference docs
 
