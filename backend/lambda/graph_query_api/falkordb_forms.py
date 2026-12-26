@@ -198,6 +198,18 @@ def reference_neighbors(edges: List[Edge], start: str, depth: int, direction: st
 # ENC-TSK-T87-0P: whole-node reads on the function engine. A node of a function reply carries its 256-float embedding, so the traversal
 # and the keyword search read engine ids first and the nodes in chunks (graph_query_api/lambda_function.py). The texts are here so the
 # plane's statement run executes the SAME text the reader sends. The Neo4j statements are untouched in lambda_function.py.
+# ENC-TSK-T87-1G: FalkorDB does not multiply parallel edges when the relationship is not named in the pattern (a limitation its documentation lists),
+# Neo4j does. The seed of the giant-component sample counts a node's relationships, so on FalkorDB the relationship is named and counted. The Neo4j text
+# (seed_cypher in lambda_function.py) is unchanged. A test pins this text against the plane's read-compare form for R05.
+LAPLACIAN_SEED_CYPHER = (
+    "MATCH (n)-[r]-(m) "
+    "WHERE n.project_id = $project_id AND m.project_id = $project_id "
+    "AND coalesce(n.is_placeholder, false) = false "
+    "AND coalesce(m.is_placeholder, false) = false "
+    "AND n.record_id IS NOT NULL "
+    "RETURN n.record_id AS seed, count(r) AS d ORDER BY d DESC, seed LIMIT 1"
+)
+
 NODES_BY_ENGINE_IDS_CYPHER = "MATCH (n) WHERE id(n) IN $ids RETURN id(n) AS nid, n"
 
 _TRAVERSAL_TAIL = "RETURN DISTINCT n"

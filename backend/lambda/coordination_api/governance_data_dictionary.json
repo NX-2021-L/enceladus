@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.70",
-  "updated_at": "2026-12-26T03:05:00Z",
-  "last_change_summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): on gamma only, and only for the Neo4j primary export, neo4j_backup (1) before the export creates the ordinary lookup indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (CREATE INDEX IF NOT EXISTS, a 30 second wait for ONLINE, one log line, before and after states in gamma/ensure-indexes/latest.json under the backup prefix); the export's schema.json then shows them; and (2) after the export writes keyword-reference.json in the run prefix, listed in manifest.files as keyword_reference with its sha256: Neo4j's native fulltext top 21 (the anchor takes one place; record ids, scores and each record's stored updated_at, nothing else; plain timed reads, 45 seconds in total, anchors not reached marked not read: time) for the 40 anchor records of the v5 canary set, with the production keyword query text (and, per anchor, the plain title-plus-intent text it was built from, as text). A failure of either is logged and never stops the export. On any other environment and on a FalkorDB export neither statement is issued and neither file is written, so those exports are unchanged. No new event key, mode, schedule, resource or right.",
+  "version": "2026-12-24.71",
+  "updated_at": "2026-12-26T05:00:00Z",
+  "last_change_summary": "ENC-TSK-T87-1G (ENC-PLN-111 W2.5): on the function-backed engine only, the seed statement of the giant-component sample in graph_query_api (_laplacian_giant_component_sample) names the relationship and counts it (MATCH (n)-[r]-(m) ... count(r)), because FalkorDB does not multiply parallel edges when the relationship is not named in the pattern and Neo4j does; the text lives in falkordb_forms.LAPLACIAN_SEED_CYPHER and equals the form the plane's read comparison uses for R05. The Neo4j statement is byte for byte unchanged. The other counts in the readers either name the relationship (the anchor degree, the relationship total) or are existence checks (isolated nodes) or DISTINCT reads (the hop), which the limitation does not touch.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13559,6 +13559,11 @@
       "version": "2026-12-24.70",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-1D (ENC-PLN-111 W2.5): on gamma only, and only for the Neo4j primary export, neo4j_backup (1) before the export creates the ordinary lookup indexes on Task, Issue, Feature, Plan, Lesson and Document record_id and Project project_id from a fixed list in the function (CREATE INDEX IF NOT EXISTS, a 30 second wait for ONLINE, one log line, before and after states in gamma/ensure-indexes/latest.json under the backup prefix); the export's schema.json then shows them; and (2) after the export writes keyword-reference.json in the run prefix, listed in manifest.files as keyword_reference with its sha256: Neo4j's native fulltext top 21 (the anchor takes one place; record ids, scores and each record's stored updated_at, nothing else; plain timed reads, 45 seconds in total, anchors not reached marked not read: time) for the 40 anchor records of the v5 canary set, with the production keyword query text (and, per anchor, the plain title-plus-intent text it was built from, as text). A failure of either is logged and never stops the export. On any other environment and on a FalkorDB export neither statement is issued and neither file is written, so those exports are unchanged. No new event key, mode, schedule, resource or right."
+    },
+    {
+      "version": "2026-12-24.71",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-T87-1G (ENC-PLN-111 W2.5): on the function-backed engine only, the seed statement of the giant-component sample in graph_query_api (_laplacian_giant_component_sample) names the relationship and counts it (MATCH (n)-[r]-(m) ... count(r)), because FalkorDB does not multiply parallel edges when the relationship is not named in the pattern and Neo4j does; the text lives in falkordb_forms.LAPLACIAN_SEED_CYPHER and equals the form the plane's read comparison uses for R05. The Neo4j statement is byte for byte unchanged. The other counts in the readers either name the relationship (the anchor degree, the relationship total) or are existence checks (isolated nodes) or DISTINCT reads (the hop), which the limitation does not touch."
     }
   ]
 }

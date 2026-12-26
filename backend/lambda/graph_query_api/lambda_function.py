@@ -1403,6 +1403,8 @@ def _laplacian_giant_component_sample(driver, project_id: str, limit: int) -> Op
     _hop_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
     _hop_page = 0
     if _hop_fe is not None:
+        import falkordb_forms as _fforms
+        seed_cypher = _fforms.LAPLACIAN_SEED_CYPHER   # ENC-TSK-T87-1G: the relationship named and counted; Neo4j keeps the text above
         _hop_cap = _hop_fe.result_cap()
         _hop_page = min(LAPLACIAN_HOP_PAGE, _hop_cap - 1) if _hop_cap else LAPLACIAN_HOP_PAGE
         hop_page_cypher = (
