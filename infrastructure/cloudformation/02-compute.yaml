@@ -2658,6 +2658,11 @@ Resources:
           # ENC-TSK-T87-0G: ONE reader flips to FalkorDB alone: GraphQueryApiReadEngine = falkordb (from infrastructure/graph-plane/reader-engines.gamma.yaml,
           # gamma only; production always passes ""). Default: the plane stage as before.
           GRAPH_ENGINE: !If [ReadFlipGraphQueryApi, "falkordb", !If [FalkorDBStageOn, !Ref GraphEngineStage, !Ref "AWS::NoValue"]]
+          # ENC-TSK-T87-1X: the weighted walk of the graph signal as one fixed-length aggregation per hop (graph_query_api, GRAPH_WALK_FIXED; the code
+          # default is off). Set ONLY where this reader is flipped to FalkorDB (gamma, GraphQueryApiReadEngine = falkordb): the same condition as
+          # GRAPH_ENGINE above, so it needs no parameter and no workflow change, production never carries it, and the way back that empties
+          # GraphQueryApiReadEngine removes it in the same change set.
+          GRAPH_WALK_FIXED: !If [ReadFlipGraphQueryApi, "on", !Ref "AWS::NoValue"]
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !Sub "enceladus-graph${EnvironmentSuffix}-fn", !Ref "AWS::NoValue"]
           # ENC-TSK-T85-0K: the flow-weight refresh writes are repeat-safe and replayed, so the graph key now arrives with the stage (dual-write replay);
           # the wait covers the refresh's statements (one per edge type, reinforcement chunks, watermark) inside one invocation.

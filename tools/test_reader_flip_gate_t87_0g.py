@@ -124,14 +124,17 @@ class RenderedPlaneTests(unittest.TestCase):
                 if stage == "dual-write":
                     self.assertEqual(set(diff), {target}, (stage, key))
                     self.assertEqual(fl[target]["env"]["GRAPH_ENGINE"], "falkordb")
-                    self.assertTrue(set(diff[target]) <= {"GRAPH_ENGINE"} | ({"GRAPH_DUAL_WRITE_GRAPH"} if key == "prod_health_monitor" else set()),
+                    self.assertTrue(set(diff[target]) <= {"GRAPH_ENGINE"} | ({"GRAPH_DUAL_WRITE_GRAPH"} if key == "prod_health_monitor" else set())
+                                    | ({"GRAPH_WALK_FIXED"} if key == "graph_query_api" else set()),   # ENC-TSK-T87-1X: the search function's walk setting rides its flip
                                     (key, diff[target]))
                     self.assertIn("GRAPH_DUAL_WRITE_GRAPH", fl[target]["env"])
                     self.assertIn("FALKORDB_FUNCTION_NAME", fl[target]["env"])
                 else:  # at stage falkordb the engine value is already falkordb: only the graph key of the two readers appears
                     self.assertTrue(set(diff) <= {target}, (stage, key, sorted(diff)))
-                    self.assertTrue(all(set(v) <= {"GRAPH_DUAL_WRITE_GRAPH"} for v in diff.values()), (key, diff))
-                    if key != "prod_health_monitor":
+                    self.assertTrue(all(set(v) <= {"GRAPH_DUAL_WRITE_GRAPH", "GRAPH_WALK_FIXED"} for v in diff.values()), (key, diff))
+                    if key == "graph_query_api":
+                        self.assertEqual(diff, {target: {"GRAPH_WALK_FIXED": (None, "on")}}, (stage, key))   # ENC-TSK-T87-1X: only the walk setting
+                    elif key != "prod_health_monitor":
                         self.assertEqual(diff, {}, (stage, key))   # the key already arrives with the stage
 
     def test_a_flip_at_stage_neo4j_renders_nothing(self):
