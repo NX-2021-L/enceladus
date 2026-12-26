@@ -901,6 +901,36 @@ class GraphPageBudgetExceeded(RuntimeError):
     """A paged read would start after its time budget; the pages read so far are NOT returned as if complete."""
 
 
+# ---------------------------------------------------------------------------------------
+# ENC-TSK-T87-1P: ONE way to catch a refusal, with the layer attached or not. io-kit's layer (iokit_graph, a Lambda layer) raises
+# classes of its own that carry this module's names: iokit_graph.seam.UnsupportedOnEngine (require_gds, prepare, the version
+# check), iokit_graph.repository.UnbatchableStatement and iokit_graph.truncation.ResultTruncated. A caller that catches only this
+# module's class never saw them: on FalkorDB every hybrid search ended in the general handler (GRAPH_UNAVAILABLE). A class that
+# already inherits a builtin exception cannot be re-parented, so callers catch ``refusals("UnsupportedOnEngine")``: this module's
+# class and, only when the layer is already loaded, the layer's class of the same refusal. Nothing is imported here (the layer's
+# modules are looked up in sys.modules), so Neo4j and dual-write never touch the layer and their behaviour is unchanged.
+# ---------------------------------------------------------------------------------------
+_LAYER_REFUSALS = {
+    "UnsupportedOnEngine": ("iokit_graph.seam", "UnsupportedOnEngine"),
+    "UnbatchableStatement": ("iokit_graph.repository", "UnbatchableStatement"),
+    "GraphResultCapReached": ("iokit_graph.truncation", "ResultTruncated"),
+}
+
+
+def refusals(name: str) -> Tuple[type, ...]:
+    """The exception classes that mean refusal ``name``: this module's own class, then the layer's class of the same refusal
+    when the layer is loaded. Usable directly in an ``except`` clause. Never imports the layer, never raises."""
+    import sys
+
+    own = globals()[name]
+    where = _LAYER_REFUSALS.get(name)
+    mod = sys.modules.get(where[0]) if where else None
+    layer_cls = getattr(mod, where[1], None) if mod is not None else None
+    if isinstance(layer_cls, type) and layer_cls is not own:
+        return (own, layer_cls)
+    return (own,)
+
+
 class _GraphNode(dict):
     __hash__ = None  # type: ignore[assignment]
 

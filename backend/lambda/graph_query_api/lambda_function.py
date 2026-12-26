@@ -1720,7 +1720,7 @@ def _gds_repo(driver):
     repo = _graph_repo.as_repository(driver)
     try:
         repo.require_gds()
-    except _graph_repo.UnsupportedOnEngine:
+    except _graph_repo.refusals("UnsupportedOnEngine"):   # ENC-TSK-T87-1P: the layer's own class of this refusal too
         return None
     return repo
 
@@ -4505,7 +4505,7 @@ def _handle_search(event: Dict) -> Dict:
 
     try:
         result = handler_fn(driver, project_id, qs)
-    except (_graph_repo.GraphReplyTooLarge, _graph_repo.GraphResultCapReached) as exc:
+    except (_graph_repo.GraphReplyTooLarge, *_graph_repo.refusals("GraphResultCapReached")) as exc:   # ENC-TSK-T87-1P: and the layer's ResultTruncated
         # ENC-TSK-T87-0P: the result is too large for the engine, whatever the number of tries: its own answer, never "unavailable, retry"
         logger.warning("[WARNING] Graph query result too large: search_type=%s project_id=%s cause=%s: %s", search_type, project_id,
                        type(exc).__name__, str(exc)[:200])
