@@ -1187,6 +1187,8 @@ def _query_path(driver, project_id: str, params: Dict) -> Dict:
         # shortest-then-filter is wrong on a third of pairs, a bounded variable-length match times out).
         try:
             allowed = _path_edge_allowlist(_repo)
+        except _graph_repo.GraphEngineBusy:
+            raise      # ENC-TSK-T87-1S: a full queue is not "path search unavailable"
         except RuntimeError as exc:
             logger.error("[ERROR] path search allowlist: %s", exc)
             return {"error": f"path search unavailable: {exc}"}
@@ -1720,7 +1722,7 @@ def _gds_repo(driver):
     repo = _graph_repo.as_repository(driver)
     try:
         repo.require_gds()
-    except _graph_repo.UnsupportedOnEngine:
+    except _graph_repo.refusals("UnsupportedOnEngine"):   # ENC-TSK-T87-1P: the layer's own class of this refusal too
         return None
     return repo
 
@@ -1816,6 +1818,8 @@ def _read_anchor_embedding(driver, project_id: str, anchor_record_id: str):
         if isinstance(title, str):
             derived = " ".join(f"{title} {intent if isinstance(intent, str) else ''}".split())[:300].strip()
         return _normalize_embedding(rec.get("embedding")), derived
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: a full engine queue is not "no embedding": no silent change of the query vector
     except Exception:
         logger.warning("[WARNING] anchor embedding read failed for %s", anchor_record_id, exc_info=True)
         return None, ""
@@ -1883,6 +1887,8 @@ def _hybrid_vector_ranks(
                 if rid:
                     rows.append((rid, float(rec.get("score") or 0.0)))
         except Exception as exc:
+            if _graph_repo.is_engine_busy(exc):
+                raise      # ENC-TSK-T87-1S: not a missing label, also when the layer words it as "no vector index"
             # Index missing or unreachable - log and continue with other labels.
             logger.warning("[WARNING] vector index %s query failed: %s", index_name, exc)
             return []
@@ -2103,6 +2109,8 @@ def _anchor_degree(driver, project_id: str, anchor_record_id: str) -> int:
             rid=anchor_record_id, project_id=project_id,
         )
         return int(rec["degree"]) if rec is not None else 0
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "0 = not a hub"
     except Exception:
         logger.warning("[WARNING] anchor degree precheck failed for %s", anchor_record_id, exc_info=True)
         return 0
@@ -2167,6 +2175,8 @@ def _hybrid_graph_ranks_cypher_fallback(
                 "score": float(rec.get("score") or 0.0),
                 "rank": idx,
             })
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
         return []
@@ -2661,6 +2671,8 @@ def _keyword_ranks_inprocess(repo, project_id: str, query_text: str, top_n: int,
     t0 = time.perf_counter()
     try:
         hits = _keyword_index(repo).search(query_text, project_id, label=label or None, limit=top_n)
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: a refused index page read is not "no keyword hits"
     except Exception:
         logger.exception("[ERROR] in-process keyword scoring failed")
         return []
@@ -2790,6 +2802,8 @@ def _hybrid_keyword_ranks(
                     _note(keyword_fulltext_ms=_ms_since(_kt0), keyword_fallback_ms=0,
                           keyword_rows=len(_rows))
                     return _rows
+                except _graph_repo.GraphEngineBusy:
+                    raise      # ENC-TSK-T87-1S
                 except Exception:
                     logger.warning(
                         "[INFO] fulltext keyword index %s unavailable; trying next fallback",
@@ -2803,6 +2817,8 @@ def _hybrid_keyword_ranks(
             _note(keyword_fulltext_ms=_ft_ms, keyword_fallback_ms=_ms_since(_kt1),
                   keyword_rows=len(_rows))
             return _rows
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] keyword signal scoring failed")
         return []
@@ -2869,6 +2885,8 @@ def _fetch_nodes_by_record_ids(
             rid = nd.get("record_id")
             if rid:
                 out[rid] = nd
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "no nodes": the answer would be cut silently
     except Exception:
         logger.exception("[ERROR] bulk node fetch failed")
     return out
@@ -3136,6 +3154,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
                 r["id"]: (r["src"], r["dst"])
                 for r in _repo.query(_fforms.ELEMENT_ID_TO_TRIPLE_CYPHER, ids=ids)
             }
+        except _graph_repo.GraphEngineBusy:
+            raise      # ENC-TSK-T87-1S
         except Exception:
             logger.warning("[WARNING] pathway edge key read failed for %d edge(s)", len(ids), exc_info=True)
 
@@ -3195,6 +3215,8 @@ def _reconstruct_pathway_edges(driver, project_id, anchor_record_id, result_rids
             _hybrid_telemetry_set(pathway_status="timeout")
             return [], [], [anchor_record_id]
         logger.warning("[WARNING] pathway edge key read exceeded the walk deadline for anchor=%s", anchor_record_id)
+    except _graph_repo.GraphEngineBusy:
+        raise      # ENC-TSK-T87-1S: not "no pathway edges"
     except Exception:
         logger.warning("[WARNING] pathway edge reconstruction failed", exc_info=True)
         _hybrid_telemetry_set(pathway_status="failed")
@@ -3640,6 +3662,8 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                 )
                 graph_ranks, graph_available, graph_algorithm = [], False, "timeout"
                 _tel["graph_ms"] = _ms_since(_sig_t0)
+            except _graph_repo.GraphEngineBusy:
+                raise      # ENC-TSK-T87-1S: a full engine queue is not "graph signal unavailable"
             except Exception:
                 logger.exception("[ERROR] graph signal computation failed")
                 graph_ranks, graph_available, graph_algorithm = [], False, "unavailable"
@@ -4505,7 +4529,7 @@ def _handle_search(event: Dict) -> Dict:
 
     try:
         result = handler_fn(driver, project_id, qs)
-    except (_graph_repo.GraphReplyTooLarge, _graph_repo.GraphResultCapReached) as exc:
+    except (_graph_repo.GraphReplyTooLarge, *_graph_repo.refusals("GraphResultCapReached")) as exc:   # ENC-TSK-T87-1P: and the layer's ResultTruncated
         # ENC-TSK-T87-0P: the result is too large for the engine, whatever the number of tries: its own answer, never "unavailable, retry"
         logger.warning("[WARNING] Graph query result too large: search_type=%s project_id=%s cause=%s: %s", search_type, project_id,
                        type(exc).__name__, str(exc)[:200])
@@ -4515,6 +4539,11 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
                            "the same request will fail again.")
+    except _graph_repo.GraphEngineBusy as exc:
+        # ENC-TSK-T87-1S: the engine's queue of pending queries is full. Never a short 200: the request can be repeated.
+        logger.warning("[WARNING] Graph engine busy: search_type=%s project_id=%s: %s", search_type, project_id, str(exc)[:200])
+        return _error(503, "The graph engine is busy (its queue of pending queries is full). Repeat the request.",
+                      code="GRAPH_BUSY", retryable=True, search_type=search_type, cause=type(exc).__name__)
     except _graph_repo.GraphQueryTimeLimit as exc:
         # ENC-TSK-T87-0T: the engine ended the statement at its own time limit (10 s). The graph is up and the same request ends the same way each time,
         # so it is not "unavailable, retry": a caller that obeys retry would repeat a long walk on the live graph. Neo4j path today: no time limit of
@@ -4526,7 +4555,12 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Use a smaller depth or a narrower filter (an edge_type or edge_types filter, a record_type, or a more specific query); "
                            "the same request will end the same way.")
-    except Exception:
+    except Exception as exc:
+        if _graph_repo.is_engine_busy(exc):
+            # ENC-TSK-T87-1S: a busy engine behind another class (the layer's ValueError "no vector index ..." raised from the refusal)
+            logger.warning("[WARNING] Graph engine busy (behind %s): search_type=%s project_id=%s", type(exc).__name__, search_type, project_id)
+            return _error(503, "The graph engine is busy (its queue of pending queries is full). Repeat the request.",
+                          code="GRAPH_BUSY", retryable=True, search_type=search_type, cause="GraphEngineBusy")
         logger.exception("[ERROR] Graph query failed: search_type=%s project_id=%s", search_type, project_id)
         return _error(503, "Graph index temporarily unavailable. Use tracker_list for equivalent queries.",
                        code="GRAPH_UNAVAILABLE", retryable=True)

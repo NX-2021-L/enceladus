@@ -66,6 +66,8 @@ class _Engine(graph_repo.FunctionEngine):
         return self.v
 
     def query(self, cypher, params=None, read_only=False):
+        if "db.indexes()" in cypher:       # ENC-TSK-T87-1S: the engine reads the index list itself (kept per container); not a statement of the test
+            return [{"label": "Task", "properties": ["embedding"], "types": {"embedding": ["VECTOR"]}}]
         self.calls.append((cypher, dict(params or {})))
         return self.handler(cypher, dict(params or {}))
 

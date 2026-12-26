@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -868,6 +869,7 @@ GRAPH_MARKER = "$graph"   # marker key of a graph value in a function reply (DOC
 MIN_VECTOR_MODULE = 60000
 FUNCTION_CALL_TIMEOUT_S = 15.0   # the engine ends a statement after 10 s on gamma (TIMEOUT_DEFAULT); a call over this raises, it is never cut. Check against each caller's own timeout.
 DEFAULT_RESULT_CAP = 10000        # the engine's own RESULTSET_SIZE default, checked against when the function does not report one
+ENGINE_CACHE_TTL_S = 300.0        # how long a container keeps the function's health reply (module version) and the vector index list
 FUNCTION_PAGE_SIZE = 200         # nodes per vector_neighbors page; setting GRAPH_FUNCTION_PAGE_SIZE (measure on the host)
 _COUNTER_KEYS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -893,12 +895,68 @@ class GraphFunctionError(RuntimeError):
     """The graph function (or the engine behind it) answered with an error."""
 
 
+ENGINE_BUSY_TEXT = "max pending queries exceeded"     # the engine's own refusal when its queue of pending queries is full
+
+
+class GraphEngineBusy(GraphFunctionError):
+    """ENC-TSK-T87-1S: the ENGINE refused a statement because its queue of pending queries is full ("Max pending queries exceeded"). A
+    GraphFunctionError (everything that caught that class still catches this one), but a caller that reads for an answer must NOT turn it
+    into a short or empty result: it passes every swallowing site and ends as 503 GRAPH_BUSY, retryable. This module does not retry it (the
+    graph function does, for this refusal only)."""
+
+
+def engine_busy(text: Any) -> bool:
+    return ENGINE_BUSY_TEXT in str(text).lower()
+
+
+def is_engine_busy(exc: Optional[BaseException]) -> bool:
+    """True when ``exc``, or what it was raised from or while handling, is a GraphEngineBusy. The layer words a refusal of a vector query as
+    ``ValueError("no vector index on X.embedding: ...") from exc``: the class alone would hide it."""
+    seen = 0
+    while exc is not None and seen < 8:
+        if isinstance(exc, GraphEngineBusy):
+            return True
+        exc = exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
 class GraphResultCapReached(RuntimeError):
     """A read returned as many rows as the engine's RESULTSET_SIZE: the engine may have cut it, so it is an error, not a result."""
 
 
 class GraphPageBudgetExceeded(RuntimeError):
     """A paged read would start after its time budget; the pages read so far are NOT returned as if complete."""
+
+
+# ---------------------------------------------------------------------------------------
+# ENC-TSK-T87-1P: ONE way to catch a refusal, with the layer attached or not. io-kit's layer (iokit_graph, a Lambda layer) raises
+# classes of its own that carry this module's names: iokit_graph.seam.UnsupportedOnEngine (require_gds, prepare, the version
+# check), iokit_graph.repository.UnbatchableStatement and iokit_graph.truncation.ResultTruncated. A caller that catches only this
+# module's class never saw them: on FalkorDB every hybrid search ended in the general handler (GRAPH_UNAVAILABLE). A class that
+# already inherits a builtin exception cannot be re-parented, so callers catch ``refusals("UnsupportedOnEngine")``: this module's
+# class and, only when the layer is already loaded, the layer's class of the same refusal. Nothing is imported here (the layer's
+# modules are looked up in sys.modules), so Neo4j and dual-write never touch the layer and their behaviour is unchanged.
+# ---------------------------------------------------------------------------------------
+_LAYER_REFUSALS = {
+    "UnsupportedOnEngine": ("iokit_graph.seam", "UnsupportedOnEngine"),
+    "UnbatchableStatement": ("iokit_graph.repository", "UnbatchableStatement"),
+    "GraphResultCapReached": ("iokit_graph.truncation", "ResultTruncated"),
+}
+
+
+def refusals(name: str) -> Tuple[type, ...]:
+    """The exception classes that mean refusal ``name``: this module's own class, then the layer's class of the same refusal
+    when the layer is loaded. Usable directly in an ``except`` clause. Never imports the layer, never raises."""
+    import sys
+
+    own = globals()[name]
+    where = _LAYER_REFUSALS.get(name)
+    mod = sys.modules.get(where[0]) if where else None
+    layer_cls = getattr(mod, where[1], None) if mod is not None else None
+    if isinstance(layer_cls, type) and layer_cls is not own:
+        return (own, layer_cls)
+    return (own,)
 
 
 class _GraphNode(dict):
@@ -1016,6 +1074,9 @@ class FunctionEngine:
         self._timeout_s = float(call_timeout_s)
         self._endpoint_url = endpoint_url
         self._health: Optional[Dict[str, Any]] = None
+        self._health_at = 0.0
+        self._vector_indexes: Optional[Tuple[float, frozenset]] = None      # (monotonic read time, {(label, property)}) of CALL db.indexes()
+        self._vector_indexes_lock = threading.Lock()
         self.last_response_bytes = 0
 
     # -- transport --
@@ -1041,6 +1102,8 @@ class FunctionEngine:
             text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
             if "payload size exceeded" in text.lower() or "response size" in text.lower():  # Lambda's own limit, not a name of ours
                 raise GraphReplyTooLarge(f"graph function reply passed the invoke limit: {text[:200]}")
+            if engine_busy(text):
+                raise GraphEngineBusy(f"the engine refused the statement, its queue is full: {text[:200]}")
             if engine_time_limit(text):
                 raise GraphQueryTimeLimit(f"the engine ended the statement at its time limit: {text[:200]}")
             raise GraphFunctionError(f"graph function error: {text[:300]}")
@@ -1048,6 +1111,8 @@ class FunctionEngine:
         if isinstance(body, dict) and body.get("error"):
             if body.get("error") == "reply_too_large":
                 raise GraphReplyTooLarge(f"graph function reply too large ({body.get('bytes')} bytes); use a smaller page")
+            if engine_busy(body.get("error")):
+                raise GraphEngineBusy(f"the engine refused the statement, its queue is full: {str(body.get('error'))[:200]}")
             if engine_time_limit(body.get("error")):
                 raise GraphQueryTimeLimit(f"the engine ended the statement at its time limit: {str(body.get('error'))[:200]}")
             raise GraphFunctionError(f"graph function error: {str(body.get('error'))[:300]} "
@@ -1105,8 +1170,12 @@ class FunctionEngine:
         return out
 
     def _health_body(self) -> Dict[str, Any]:
-        if self._health is None:
-            self._health = self._invoke("health", graph=self.graph)
+        """The function's health reply (module version, settings), kept per container for at most ENGINE_CACHE_TTL_S; a failed or
+        refused read is never kept (ENC-TSK-T87-1S)."""
+        if self._health is None or (time.monotonic() - self._health_at) >= ENGINE_CACHE_TTL_S:
+            self._health = None
+            body = self._invoke("health", graph=self.graph)
+            self._health, self._health_at = body, time.monotonic()
         return self._health
 
     def module_version(self) -> Optional[int]:
@@ -1122,8 +1191,34 @@ class FunctionEngine:
         return (self._health_body().get("config") or {}).get(name)
 
     def ping(self) -> None:
+        """One health call that proves the function answers. Its reply is kept as the health body (a ping every 60 s must not throw the
+        module version away: the next vector query would read it again); a failed or refused ping keeps nothing."""
         self._health = None
-        self._invoke("health", graph=self.graph)
+        body = self._invoke("health", graph=self.graph)
+        self._health, self._health_at = body, time.monotonic()
+
+    def vector_index_pairs(self, *, force: bool = False) -> Tuple[frozenset, bool]:
+        """(the (label, property) pairs that carry a vector index, True when this call read them) from ONE ``CALL db.indexes()`` per
+        container, kept for at most ENGINE_CACHE_TTL_S (``force`` or ``forget_vector_indexes`` reads again). A failed or refused read
+        keeps nothing and raises."""
+        with self._vector_indexes_lock:                       # parallel label queries on a cold container share one read
+            cached = self._vector_indexes
+            if not force and cached is not None and (time.monotonic() - cached[0]) < ENGINE_CACHE_TTL_S:
+                return cached[1], False
+            self._vector_indexes = None
+            rows = self.query("CALL db.indexes()", read_only=True)
+            pairs = set()
+            for r in rows:
+                if "VECTOR" not in str(r).upper():
+                    continue
+                props = r.get("properties")
+                for prop in (props if isinstance(props, (list, tuple)) else [props]):
+                    pairs.add((str(r.get("label")), str(prop)))
+            self._vector_indexes = (time.monotonic(), frozenset(pairs))
+            return self._vector_indexes[1], True
+
+    def forget_vector_indexes(self) -> None:
+        self._vector_indexes = None
 
     def verify_connectivity(self) -> None:
         """Same name the callers use on a driver (the per-container liveness check): one op health call."""
@@ -1348,6 +1443,16 @@ class _FunctionRepositoryMixin:
             return {"engine": self.engine_name, "healthy": False, "error": str(exc),
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
+    def _require_vector_index(self, label: str, prop: str) -> None:
+        """ValueError for a (label, prop) pair with no vector index. The list of indexes is read once per container and kept for at most
+        ENGINE_CACHE_TTL_S (io-kit's own check read it on every container's first query and then kept a hit for good); a pair that is not in
+        the kept list makes ONE fresh read first, so an index created or rebuilt since is seen. A refused read raises GraphEngineBusy."""
+        pairs, read_now = self.engine.vector_index_pairs()
+        if (label, prop) not in pairs and not read_now:
+            pairs, _ = self.engine.vector_index_pairs(force=True)
+        if (label, prop) not in pairs:
+            raise ValueError(f"no vector index on {label}.{prop}")
+
     def _function_vector_check(self) -> None:
         v = self.engine.module_version()
         if v is None or v < MIN_VECTOR_MODULE:
@@ -1374,8 +1479,11 @@ class _FunctionRepositoryMixin:
             self.flush()
         try:
             rows = self.engine.query(statement, params, read_only=True)
+        except GraphEngineBusy:
+            raise                                  # a full queue is not a missing index (ENC-TSK-T87-1S)
         except Exception as exc:  # noqa: BLE001
             if "index" in str(exc).lower():
+                self.engine.forget_vector_indexes()  # the list may be stale (an index rebuilt): the next call reads it again
                 raise ValueError(f"no vector index on {label_i}.{prop_i}: {exc}") from exc
             raise
         hits = sorted(({"rid": r["rid"], "score": 1.0 - float(r["dist"]) / 2.0, "labels": r["labels"]} for r in rows),
