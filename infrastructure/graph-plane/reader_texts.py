@@ -209,6 +209,9 @@ class Ctx:
                  extras: Optional[Dict[str, Any]] = None) -> None:
         self.fn, self.m, self.listed, self.canon, self.execute, self.forms_text = fn, m, listed, canon, execute, forms_text
         self.extras = dict(extras or {})
+        self.details: List[Dict[str, Any]] = []                  # per differing case: counts and up to 10 ids of each side (see run_extras)
+        self.dropped: Dict[str, int] = {}                        # nodes without a record id, by label, dropped by the reader by design
+        self.dropped_total = 0
         self.anchors, self.deadline, self.graph, self.clock = anchors, deadline, graph, clock
         self.memory_ok = memory_ok or (lambda: (True, ""))
         self.repo = make_repo(m, fn)
@@ -228,6 +231,7 @@ class Ctx:
 def _run_per_anchor(ctx: Ctx, work: Callable[[str], Optional[Dict[str, Any]]], with_text: bool = True) -> Tuple[int, List[str], int, str]:
     """work(anchor) -> {"equal": bool, "rows": n} or None (skipped). Returns (cases, differing anchors, rows, stop reason)."""
     cases, differing, rows, stop = 0, [], 0, ""
+    ctx.details, ctx.dropped, ctx.dropped_total = [], {}, 0
     for a in ctx.anchors:
         stop = ctx.guard()
         if stop:
@@ -242,9 +246,46 @@ def _run_per_anchor(ctx: Ctx, work: Callable[[str], Optional[Dict[str, Any]]], w
             continue
         cases += 1
         rows += int(res.get("rows", 0))
+        for label, n in (res.get("dropped") or {}).items():       # nodes without a record id: the reader drops them by design, counted here, never silently
+            ctx.dropped[label] = ctx.dropped.get(label, 0) + n
+            ctx.dropped_total += n
         if not res.get("equal"):
             differing.append(a)
+            if res.get("detail") and len(ctx.details) < MAX_IDS_SHOWN:
+                ctx.details.append(dict(res["detail"], anchor=a))
     return cases, differing, rows, stop
+
+
+def run_extras(ctx: "Ctx") -> Dict[str, Any]:
+    """The counts every differing case names (expected, got, up to 10 record ids of each side) and the nodes the reader drops by design, by label."""
+    out: Dict[str, Any] = {}
+    if getattr(ctx, "details", None):
+        out["details"] = ctx.details
+    if getattr(ctx, "dropped_total", 0):
+        out["dropped_by_reader_by_design"] = {"nodes_without_record_id": ctx.dropped_total, "by_label": dict(sorted(ctx.dropped.items())),
+                                              "why": "the reader keeps a neighbour only when it has a record id (graph_query_api lambda_function: _query_neighbors, _query_keyword); "
+                                                     "they are left out of the comparison and counted here"}
+    return out
+
+
+def set_detail(expected: Iterable[Any], got: Iterable[Any], **more: Any) -> Dict[str, Any]:
+    e, g = set(expected), set(got)
+    return dict({"expected": len(e), "got": len(g), "only_expected": sorted(map(str, e - g))[:MAX_IDS_SHOWN], "only_got": sorted(map(str, g - e))[:MAX_IDS_SHOWN]}, **more)
+
+
+def split_by_record(nodes: Iterable[Dict[str, Any]], labels_of: Callable[[Dict[str, Any]], List[str]]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """(record nodes by key, count of nodes without a record id by label): a Project node has a project id and no record id."""
+    rec: Dict[str, Dict[str, Any]] = {}
+    none: Dict[str, int] = {}
+    for n in nodes:
+        props = n if "record_id" in n or "project_id" in n else node_props(n)
+        rid = props.get("record_id")
+        if isinstance(rid, str) and rid:
+            rec[nkey(props)] = props
+        else:
+            lab = ",".join(sorted(labels_of(n))) or "(no label)"
+            none[lab] = none.get(lab, 0) + 1
+    return rec, none
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -270,13 +311,21 @@ def case_traversal(ctx: Ctx) -> List[Dict[str, Any]]:
                 raise RuntimeError("the reader refused: " + str(ans["error"])[:80])
             got = {nkey(n) for n in ans["nodes"]}
             if ans.get("truncated"):
-                return {"equal": got <= ref, "rows": len(got)}        # a cut answer can only be a subset: not claimed equal
-            return {"equal": got == ref, "rows": len(got)}
+                return {"equal": got <= ref, "rows": len(got), "detail": set_detail(ref, got, cut=True)}        # a cut answer can only be a subset: not claimed equal
+            return {"equal": got == ref, "rows": len(got), "detail": set_detail(ref, got)}
 
         cases, differing, rows, stop = _run_per_anchor(ctx, work)
         out.append(entry(sid, "graph_query_api._query_traversal", "the listed FalkorDB text, nodes by record id", cases, differing, rows,
-                         "the reader walks engine ids, then reads the nodes by id in chunks; the listed text returns the nodes" + (f"; stopped: {stop}" if stop else "")))
+                         "the reader walks engine ids, then reads the nodes by id in chunks; the listed text returns the nodes" + (f"; stopped: {stop}" if stop else ""),
+                         **run_extras(ctx)))
     return out
+
+
+def _labels_of(n: Any) -> List[str]:
+    """Labels of a typed node value of the function, or of a reader's node dict (_labels), or of a keys row (labels)."""
+    if isinstance(n, dict):
+        return list(n.get("labels") or n.get("_labels") or [])
+    return []
 
 
 def case_keyword(ctx: Ctx) -> List[Dict[str, Any]]:
@@ -292,26 +341,38 @@ def case_keyword(ctx: Ctx) -> List[Dict[str, Any]]:
         def work(a: str, text: str = text, rtype: str = rtype) -> Dict[str, Any]:
             query = titles.get(a) or a
             _, rows = ctx.execute(text, {"project_id": PROJECT, "search_query": query, "limit": ctx.canon.LIMIT_ALL})
-            matches = {nkey(node_props(r["n"])) for r in rows}
-            allk = set(matches)
-            for r in rows:
-                allk |= {nkey(node_props(x)) for x in (r.get("neighbors") or []) if x is not None}
+            # RECORD NODES ONLY are compared: a node without a record id (the Project node has a project id and none) is dropped by the reader by design
+            # (graph_query_api _query_keyword keeps a neighbour only with a record id); those are counted by label, never silently
+            m_rec, m_none = split_by_record([r["n"] for r in rows], _labels_of)
+            n_rec, n_none = split_by_record([x for r in rows for x in (r.get("neighbors") or []) if x is not None], _labels_of)
+            dropped: Dict[str, int] = dict(n_none)
+            for lab, c in m_none.items():
+                dropped["match:" + lab] = c
+            ref_matches = set(m_rec)
+            ref_all = ref_matches | set(n_rec)
             ans = ctx.lf._query_keyword(ctx.repo, PROJECT, {"query": query, "record_type": rtype})
             if "error" in ans:
                 raise RuntimeError("the reader refused")
-            got_m = {nkey(n) for n in ans["nodes"] if n.get("_match")}
-            got_all = {nkey(n) for n in ans["nodes"]}
-            if len(matches) > KEYWORD_CAP:
-                ok = got_m <= matches and len(got_m) == KEYWORD_CAP and bool(ans.get("truncated"))     # the cap, and the reader says so (ENC-TSK-T87-1Z)
+            got_m = {nkey(n) for n in ans["nodes"] if n.get("_match") and n.get("record_id")}
+            got_all = {nkey(n) for n in ans["nodes"] if n.get("record_id")}
+            match_rows = len(ref_matches) + sum(m_none.values())
+            if match_rows > KEYWORD_CAP:
+                # the cap counts match ROWS: a match without a record id uses one of the 100 and is not returned as a record
+                lo = KEYWORD_CAP - sum(m_none.values())
+                ok = got_m <= ref_matches and lo <= len(got_m) <= KEYWORD_CAP and bool(ans.get("truncated"))
             elif ans.get("truncated"):
-                ok = got_m <= matches and got_all <= allk
+                ok = got_m <= ref_matches and got_all <= ref_all
             else:
-                ok = got_m == matches and got_all == allk
-            return {"equal": ok, "rows": len(got_all)}
+                ok = got_m == ref_matches and got_all == ref_all
+            detail = set_detail(ref_all, got_all, matches_expected=len(ref_matches), matches_got=len(got_m), match_rows=match_rows,
+                                reader_says_truncated=bool(ans.get("truncated")), only_expected_matches=sorted(ref_matches - got_m)[:MAX_IDS_SHOWN],
+                                only_got_matches=sorted(got_m - ref_matches)[:MAX_IDS_SHOWN])
+            return {"equal": ok, "rows": len(got_all), "detail": detail, "dropped": dropped}
 
         cases, differing, rows, stop = _run_per_anchor(ctx, work, with_text=False)
-        out.append(entry(sid, "graph_query_api._query_keyword", "the listed FalkorDB text, matches and their neighbours by record id", cases, differing, rows,
-                         "the reader walks engine ids, then reads the nodes by id in chunks; over 100 matches it must cut at 100 and say so" + (f"; stopped: {stop}" if stop else "")))
+        out.append(entry(sid, "graph_query_api._query_keyword", "the listed FalkorDB text, matches and their neighbours, record nodes only", cases, differing, rows,
+                         "the reader walks engine ids, then reads the nodes by id in chunks; over 100 match rows it must cut and say so (the count may be short by the matches "
+                         "without a record id)" + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx)))
     return out
 
 
@@ -321,22 +382,34 @@ def case_neighbors(ctx: Ctx) -> List[Dict[str, Any]]:
     def work(a: str) -> Dict[str, Any]:
         _, rows = ctx.execute(walk, {"record_id": a, "project_id": PROJECT, "limit": ctx.canon.LIMIT_ALL})
         ids = [int(r["nid"]) for r in rows]
-        ref: Set[str] = set()
+        krows: List[Dict[str, Any]] = []
         for i in range(0, len(ids), 500):
-            _, krows = ctx.execute(keys_text, {"ids": ids[i:i + 500]})
-            ref |= {nkey(r) for r in krows}
+            _, part = ctx.execute(keys_text, {"ids": ids[i:i + 500]})
+            krows.extend(part)
+        # RECORD NODES ONLY: a neighbour without a record id (the Project node) is dropped by the reader by design (_query_neighbors keeps one only with a
+        # record id); counted by label, never silently. The walk's rows (neighbours, the start itself when a cycle returns it) are what the cap counts.
+        ref_rec, none = split_by_record(krows, _labels_of)
+        start_in_walk = a in ref_rec
         ans = ctx.lf._query_neighbors(ctx.repo, PROJECT, {"record_id": a, "depth": "2"})
         if "error" in ans:
             raise RuntimeError("the reader refused")
-        got = {nkey(n) for n in ans["nodes"]} - {a}
-        ref_n = ref - {a}
-        # the reader cuts at 100 neighbours ordered by distance only: a cut answer is a subset of the right size that says so
-        ok = got <= ref_n and (got == ref_n if len(ref_n) <= KEYWORD_CAP else (len(got) == KEYWORD_CAP and bool(ans.get("truncated"))))
-        return {"equal": ok, "rows": len(got)}
+        got = {nkey(n) for n in ans["nodes"] if n.get("record_id")} - {a}
+        ref_n = set(ref_rec) - {a}
+        walk_rows = len(ids)
+        if walk_rows > KEYWORD_CAP:
+            # cut at 100 rows ordered by distance only: a subset of record nodes that says it is cut; the count is 100 less the rows that are not returned as records
+            lo = KEYWORD_CAP - (sum(none.values()) + (1 if start_in_walk else 0))
+            ok = got <= ref_n and bool(ans.get("truncated")) and lo <= len(got) <= KEYWORD_CAP
+        else:
+            ok = got == ref_n
+        detail = set_detail(ref_n, got, walk_rows=walk_rows, reader_says_truncated=bool(ans.get("truncated")), start_in_walk=start_in_walk,
+                            without_record_id=sum(none.values()))
+        return {"equal": ok, "rows": len(got), "detail": detail, "dropped": dict(none)}
 
     cases, differing, rows, stop = _run_per_anchor(ctx, work)
-    return [entry("R02", "graph_query_api._query_neighbors", "the plane's two-step walk of the listed form (ids, then nodes by id)", cases, differing, rows,
-                  "over 100 neighbours: a subset of exactly 100 that says it is cut; which equally near neighbours are kept is not claimed" + (f"; stopped: {stop}" if stop else ""))]
+    return [entry("R02", "graph_query_api._query_neighbors", "the plane's two-step walk of the listed form (ids, then nodes by id), record nodes only", cases, differing, rows,
+                  "over 100 neighbour rows: a subset of record nodes that says it is cut, 100 less the rows without a record id (and the start when the walk returns it) to 100; "
+                  "which equally near neighbours are kept is not claimed" + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx))]
 
 
 def case_paged(ctx: Ctx) -> List[Dict[str, Any]]:
@@ -429,12 +502,12 @@ def case_pathway(ctx: Ctx) -> List[Dict[str, Any]]:
         res = ctx.lf._reconstruct_pathway_edges(ctx.repo, PROJECT, a, [r for r in rids if r != a])
         edges = res[0] if isinstance(res, (list, tuple)) and res else []
         got = {(e.get("type"), e.get("start"), e.get("end")) for e in edges}
-        return {"equal": got == ref, "rows": len(got)}
+        return {"equal": got == ref, "rows": len(got), "detail": set_detail(ref, got)}
 
     cases, differing, rows, stop = _run_per_anchor(ctx, work)
     return [entry("R26", "graph_query_api._reconstruct_pathway_edges", "the listed FalkorDB form, shared columns (type, start, end)", cases, differing, rows,
                   "where several shortest paths of equal length exist an engine may pick differently between two texts (as R26); such a case is named here and not counted equal"
-                  + (f"; stopped: {stop}" if stop else ""))]
+                  + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx))]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------

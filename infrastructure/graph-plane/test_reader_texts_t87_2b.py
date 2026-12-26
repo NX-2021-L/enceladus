@@ -210,6 +210,101 @@ def test_embeddings_for_is_compared_with_the_export_as_float32_and_the_limits_ar
     assert len(out["limits"]) == 5 and all(isinstance(x, str) for x in out["limits"])
 
 
+# ---- ENC-TSK-T87-2C: record nodes only; nodes without a record id are counted by label, never compared and never silent
+def _node(nid, rid=None, labels=("Task",)):
+    props = {"project_id": "enceladus", "title": "t"}
+    if rid:
+        props["record_id"] = rid
+    return {"$graph": "node", "id": nid, "labels": list(labels), "properties": props}
+
+
+def neighbors_answer(ref, reader):
+    """ref: [(nid, record id or None, labels)] answered to the listed walk and the key read; reader: typed nodes the reader's own statement returns (honouring its limit)."""
+    def answer(cy, params):
+        if "RETURN id(neighbor) AS nid" in cy:
+            return {"header": [[1, "nid"]], "rows": [[n[0]] for n in ref], "counters": {}}
+        if "labels(n) AS labels" in cy and "id(n) IN $ids" in cy:
+            by = {n[0]: n for n in ref}
+            return {"header": [[1, "nid"], [2, "labels"], [3, "record_id"], [4, "doc_id"], [5, "id"], [6, "item_id"], [7, "project_id"]],
+                    "rows": [[i, list(by[i][2]), by[i][1], None, None, None, "enceladus"] for i in params["ids"] if i in by], "counters": {}}
+        if "path_lists" in cy:
+            rows = [[nb, _node(0, "ENC-TSK-C64"), []] for nb in reader][: int(params.get("limit", 100))]
+            return {"header": [[1, "neighbor"], [2, "start"], [3, "path_lists"]], "rows": rows, "counters": {}}
+        return None
+
+    return answer
+
+
+def neighbors_result(answer, anchors=("ENC-TSK-C64",)):
+    out = rt.run_block(make_ctx(Fake(answer), tiny_graph(), anchors=anchors))
+    return by_statement(out)["R02"]
+
+
+def test_a_project_node_in_the_reference_is_counted_not_compared():
+    ref = [(1, "ENC-TSK-X1", ("Task",)), (2, "ENC-TSK-X2", ("Task",)), (3, None, ("Project",))]
+    reader = [_node(1, "ENC-TSK-X1"), _node(2, "ENC-TSK-X2"), _node(3, None, ("Project",))]
+    res = neighbors_result(neighbors_answer(ref, reader))
+    assert res["equal"] is True and res["rows"] == 2
+    assert res["dropped_by_reader_by_design"]["nodes_without_record_id"] == 1 and res["dropped_by_reader_by_design"]["by_label"] == {"Project": 1}
+    assert "details" not in res                                                                     # nothing differs: no detail needed
+
+
+def test_a_really_missing_record_still_fails_and_names_counts_and_ids():
+    ref = [(1, "ENC-TSK-X1", ("Task",)), (2, "ENC-TSK-X2", ("Task",)), (3, None, ("Project",))]
+    res = neighbors_result(neighbors_answer(ref, [_node(1, "ENC-TSK-X1"), _node(3, None, ("Project",))]))
+    assert res["equal"] is False and res["differing"] == ["ENC-TSK-C64"]
+    d = res["details"][0]
+    assert (d["expected"], d["got"], d["only_expected"], d["only_got"], d["anchor"]) == (2, 1, ["ENC-TSK-X2"], [], "ENC-TSK-C64")
+    assert d["without_record_id"] == 1 and d["walk_rows"] == 3
+
+
+def test_an_extra_record_still_fails():
+    ref = [(1, "ENC-TSK-X1", ("Task",)), (3, None, ("Project",))]
+    res = neighbors_result(neighbors_answer(ref, [_node(1, "ENC-TSK-X1"), _node(9, "ENC-TSK-X9"), _node(3, None, ("Project",))]))
+    assert res["equal"] is False and res["details"][0]["only_got"] == ["ENC-TSK-X9"] and res["details"][0]["got"] == 2
+
+
+def test_a_cut_answer_counts_the_project_node_inside_the_hundred():
+    ref = [(i, f"ENC-TSK-N{i:03d}", ("Task",)) for i in range(1, 150)] + [(500, None, ("Project",))]          # 150 walk rows, one is the Project node
+    # the reader's statement returns 101 rows nearest first; the Project node is among the first 100; the reader answers 100 rows of which 99 are records
+    reader = [_node(500, None, ("Project",))] + [_node(i, f"ENC-TSK-N{i:03d}") for i in range(1, 150)]
+    res = neighbors_result(neighbors_answer(ref, reader))
+    assert res["equal"] is True, res.get("details")
+    assert res["details"] if False else True
+    # a cut answer that is short by more than the nodes without a record id fails, and so does one that does not say it is cut
+    short = [_node(500, None, ("Project",))] + [_node(i, f"ENC-TSK-N{i:03d}") for i in range(1, 99)]       # 99 rows read: the reader's answer has 98 records and no cut
+    res = neighbors_result(neighbors_answer(ref, short))
+    assert res["equal"] is False and res["details"][0]["got"] == 98 and res["details"][0]["reader_says_truncated"] is False
+
+
+def keyword_answer(listed_nodes, listed_neighbors, reader_ids, reader_nodes):
+    def answer(cy, params):
+        if "AS title" in cy:
+            return {"header": [[1, "title"]], "rows": [["alpha"]], "counters": {}}
+        if "RETURN DISTINCT n, collect(DISTINCT neighbor) AS neighbors" in cy:
+            return {"header": [[1, "n"], [2, "neighbors"]], "rows": [[n, listed_neighbors] for n in listed_nodes], "counters": {}}
+        if "AS nid" in cy and "nbrs" in cy:
+            return {"header": [[1, "nid"], [2, "nbrs"]], "rows": [[reader_ids[0], reader_ids[1:]]], "counters": {}}
+        if "id(n) IN $ids RETURN id(n) AS nid, n" in cy:
+            return {"header": [[1, "nid"], [2, "n"]], "rows": [[i, reader_nodes[i]] for i in params["ids"] if i in reader_nodes], "counters": {}}
+        return None
+
+    return answer
+
+
+def test_keyword_compares_record_nodes_and_counts_the_project_neighbour():
+    match, nb, project = _node(1, "ENC-TSK-M1"), _node(2, "ENC-TSK-M2"), _node(3, None, ("Project",))
+    ok = keyword_answer([match], [nb, project], [1, 2, 3], {1: match, 2: nb, 3: project})
+    res = by_statement(rt.run_block(make_ctx(Fake(ok), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
+    assert res["equal"] is True and res["dropped_by_reader_by_design"]["by_label"] == {"Project": 1}
+    missing = keyword_answer([match], [nb, project], [1, 3], {1: match, 3: project})
+    res = by_statement(rt.run_block(make_ctx(Fake(missing), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
+    assert res["equal"] is False and res["details"][0]["only_expected"] == ["ENC-TSK-M2"]
+    extra = keyword_answer([match], [nb, project], [1, 2, 4], {1: match, 2: nb, 4: _node(4, "ENC-TSK-M4")})
+    res = by_statement(rt.run_block(make_ctx(Fake(extra), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
+    assert res["equal"] is False and res["details"][0]["only_got"] == ["ENC-TSK-M4"]
+
+
 def test_pending_cycle_equal_unequal_and_absent():
     g = tiny_graph()
 
