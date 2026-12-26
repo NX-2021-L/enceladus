@@ -164,6 +164,40 @@ def test_main_exit_code_nonzero_on_critical():
         assert rc == 2
 
 
+GRAPH_ENGINE_GAMMA = ("devops-graph-sync-gamma", "devops-graph-query-api-gamma", "enceladus-neo4j-backup-gamma", "enceladus-prod-health-monitor-gamma",
+                      "enceladus-graph-health-metrics-gamma")
+
+
+def _real_gate(stage: str):
+    """The shipped registry and the real 02-compute.yaml, rendered for gamma at the given graph engine stage (ENC-TSK-T84-0J criterion 2)."""
+    overrides = {"EnvironmentSuffix": "-gamma", "Environment": "gamma", "GraphEngineStage": stage}
+    return gate.run_gate(gate.resolver._DEFAULT_TEMPLATE, overrides, gate.resolver._DEFAULT_REGISTRY, gate.load_waivers(gate._DEFAULT_WAIVERS))
+
+
+def test_graph_engine_is_advisory_on_the_gamma_names_and_never_deploy_critical():
+    reg = json.loads(Path(gate.resolver._DEFAULT_REGISTRY).read_text())["lambdas"]
+    for fn in GRAPH_ENGINE_GAMMA:
+        assert reg[fn]["GRAPH_ENGINE"] == "advisory", fn
+    assert not [fn for fn, spec in reg.items() if isinstance(spec, dict) and spec.get("GRAPH_ENGINE") and not fn.endswith("-gamma")], "no production name carries it"
+    assert all(spec.get("GRAPH_ENGINE") != "deploy-critical" for spec in reg.values() if isinstance(spec, dict))
+
+
+def test_at_stage_neo4j_graph_engine_only_warns_and_the_gate_passes():
+    result = _real_gate("neo4j")
+    assert result["failed"] is False
+    ge = sorted(f["function"] for f in result["findings"] if f["var"] == "GRAPH_ENGINE")
+    assert ge == sorted(GRAPH_ENGINE_GAMMA)
+    assert all(f["classification"] == gate.ADVISORY for f in result["findings"] if f["var"] == "GRAPH_ENGINE")
+    # nothing else switched on: the only other finding is the one that was there before (GDS_STANDING_PROJECTION_PREFIX on the gamma query API)
+    assert {(f["function"], f["var"]) for f in result["findings"] if f["var"] != "GRAPH_ENGINE"} == {("devops-graph-query-api-gamma", "GDS_STANDING_PROJECTION_PREFIX")}
+
+
+def test_at_stage_falkordb_graph_engine_is_set_and_gives_no_finding():
+    result = _real_gate("falkordb")
+    assert result["failed"] is False
+    assert not [f for f in result["findings"] if f["var"] == "GRAPH_ENGINE"]
+
+
 def test_shipped_waiver_file_has_no_active_waivers():
     """The committed waiver file must not pre-waive real findings (stays honest)."""
     cfg = gate.load_waivers(gate._DEFAULT_WAIVERS)
