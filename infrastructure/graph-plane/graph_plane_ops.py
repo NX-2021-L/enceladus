@@ -2601,19 +2601,22 @@ def _batches(rows: List[Any], n: int = BATCH, max_bytes: int = BATCH_BYTES) -> I
 
 
 def export_load(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: str, dry_run: bool = False,
-                vectors: str = "", run_ts: str = "") -> Dict[str, Any]:
+                vectors: str = "", run_ts: str = "", parity: bool = False) -> Dict[str, Any]:
     """``vectors`` says what to do with embedding-like properties (lists of 32 or more numbers): ``vecf32`` stores
     them as the engine's vector type, ``plain`` as ordinary lists, ``skip`` leaves them out. Left empty, a load
     that sees any refuses to start (a dry run reports them)."""
     if vectors not in ("", "vecf32", "plain", "skip"):
         raise ValueError(f"unknown --vectors mode {vectors!r}")
     prefix = prefix.rstrip("/") + "/"
-    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, "gamma", run_ts)
+    if parity:   # ENC-TSK-T85-1C: the production export, by the key's name only: the fixed prefix, env prod, vectors skip, no source host
+        if prefix != PARITY_PREFIX or run_ts != PARITY_RUN_TS or vectors == "plain" or vectors == "vecf32":
+            raise EmptyRefused("parity mode reads the fixed production prefix and run, and loads with vectors skip only")
+    block, nodes_raw, rels_raw = read_export(s3, bucket, prefix, PARITY_PLANE if parity else "gamma", run_ts)
     manifest = block["manifest"]
     run_prefix = manifest["prefix"]
     evidence: Dict[str, Any] = {"command": "export-load", "run_id": run_id, "graph": fn.graph, "dry_run": dry_run,
                                 "run_prefix": run_prefix, "latest": block["latest"], "integrity": block["integrity"],
-                                "source": manifest.get("source"),
+                                **({"parity_key": True, "source": "withheld (production export)"} if parity else {"source": manifest.get("source")}),
                                 "source_schema": summarize_schema(block["schema"]),
                                 "manifest_counts": {
                                     "nodes": manifest.get("node_count"), "relationships": manifest.get("rel_count"),
@@ -5585,6 +5588,153 @@ def early_comparison_emit(command: str, run_id: str, evidence: Dict[str, Any], l
         return {"ok": False, "run_id": rid, "parent_run_id": run_id, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
 
 
+# ------------------------------------------------------------------------------------------------
+# ENC-TSK-T85-1C: live keyword parity on the ONE production export io allowed (the 2026-12-22 export, read once, loaded into its own gamma key,
+# emptied at the end). The workflow file is not edited: the KEY NAME selects the mode, as with the index option sets.
+#   * Only the exact key rehearsal-99999999 with run_ts 20261222T030041Z reads neo4j-backups/prod/ and accepts a manifest with env prod, and
+#     only for export-load and compare-graphs. Every other combination is exactly what it was.
+#   * Vectors: skip only (a real load with any other value is refused). source.host is left out of the evidence.
+#   * The job log is public and the graph function's log is not private enough for row content: every statement goes through op transaction
+#     (which returns an engine error as text in its reply instead of raising, so the runtime never logs it), and every engine or function error
+#     reaches the job log by TYPE only. No title can reach stdout, stderr, the evidence or an error text.
+#   * compare-graphs on that key runs ONLY the keyword parity: rows read, records indexed, the top 20 record ids per anchor. It is not the V2 gate and
+#     says so; it runs none of the other V2 parts and does not compare the graph with the export.
+# ------------------------------------------------------------------------------------------------
+PARITY_KEY = "rehearsal-99999999"
+PARITY_RUN_TS = "20261222T030041Z"
+PARITY_PREFIX = "neo4j-backups/prod/"
+PARITY_PLANE = "prod"
+PARITY_COMMANDS = ("export-load", "compare-graphs")
+DEFAULT_BUCKET = "enceladus-356364570033-us-west-2-an"
+DEFAULT_PREFIX = "neo4j-backups/gamma/"
+KW_PARITY_PAGE = 500
+
+
+class WithheldError(RuntimeError):
+    """An engine or function error whose text is withheld: it can hold the statement's parameters (titles). Its own message is safe to print."""
+
+
+def parity_mode(graph: str, run_ts: str) -> bool:
+    return graph == PARITY_KEY and run_ts == PARITY_RUN_TS
+
+
+def parity_refusal(command: str, graph: str, run_ts: str, vectors: str = "", dry_run: bool = False, bucket: str = DEFAULT_BUCKET,
+                   prefix: str = DEFAULT_PREFIX) -> Optional[str]:
+    """Why a parity-key run is refused, or None. Only called for the exact key and run_ts."""
+    if not parity_mode(graph, run_ts):
+        return None
+    if command not in PARITY_COMMANDS:
+        return f"the production export is read by {' and '.join(PARITY_COMMANDS)} only, not by {command}"
+    if bucket != DEFAULT_BUCKET or prefix.rstrip("/") + "/" != DEFAULT_PREFIX:
+        return "the production export is read from the fixed prefix only: no other bucket or prefix is accepted with this key"
+    if command == "export-load" and not dry_run and vectors != "skip":
+        return "the production export is loaded with vectors skip only"
+    if command == "export-load" and dry_run and vectors not in ("", "skip"):
+        return "the production export is loaded with vectors skip only"
+    return None
+
+
+class SafeGraphFunction(GraphFunction):
+    """The graph function for the production-export key: every statement goes through op transaction and no engine or function error text is passed on."""
+
+    def _boto_invoke(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import boto3
+        from botocore.config import Config
+
+        client = boto3.client("lambda", config=Config(retries={"total_max_attempts": 1}, read_timeout=60, connect_timeout=5))
+        resp = client.invoke(FunctionName=self.name, InvocationType="RequestResponse", Payload=json.dumps(payload, default=str).encode())
+        raw = resp["Payload"].read()
+        if resp.get("FunctionError"):
+            kind = ""
+            try:
+                kind = str(json.loads(raw).get("errorType") or "")[:60]
+            except Exception:  # noqa: BLE001
+                pass
+            raise WithheldError(f"graph function error ({kind or 'type unknown'}); its text is withheld")
+        return json.loads(raw or b"{}")
+
+    def query(self, cypher: str, params: Optional[Dict[str, Any]] = None, graph: Optional[str] = None) -> List[Dict[str, Any]]:
+        self.calls += 1
+        body = self._invoke({"op": "transaction", "graph": graph or self.graph, "statements": [{"query": cypher, "params": params or {}}]})
+        if not isinstance(body, dict) or body.get("error") or not isinstance(body.get("results"), list) or not body["results"]:
+            raise WithheldError("the graph function gave no result for a statement (reply too large or malformed)")
+        res = body["results"][0]
+        if not isinstance(res, dict) or "error" in res:
+            raise WithheldError("the engine refused a statement; its text is withheld")
+        header = [h[1] if isinstance(h, (list, tuple)) and len(h) > 1 else h for h in res.get("header") or []]
+        return [dict(zip(header, row)) for row in res.get("rows") or []]
+
+
+def _keyword_scorer_module() -> Any:
+    import importlib.util
+
+    if "keyword_scorer" in sys.modules:
+        return sys.modules["keyword_scorer"]
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.normpath(os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "keyword_scorer.py"))
+    spec = importlib.util.spec_from_file_location("keyword_scorer", path)
+    mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    sys.modules["keyword_scorer"] = mod
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+    return mod
+
+
+def keyword_load_statement() -> str:
+    """The statement the keyword index is built from (graph_query_api's _KW_LOAD_PAGE_CYPHER), taken from that file's own text so that this proof
+    and the function cannot drift apart: the assignment is evaluated with the real scorer module and formatted without the 'since' clause."""
+    import ast
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.normpath(os.path.join(here, "..", "..", "backend", "lambda", "graph_query_api", "lambda_function.py"))
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_KW_LOAD_PAGE_CYPHER" for t in node.targets):
+            text = eval(compile(ast.Expression(node.value), path, "eval"), {"_keyword_scorer": _keyword_scorer_module()})  # noqa: S307 - our own file
+            return text.format(since="")
+    raise RuntimeError("_KW_LOAD_PAGE_CYPHER was not found in graph_query_api/lambda_function.py")
+
+
+def keyword_parity_prod(fn: "GraphFunction", run_id: str) -> Dict[str, Any]:
+    """Rows read, records indexed and the top 20 record ids for each of the 40 anchors from the in-process keyword scorer, over the rows of this key
+    read with the function's own load statement. No title or other row content is in the result. This is NOT the V2 gate and says so."""
+    ks = _keyword_scorer_module()
+    cypher = keyword_load_statement()
+    rows: Dict[str, Dict[str, Any]] = {}
+    read, after = 0, 0
+    while True:
+        batch = fn.query(cypher, {"after": after, "page": KW_PARITY_PAGE})
+        read += len(batch)
+        for r in batch:
+            rid = r.get("rid")
+            prev = rows.get(rid)
+            if not rid or (prev and str(prev.get("updated_at") or "") >= str(r.get("updated_at") or "")):
+                continue   # same rule as the function's _keyword_index: the newer node wins, on a tie the first
+            rows[rid] = r
+        if len(batch) < KW_PARITY_PAGE:
+            break
+        after = int(batch[-1]["eid"]) + 1
+    index = ks.KeywordIndex(rows)
+    anchors: Dict[str, Any] = {}
+    not_scored: List[str] = []
+    for a in V2_ANCHORS:
+        row = rows.get(a)
+        if row is None:
+            not_scored.append(a)
+            continue
+        intent = row.get("intent") if isinstance(row.get("intent"), str) else ""
+        query = " ".join(f"{row.get('title') or ''} {intent}".split())[:300].strip()
+        anchors[a] = {"top20": [r for r, _s in index.search(query, str(row.get("project_id") or ""), limit=V2_KEYWORD_TOP + 1) if r != a][:V2_KEYWORD_TOP]}
+    import hashlib
+
+    with open(ks.__file__, "rb") as fh:
+        scorer_sha = hashlib.sha256(fh.read()).hexdigest()
+    return {"command": "compare-graphs", "part": "keyword-parity", "run_id": run_id, "graph": fn.graph, "export_run_ts": PARITY_RUN_TS,
+            "v2_gate": "not evaluated: this run reads the keyword part only and does not claim the V2 gate",
+            "rows_read": read, "records_indexed": len(rows), "anchors_scored": len(anchors), "not_scored": not_scored,
+            "scorer_sha256": scorer_sha, "anchor_removed_from_its_list": True, "anchors": anchors, "no_row_content": True, "passed": None}
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -5675,7 +5825,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("refused: plane or graph name is not valid", file=sys.stderr)
         return 2
     run_id = uuid.uuid4().hex
-    fn = GraphFunction(a.plane, a.graph)
+    parity = parity_mode(a.graph, getattr(a, "run_ts", "") or "")
+    if parity:   # ENC-TSK-T85-1C
+        why = parity_refusal(a.cmd, a.graph, a.run_ts, getattr(a, "vectors", "") or "", bool(getattr(a, "dry_run", False)),
+                             getattr(a, "bucket", DEFAULT_BUCKET), getattr(a, "prefix", DEFAULT_PREFIX))
+        if why:
+            print(f"refused: {why}", file=sys.stderr)
+            return 2
+        a.prefix = PARITY_PREFIX
+    fn = SafeGraphFunction(a.plane, a.graph) if parity else GraphFunction(a.plane, a.graph)
     if a.cmd == "empty-graph":
         try:
             guards = empty_graph_guards(a.graph, a.confirm_graph)
@@ -5733,9 +5891,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             import boto3
 
             s3c = boto3.client("s3")
-            evidence = compare_graphs(fn, s3c, a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
-                                      run_ts=a.run_ts)
-            if not is_live_key(a.graph):  # ENC-TSK-T86-0A to 0D: a rehearsal key also proves V2, as its own evidence document
+            if parity:   # the keyword part only, ids and counts only; no comparison with the export, no other V2 part
+                evidence = keyword_parity_prod(fn, run_id)
+            else:
+                evidence = compare_graphs(fn, s3c, a.bucket, a.prefix.rstrip("/") + "/", run_id, flow_weight_mode=a.flow_weight_mode,
+                                          run_ts=a.run_ts)
+            if not parity and not is_live_key(a.graph):  # ENC-TSK-T86-0A to 0D: a rehearsal key also proves V2, as its own evidence document
                 v2_export = read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", a.run_ts)
                 kw_ref, kw_where = find_keyword_reference(s3c, a.bucket, a.prefix.rstrip("/") + "/", v2_export[0])
                 try:  # the Neo4j digest of the same night proves the evaluator once; absent or stale it is said, never guessed
@@ -5786,28 +5947,30 @@ def main(argv: Optional[List[str]] = None) -> int:
             fn.health()
             import boto3
 
-            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors, run_ts=a.run_ts)
+            evidence = export_load(fn, boto3.client("s3"), a.bucket, a.prefix, run_id, a.dry_run, a.vectors, run_ts=a.run_ts, parity=parity)
     except EmptyRefused as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
-        print(f"could not run: {exc}", file=sys.stderr)
+        # the production export: the job log is public, an error text can hold a title: type only (our own WithheldError text is safe)
+        shown = str(exc) if (not parity or isinstance(exc, WithheldError)) else type(exc).__name__
+        print(f"could not run: {shown}", file=sys.stderr)
         # A failure before any evidence (an S3 read denied, a missing file, a bad argument) was invisible to every session: the job
         # log is not readable by one. Send the error through the same evidence sink so it can be read from the function log.
         try:
             emit(a.cmd, run_id, {"command": a.cmd, "run_id": run_id, "graph": a.graph, "passed": False, "could_not_run": True,
-                                 "error_type": type(exc).__name__, "error": str(exc)[:800]},
+                                 "error_type": type(exc).__name__, "error": shown[:800]},
                  a.evidence_log_group or None, stream=a.evidence_stream or None, sink=a.evidence_sink, fn=fn)
         except Exception as exc2:  # noqa: BLE001
-            print(f"evidence sink failed too: {exc2}", file=sys.stderr)
+            print(f"evidence sink failed too: {type(exc2).__name__ if parity else exc2}", file=sys.stderr)
         return 2
     try:
         emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
              sink=a.evidence_sink, fn=fn)
     except Exception as exc:  # noqa: BLE001 - the result was printed; a lost sink is an inability to report
-        print(f"evidence sink failed: {exc}", file=sys.stderr)
+        print(f"evidence sink failed: {type(exc).__name__ if parity else exc}", file=sys.stderr)
         return 2
-    if a.cmd == "compare-graphs" and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
+    if a.cmd == "compare-graphs" and not parity and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
         try:
             emit(a.cmd, run_id + "-v2", evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
                  sink=a.evidence_sink, fn=fn)
