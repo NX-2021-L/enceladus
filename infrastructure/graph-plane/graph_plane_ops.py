@@ -6133,6 +6133,31 @@ def reader_texts_evidence(fn: Any, s3: Any, bucket: str, prefix: str, export_run
     return out
 
 
+def read_compare_public_view(evidence: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """The read-compare evidence as the public job log gets it (ENC-TSK-T87-2C): the reader_texts block without its id lists and error texts; everything else as it was."""
+    block = evidence.get("reader_texts")
+    if not isinstance(block, dict):
+        return evidence, []
+    public_block, withheld = _reader_texts_module().public_reader_texts(block)
+    public = dict(evidence)
+    public["reader_texts"] = public_block
+    return public, withheld
+
+
+def emit_read_compare(command: str, run_id: str, evidence: Dict[str, Any], log_group: Optional[str], stream: Optional[str], sink: str, fn: Optional["GraphFunction"],
+                      out: Any = None, err: Any = None) -> None:
+    """stdout (the public job log) gets the public view; the function sink gets the full evidence with out=io.StringIO() (the same pattern as the parity branch). With
+    another sink the withheld lists are written nowhere and one line says so."""
+    public, withheld = read_compare_public_view(evidence)
+    if sink == "function":
+        emit(command, run_id, public, None, out=out, stream=stream, sink="stdout", fn=fn)
+        emit(command, run_id, evidence, None, out=io.StringIO(), stream=stream, sink="function", fn=fn)
+        return
+    emit(command, run_id, public, log_group, out=out, stream=stream, sink=sink, fn=fn)
+    if withheld:
+        print("the withheld id lists were not written: use --evidence-sink function for them", file=err or sys.stderr)
+
+
 # The exact refusals FalkorDB 6.0.3 gave the Neo4j text of the seven DIALECT statements (read on a scratch engine, ENC-TSK-T87-0H); nothing wider.
 ENGINE_REFUSAL_MARKERS = ("Type mismatch: expected List, String, or Null but was Path",                      # R02
                           "FalkorDB currently only supports shortestPaths in WITH or RETURN clauses",         # R03 R16 R26
@@ -6654,6 +6679,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 emit(a.cmd, run_id, evidence, None, stream=a.evidence_stream or None, out=io.StringIO(), sink="function", fn=fn)
             elif public["withheld_fields"]:
                 print("the withheld fields were not written: use --evidence-sink function for them", file=sys.stderr)
+        elif a.cmd == "read-compare":
+            emit_read_compare(a.cmd, run_id, evidence, a.evidence_log_group or None, a.evidence_stream or None, a.evidence_sink, fn)
         else:
             emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
                  sink=a.evidence_sink, fn=fn)

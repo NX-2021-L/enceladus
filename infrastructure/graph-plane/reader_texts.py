@@ -948,3 +948,49 @@ def run_block(ctx: Ctx, started: Optional[float] = None) -> Dict[str, Any]:
                         "with_empty_cases": [r["statement"] for r in covered if r.get("empty_cases")],
                         "not_run": [r["statement"] for r in results if r["equal"] is None]},
             "results": results}
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# the PUBLIC view (ENC-TSK-T87-2C): the job log is public and the neighbours a differing case names (only_expected, only_got, the matches, the texts of a failing laplacian
+# or sheaf case) can belong to other projects: record ids of other projects go to the function log only. The public view keeps statements, results, counts, summary and
+# reasons; every list of ids becomes its number of entries and the word withheld; an error text is its type alone (a message can carry a value).
+# ---------------------------------------------------------------------------------------------------------------------------
+WITHHELD = "withheld"
+
+
+def _count_only(v: Any) -> Dict[str, Any]:
+    return {"entries": len(v), "ids": WITHHELD}
+
+
+def _public_detail(d: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in d.items():
+        if isinstance(v, list):
+            out[k] = _count_only(v)
+        elif isinstance(v, dict):
+            out[k] = _public_detail(v)
+        else:
+            out[k] = v                                            # numbers, booleans and the anchor id (one of the fixed anchors of the project)
+    return out
+
+
+def public_reader_texts(block: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
+    """(the block as the public job log gets it, the names of the fields that were withheld)."""
+    withheld: List[str] = []
+    out = {k: v for k, v in block.items() if k != "results"}
+    if isinstance(out.get("error"), str):
+        out["error"] = out["error"].split(":", 1)[0][:80]
+    results = []
+    for r in block.get("results", []):
+        pr = dict(r)
+        for key in ("differing", "empty_cases"):
+            if isinstance(pr.get(key), list):
+                pr[key] = _count_only(pr[key])
+                withheld.append(f"{r.get('statement')}.{key}")
+        if isinstance(pr.get("details"), list):
+            pr["details"] = [_public_detail(d) for d in pr["details"]]
+            withheld.append(f"{r.get('statement')}.details")
+        results.append(pr)
+    out["results"] = results
+    out["withheld"] = {"fields": sorted(set(w.split(".", 1)[1] for w in withheld)), "note": "lists of record ids are withheld from the public job log; the full evidence is in the function log (evidence sink function)"}
+    return out, withheld

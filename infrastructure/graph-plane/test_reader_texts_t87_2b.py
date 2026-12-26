@@ -7,6 +7,7 @@
   * budget, memory guard, public output (ids and counts only), the not-run list, and the wiring into read-compare."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -382,6 +383,78 @@ def test_the_seed_and_hop_entry_records_sample_and_component_size_per_case():
     assert res["rows"] == 6                                                                   # 3 expected ids for each of the two limits, no longer a constant 0
     assert res["per_case"] == [{"limit": 500, "sample_size_expected": 3, "component_size_expected": 3, "sample_size_got": None, "component_size_got": None},
                                {"limit": 50, "sample_size_expected": 3, "component_size_expected": 3, "sample_size_got": None, "component_size_got": None}]
+
+
+# ---- ENC-TSK-T87-2C: the public job log never gets a list of record ids (they can belong to other projects); the function sink gets everything
+FOREIGN = "FOREIGN-TSK-99"
+
+
+def evidence_with_a_foreign_id():
+    ref = [(1, "ENC-TSK-X1", ("Task",)), (3, None, ("Project",))]
+    reader = [_node(1, "ENC-TSK-X1"), _node(9, FOREIGN), _node(3, None, ("Project",))]               # the reader returns a record the reference does not have
+    block = rt.run_block(make_ctx(Fake(neighbors_answer(ref, reader)), tiny_graph(), anchors=("ENC-TSK-C64",)))
+    return {"command": "read-compare", "passed": True, "statements": [{"id": "R01", "result": "equal"}], "reader_texts": block}
+
+
+def sink_fn():
+    docs = []
+
+    def invoke(p):
+        if p["op"] == "evidence":
+            docs.append(p["doc"])
+        return {"ok": True}
+
+    return ops.GraphFunction("gamma", "k", invoke=invoke), docs
+
+
+def test_the_public_view_withholds_id_lists_and_keeps_counts_and_the_equal_case():
+    import copy
+    ev_doc = evidence_with_a_foreign_id()
+    before = copy.deepcopy(ev_doc)
+    public, withheld = ops.read_compare_public_view(ev_doc)
+    assert ev_doc == before                                                                  # nothing of the real evidence is changed
+    assert FOREIGN not in json.dumps(public)
+    r02 = [r for r in public["reader_texts"]["results"] if r["statement"] == "R02"][0]
+    assert r02["differing"] == {"entries": 1, "ids": "withheld"}
+    d = r02["details"][0]
+    assert (d["expected"], d["got"]) == (1, 2) and d["only_got"] == {"entries": 1, "ids": "withheld"} and d["only_expected"] == {"entries": 0, "ids": "withheld"}
+    assert "R02.details" in withheld and "R02.differing" in withheld
+    assert public["passed"] is True and public["statements"] == ev_doc["statements"]          # everything else as it was
+    assert FOREIGN in json.dumps(ev_doc)                                                      # the full evidence still has it
+    equal_block = rt.run_block(make_ctx(Fake(), tiny_graph(), anchors=("ENC-TSK-C64",)))
+    pub, w = ops.read_compare_public_view({"reader_texts": equal_block})
+    eq = [r for r in pub["reader_texts"]["results"] if r["statement"] == "R11"][0]
+    assert eq == [r for r in equal_block["results"] if r["statement"] == "R11"][0]            # an equal read is unchanged
+
+
+def test_an_error_text_of_the_block_is_its_type_alone_in_the_public_view():
+    public, _ = ops.read_compare_public_view({"reader_texts": {"error": "RuntimeError: a value that must not be public", "results": []}})
+    assert public["reader_texts"]["error"] == "RuntimeError"
+
+
+def test_with_the_function_sink_stdout_is_public_and_the_function_log_is_full():
+    fn, docs = sink_fn()
+    out, err = io.StringIO(), io.StringIO()
+    ev_doc = evidence_with_a_foreign_id()
+    ops.emit_read_compare("read-compare", "a" * 32, ev_doc, None, None, "function", fn, out=out, err=err)
+    assert FOREIGN not in out.getvalue() and json.loads(out.getvalue())["passed"] is True
+    full = "".join(docs)
+    assert FOREIGN in full and json.loads(full)["reader_texts"]["results"]
+    assert err.getvalue() == ""
+
+
+def test_with_another_sink_the_withheld_lists_are_written_nowhere_and_one_line_says_so():
+    fn, docs = sink_fn()
+    out, err = io.StringIO(), io.StringIO()
+    ops.emit_read_compare("read-compare", "a" * 32, evidence_with_a_foreign_id(), None, None, "stdout", fn, out=out, err=err)
+    assert FOREIGN not in out.getvalue() and docs == []
+    assert err.getvalue().count("\n") == 1 and "withheld" in err.getvalue() and "--evidence-sink function" in err.getvalue()
+
+
+def test_the_exit_code_rule_is_unchanged_and_read_compare_uses_the_public_emit():
+    src = open(os.path.join(HERE, "graph_plane_ops.py"), encoding="utf-8").read()
+    assert 'elif a.cmd == "read-compare":\n            emit_read_compare(' in src
+    assert 'return 0 if evidence.get("passed") in (True, None) else 1' in src
 
 
 def test_pending_cycle_equal_unequal_and_absent():
