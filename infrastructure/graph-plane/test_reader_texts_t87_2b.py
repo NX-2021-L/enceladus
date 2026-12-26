@@ -376,6 +376,14 @@ def test_the_backup_functions_own_reference_reads_are_listed_as_not_run():
     assert hit and hit[0]["equal"] is None and "Neo4j side only" in hit[0]["reason"]
 
 
+def test_the_seed_and_hop_entry_records_sample_and_component_size_per_case():
+    g = tiny_graph()
+    res = by_statement(rt.run_block(make_ctx(Fake(), g)))["laplacian seed and hop reads"]
+    assert res["rows"] == 6                                                                   # 3 expected ids for each of the two limits, no longer a constant 0
+    assert res["per_case"] == [{"limit": 500, "sample_size_expected": 3, "component_size_expected": 3, "sample_size_got": None, "component_size_got": None},
+                               {"limit": 50, "sample_size_expected": 3, "component_size_expected": 3, "sample_size_got": None, "component_size_got": None}]
+
+
 def test_pending_cycle_equal_unequal_and_absent():
     g = tiny_graph()
 

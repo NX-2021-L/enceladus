@@ -728,7 +728,7 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
             differing.append(_exc_text(exc))
     out.append(entry("laplacian vertex selection, explicit ids", "graph_query_api._laplacian_select_vertices", "the export", cases, differing, len(ctx.anchors), empty_cases=empty))
     # the hop reads (whole and paged) through the giant component sample
-    cases, differing, empty, nrows = 0, [], [], 0
+    cases, differing, empty, nrows, per_case = 0, [], [], 0, []
     for lim in (limit, 50):
         if ctx.guard():
             break
@@ -737,6 +737,8 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
             got = lf._laplacian_giant_component_sample(ctx.repo, PROJECT, lim)
             exp = expected_giant_component(g, lim)
             nrows += len(exp["ids"])
+            per_case.append({"limit": lim, "sample_size_expected": len(exp["ids"]), "component_size_expected": exp["component_size"],
+                             "sample_size_got": len(got["ids"]) if got else None, "component_size_got": got["component_size"] if got else None})
             if got is None or got["ids"] != exp["ids"] or got["component_size"] != exp["component_size"]:
                 differing.append(f"limit {lim}: expected {len(exp['ids'])} ids of a component of {exp['component_size']}, got {len(got['ids']) if got else None} of {got['component_size'] if got else None}")
             elif not exp["ids"]:
@@ -744,7 +746,7 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001
             differing.append(_exc_text(exc))
     out.append(entry("laplacian seed and hop reads (giant component sample)", "graph_query_api._laplacian_giant_component_sample", "the export: seed by degree, levels walked in order", cases, differing, nrows,
-                     "the order of the sample is part of the claim", empty_cases=empty))
+                     "the order of the sample is part of the claim", empty_cases=empty, per_case=per_case))
     # the induced edge reads: the reader's own text, taken from its function
     path = os.path.join(GQA_DIR, "lambda_function.py")
     for label, etypes in (("with edge types", {"RELATED_TO", "CHILD_OF"}), ("without edge types", None)):
