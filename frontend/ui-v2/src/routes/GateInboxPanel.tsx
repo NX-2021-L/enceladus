@@ -34,7 +34,6 @@ import { COGNITO_MAX_AGE_METHOD } from '@io-kit/auth'
 import { auth } from '../auth/authClient'
 import { useRealtimeFeedEvents } from '../realtime/RealtimeFeedProvider'
 import { useFeedBufferStore } from '../store/feedBufferStore'
-import { withGuidanceNote } from './denyNote'
 
 const SESSION_PLACEHOLDER = 'session-held-by-auth-client'
 const LIST_PATH = '/api/v1/coordination/escalations?'
@@ -52,7 +51,7 @@ export async function gateFetch(input: RequestInfo | URL, init?: RequestInit): P
   // '/api/v1/coordination/...': strip the kit prefix so prod does not request
   // '/api/v1/api/v1/coordination/escalations' (404, found on prod 2026-10-12).
   url = url.replace(/^(https?:\/\/[^/]+)?\/api\/v1(?=\/)/, '')
-  return auth.authFetch(url, { ...withGuidanceNote(init), headers, credentials: 'include' })
+  return auth.authFetch(url, { ...init, headers, credentials: 'include' })
 }
 
 export const humanSession = (): HumanSession | null =>
