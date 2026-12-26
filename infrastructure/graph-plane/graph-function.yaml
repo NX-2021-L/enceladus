@@ -142,7 +142,8 @@ Resources:
       #                  | {"error": text}, ...], "failed_index": <first failed index or null>}; the function does not raise for a failed statement.
       #   evidence, memory as before.
       # A query the engine refuses at admission ("Max pending queries exceeded") has not run and is sent again for up to 5 s; a transaction
-      # list is never sent twice. [GRAPH-OP] "retries" counts the repeats (ENC-TSK-T87-1R).
+      # list is never sent twice. [GRAPH-OP] "retries" counts the repeats; "engine_ms" is the time inside query and transaction calls to the
+      # engine (send, wait, the wire reply read), so ms minus it is the function's own work on the reply plus any retry waits (ENC-TSK-T87-1R).
       # A reply over 5,500,000 characters is {"error": "reply_too_large", "bytes": n}, never a cut result (a transaction's writes have happened).
       Code:
         ZipFile: |
@@ -199,7 +200,11 @@ Resources:
                   step = 0.02
                   while True:
                       try:
-                          return send(*command)
+                          sent = time.time()
+                          try:
+                              return send(*command)
+                          finally:
+                              retries["engine"] += time.time() - sent  # before the wait below, which is not engine time
                       except Exception as exc:
                           if type(exc).__name__ != "ResponseError" or str(exc) != _QUEUE_FULL:
                               raise
@@ -216,9 +221,9 @@ Resources:
               return graph
 
 
-          def _served(op, graph, ok, t0, err="", retries=0):
+          def _served(op, graph, ok, t0, err="", retries=0, engine=0.0):
               # The function's own record of every op it served: never parameters, never rows.
-              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries}))
+              print("[GRAPH-OP] " + json.dumps({"op": op, "graph": graph, "ok": ok, "ms": int((time.time() - t0) * 1000), "err": err, "retries": retries, "engine_ms": int(engine * 1000)}))
 
 
           def _value(x):
@@ -269,7 +274,9 @@ Resources:
               pipe = db.connection.pipeline(transaction=True)
               for q, params in statements:
                   pipe.execute_command("GRAPH.QUERY", graph.name, graph._build_params_header(params) + q, "--compact")
+              sent = time.time()
               replies = pipe.execute(raise_on_error=False)
+              retries["engine"] += time.time() - sent
               results, failed = [], None
               for i, reply in enumerate(replies):
                   try:
@@ -304,7 +311,7 @@ Resources:
                   return {"ok": True}
               t0 = time.time()
               graph = str(event.get("graph", ""))[:80] if op in ("query", "transaction") else ""
-              retries = {"n": 0, "waited": 0.0}
+              retries = {"n": 0, "waited": 0.0, "engine": 0.0}
               try:
                   db = _db()
                   if op == "health":
@@ -343,9 +350,9 @@ Resources:
                   else:
                       out = json.loads(text)
               except Exception as exc:
-                  _served(op, graph, False, t0, type(exc).__name__, retries["n"])
+                  _served(op, graph, False, t0, type(exc).__name__, retries["n"], retries["engine"])
                   raise
-              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "", retries["n"])
+              _served(op, graph, "error" not in out, t0, out.get("error", "") if "error" in out else "", retries["n"], retries["engine"])
               return out
       Tags:
         - { Key: plane, Value: !Ref Plane }
