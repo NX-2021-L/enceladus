@@ -769,6 +769,12 @@ NEO4J_LOOKUP_INDEXES = (("Task", "record_id"), ("Issue", "record_id"), ("Feature
 LOOKUP_INDEX_WAIT_S = 30
 KEYWORD_INDEX = "governed_record_text_ft"
 KEYWORD_TOP = 20
+KEYWORD_ASKED = KEYWORD_TOP + 1          # the anchor takes one place itself: ask for 21 so 20 others remain; said in the document's "top"
+KEYWORD_BUDGET_S = 45                    # the whole reference, in total; the rest is marked 'not read: time'
+KEYWORD_CALL_TIMEOUT_S = 10              # one statement, by transaction timeout, in a plain session (no retry)
+INDEX_CALL_TIMEOUT_S = 15
+INDEX_STEP_BUDGET_S = 60
+_now = time.monotonic                    # the clock of both budgets (tests replace it)
 KEYWORD_FIELD_BOOSTS = (("title", 3), ("intent", 2), ("description", 1))
 _LUCENE_SPECIAL = set('+-&|!(){}[]^"~*?:\\/')
 KEYWORD_PROJECTS = {"ENC": "enceladus", "DVP": "devops", "INT": "intelligence", "HFY": "harrisonfamily", "MOD": "mod", "FLY": "travel",
@@ -780,13 +786,22 @@ KEYWORD_ANCHORS = (
     "GLC-TSK-131", "ENC-TSK-206", "ENC-TSK-N28", "GLC-TSK-106", "FIN-TSK-245", "ENC-TSK-441", "JAP-TSK-477", "DVP-TSK-086", "ENC-TSK-724",
     "DVP-TSK-A52", "FLY-TSK-060", "DVP-TSK-020", "DVP-TSK-631",
 )
-KEYWORD_NODE_STATEMENT = ("MATCH (n {record_id: $rid, project_id: $pid}) RETURN n.title AS title, n.intent AS intent LIMIT 1")
+KEYWORD_NODE_STATEMENT = ("MATCH (n {record_id: $rid, project_id: $pid}) RETURN n.title AS title, n.intent AS intent, n.updated_at AS updated_at LIMIT 1")
 KEYWORD_STATEMENT = ("CALL db.index.fulltext.queryNodes($index, $q) YIELD node, score WHERE node.project_id = $pid "
                      "RETURN node.record_id AS rid, score, node.updated_at AS updated_at ORDER BY score DESC LIMIT $limit")
 
 
 def _gamma_neo4j_extras(cfg, fk):
     return cfg.get("env") == "gamma" and not fk
+
+
+def _timed_query(text, seconds):
+    """The statement with a transaction timeout, so one slow call cannot hold the export (the driver's Query object); plain text where the driver is absent."""
+    try:
+        from neo4j import Query
+        return Query(text, timeout=seconds)
+    except Exception:  # noqa: BLE001
+        return text
 
 
 def _lucene_query(text):
@@ -809,7 +824,7 @@ def _covering(rows, label, prop):
 
 
 def _show_indexes(session):
-    result = session.run("SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state")
+    result = session.run(_timed_query("SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state", INDEX_CALL_TIMEOUT_S))
     return [{"name": r["name"], "type": r["type"], "entityType": r["entityType"], "labelsOrTypes": list(r["labelsOrTypes"] or []),
              "properties": list(r["properties"] or []), "state": r["state"]} for r in result]
 
@@ -825,10 +840,13 @@ def _ensure_lookup_indexes(driver, database, cfg, s3=None, now=None):
                 row = _covering(before, label, prop)
                 targets.append({"label": label, "property": prop, "name": row["name"] if row else _index_name(label, prop),
                                 "before": ("exists:" + row["state"]) if row else "missing"})
+            began = _now()
             for t in targets:
                 if t["before"] == "missing":
+                    if _now() - began > INDEX_STEP_BUDGET_S:
+                        raise TimeoutError("index step budget of %d s used up" % INDEX_STEP_BUDGET_S)
                     # the names come from the fixed list above: the statement text carries no outside value
-                    session.run("CREATE INDEX %s IF NOT EXISTS FOR (n:`%s`) ON (n.`%s`)" % (t["name"], t["label"], t["property"])).consume()
+                    session.run(_timed_query("CREATE INDEX %s IF NOT EXISTS FOR (n:`%s`) ON (n.`%s`)" % (t["name"], t["label"], t["property"]), INDEX_CALL_TIMEOUT_S)).consume()
                     created.append(t["name"])
             if created:
                 try:
@@ -853,39 +871,45 @@ def _ensure_lookup_indexes(driver, database, cfg, s3=None, now=None):
 
 
 def _keyword_reference(driver, database, run_ts, now=None):
-    """Neo4j's native fulltext top 20 for each anchor, with production's query text. A failed anchor is recorded in its own entry."""
+    """Neo4j's native fulltext top 20 (asked as 21, the anchor taking one place) for each anchor, with production's query text. Plain reads in one
+    session with a transaction timeout and no retry; the whole reference has KEYWORD_BUDGET_S, anchors not reached are marked 'not read: time'.
+    A failed anchor is recorded in its own entry."""
     session_kwargs = {"database": database} if database else {}
     anchors = {}
+    began = _now()
     with driver.session(**session_kwargs) as session:
         def read(text, params):
-            def _tx(tx):
-                return [dict(rec) for rec in tx.run(text, **params)]
-            return session.execute_read(_tx)
+            return [dict(rec) for rec in session.run(_timed_query(text, KEYWORD_CALL_TIMEOUT_S), **params)]
 
         for rid in KEYWORD_ANCHORS:
             pid = KEYWORD_PROJECTS.get(rid.split("-", 1)[0], "")
-            entry = {"query": None, "project_id": pid, "results": []}
+            entry = {"query": None, "project_id": pid, "updated_at": None, "results": []}
+            if _now() - began > KEYWORD_BUDGET_S:
+                entry["error"] = "not read: time"
+                anchors[rid] = entry
+                continue
             try:
                 rows = read(KEYWORD_NODE_STATEMENT, {"rid": rid, "pid": pid})
                 if not rows:
                     entry["error"] = "anchor not found"
                 else:
                     title, intent = rows[0].get("title") or "", rows[0].get("intent")
+                    entry["updated_at"] = None if rows[0].get("updated_at") is None else str(rows[0]["updated_at"])
                     text = " ".join(("%s %s" % (title, intent if isinstance(intent, str) else "")).split())[:300].strip()
                     entry["query"] = _lucene_query(text)
-                    hits = read(KEYWORD_STATEMENT, {"index": KEYWORD_INDEX, "q": entry["query"], "pid": pid, "limit": KEYWORD_TOP})
+                    hits = read(KEYWORD_STATEMENT, {"index": KEYWORD_INDEX, "q": entry["query"], "pid": pid, "limit": KEYWORD_ASKED})
                     best, stamp = {}, {}
                     for h in hits:
                         if h.get("rid") and h["score"] > best.get(h["rid"], float("-inf")):
                             best[h["rid"]] = h["score"]
                             stamp[h["rid"]] = None if h.get("updated_at") is None else str(h["updated_at"])
-                    ordered = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:KEYWORD_TOP]
+                    ordered = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:KEYWORD_ASKED]
                     entry["results"] = [{"record_id": r, "score": sc, "updated_at": stamp[r]} for r, sc in ordered]
             except Exception as exc:  # noqa: BLE001
                 entry["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
             anchors[rid] = entry
     return {"export_run_ts": run_ts, "as_of": (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"), "index": KEYWORD_INDEX,
-            "top": KEYWORD_TOP, "anchors": anchors}
+            "top": KEYWORD_ASKED, "anchors": anchors}
 
 
 def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):

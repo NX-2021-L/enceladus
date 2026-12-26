@@ -12,6 +12,7 @@ sys.path.insert(0, str(_HERE))
 
 import lambda_function as lf  # noqa: E402
 
+REAL_INDEXES, REAL_KEYWORD = lf._ensure_lookup_indexes, lf._keyword_reference   # before any test replaces them
 CFG = {"env": "gamma", "bucket": "b", "prefix": "neo4j-backups/"}
 
 
@@ -33,6 +34,7 @@ class FakeSession:
         return False
 
     def run(self, text, **params):
+        text = getattr(text, "text", text)
         self.ran.append(text)
         if text.startswith("SHOW INDEXES"):
             return Result(dict(r) for r in self.indexes)
@@ -115,8 +117,8 @@ def test_a_failed_await_does_not_fail_it_and_any_other_failure_returns_none_and_
 # ---- keyword reference -------------------------------------------------------------------------------------------------------------------
 
 class KwSession:
-    def __init__(self, fail_for=None, missing=None):
-        self.statements, self.fail_for, self.missing = [], fail_for, missing or set()
+    def __init__(self, fail_for=None, missing=None, clock=None, step=0.0):
+        self.statements, self.fail_for, self.missing, self.clock, self.step = [], fail_for, missing or set(), clock, step
 
     def __enter__(self):
         return self
@@ -124,21 +126,18 @@ class KwSession:
     def __exit__(self, *a):
         return False
 
-    def execute_read(self, fn):
-        class Tx:
-            def run(inner, text, **params):
-                self.statements.append((text, params))
-                if text == lf.KEYWORD_NODE_STATEMENT:
-                    if params["rid"] in self.missing:
-                        return []
-                    return [{"title": "Fix the (graph) read: path/to [x]", "intent": "make it work"}]
-                if self.fail_for and params["rid"] if "rid" in params else False:
-                    pass
-                if self.fail_for and params.get("q") and self.fail_for in params["q"]:
-                    raise RuntimeError("index missing")
-                pid = params["pid"]
-                return [{"rid": "R-B", "score": 2.0, "updated_at": "t2"}, {"rid": "R-A", "score": 2.0, "updated_at": "t1"}, {"rid": "R-C", "score": 5.5, "updated_at": "t3"}, {"rid": "R-A", "score": 1.0, "updated_at": "old"}][: params["limit"]]
-        return fn(Tx())
+    def run(self, text, **params):
+        text = getattr(text, "text", text)
+        self.statements.append((text, params))
+        if self.clock is not None:
+            self.clock[0] += self.step                   # a slow server: every call takes `step` seconds of the fake clock
+        if text == lf.KEYWORD_NODE_STATEMENT:
+            if params["rid"] in self.missing:
+                return []
+            return [{"title": "Fix the (graph) read: path/to [x]", "intent": "make it work", "updated_at": "A1"}]
+        if self.fail_for and params.get("q") and self.fail_for in params["q"]:
+            raise RuntimeError("index missing")
+        return [{"rid": "R-B", "score": 2.0, "updated_at": "t2"}, {"rid": "R-A", "score": 2.0, "updated_at": "t1"}, {"rid": "R-C", "score": 5.5, "updated_at": "t3"}, {"rid": "R-A", "score": 1.0, "updated_at": "old"}][: params["limit"]]
 
 
 class KwDriver:
@@ -153,14 +152,14 @@ def test_the_keyword_reference_has_the_agreed_shape_for_the_40_anchors_with_prod
     assert len(lf.KEYWORD_ANCHORS) == 40 and len(set(lf.KEYWORD_ANCHORS)) == 40
     s = KwSession()
     doc = lf._keyword_reference(KwDriver(s), "neo4j", "20261226T043300Z")
-    assert set(doc) == {"export_run_ts", "as_of", "index", "top", "anchors"} and doc["top"] == 20 and doc["index"] == "governed_record_text_ft"
+    assert set(doc) == {"export_run_ts", "as_of", "index", "top", "anchors"} and doc["top"] == 21 and doc["index"] == "governed_record_text_ft"   # asked as 21: the anchor itself takes one place
     assert list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS)
     one = doc["anchors"]["ENC-TSK-Q15"]
-    assert set(one) == {"query", "project_id", "results"} and one["project_id"] == "enceladus"
+    assert set(one) == {"query", "project_id", "updated_at", "results"} and one["project_id"] == "enceladus" and one["updated_at"] == "A1"
     assert doc["anchors"]["DVP-TSK-671"]["project_id"] == "devops" and doc["anchors"]["FLY-TSK-008"]["project_id"] == "travel"
     assert one["results"] == [{"record_id": "R-C", "score": 5.5, "updated_at": "t3"}, {"record_id": "R-A", "score": 2.0, "updated_at": "t1"}, {"record_id": "R-B", "score": 2.0, "updated_at": "t2"}]   # best score per id, rank order, ties by id
     assert all(set(r) == {"record_id", "score", "updated_at"} for r in one["results"])                                                    # ids, scores and the stored updated_at only
-    assert [t for t, p in s.statements if t == lf.KEYWORD_STATEMENT and p["limit"] == 20] and len([1 for t, _ in s.statements if t == lf.KEYWORD_STATEMENT]) == 40
+    assert [t for t, p in s.statements if t == lf.KEYWORD_STATEMENT and p["limit"] == 21] and len([1 for t, _ in s.statements if t == lf.KEYWORD_STATEMENT]) == 40
 
 
 def test_the_query_text_and_the_statements_are_the_production_ones():
@@ -243,3 +242,49 @@ def test_the_guard_is_gamma_and_neo4j_only():
     assert lf._gamma_neo4j_extras({"env": "gamma"}, False) is True
     assert lf._gamma_neo4j_extras({"env": "gamma"}, True) is False
     assert lf._gamma_neo4j_extras({"env": "prod"}, False) is False
+
+
+def test_the_whole_reference_has_a_hard_budget_and_the_rest_is_marked_not_read_time(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(lf, "_now", lambda: clock[0])
+    s = KwSession(clock=clock, step=5.0)                                  # 10 s per anchor (two calls): the 45 s budget ends after 5 anchors
+    doc = lf._keyword_reference(KwDriver(s), None, "x")
+    done = [a for a, e in doc["anchors"].items() if "error" not in e]
+    late = [a for a, e in doc["anchors"].items() if e.get("error") == "not read: time"]
+    assert 1 <= len(done) <= 6 and len(done) + len(late) == 40 and list(doc["anchors"]) == list(lf.KEYWORD_ANCHORS)
+    assert len(s.statements) == 2 * len(done)                             # nothing is asked after the budget
+
+
+def test_every_call_is_a_plain_read_with_a_transaction_timeout_and_no_retry():
+    s = KwSession()
+    lf._keyword_reference(KwDriver(s), None, "x")
+    assert not hasattr(s, "execute_read")
+    q = lf._timed_query("RETURN 1", 7)
+    assert getattr(q, "text", q) == "RETURN 1"
+    if not isinstance(q, str):
+        assert q.timeout == 7
+
+
+def test_a_hanging_index_step_never_stops_the_export_and_the_manifest_is_still_written(monkeypatch):
+    s3, calls = _wire(monkeypatch, "gamma")
+    clock = [0.0]
+    monkeypatch.setattr(lf, "_now", lambda: clock[0])
+    class Hang:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def run(self, text, **p):
+            raise TimeoutError("transaction timed out")
+    class HangDriver:
+        def session(self, **kw):
+            return Hang()
+    real_idx, real_kw = REAL_INDEXES, REAL_KEYWORD
+    monkeypatch.setattr(lf, "_ensure_lookup_indexes", lambda d, db, cfg, s3=None, now=None: real_idx(HangDriver(), db, cfg, s3=s3))
+    monkeypatch.setattr(lf, "_keyword_reference", lambda d, db, ts, now=None: real_kw(KwDriver(KwSession(clock=clock, step=50.0)), db, ts))
+    out = lf.lambda_handler({}, None)
+    assert out["ok"] is True
+    manifest, key = _manifest(s3)
+    ref = json.loads(s3.objects[("bk", key.rsplit("/", 1)[0] + "/keyword-reference.json")])
+    assert manifest["files"]["keyword_reference"]["bytes"] > 0
+    assert sum(1 for e in ref["anchors"].values() if e.get("error") == "not read: time") >= 38
