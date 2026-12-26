@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.78",
+  "version": "2026-12-24.79",
   "updated_at": "2026-12-26T17:00:00Z",
-  "last_change_summary": "ENC-TSK-V25 (production leg of ENC-TSK-V24): new entity feed_publisher.publish_state (full_reread, full_reread_at); a honored full_reread is removed also when the project stays dirty. ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
+  "last_change_summary": "ENC-TSK-V27 (ENC-ISS-A42): new entity feed_publisher.public_list_files; with FEED_S3_PUBLISH_ENABLED=false the mobile/v1 list files, the deploy-pending feed and the reference copies are not built, measured or published; the analytics sync-stage write is unchanged. ENC-TSK-V25 (production leg of ENC-TSK-V24): new entity feed_publisher.publish_state (full_reread, full_reread_at); a honored full_reread is removed also when the project stays dirty. ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5417,6 +5417,15 @@
         "position": {
           "type": "string",
           "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
+        }
+      }
+    },
+    "feed_publisher.public_list_files": {
+      "description": "Public list files of the feed publisher under mobile/v1 (tasks, issues, features, lessons, plans, projects, documents, deploy-pending) and its copies of the reference documents. The signed-in web app reads the feed_query API, not these files.",
+      "fields": {
+        "FEED_S3_PUBLISH_ENABLED": {
+          "type": "string",
+          "definition": "Environment variable of the publisher. Default true. false: the files are not built, measured or published, and no CloudFront invalidation is made. Files already in the bucket are left as they are."
         }
       }
     },

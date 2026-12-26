@@ -1981,40 +1981,44 @@ def _publish_all(affected_projects: Set[str]) -> PublishResult:
     # behind an index manifest (tasks.json compressed is still > 5 MB, ruling A7). Off -> the exact
     # pre-R34 call, no extra kwargs.
     gzip_on = _gzip_active()
-    mobile_gen_kwargs: Dict[str, Any] = (
-        {"minify": True, "split_tasks": True, "key_prefix": FEED_PREFIX} if gzip_on else {}
-    )
-    documents_gen_kwargs: Dict[str, Any] = {"minify": True} if gzip_on else {}
-    generate_mobile_feeds(all_entries, all_project_data, generated_at, feed_dir, **mobile_gen_kwargs)
+    # ENC-TSK-V27 (ENC-ISS-A42): with the public publish off nobody reads these files, so they are not
+    # built or measured either (the PAYLOAD BUDGET line that feeds the alarm is logged while building).
+    if FEED_S3_PUBLISH_ENABLED:
+        mobile_gen_kwargs: Dict[str, Any] = (
+            {"minify": True, "split_tasks": True, "key_prefix": FEED_PREFIX} if gzip_on else {}
+        )
+        documents_gen_kwargs: Dict[str, Any] = {"minify": True} if gzip_on else {}
+        generate_mobile_feeds(all_entries, all_project_data, generated_at, feed_dir, **mobile_gen_kwargs)
 
-    # 3a. Generate documents feed (separate from tracker feeds)
-    try:
-        generate_documents_feed(all_entries, all_documents_data, generated_at, feed_dir, **documents_gen_kwargs)
-    except Exception as exc:
-        _stop_if_disk_full(exc)
-        logger.error("feed_publisher: generate_documents_feed failed: %s", exc)
-        global_degraded = True
-        # Non-fatal: tracker feeds are already generated
+        # 3a. Generate documents feed (separate from tracker feeds)
+        try:
+            generate_documents_feed(all_entries, all_documents_data, generated_at, feed_dir, **documents_gen_kwargs)
+        except Exception as exc:
+            _stop_if_disk_full(exc)
+            logger.error("feed_publisher: generate_documents_feed failed: %s", exc)
+            global_degraded = True
+            # Non-fatal: tracker feeds are already generated
 
-    # 3b. Generate deploy-pending feed (GMF notification banner — DOC-63420302EF65 §6.1)
-    try:
-        _generate_deploy_pending_feed(generated_at, feed_dir, ddb)
-    except Exception as exc:
-        _stop_if_disk_full(exc)
-        logger.error("feed_publisher: generate_deploy_pending_feed failed: %s", exc)
-        # Non-fatal: approval banner falls back to direct API polling
+        # 3b. Generate deploy-pending feed (GMF notification banner — DOC-63420302EF65 §6.1)
+        try:
+            _generate_deploy_pending_feed(generated_at, feed_dir, ddb)
+        except Exception as exc:
+            _stop_if_disk_full(exc)
+            logger.error("feed_publisher: generate_deploy_pending_feed failed: %s", exc)
+            # Non-fatal: approval banner falls back to direct API polling
 
     # 3c. Freshness SLA check — warns if feeds lag behind source data
     check_freshness_sla(generated_at, all_project_data)
 
     # 4. Fetch reference docs from S3 (via DynamoDB metadata) and stage in /tmp/reference/
-    try:
-        s3_client = boto3.client("s3", region_name="us-east-1")
-        generate_reference_docs_from_s3(all_entries, feed_dir, ddb, table=TRACKER_TABLE, s3_client=s3_client)
-    except Exception as exc:
-        _stop_if_disk_full(exc)
-        logger.error("feed_publisher: generate_reference_docs_from_s3 failed: %s", exc)
-        # Non-fatal: continue without reference docs
+    if FEED_S3_PUBLISH_ENABLED:
+        try:
+            s3_client = boto3.client("s3", region_name="us-east-1")
+            generate_reference_docs_from_s3(all_entries, feed_dir, ddb, table=TRACKER_TABLE, s3_client=s3_client)
+        except Exception as exc:
+            _stop_if_disk_full(exc)
+            logger.error("feed_publisher: generate_reference_docs_from_s3 failed: %s", exc)
+            # Non-fatal: continue without reference docs
 
     # ENC-TSK-R34: content-hash diffing state (coalesced SWEEP only; flags default off).
     diff_active = _content_diff_active() and not DRY_RUN
