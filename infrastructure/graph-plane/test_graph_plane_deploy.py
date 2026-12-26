@@ -3,6 +3,7 @@ import importlib.util
 import io
 import os
 import contextlib
+import datetime
 import json
 import pathlib
 import types
@@ -687,6 +688,189 @@ class GraphFunctionReadsTests(OpsWorkflowTests):
                 self.assertGreaterEqual(h({"op": "health"}, None)["module_version"], 60000)
         finally:
             db.select_graph(graph).delete()
+
+
+class GraphFunctionQueueFullTests(unittest.TestCase):
+    """ENC-TSK-T87-1R: the engine refuses a query at admission when its queue is full. That one command is sent again; nothing else is."""
+
+    REFUSAL = "Max pending queries exceeded"
+    root = pathlib.Path(__file__).resolve().parents[2]
+    ENV, COUNTERS0 = OpsWorkflowTests.ENV, GraphFunctionReadsTests.COUNTERS0
+    _ns, _client, _run = OpsWorkflowTests._ns, GraphFunctionReadsTests._client, GraphFunctionReadsTests._run
+    _result = staticmethod(GraphFunctionReadsTests._result)
+    ResponseError = type("ResponseError", (Exception,), {})   # the handler matches the client's type name and the exact text
+
+    def _engine(self, replies, sent):
+        """A graph whose query() goes through self.execute_command, as the client's does; replies are popped in order, the last one repeats."""
+        outer = self
+
+        class _Graph:
+            name = "g"
+
+            def __init__(self):
+                self.execute_command = self.send
+
+            def send(self, *cmd):
+                sent.append(cmd)
+                outer.clock[0] += 0.125          # the time the engine takes
+                reply = replies.pop(0) if len(replies) > 1 else replies[0]
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+            def query(self, cypher, params=None):
+                rows = self.execute_command("GRAPH.QUERY", "g", cypher)
+                return outer._result(rows)
+
+        return lambda **kw: types.SimpleNamespace(connection=types.SimpleNamespace(ping=lambda: True), select_graph=lambda name: _Graph())
+
+    def _call(self, replies, event=None):
+        import contextlib
+        sent, slept, out = [], [], io.StringIO()
+        ns = self._ns(falkordb=self._engine(replies, sent))
+        clock = self.clock = [1000.0]
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        ns["time"] = types.SimpleNamespace(time=lambda: clock[0], sleep=sleep)
+        error = result = None
+        with mock.patch.dict("os.environ", self.ENV), contextlib.redirect_stdout(out):
+            try:
+                result = ns["handler"](event or {"op": "query", "graph": "g", "cypher": "CREATE (n)"}, None)
+            except Exception as exc:
+                error = exc
+        line = [x for x in out.getvalue().splitlines() if x.startswith("[GRAPH-OP] ")]
+        self.assertEqual(len(line), 1)
+        return result, error, sent, slept, json.loads(line[0].split(" ", 1)[1])
+
+    def test_a_refusal_then_success_answers_and_counts_the_retries(self):
+        result, error, sent, slept, line = self._call([self.ResponseError(self.REFUSAL)] * 6 + [[[1]]])
+        self.assertIsNone(error)
+        self.assertEqual(result["rows"], [[1]])
+        self.assertEqual(len(sent), 7)
+        self.assertEqual(len(set(sent)), 1)                       # the same command every time
+        self.assertEqual(sorted(line), ["engine_ms", "err", "graph", "ms", "ok", "op", "retries"])
+        self.assertEqual(line["engine_ms"], 875)                  # seven sends of 125 ms; the waits are not in it
+        self.assertAlmostEqual(line["ms"], 875 + 1000 * sum(slept), delta=2)
+        self.assertEqual((line["ok"], line["retries"]), (True, 6))
+        for n, wait in enumerate(slept):                          # random between half and the whole of 20 ms doubling, capped at 250 ms
+            step = min(0.02 * 2 ** n, 0.25)
+            self.assertTrue(step / 2 <= wait <= step, (n, wait))
+
+    def test_a_refusal_until_the_budget_ends_raises_and_never_answers_empty(self):
+        result, error, sent, slept, line = self._call([self.ResponseError(self.REFUSAL)])
+        self.assertIsNone(result)
+        self.assertEqual(str(error), self.REFUSAL)
+        self.assertTrue(4.5 < sum(slept) <= 5.0, sum(slept))
+        self.assertEqual((line["ok"], line["err"], line["retries"]), (False, "ResponseError", len(slept)))
+        self.assertEqual(len(sent), len(slept) + 1)
+
+    def test_no_other_error_is_sent_again(self):
+        for other in (self.ResponseError("Query timed out"), self.ResponseError(self.REFUSAL + " by a UDF"), RuntimeError(self.REFUSAL), OSError("reset")):
+            result, error, sent, slept, line = self._call([other])
+            self.assertIs(error, other)
+            self.assertEqual((len(sent), slept, line["retries"]), (1, [], 0))
+
+    def test_a_statement_of_a_list_is_reported_and_the_list_is_sent_once(self):
+        import sys
+        fake_mod = types.ModuleType("falkordb.query_result")
+        fake_mod.QueryResult = lambda graph, reply: self._result([[reply]])
+        saved = sys.modules.get("falkordb.query_result")
+        sys.modules["falkordb.query_result"] = fake_mod
+        pipe_seen = []
+        try:
+            out = self._run({"op": "transaction", "graph": "g", "statements": [{"query": "CREATE (:A)"}, {"query": "CREATE (:B)"}]},
+                            pipeline_replies=["r1", self.ResponseError(self.REFUSAL)], pipe_seen=pipe_seen)
+        finally:
+            if saved is None:
+                sys.modules.pop("falkordb.query_result", None)
+            else:
+                sys.modules["falkordb.query_result"] = saved
+        self.assertEqual(len(pipe_seen), 2)
+        self.assertEqual(out["results"][1], {"error": self.REFUSAL})
+        self.assertEqual(out["failed_index"], 1)
+
+    def test_engine_time_of_a_list_is_its_one_round_trip(self):
+        import contextlib
+        import sys
+        clock = [1000.0]
+
+        class _Pipe:
+            def execute_command(self, *cmd):
+                pass
+
+            def execute(self, raise_on_error=True):
+                clock[0] += 0.25
+                return ["r1"]
+
+        class _Graph:
+            name = "g"
+
+            def _build_params_header(self, params):
+                return ""
+
+        def reading(graph, reply):
+            clock[0] += 0.5                                       # unpacking is the function's own time
+            return self._result([[reply]])
+
+        fake_mod = types.ModuleType("falkordb.query_result")
+        fake_mod.QueryResult = reading
+        ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True, pipeline=lambda transaction: _Pipe()), select_graph=lambda name: _Graph()))
+        ns["time"] = types.SimpleNamespace(time=lambda: clock[0], sleep=None)
+        out = io.StringIO()
+        with mock.patch.dict("os.environ", self.ENV), mock.patch.dict(sys.modules, {"falkordb.query_result": fake_mod}), contextlib.redirect_stdout(out):
+            ns["handler"]({"op": "transaction", "graph": "g", "statements": [{"query": "CREATE (:A)"}]}, None)
+        line = json.loads([x for x in out.getvalue().splitlines() if x.startswith("[GRAPH-OP] ")][0].split(" ", 1)[1])
+        self.assertEqual((line["engine_ms"], line["ms"]), (250, 750))
+
+    @unittest.skipUnless(importlib.util.find_spec("falkordb"), "needs the falkordb client library")
+    def test_with_the_real_client_a_refused_schema_read_does_not_send_the_write_again(self):
+        from falkordb.graph import Graph
+        sent, refused = [], [True]
+
+        def execute_command(*cmd):
+            sent.append(cmd[0:3])
+            if "DB.LABELS" in cmd[2]:
+                if refused:
+                    refused.pop()
+                    raise self.ResponseError(self.REFUSAL)
+                return [[[1, "label"]], [[[2, "Task"]]], []]
+            if "CREATE" in cmd[2]:
+                return [[[1, "n"]], [[[8, [1, [0], []]]]], ["Nodes created: 1"]]   # a node with label id 0: reading it asks for the names
+            return [[[1, "x"]], [], []]
+
+        client = types.SimpleNamespace(execute_command=execute_command)
+        ns = self._ns(falkordb=lambda **kw: types.SimpleNamespace(
+            connection=types.SimpleNamespace(ping=lambda: True), select_graph=lambda name: Graph(client, name)))
+        with mock.patch.dict("os.environ", self.ENV):
+            out = ns["handler"]({"op": "query", "graph": "g", "cypher": "CREATE (n:Task) RETURN n"}, None)
+        self.assertEqual(out["rows"][0][0]["labels"], ["Task"])
+        self.assertEqual(sum("CREATE" in c[2] for c in sent), 1)
+        self.assertEqual(sum("DB.LABELS" in c[2] for c in sent), 2)
+
+    def test_the_reply_is_the_same_bytes_as_the_two_pass_form(self):
+        Node, Edge, Path = (type(n, (), {}) for n in ("Node", "Edge", "Path"))
+        a, b, e = Node(), Node(), Edge()
+        a.id, a.labels, a.properties = 1, ["Task"], {"k": "v", "n": None, "f": 0.1 + 0.2, "u": "h\u00e9 \u2014 \u65e5\u672c \U0001f600"}
+        b.id, b.labels, b.properties = 2, [], {"inf": float("inf")}
+        e.id, e.relation, e.src_node, e.dest_node, e.properties = 7, "R", 1, b, {"w": 1e-07, "when": datetime.date(2026, 12, 26)}
+        p = Path()
+        p.nodes, p.edges = (lambda: [a, b]), (lambda: [e])
+        rows = [[a, e, p, None, -0.0, 1e300, "\u2028", {1: "int key"}, (1, 2)]]
+        ns = self._ns(falkordb=self._client(result=self._result(rows)))
+        with mock.patch.dict("os.environ", self.ENV):
+            got = ns["handler"]({"op": "query", "graph": "g", "cypher": "x"}, None)
+        before = {"header": [[1, "x"]], "rows": ns["_value"](rows), "counters": dict(self.COUNTERS0)}
+        before = json.loads(json.dumps(before, default=str))
+        self.assertEqual(json.dumps(got), json.dumps(before))     # what the runtime serializes is the same text
+
+    def test_the_function_has_one_full_processor(self):
+        text = (self.root / "infrastructure" / "graph-plane" / "graph-function.yaml").read_text()
+        template = load_template_refusing_duplicate_keys(text)
+        self.assertEqual(template["Resources"]["GraphFunction"]["Properties"]["MemorySize"], 1769)
+        self.assertNotIn("256 MB", text)
 
 
 class OpsPartRoutingTests(unittest.TestCase):
