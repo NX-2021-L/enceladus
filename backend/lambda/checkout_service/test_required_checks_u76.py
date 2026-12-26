@@ -14,7 +14,9 @@ import time
 import pytest
 
 import required_checks as rc
-from test_scope_gate_u27 import COMPONENTS, REPO, envelope, lf, world  # noqa: F401  (world is a fixture)
+from test_scope_gate_u27 import (  # noqa: F401  (world and root_logger_at_warning are fixtures)
+    COMPONENTS, REPO, envelope, lf, root_logger_at_warning, world,
+)
 
 HEAD = "a" * 40
 FLOW = ".github/workflows/design-fidelity.yml"
@@ -163,6 +165,14 @@ def test_observe_is_the_default_and_refuses_nothing(monkeypatch, setting):
     refusal, record = judged(deps())
     assert refusal is None and record["mode"] == "observe" and record["result"] == "fail"
     assert judged(deps(component_error=RuntimeError("down"))) == (None, None)
+
+
+def test_both_results_are_logged_when_the_root_logger_drops_info(monkeypatch, caplog, root_logger_at_warning):
+    monkeypatch.delenv(rc.MODE_ENV, raising=False)
+    judged(deps())
+    rc.judge_no_code(deps(), ["comp-ui"])
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[REQUIRED-CHECKS] mode=observe result=fail")]
+    assert len(lines) == 2 and f"code={rc.REFUSED}" in lines[0] and f"code={rc.NO_CODE} arc=no_code" in lines[1]
 
 
 def test_off_reads_nothing(monkeypatch):
