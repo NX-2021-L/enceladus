@@ -966,7 +966,10 @@ def _mark_with_ids(client: Any, project_id: str, entry: Dict[str, Any], now_us: 
     if removed:
         adds.append("removed_ids :rids")
         values[":rids"] = {"SS": sorted(removed)}
-    suffix = (", full_reread = :t" if full else "")
+    suffix = (", full_reread = :t, full_reread_at = :fra" if full else "")
+    if full:
+        # ENC-TSK-V24: says WHICH setting of the flag this is, so a sweep can tell it apart from a later one.
+        values[":fra"] = {"N": str(now_us)}
     add_clause = (" ADD " + ", ".join(adds)) if adds else ""
     kwargs: Dict[str, Any] = {
         "TableName": FEED_PUBLISH_STATE_TABLE,
@@ -993,8 +996,8 @@ def _mark_with_ids(client: Any, project_id: str, entry: Dict[str, Any], now_us: 
         client.update_item(
             TableName=FEED_PUBLISH_STATE_TABLE,
             Key={"project_id": {"S": project_id}},
-            UpdateExpression="SET full_reread = :t REMOVE changed_ids, removed_ids",
-            ExpressionAttributeValues={":t": {"BOOL": True}},
+            UpdateExpression="SET full_reread = :t, full_reread_at = :fra REMOVE changed_ids, removed_ids",
+            ExpressionAttributeValues={":t": {"BOOL": True}, ":fra": {"N": str(_now_us())}},
         )
 
 
@@ -1147,11 +1150,12 @@ def _release_sweep_lease(ddb: Any, owner: str) -> None:
 def _parse_state_row(attrs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if not attrs:
         # No row came back with the claim: the change log is unknown, so the only safe plan is a full re-read.
-        return {"changed": set(), "removed": set(), "full": True}
+        return {"changed": set(), "removed": set(), "full": True, "full_at": None}
     return {
         "changed": set((attrs.get("changed_ids") or {}).get("SS") or []),
         "removed": set((attrs.get("removed_ids") or {}).get("SS") or []),
         "full": bool((attrs.get("full_reread") or {}).get("BOOL")),
+        "full_at": (attrs.get("full_reread_at") or {}).get("N"),
     }
 
 
@@ -1245,6 +1249,31 @@ def _clear_with_ids(
     return True
 
 
+def _drop_honored_full_reread(ddb: Any, project_id: str, seen_at: Optional[str]) -> None:
+    """ENC-TSK-V24: a project that stays dirty keeps its change ids, but not the full_reread flag this
+    sweep already honored (full read, snapshot stored). Without this a project written during every
+    sweep is read in full every time. ``seen_at`` is full_reread_at as of the claim: a flag set again
+    since then carries another value and stays. The ids are NOT deleted here: one of them may have
+    changed again after it was read."""
+    values: Dict[str, Any] = {":t": {"BOOL": True}}
+    if seen_at is None:
+        condition = "full_reread = :t AND attribute_not_exists(full_reread_at)"
+    else:
+        condition = "full_reread = :t AND full_reread_at = :seen"
+        values[":seen"] = {"N": seen_at}
+    try:
+        ddb.update_item(
+            TableName=FEED_PUBLISH_STATE_TABLE,
+            Key={"project_id": {"S": project_id}},
+            UpdateExpression="REMOVE full_reread",
+            ConditionExpression=condition,
+            ExpressionAttributeValues=values,
+        )
+    except Exception as exc:  # noqa: BLE001 - a flag left in place only costs one more full read
+        if not (isinstance(exc, ClientError) and _is_condition_failure(exc)):
+            logger.warning("feed_publisher: full_reread not dropped project=%s: %s", project_id, exc)
+
+
 def _clear_published(
     ddb: Any, claims: Dict[str, int], result: "PublishResult", ctx: Optional["SweepContext"] = None,
 ) -> Tuple[List[str], List[str]]:
@@ -1294,6 +1323,10 @@ def _clear_published(
         except Exception as exc:  # noqa: BLE001 - a failed clear only costs an extra publish
             logger.error("feed_publisher: clear failed project=%s: %s; staying dirty", project_id, exc)
             retained.append(project_id)
+    for project_id in retained:
+        plan = ctx.plans.get(project_id) if (ctx is not None and ctx.incremental) else None
+        if plan and plan.get("full_honored") and project_id not in ctx.failed_saves:
+            _drop_honored_full_reread(ddb, project_id, plan.get("full_at"))
     return cleared, retained
 
 
@@ -1706,6 +1739,7 @@ def _handle_sweep(context: Any) -> Dict[str, Any]:
                 row = rows.get(pid) or _parse_state_row(None)
                 ctx.plans[pid] = {
                     "changed": row["changed"], "removed": row["removed"], "full": row["full"],
+                    "full_at": row["full_at"],
                     "mode": None, "processed_changed": set(), "processed_removed": set(),
                     "full_honored": False, "full_read_at": None,
                 }

@@ -407,6 +407,56 @@ def test_full_reread_flag_overrides_a_fresh_snapshot_and_is_cleared_when_honored
         assert "full_reread" not in _row(env) and not _dirty(env)
 
 
+def _flag_full_reread(env, tmp):
+    _first_full_publish(env, tmp)
+    _put(env, _tracker_item("task#N", "n"))
+    with patch.object(fp, "FEED_INCREMENTAL_MAX_IDS", 1):
+        _mark(env, _rec("task#N"), _rec("task#A"))
+    env.clock.advance(60)
+
+
+def _write_mid_publish(env, *ids):
+    def run():
+        env.clock.advance(1)
+        _put(env, *[_tracker_item(i, "late") for i in ids])
+        _mark(env, *[_rec(i) for i in ids])
+    return run
+
+
+def test_honored_full_reread_is_dropped_when_the_project_stays_dirty(env):
+    with tempfile.TemporaryDirectory() as tmp:
+        _flag_full_reread(env, tmp)
+        out = _sweep(env, tmp, during_publish=_write_mid_publish(env, "task#LATE"))
+        assert out["retained"] == [PROJECT]
+        assert _dirty(env) and "full_reread" not in _row(env)
+        assert "task#LATE" in _ss(env, "changed_ids")
+        env.clock.advance(60)
+        with patch.object(fp, "iter_project_items", wraps=fp.iter_project_items) as q:
+            _sweep(env, tmp)
+        assert q.call_count == 0 and env.published[-1] == ["A", "B", "LATE", "N"]
+
+
+@pytest.mark.parametrize("flag_has_no_time", [False, True])
+def test_full_reread_set_again_during_the_sweep_is_kept(env, flag_has_no_time):
+    with tempfile.TemporaryDirectory() as tmp:
+        _flag_full_reread(env, tmp)
+        if flag_has_no_time:  # a flag written before this change
+            env.ddb.update_item(TableName=STATE, Key={"project_id": {"S": PROJECT}},
+                                UpdateExpression="REMOVE full_reread_at")
+        with patch.object(fp, "FEED_INCREMENTAL_MAX_IDS", 1):
+            out = _sweep(env, tmp, during_publish=_write_mid_publish(env, "task#C", "task#D"))
+        assert out["retained"] == [PROJECT]
+        assert _row(env)["full_reread"]["BOOL"] is True
+
+
+def test_full_reread_stays_when_the_snapshot_was_not_stored(env):
+    with tempfile.TemporaryDirectory() as tmp:
+        _flag_full_reread(env, tmp)
+        with patch.object(fp._SnapshotSink, "save", return_value=False):
+            _sweep(env, tmp, during_publish=_write_mid_publish(env, "task#LATE"))
+        assert _row(env)["full_reread"]["BOOL"] is True
+
+
 def test_merge_error_self_heals_with_a_full_reread(env):
     with tempfile.TemporaryDirectory() as tmp:
         _first_full_publish(env, tmp)
