@@ -37,6 +37,24 @@ describe('postPlanScope', () => {
     expect(result.times.has('ENC-TSK-BARE')).toBe(false)
   })
 
+  it('ENC-TSK-V19: takes the status superseded with its time, and no other status', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        ok([
+          { record_id: 'ENC-TSK-A', record_type: 'task', attrs: { status: 'superseded', superseded_at: '2026-12-24T22:17:19Z' } },
+          { record_id: 'ENC-TSK-B', record_type: 'task', attrs: { status: 'superseded' } },
+          { record_id: 'ENC-TSK-C', record_type: 'task', attrs: { status: 'closed', superseded_at: '2026-12-24T22:17:19Z' } },
+        ]),
+      ),
+    )
+    const { times } = await postPlanScope([{ id: 'ENC-TSK-A' }, { id: 'ENC-TSK-B' }, { id: 'ENC-TSK-C' }])
+    expect([...times]).toEqual([
+      ['ENC-TSK-A', { superseded: true, superseded_at: '2026-12-24T22:17:19Z' }],
+      ['ENC-TSK-B', { superseded: true }],
+    ])
+  })
+
   it('ENC-TSK-T55: keeps checkout_count and transition_type when a row carries them, and nothing when it does not', async () => {
     vi.stubGlobal(
       'fetch',

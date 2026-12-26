@@ -166,6 +166,7 @@
 .pl-work[data-role="done"] { background: var(--status-done-dot); }
 .pl-work[data-open="true"] { border-radius: var(--radius-xs) 0 0 var(--radius-xs); -webkit-mask-image: linear-gradient(90deg, black max(0px, calc(100% - 18px)), transparent); mask-image: linear-gradient(90deg, black max(0px, calc(100% - 18px)), transparent); }
 .pl-z { width: 9px; height: 9px; margin-left: -4.5px; transform: translateY(-50%); border: 1.5px solid var(--surface); border-radius: 50%; background: var(--status-done-dot); }
+.pl-z[data-superseded="true"] { background: var(--text-dim); } /* ENC-TSK-V19: ended, not closed: the colour of its bar */
 
 /* ── Tooltip (P-8): one per page, placed in viewport coordinates */
 .pl-tip { position: fixed; z-index: var(--z-overlay); width: max-content; max-width: min(330px, calc(100vw - 12px)); padding: var(--space-2) 10px; background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-bar); pointer-events: none; font-size: var(--text-xs); line-height: var(--lh-normal); color: var(--text); }
