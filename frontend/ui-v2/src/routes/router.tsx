@@ -148,6 +148,8 @@ const escalationsRoute = createRoute({
   path: '/escalations',
   // ENC-TSK-O40: the io approval cockpit. CoordinationRoute's Escalations tab
   // stays as the read-only monitor view; this is the decision surface.
+  // ENC-TSK-V26: Home links to the waiting deploys with ?tab=deploys.
+  validateSearch: (raw: Record<string, unknown>): { tab?: 'deploys' } => (raw.tab === 'deploys' ? { tab: 'deploys' } : {}),
   component: lazyRouteComponent(() => import('./EscalationsRoute'), 'EscalationsRoute'),
 })
 // DVP-TSK-A24 (E4-R31): push deep link; opens that escalation with Approve/Deny above the fold.

@@ -14,6 +14,13 @@ vi.mock('../auth/authClient', () => ({
     stepUp: (...a: unknown[]) => stepUp(...a),
   },
 }))
+// The list on Home links to the page; nothing here runs inside a router.
+vi.mock('@tanstack/react-router', async (importActual) => ({
+  ...(await importActual<typeof import('@tanstack/react-router')>()),
+  Link: ({ to, search, children }: { to: string; search?: Record<string, string>; children: React.ReactNode }) => (
+    <a href={search ? `${to}?${new URLSearchParams(search)}` : to}>{children}</a>
+  ),
+}))
 vi.mock('../auth/useCan', () => ({ useCanExecute: () => true, useAuthSession: () => ({}) }))
 vi.mock('../api/projects', async () => {
   const actual = await vi.importActual<typeof import('../api/projects')>('../api/projects')
@@ -633,7 +640,7 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     expect(previews.join(' ')).toContain('deploy-success')
   })
 
-  it('derived cards (a paused GitHub approval DRV-PA, a stale lock DRV-SL) cannot be selected; the toolbar counts them', async () => {
+  it('derived cards (a paused GitHub approval DRV-PA, a stale lock DRV-SL) are never decided in bulk: the deploy is not in Pending, the lock is counted', async () => {
     // As the hub serves them with include_derived=true: built at read time, no stored record, so decide would 404.
     const DRV_PA = base({
       id: 'DRV-PA-50954482892', item_id: 'DRV-PA-50954482892', project_id: 'enceladus', kind: 'tool_call', family: 'decision', risk: 'high', state: 'pending',
@@ -648,12 +655,11 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     })
     hub([B401, DRV_PA, DRV_SL])
     await mount(<EscalationsRoute />)
-    expect(rowEl('DRV-PA-50954482892')).toBeTruthy()
+    expect(rowEl('DRV-PA-50954482892')).toBeUndefined()
     await selectAll()
     expect(button('Approve (1)')).toBeTruthy()
-    expect(rowEl('DRV-PA-50954482892')?.className).not.toContain('ev2-table__row--sel')
     expect(rowEl('DRV-SL-ENC-TSK-77')?.className).not.toContain('ev2-table__row--sel')
-    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('2 rows need the single-card flow')
+    expect(container.querySelector('[data-testid="bulk-dropped"]')?.textContent).toContain('1 row needs the single-card flow')
     await click(button('Approve (1)'))
     await click(button('Approve & apply each'))
     expect(postIds()).toEqual(['ENC-ESC-401/approve'])
@@ -671,6 +677,7 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     it('waiting: opens the run to approve it, in a new tab, with a copy button and without the long address', async () => {
       hub([target(RUN)])
       await mount(<EscalationsRoute />)
+      await click(tab('Deploys'))
       const [link] = runLinks()
       expect(link?.textContent).toBe('Approve in GitHub')
       expect([link?.href, link?.target, link?.rel]).toEqual([RUN, '_blank', 'noopener noreferrer'])
@@ -683,6 +690,7 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     it('decided, or another kind of card: only opens the run', async () => {
       hub([target(RUN, { kind: 'escalation' })])
       await mount(<EscalationsRoute />)
+      await click(tab('Deploys'))
       expect(runLinks().map((a) => a.textContent)).toEqual(['Open in GitHub'])
       act(() => root.unmount()); root = createRoot(container)
       const decided = target(RUN, { state: 'decided', decision: decision('approve') })
@@ -705,22 +713,155 @@ describe('bulk decide on the Pending tab (ENC-TSK-T44, DOC-DB9467D97540 §6, §8
     ])('is not made of %j', async (value) => {
       hub([target(value)])
       await mount(<EscalationsRoute />)
+      await click(tab('Deploys'))
       expect(rowEl('DRV-PA-1')).toBeTruthy()
       expect(runLinks()).toEqual([])
       expect(rowEl('DRV-PA-1')?.textContent).toContain(value.trim())
     })
   })
 
-  it('the bulk controls live on the Pending tab only, never in the home slot', async () => {
+  it('the bulk controls live on the Pending tab, not beside decided escalations', async () => {
     hub(BULK)
     await mount(<EscalationsRoute />)
     expect(container.querySelector('[data-testid="bulk-bar"]')).toBeTruthy()
-    await click(tab('Approved'))
-    expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
-    expect(container.querySelector('th.ev2-table__sel')).toBeNull()
-    act(() => root.unmount()); root = createRoot(container)
-    await mount(<EscalationsCockpit compact />)
-    expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
-    expect(container.querySelector('th.ev2-table__sel')).toBeNull()
+    for (const name of ['Deploys', 'Approved', 'Denied', 'All']) {
+      await click(tab(name))
+      expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
+      expect(container.querySelector('th.ev2-table__sel')).toBeNull()
+    }
+  })
+
+  describe('several at once on Home, and deploys apart (ENC-TSK-V26)', () => {
+    const deploy = (n: number) => base({
+      id: `DRV-PA-${n}`, item_id: `DRV-PA-${n}`, project_id: 'enceladus', kind: 'tool_call', family: 'decision', risk: 'high', state: 'pending',
+      derived: true, source: 'github_actions', title: 'Paused approval: Deploy UI', etag: '"d"', requiredAuth: 'interactive_human',
+      subject: { record_id: `https://github.com/NX-2021-L/enceladus/actions/runs/${n}`, project: 'enceladus', version: 'b' },
+      createdAt: iso(NOW - 900_000), expiresAt: iso(NOW + 3600_000), evidence: EV,
+    })
+    const tabText = (name: string) => tab(name)?.textContent?.replace(/\s/g, '')
+
+    it('Home: select two, approve them, and only those two are sent', async () => {
+      hub(BULK)
+      await mount(<EscalationsCockpit compact />)
+      await selectRow('ENC-ESC-401')
+      await selectRow('ENC-ESC-403')
+      await click(button('Approve (2)'))
+      await click(button('Approve & apply each'))
+      expect(postIds()).toEqual(['ENC-ESC-401/approve', 'ENC-ESC-403/approve'])
+      expect(results()).toContain('Approved ENC-ESC-401')
+      expect(rowEl('ENC-ESC-402')).toBeTruthy()
+      expect(rowEl('ENC-ESC-401')).toBeUndefined()
+    })
+
+    it('Home: deny needs a note for each', async () => {
+      hub(BULK)
+      await mount(<EscalationsCockpit compact />)
+      await selectRow('ENC-ESC-401')
+      await selectRow('ENC-ESC-402')
+      await click(button('Deny (2)'))
+      expect(button('Deny each')!.disabled).toBe(true)
+      await setText('Guidance note for ENC-ESC-401', 'too early')
+      expect(button('Deny each')!.disabled).toBe(true)
+      await setText('Guidance note for ENC-ESC-402', 'not this one')
+      await click(button('Deny each'))
+      expect(postIds()).toEqual(['ENC-ESC-401/deny', 'ENC-ESC-402/deny'])
+    })
+
+    it('Home shows eight at most; select all takes those eight, and the rest are one tap away', async () => {
+      const ten = Array.from({ length: 10 }, (_, i) => mk(`ENC-ESC-5${i}0`, {
+        subject: { record_id: `ENC-TSK-6${i}`, project: 'enceladus', version: '1' }, etag: `"x${i}"`,
+        createdAt: iso(NOW - 3600_000), expiresAt: iso(NOW + (i + 1) * 3600_000),
+      }))
+      hub(ten)
+      await mount(<EscalationsCockpit compact />)
+      await selectAll()
+      expect(button('Approve (8)')).toBeTruthy()
+      expect(byText('a', '2 more to decide')?.getAttribute('href')).toBe('/escalations')
+      await selectAll()
+      expect(button('Approve')!.disabled).toBe(true)
+    })
+
+    it('Home: a waiting deploy is one line with a link to its tab, not a card', async () => {
+      hub([deploy(11), deploy(12)])
+      await mount(<EscalationsCockpit compact />)
+      expect(container.textContent).toContain('Nothing awaiting your decision.')
+      expect(rowEl('DRV-PA-11')).toBeUndefined()
+      expect(container.querySelector('[data-testid="bulk-bar"]')).toBeNull()
+      expect(byText('a', '2 deploys wait for your approval in GitHub')?.getAttribute('href')).toBe('/escalations?tab=deploys')
+    })
+
+    it('the page: deploys have a tab and a count of their own, and ?tab=deploys opens it', async () => {
+      hub([B401, deploy(11)])
+      await mount(<EscalationsRoute />)
+      expect(tabText('Pending')).toBe('Pending1')
+      expect(tabText('Deploys')).toBe('Deploys1')
+      expect(container.textContent).toContain('1 pending')
+      expect(rowEl('DRV-PA-11')).toBeUndefined()
+      await click(tab('Deploys'))
+      expect(rowEl('DRV-PA-11')).toBeTruthy()
+      expect(rowEl('ENC-ESC-401')).toBeUndefined()
+      act(() => root.unmount()); root = createRoot(container)
+      window.history.replaceState(null, '', '/escalations?tab=deploys')
+      try {
+        await mount(<EscalationsRoute />)
+        expect(rowEl('DRV-PA-11')).toBeTruthy()
+      } finally { window.history.replaceState(null, '', '/') }
+    })
+
+    describe('on a phone', () => {
+      let bar: HTMLElement
+      const inBar = (text: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === text)
+      beforeEach(() => {
+        vi.stubGlobal('matchMedia', (q: string) => ({ matches: q === '(max-width: 48rem)', addEventListener: () => {}, removeEventListener: () => {} }))
+        bar = document.createElement('div')
+        document.body.appendChild(bar)
+        usePhoneShellStore.setState({ detailSlots: { bar, panel: document.createElement('div') } })
+      })
+      afterEach(() => {
+        vi.unstubAllGlobals()
+        bar.remove()
+        usePhoneShellStore.setState({ detailSlots: null, selecting: false })
+      })
+
+      it.each([['Home', true], ['the page', false]])('%s: the bubble holds Deny and Approve only while something is selected', async (_name, compact) => {
+        hub(BULK)
+        await mount(<EscalationsCockpit compact={compact} />)
+        expect(bar.childElementCount).toBe(0)
+        expect(usePhoneShellStore.getState().selecting).toBe(false)
+        await selectRow('ENC-ESC-402')
+        expect(usePhoneShellStore.getState().selecting).toBe(true)
+        expect(bar.textContent).toContain('1 selected')
+        await click(button('Select all (3)'))
+        expect(bar.textContent).toContain('3 selected')
+        await click(button('Select none'))
+        expect(usePhoneShellStore.getState().selecting).toBe(false)
+        await selectRow('ENC-ESC-401')
+        await selectRow('ENC-ESC-403')
+        await click(inBar('Approve'))
+        await click(button('Approve & apply each'))
+        expect(postIds()).toEqual(['ENC-ESC-401/approve', 'ENC-ESC-403/approve'])
+        expect(usePhoneShellStore.getState().selecting).toBe(false)
+        expect(bar.childElementCount).toBe(0)
+      })
+
+      it('the cross clears the selection; leaving the page gives the bubble back', async () => {
+        hub(BULK)
+        await mount(<EscalationsCockpit compact />)
+        await selectRow('ENC-ESC-401')
+        await click(bar.querySelector('[aria-label="Clear the selection"]')!)
+        expect(container.querySelector('.ev2-table__row--sel')).toBeNull()
+        await selectRow('ENC-ESC-401')
+        act(() => root.unmount()); root = createRoot(container)
+        expect(usePhoneShellStore.getState().selecting).toBe(false)
+      })
+
+      it('without a bubble the page keeps the buttons itself', async () => {
+        usePhoneShellStore.setState({ detailSlots: null })
+        hub(BULK)
+        await mount(<EscalationsCockpit compact />)
+        await selectRow('ENC-ESC-401')
+        expect(button('Approve (1)')).toBeTruthy()
+      })
+    })
   })
 })

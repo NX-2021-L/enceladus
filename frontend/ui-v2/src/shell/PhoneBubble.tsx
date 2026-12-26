@@ -40,8 +40,11 @@ const COUNT_REFRESH_MS = 5 * 60_000
 const FEED_KEY = 'escalation-cockpit'
 const COUNT_KEY = [FEED_KEY, 'waiting-count']
 
-/** Pending cards, counted exactly as the Escalations page counts them. */
-const pendingOf = (feed: CockpitFeed): number => countByBucket(toEscalationRows(feed.cards)).pending
+/** Everything that waits for io: the Escalations page's Pending and Deploys tabs together. */
+const pendingOf = (feed: CockpitFeed): number => {
+  const counts = countByBucket(toEscalationRows(feed.cards))
+  return counts.pending + counts.deploys
+}
 
 async function fetchWaitingCount(): Promise<number> {
   const { fetchCockpitFeed } = await import('../routes/escalationCockpit')
