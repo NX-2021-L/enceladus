@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.66",
-  "updated_at": "2026-12-25T21:49:14Z",
-  "last_change_summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer.",
+  "version": "2026-12-24.71",
+  "updated_at": "2026-12-26T02:40:00Z",
+  "last_change_summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13545,6 +13545,11 @@
       "version": "2026-12-24.66",
       "date": "2026-12-24",
       "summary": "ENC-TSK-U27-0Q (ENC-PLN-116 stage S3, BRD DOC-1CF837073748), production 3 of 3: the checkout service asks the component scope verdict at checkout, desk commit, committed, the pull request gate, merged-main and the close. In observe, the default, it only logs, stores the verdict on the task and adds a scope key to the answer."
+    },
+    {
+      "version": "2026-12-24.71",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-U45-0A (ENC-PLN-111): arc_walk_metrics never reads the whole tracker table. Its state row is written once from a point-in-time export (tools/arc_walk_seed.py); a missing row, too many changed records or a failed read fails the run and publishes nothing. The weekly reseed is gone. Gamma publishes to Enceladus/ArcWalkGamma and reads its own state table. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
   ]
 }
