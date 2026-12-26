@@ -4,8 +4,7 @@
 # A flip is NOT a push path of the compute workflow: merge this file, run a plan-only dispatch, read the change set, then the apply
 # dispatch. A flip back is the same with the value set back to "". A flip is refused while the stage is neo4j.
 # Each key appears exactly once; values are "" or "falkordb" only (tools/verify_graph_engine_contract.py pins this file).
-# 2026-12-26: graph_query_api back to the stage after a concurrent burst of searches was refused by the engine (max pending queries).
-graph_query_api: ""
+graph_query_api: "falkordb"
 graph_health_metrics: ""
 prod_health_monitor: ""
 neo4j_backup: ""
