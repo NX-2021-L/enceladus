@@ -50,7 +50,25 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   host.remove()
-  usePhoneShellStore.setState({ pageSearch: null, activeFilters: 0, detailSlots: null })
+  usePhoneShellStore.setState({ pageSearch: null, activeFilters: 0, detailSlots: null, selecting: false })
+})
+
+describe('selection form (ENC-TSK-V26)', () => {
+  it('gives its place to the selection, and takes it back; a record page and the open menu keep theirs', () => {
+    show()
+    act(() => usePhoneShellStore.getState().setSelecting(true))
+    expect(host.querySelector('nav')).toBeNull()
+    expect(host.querySelector('[role="toolbar"]')).toBeTruthy()
+    expect(usePhoneShellStore.getState().detailSlots).not.toBeNull()
+    show({ detail: true, pathname: '/x/y' })
+    expect(button('Back')).toBeTruthy()
+    show({ menuOpen: true })
+    expect(button('Close menu')).toBeTruthy()
+    show()
+    act(() => usePhoneShellStore.getState().setSelecting(false))
+    expect(button('Feed')).toBeTruthy()
+    expect(usePhoneShellStore.getState().detailSlots).toBeNull()
+  })
 })
 
 describe('home form', () => {

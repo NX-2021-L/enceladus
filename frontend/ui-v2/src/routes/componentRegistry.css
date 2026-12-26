@@ -71,7 +71,6 @@
 .ev2-own__change[open]>summary::before{content:'▾'}
 .ev2-own__changebody{padding:0 12px 8px}
 .ev2-own__review{display:inline-flex;align-items:center;min-height:44px;color:var(--accent)}
-.ev2-queue .ev2-table__sel span{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px}
 .ev2-own__h3{margin:8px 0 4px;font-size:var(--text-row)}
 .ev2-own__lost{border-left:3px solid var(--danger);padding-left:8px}
 .ev2-own__none{color:var(--danger);font-size:var(--text-row)}

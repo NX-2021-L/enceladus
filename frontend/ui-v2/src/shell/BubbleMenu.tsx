@@ -10,6 +10,7 @@ import { RecordId } from '../components/RecordId'
  *
  *  - home:   menu mark, up to three places (the open one shows its name), magnifier
  *  - detail: back, the page's own copy and main actions (portaled into the slot), magnifier
+ *  - select: what can be done with the selected rows of a list (portaled into the slot)
  *  - search: field, paste, close, with suggestions directly above
  *
  * It takes everything it shows as props, so it can move into @io-kit/shell unchanged for the other apps.
@@ -51,6 +52,7 @@ export function BubbleMenu(props: BubbleMenuProps) {
   const { pathname, detail, menuOpen, onNavigate } = props
   const pageSearch = usePhoneShellStore((s) => s.pageSearch)
   const activeFilters = usePhoneShellStore((s) => s.activeFilters)
+  const selecting = usePhoneShellStore((s) => s.selecting) && !detail && !menuOpen
   const setDetailSlots = usePhoneShellStore((s) => s.setDetailSlots)
   const setActionsInBubble = usePhoneShellStore((s) => s.setActionsInBubble)
   const [searchingAt, setSearchingAt] = useState<string | null>(null)
@@ -166,6 +168,17 @@ export function BubbleMenu(props: BubbleMenuProps) {
             <X className="ev2-bubble__small" aria-hidden="true" />
           </button>
         </form>
+      </div>
+    )
+  }
+
+  if (selecting) {
+    return (
+      <div className="ev2-dock">
+        <div className="ev2-dock__slot" ref={setPanel} />
+        <div className="ev2-bubble ev2-glass" role="toolbar" aria-label="Selected">
+          <div className="ev2-bubble__slot" ref={setBar} />
+        </div>
       </div>
     )
   }
