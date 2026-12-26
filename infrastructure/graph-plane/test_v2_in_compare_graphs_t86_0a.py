@@ -259,7 +259,7 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e[2] for e in emitted], [None, "v2"])
         self.assertEqual({e[0] for e in emitted}, {"compare-graphs"})
-        self.assertTrue(emitted[1][1].endswith("-v2"))
+        self.assertRegex(emitted[1][1], r"^[0-9a-f]{32}$")                      # the function's evidence op takes exactly this form
         code, emitted = self._run_main("rehearsal-20261225", False)
         self.assertEqual(code, 1)                                   # a failed V2 is a failure of the run
         code, emitted = self._run_main("enceladus", False)          # the live key: V2 is not run, one document

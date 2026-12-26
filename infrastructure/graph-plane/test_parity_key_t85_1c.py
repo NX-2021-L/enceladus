@@ -339,7 +339,10 @@ class ComparisonEvidenceFirst(unittest.TestCase):
         self.assertFalse(v2["passed"])
         self.assertEqual(v2["error_type"], "ValueError")
         self.assertNotIn("secret text", json.dumps(v2))                                       # the type only
-        self.assertTrue(emitted[1][0].endswith("-v2"))
+        self.assertRegex(emitted[1][0], r"^[0-9a-f]{32}$")
+        self.assertEqual(emitted[1][1]["run_id"], emitted[1][0])
+        self.assertRegex(emitted[1][1]["parent_run_id"], r"^[0-9a-f]{32}$")
+        self.assertNotEqual(emitted[1][0], emitted[1][1]["parent_run_id"])
 
     def test_an_exception_in_reading_the_export_for_v2_is_the_same(self):
         code, emitted = self.run_it({"read_export": {"side_effect": KeyError("NoSuchKey")}})

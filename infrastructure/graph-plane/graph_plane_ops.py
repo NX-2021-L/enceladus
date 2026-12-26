@@ -5931,6 +5931,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not parity and not is_live_key(a.graph):  # ENC-TSK-T86-0A to 0D: a rehearsal key also proves V2, as its own evidence document
                 # The comparison's evidence is written first, always: whatever the V2 part does, it cannot take a finished comparison with it.
                 # An exception in the V2 part is a V2 document with passed false and the error type, and the run ends red.
+                # The V2 document has an id of its own (uuid4 hex: the function's evidence op takes exactly 32 characters of 0-9a-f) and names this run in
+                # parent_run_id, like the early comparison document; one printed line names both ids, before any V2 work starts.
+                v2_run_id = uuid.uuid4().hex
+                print(f"[V2-DOCUMENT] command={a.cmd} parent_run_id={run_id} v2_run_id={v2_run_id}", flush=True)
                 try:
                     v2_export = read_export(s3c, a.bucket, a.prefix.rstrip("/") + "/", "gamma", a.run_ts)
                     kw_ref, kw_where = find_keyword_reference(s3c, a.bucket, a.prefix.rstrip("/") + "/", v2_export[0])
@@ -5938,10 +5942,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                         n_meta, n_stmts = _neo4j_digest(s3c, a.bucket, a.prefix.rstrip("/") + "/")
                     except Exception as exc:  # noqa: BLE001
                         n_meta, n_stmts = {"unavailable": f"{type(exc).__name__}: {str(exc)[:160]}"}, None
-                    evidence_v2 = prove_v2(fn, v2_export, run_id + "-v2", kw_ref, kw_where, n_stmts, n_meta)
+                    evidence_v2 = prove_v2(fn, v2_export, v2_run_id, kw_ref, kw_where, n_stmts, n_meta)
+                    evidence_v2["run_id"], evidence_v2["parent_run_id"] = v2_run_id, run_id    # the id printed is the id written
                 except Exception as exc:  # noqa: BLE001
-                    evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": run_id + "-v2", "graph": a.graph, "passed": False,
-                                   "could_not_run": True, "error_type": type(exc).__name__}
+                    evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": v2_run_id, "parent_run_id": run_id, "graph": a.graph,
+                                   "passed": False, "could_not_run": True, "error_type": type(exc).__name__}
         elif a.cmd == "ensure-vector-indexes":
             try:
                 set_name, set_options = vector_set_for_key(a.graph)
@@ -6020,7 +6025,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     if a.cmd == "compare-graphs" and not parity and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
         try:
-            emit(a.cmd, run_id + "-v2", evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
+            emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
                  sink=a.evidence_sink, fn=fn)
         except Exception as exc:  # noqa: BLE001
             print(f"evidence sink failed (V2): {exc}", file=sys.stderr)
