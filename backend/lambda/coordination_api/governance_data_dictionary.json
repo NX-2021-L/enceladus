@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.76",
-  "updated_at": "2026-12-26T06:40:00Z",
-  "last_change_summary": "ENC-TSK-T84-1J, production leg of ENC-TSK-T84-0B and ENC-TSK-T84-1H (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. It reads at most 5 pages of request rows, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. Read-only; nothing new is written and no version is assigned.",
+  "version": "2026-12-24.77",
+  "updated_at": "2026-12-26T15:20:32Z",
+  "last_change_summary": "ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13301,6 +13301,11 @@
       "version": "2026-12-24.76",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T84-1J, production leg of ENC-TSK-T84-0B and ENC-TSK-T84-1H (ENC-ISS-814): GET /api/v1/deploy/history also lists record-only deploy requests (status 'recorded'), so Gen2 Lambda deploys appear with their commit_sha. It reads at most 5 pages of request rows, only the fields it shows, and sets recorded_only_page_cap_hit when older rows were left unread. Read-only; nothing new is written and no version is assigned."
+    },
+    {
+      "version": "2026-12-24.77",
+      "date": "2026-12-26",
+      "summary": "ENC-TSK-U45-0A with ENC-TSK-T76 (ENC-PLN-111), production: arc_walk_metrics never reads the whole tracker table. It keeps one state row in enceladus-feed-publish-state (project_id __arc_walk_metrics__), written once from a point-in-time export (tools/arc_walk_seed.py), then reads only records changed since the last run (type-updated-index + BatchGetItem). A missing row, too many changed records or a failed read fails the run and publishes nothing. Rollback: env ARC_WALK_LEGACY_SCAN=1. No tracker field added, renamed or removed."
     }
   ]
 }
