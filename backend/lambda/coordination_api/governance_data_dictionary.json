@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-24.71",
-  "updated_at": "2026-12-26T05:00:00Z",
-  "last_change_summary": "ENC-TSK-T87-1G (ENC-PLN-111 W2.5): on the function-backed engine only, the seed statement of the giant-component sample in graph_query_api (_laplacian_giant_component_sample) names the relationship and counts it (MATCH (n)-[r]-(m) ... count(r)), because FalkorDB does not multiply parallel edges when the relationship is not named in the pattern and Neo4j does; the text lives in falkordb_forms.LAPLACIAN_SEED_CYPHER and equals the form the plane's read comparison uses for R05. The Neo4j statement is byte for byte unchanged. The other counts in the readers either name the relationship (the anchor degree, the relationship total) or are existence checks (isolated nodes) or DISTINCT reads (the hop), which the limitation does not touch.",
+  "version": "2026-12-24.72",
+  "updated_at": "2026-12-26T05:30:00Z",
+  "last_change_summary": "ENC-TSK-U45-0B (ENC-ISS-990): new entity feed_publisher.sweep_snapshot (per-project tracker and document snapshots, format v2, stored document position); feed_publisher now publishes the status superseded for tasks and issues instead of open.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5509,6 +5509,23 @@
         "note_task_parent_is_not_plan_composition": {
           "type": "string",
           "definition": "tracker.task.parent is a same-record-type pointer (task -> task only, per plan-derived task hierarchy convention, ENC-FTR-040) and is NOT how a plan composes its objectives. Plan-to-task composition happens exclusively via objectives_set; task.parent only expresses task-to-task phase/step nesting within a plan capture, and is not enforced by the tracker API."
+        }
+      }
+    },
+    "feed_publisher.sweep_snapshot": {
+      "description": "Feed publisher scheduled sweep (FEED_INCREMENTAL): per-project snapshots in the content bucket under feed-snapshots/v1/, gzip with one JSON line for the header and one per item (format v2). Projects are read one at a time and each snapshot is saved as soon as the project is read, so a run that dies keeps its progress. The log line 'feed_publisher: sweep read tracker_records=N documents=M ...' counts what was read from DynamoDB. Task and issue status superseded is published as superseded.",
+      "fields": {
+        "full_read_at": {
+          "type": "number",
+          "definition": "Epoch seconds of the last full read behind the snapshot; older than FEED_FULL_REREAD_SECONDS forces a full read."
+        },
+        "saved_at": {
+          "type": "number",
+          "definition": "Epoch seconds the snapshot was written; older than the state row's last_published_at (minus 5 s) means it is not trusted."
+        },
+        "position": {
+          "type": "string",
+          "definition": "Document snapshots only (feed-snapshots/v1/documents/<project>.json.gz): the newest document updated_at held, minus 300 s. The next sweep reads documents with updated_at from there on."
         }
       }
     },
