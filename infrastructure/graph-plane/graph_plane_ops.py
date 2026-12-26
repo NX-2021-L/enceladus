@@ -5962,7 +5962,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     evidence_v2["run_id"], evidence_v2["parent_run_id"] = v2_run_id, run_id    # the id printed is the id written
                 except Exception as exc:  # noqa: BLE001
                     evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": v2_run_id, "parent_run_id": run_id, "graph": a.graph,
-                                   "passed": False, "could_not_run": True, "error_type": type(exc).__name__}
+                                   "passed": False, "could_not_run": True, "error_type": type(exc).__name__, "error": str(exc)[:300]}
         elif a.cmd == "ensure-vector-indexes":
             try:
                 set_name, set_options = vector_set_for_key(a.graph)
@@ -6041,8 +6041,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     if a.cmd == "compare-graphs" and not parity and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
         try:
-            emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
-                 sink=a.evidence_sink, fn=fn)
+            v2_stream = (a.evidence_stream + "-v2") if a.evidence_stream else None
+            if "error" in evidence_v2:
+                # The error text (cut to 300 characters) goes to the sink only: the public job log gets the document with the error type alone.
+                public_v2 = {k: v for k, v in evidence_v2.items() if k != "error"}
+                public_v2["error_text"] = "withheld from the job log; in the evidence sink"
+                emit(a.cmd, evidence_v2["run_id"], public_v2, None, sink="stdout")
+                if a.evidence_sink != "stdout":
+                    emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=v2_stream, out=io.StringIO(), sink=a.evidence_sink, fn=fn)
+            else:
+                emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=v2_stream, sink=a.evidence_sink, fn=fn)
         except Exception as exc:  # noqa: BLE001
             print(f"evidence sink failed (V2): {exc}", file=sys.stderr)
             return 2
