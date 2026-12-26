@@ -3279,7 +3279,7 @@ def vector_top_check(fn: "GraphFunction", model: Dict[str, Any], anchors: List[s
 
 # --- 3 keyword top 20 ------------------------------------------------------------------------------------------------------------
 # The reference is Neo4j's native fulltext top 20 for the 40 anchors, written by the gamma export as keyword-reference.json beside its other files:
-# {"export_run_ts", "as_of": ISO, "index": name, "top": 21, "anchors": {anchor: {"query", "project_id", "updated_at", "results": [{"record_id", "score", "updated_at"}], "error"?}}}
+# {"export_run_ts", "as_of": ISO, "index": name, "top": 21, "anchors": {anchor: {"query" (Lucene, not used), "text" (plain, used), "project_id", "updated_at", "results": [{"record_id", "score", "updated_at"}], "error"?}}}
 # (top 21: the anchor is not removed in the file, so 20 remain after it is dropped here; an entry with "error" is skipped and counted).
 # Ours is the in-process scorer (keyword_scorer.py, ENC-TSK-T83-0I) over the rows of the export being compared. Counted only over records present in
 # the export AND unchanged (same updated_at in the reference and in the export; when the reference has no updated_at the weaker rule "not updated after
@@ -3373,8 +3373,13 @@ def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]]
         if str(entry.get("project_id") or row.get("project_id") or "") != str(row.get("project_id") or ""):
             dropped_anchors.append({"anchor": a, "why": "the reference names another project"})
             continue
-        intent = row.get("intent") if isinstance(row.get("intent"), str) else ""
-        query = str(entry.get("query") or " ".join(f"{row.get('title') or ''} {intent}".split())[:300].strip())
+        # the scorer gets the entry's plain "text" (title plus intent, 300 characters), NEVER "query": that field is the Lucene text sent to Neo4j
+        # (title:(a OR b)^3 ...), which the scorer would split into the words "title", "or" and the boosts. Not rebuilt from the export: an older
+        # export may hold another title.
+        query = entry.get("text")
+        if not isinstance(query, str) or not query.strip():
+            dropped_anchors.append({"anchor": a, "why": "the reference entry has no text"})
+            continue
         ours = [r for r, _s in index.search(query, str(row.get("project_id") or ""), limit=V2_KEYWORD_TOP + 1) if r != a][:V2_KEYWORD_TOP]
         per[a] = {"overlap": (len(set(ours) & set(keep)) / len(keep)) if keep else None, "reference_kept": len(keep)}
     vals = [v["overlap"] for v in per.values() if v["overlap"] is not None]

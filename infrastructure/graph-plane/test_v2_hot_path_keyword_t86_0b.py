@@ -208,7 +208,7 @@ class KeywordReference(unittest.TestCase):
 
     def ref(self, results, **extra):
         return dict({"as_of": "2026-12-26T03:20:00Z", "index": "task_fulltext", "top": 20,
-                     "anchors": {A[0]: {"query": "alpha", "project_id": PID, "results": results}}}, **extra)
+                     "anchors": {A[0]: {"query": "title:(alpha)^3", "text": "alpha", "project_id": PID, "results": results}}}, **extra)
 
     def test_no_reference_is_red_and_says_so(self):
         out = ops.keyword_top_check(self.model, None, self.Index, A[:3])
@@ -256,7 +256,7 @@ class KeywordReference(unittest.TestCase):
 
     def big_ref(self, n_anchors, kept):
         res = [{"record_id": f"ENC-TSK-X{i}", "score": 1, "updated_at": "2026-12-20T00:00:00Z"} for i in range(kept)]
-        return {"as_of": "2026-12-26T03:20:00Z", "index": "i", "anchors": {a: {"query": "x", "project_id": PID, "results": res} for a in ops.V2_ANCHORS[:n_anchors]}}
+        return {"as_of": "2026-12-26T03:20:00Z", "index": "i", "anchors": {a: {"query": "x", "text": "x", "project_id": PID, "results": res} for a in ops.V2_ANCHORS[:n_anchors]}}
 
     class XIndex:
         def __init__(self, rows):
@@ -283,14 +283,39 @@ class KeywordReference(unittest.TestCase):
     def test_an_anchor_entry_with_an_error_or_a_changed_anchor_is_dropped_and_counted(self):
         good = [{"record_id": A[1], "score": 5, "updated_at": "2026-12-20T00:00:00Z"}]
         ref = {"as_of": "2026-12-26T03:20:00Z", "index": "governed_record_text_ft", "top": 21, "anchors": {
-            A[0]: {"query": "alpha", "project_id": PID, "updated_at": "2026-12-20T00:00:00Z", "results": good},
-            A[1]: {"query": "alpha", "project_id": PID, "updated_at": None, "results": [], "error": "not read: time"},
-            A[2]: {"query": "alpha", "project_id": PID, "updated_at": "2026-12-25T00:00:00Z", "results": good}}}
+            A[0]: {"query": "alpha", "text": "alpha", "project_id": PID, "updated_at": "2026-12-20T00:00:00Z", "results": good},
+            A[1]: {"query": "alpha", "text": "alpha", "project_id": PID, "updated_at": None, "results": [], "error": "not read: time"},
+            A[2]: {"query": "alpha", "text": "alpha", "project_id": PID, "updated_at": "2026-12-25T00:00:00Z", "results": good}}}
         out = ops.keyword_top_check(self.model, ref, self.Index, A[:3])
         whys = {d["anchor"]: d["why"] for d in out["dropped_anchors"]}
         self.assertIn("not read: time", whys[A[1]])
         self.assertEqual(whys[A[2]], "the anchor changed since the reference")
         self.assertEqual(out["anchors_scored"], 1)
+
+    def test_the_scorer_gets_text_and_never_the_lucene_query(self):
+        seen = []
+
+        class Spy:
+            def __init__(self, rows):
+                pass
+
+            def search(self, q, pid, limit=21):
+                seen.append(q)
+                return []
+
+        lucene = "title:(plain OR words)^3 OR intent:(plain OR words)^2 OR description:(plain)"
+        ref = {"as_of": "2026-12-26T03:20:00Z", "index": "i", "top": 21, "anchors": {A[0]: {
+            "query": lucene, "text": "plain words from title and intent", "project_id": PID, "updated_at": None,
+            "results": [{"record_id": A[1], "score": 1, "updated_at": "2026-12-20T00:00:00Z"}]}}}
+        ops.keyword_top_check(self.model, ref, Spy, A[:1])
+        self.assertEqual(seen, ["plain words from title and intent"])
+        self.assertNotIn("title:(", seen[0])
+        # a reference that only has the Lucene query and no text drops the anchor: nothing is rebuilt from the export
+        del ref["anchors"][A[0]]["text"]
+        seen.clear()
+        out = ops.keyword_top_check(self.model, ref, Spy, A[:1])
+        self.assertEqual(seen, [])
+        self.assertEqual(out["dropped_anchors"], [{"anchor": A[0], "why": "the reference entry has no text"}])
 
     def test_find_keyword_reference_beside_the_export_then_beside_the_latest(self):
         doc = self.ref([])
