@@ -329,21 +329,3 @@
 .ev2-esc__notice {
   scroll-margin-block: 6rem;
 }
-/* Stacked rows: the box has a word beside it and the whole line takes the tap (board E9). */
-@media (max-width: 42.99rem) {
-  .ev2-esc__list .ev2-table .ev2-table__sel > span {
-    display: flex;
-    align-items: center;
-    gap: 0.625rem;
-    width: 100%;
-    min-height: 44px;
-    font-size: var(--text-base);
-    color: var(--text);
-  }
-  .ev2-esc__list .ev2-table .ev2-table__sel > span::after {
-    content: 'Select';
-  }
-  .ev2-esc__list .ev2-table .ev2-table__row--sel .ev2-table__sel > span::after {
-    content: 'Selected';
-  }
-}

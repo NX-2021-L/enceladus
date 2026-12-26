@@ -92,3 +92,37 @@
     text-align: left;
   }
 }
+
+/* Selecting rows (ENC-TSK-V30): every table draws the box of the design system; only the area around it that takes the
+   tap grows, without moving anything. Pages do not restyle it. */
+.ev2-table-stack .ev2-table .ev2-table__sel > span {
+  display: inline-flex;
+  align-items: center;
+  margin: -0.3125rem;
+  padding: 0.3125rem;
+}
+@media (pointer: coarse) {
+  .ev2-table-stack .ev2-table .ev2-table__sel > span {
+    margin: -0.9375rem;
+    padding: 0.9375rem;
+  }
+}
+/* Stacked rows: the box has a word beside it and the whole line takes the tap (board E9). */
+@media (max-width: 42.99rem) {
+  .ev2-table-stack .ev2-table .ev2-table__sel > span {
+    display: flex;
+    gap: 0.625rem;
+    width: 100%;
+    min-height: 44px;
+    margin: var(--space-0);
+    padding: var(--space-0);
+    font-size: var(--text-base);
+    color: var(--text);
+  }
+  .ev2-table-stack .ev2-table .ev2-table__sel > span::after {
+    content: 'Select';
+  }
+  .ev2-table-stack .ev2-table .ev2-table__row--sel .ev2-table__sel > span::after {
+    content: 'Selected';
+  }
+}
