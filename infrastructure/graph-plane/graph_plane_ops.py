@@ -1750,6 +1750,28 @@ def exact_pair_set(nodes: List[Tuple[Any, str, Any, Any, List[float]]], project_
     return {"pairs": pairs, "kth": kth, "live": live}
 
 
+def largest_component(pairs: Any) -> set:
+    """The record ids of the largest connected component of the graph whose edges are the pairs (union-find). Ties by the smallest record id."""
+    parent: Dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in pairs:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+    groups: Dict[str, set] = collections.defaultdict(set)
+    for x in list(parent):
+        groups[find(x)].add(x)
+    if not groups:
+        return set()
+    return sorted(groups.values(), key=lambda g: (-len(g), min(g)))[0]
+
+
 def classify_pair_difference(exact: Dict[str, Any], reader: Dict[Tuple[str, str], float], threshold: float, tie: float = PAIR_TIE,
                              examples: int = PAIR_EXAMPLES) -> Dict[str, Any]:
     """Missing (exact, not in the reader's set) and extra (reader's, not exact) pairs, each split into tie, edge (score within ``tie`` of the threshold)
@@ -1857,7 +1879,7 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
                       export_nodes: Optional[Dict[str, List[Any]]] = None, clock: Callable[[], float] = time.monotonic,
                       budget_s: float = PAIR_BUDGET_SECONDS, engine_factory: Optional[Callable[[Any], Any]] = None,
                       reader_rows: Optional[Callable[[str], List[Any]]] = None, dedup: Any = None,
-                      now: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
+                      now: Optional[Callable[[], Any]] = None, components_out: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Per label of the dedup signal: the exact pairs from the function's vectors, the reader's pairs (vector_neighbors once), their difference split into
     tie / edge / beyond, and the exact pairs from the export's vectors. Totals over the union of the labels (what DuplicatePairStock counts)."""
     import datetime as _dt
@@ -1873,6 +1895,7 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
     exact_union: Dict[Tuple[str, str], float] = {}
     reader_union: Dict[Tuple[str, str], float] = {}
     export_union: Dict[Tuple[str, str], float] = {}
+    union_ex: Dict[str, Any] = {"pairs": {}, "kth": {}, "live": {}}      # the exact sets of all labels as ONE set, for the union's own tie/edge/beyond split
     for label in labels:
         row: Dict[str, Any] = {}
         out["labels"][label] = row
@@ -1887,6 +1910,10 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
             t1 = clock()
             ex = exact_pair_set(allnodes, project_id, k, thr, normalize)
             row["exact_ms"] = round((clock() - t1) * 1000.0, 1)
+            comp = largest_component(ex["pairs"])          # the connected set of the exact pair graph with the most records (for the vector-reference check)
+            row["largest_component_size"] = len(comp)
+            if components_out is not None:
+                components_out[label] = comp
             t2 = clock()
             rows = reader_rows(label) if reader_rows else reader_pair_rows(fn, label, project_id, k, thr, engine_factory)
             row["reader_ms"] = round((clock() - t2) * 1000.0, 1)
@@ -1902,6 +1929,12 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
             row.update(classify_pair_difference(ex, reader, thr))
             for key, info in ex["pairs"].items():
                 exact_union[key] = max(exact_union.get(key, 0.0), info["score"])
+                old = union_ex["pairs"].get(key)
+                union_ex["pairs"][key] = dict(info) if old is None else {"score": max(old["score"], info["score"]), "boundary": old["boundary"] and info["boundary"]}
+            for rid, kscore in ex["kth"].items():
+                union_ex["kth"].setdefault(rid, kscore)
+            for rid, unit in ex["live"].items():
+                union_ex["live"].setdefault(rid, unit)
             for key, sc in reader.items():
                 reader_union[key] = max(reader_union.get(key, 0.0), sc)
             if export_nodes is not None:
@@ -1922,6 +1955,10 @@ def pair_set_evidence(fn: Any, project_id: str = "enceladus", fn_nodes: Optional
     incomplete = [lab for lab, r in out["labels"].items() if "skipped" in r or "error" in r]
     out["union"] = {"complete": not incomplete, "labels_missing": incomplete, "exact_pairs_function_vectors": len(eu), "reader_pairs": len(ru), "common": len(eu & ru), "missing": len(eu - ru), "extra": len(ru - eu),
                     "examples_missing": [list(p) for p in sorted(eu - ru)[:PAIR_EXAMPLES]], "examples_extra": [list(p) for p in sorted(ru - eu)[:PAIR_EXAMPLES]]}
+    # ENC-TSK-T87-0U criterion 2, the union too: the same split of missing and extra into ties, edge scores and beyond, up to 20 pairs of the beyond kind, and the
+    # records with a twin on one side only, over all labels read. (The labels skipped or failed are named in labels_missing: the union is of the rest.)
+    out["union"].update(classify_pair_difference(union_ex, reader_union, thr))
+    out["union"]["exact_pairs"] = len(eu)
     if export_nodes is not None:
         xu = set(export_union)
         out["union"].update(exact_pairs_export_vectors=len(xu), export_exact_vs_function_exact={"common": len(eu & xu), "only_export": len(xu - eu), "only_function": len(eu - xu)})
@@ -3431,20 +3468,25 @@ KEYWORD_REFERENCE_NAME = "keyword-reference.json"
 
 
 def find_keyword_reference(s3: Any, bucket: str, prefix: str, block: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    return _find_reference_file(s3, bucket, prefix, block, KEYWORD_REFERENCE_NAME, ("keyword_reference", "keyword-reference"), "keyword", "anchors")
+
+
+def _find_reference_file(s3: Any, bucket: str, prefix: str, block: Dict[str, Any], file_name: str, manifest_names: Tuple[str, ...], what: str,
+                         map_key: str = "anchors") -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """The reference beside the export being compared; else beside the latest run (an older export is compared with the newest reference)."""
     tried: List[Dict[str, Any]] = []
     keys: List[Tuple[str, str]] = []
     files = (block.get("manifest") or {}).get("files") or {}
-    for name in ("keyword_reference", "keyword-reference"):
+    for name in manifest_names:
         if isinstance(files.get(name), dict) and files[name].get("key"):
             keys.append(("beside the export (manifest.files)", files[name]["key"]))
     nodes_key = (files.get("nodes") or {}).get("key") or ""
     if "/" in nodes_key:
-        keys.append(("beside the export", nodes_key.rsplit("/", 1)[0] + "/" + KEYWORD_REFERENCE_NAME))
+        keys.append(("beside the export", nodes_key.rsplit("/", 1)[0] + "/" + file_name))
     try:
         latest = json.loads(s3.get_object(Bucket=bucket, Key=prefix + "latest.json")["Body"].read())
         if "/" in str(latest.get("manifest_key") or ""):
-            keys.append(("beside the latest export", latest["manifest_key"].rsplit("/", 1)[0] + "/" + KEYWORD_REFERENCE_NAME))
+            keys.append(("beside the latest export", latest["manifest_key"].rsplit("/", 1)[0] + "/" + file_name))
     except Exception as exc:  # noqa: BLE001
         tried.append({"where": "latest.json", "error": type(exc).__name__})
     for where, key in keys:
@@ -3453,11 +3495,117 @@ def find_keyword_reference(s3: Any, bucket: str, prefix: str, block: Dict[str, A
         except Exception as exc:  # noqa: BLE001
             tried.append({"where": where, "error": type(exc).__name__})
             continue
-        if isinstance(doc, dict) and isinstance(doc.get("anchors"), dict):
+        if isinstance(doc, dict) and isinstance(doc.get(map_key), dict):
             same = bool(nodes_key) and "/" in nodes_key and key.rsplit("/", 1)[0] == nodes_key.rsplit("/", 1)[0]
             return doc, {"found": where, "key": key, "as_of": doc.get("as_of"), "index": doc.get("index"), "same_export": same}
-        tried.append({"where": where, "error": "not a keyword reference (no anchors map)"})
+        tried.append({"where": where, "error": f"not a {what} reference (no {map_key} map)"})
     return None, {"found": None, "tried": tried}
+
+
+# ENC-TSK-T87-0Q criterion 3: Neo4j's own vector index top 25 (vector-reference.json, written by the gamma Neo4j export beside keyword-reference.json) against the
+# exact top 25 from the export's vectors. Informative, read only, no vector and no title in the result; never decides passed.
+VECTOR_REFERENCE_NAME = "vector-reference.json"
+VECTOR_REFERENCE_TOP = 25
+
+
+def find_vector_reference(s3: Any, bucket: str, prefix: str, block: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    return _find_reference_file(s3, bucket, prefix, block, VECTOR_REFERENCE_NAME, ("vector_reference", "vector-reference"), "vector", "nodes")
+
+
+VECTOR_REFERENCE_FULL_AT = 24     # a node whose exact list holds at least this many neighbours at the threshold is 'full' (a list of 25 may have lost one place to the node itself)
+
+
+def _vector_class(exact: List[Tuple[str, float]]) -> str:
+    n = sum(1 for _r, sc in exact if sc >= VECTOR_TOPK_THRESHOLD)
+    return "full" if n >= VECTOR_REFERENCE_FULL_AT else ("partial" if n > 0 else "none")
+
+
+def _cut_first_fast(nodes: List[Tuple[int, str, Any, Any, List[float]]], q: List[float], k: int, project_id: str, drop_rid: str) -> List[Tuple[str, float]]:
+    """reference_cut_first's rule (the exact nearest k over ALL nodes of the label, cut first, then project, superseded and self filters; equal scores by
+    position), without a threshold, on a heap and ``map`` instead of a generator per pair."""
+    import heapq
+    from operator import mul
+
+    top = heapq.nsmallest(k, ((-(1.0 + sum(map(mul, q, u))) / 2.0, pos, rid, pid, sup) for pos, rid, pid, sup, u in nodes))
+    return [(rid, -ns) for ns, _pos, rid, pid, sup in top if pid == project_id and sup is None and rid != drop_rid]
+
+
+def vector_reference_check(label_nodes: List[Tuple[int, str, Any, Any, List[float]]], reference: Optional[Dict[str, Any]], where: Optional[Dict[str, Any]] = None,
+                           project_id: str = "enceladus", top: int = VECTOR_REFERENCE_TOP, component: Optional[set] = None) -> Dict[str, Any]:
+    """Neo4j's own vector index list (vector-reference.json: for each node of the stored sample, the index's top k filtered to other, same-project, live
+    nodes, by score) against the exact list from the export's vectors with the same rule (the nearest k over ALL nodes of the label, cut first, then the
+    filters), per class (full, partial, none) and in total: overlap, ties and beyond for the missing and the extra, the lowest score of each list and the
+    score difference per common pair (the numbers of _list_stats, the check vector_top_k uses). The sample is the file's own queried_ids: no rule is
+    repeated here. Informative; no vector and no title. A node whose entry has an error, or that is not in the export, is skipped and counted."""
+    if not reference or not isinstance(reference.get("nodes"), dict) or not reference["nodes"]:
+        return {"reference_found": bool(reference), "where": where, "top": top, "informative": True,
+                "reason": ("vector-reference.json holds no nodes" if reference else "no vector-reference.json beside the export or the latest export")}
+    # the file says how many candidates the index was asked for ("asked": the cut) and how many are kept after the filters ("kept"); both come from the file
+    top = int(reference.get("kept") or reference.get("k") or top)
+    k = int(reference.get("asked") or reference.get("k") or top + 1)
+    by_rid = {rid: (pos, pid, sup, u) for pos, rid, pid, sup, u in label_nodes}
+    queried = [r for r in (reference.get("queried_ids") or list(reference["nodes"])) if r in reference["nodes"]]
+    skipped: List[Dict[str, str]] = []
+    agg: Dict[str, Dict[str, Any]] = {c: {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0,
+                                          "max_score_diff": 0.0, "shares": []} for c in ("full", "partial", "none")}
+    beyond_nodes: List[str] = []
+    side: Dict[str, Dict[str, int]] = {"inside": {"nodes": 0, "missing_beyond": 0, "extra_beyond": 0, "missing_ties": 0, "extra_ties": 0, "common": 0, "exact_n": 0},
+                                       "outside": {"nodes": 0, "missing_beyond": 0, "extra_beyond": 0, "missing_ties": 0, "extra_ties": 0, "common": 0, "exact_n": 0}}
+    for rid in queried:
+        entry = reference["nodes"][rid]
+        if not isinstance(entry, dict) or entry.get("error") or not isinstance(entry.get("results"), list):
+            skipped.append({"node": rid, "why": "the reference could not read it: " + str(entry.get("error") if isinstance(entry, dict) else "bad entry")[:60]})
+            continue
+        if rid not in by_rid:
+            skipped.append({"node": rid, "why": "not in the export's vectors"})
+            continue
+        exact = _cut_first_fast(label_nodes, by_rid[rid][3], k, project_id, rid)[:top]
+        other = sorted(((r["record_id"], float(r.get("score") or 0.0)) for r in entry["results"] if isinstance(r, dict) and r.get("record_id") and r["record_id"] != rid),
+                       key=lambda t: (-t[1], t[0]))[:top]
+        st = _list_stats(exact, other, None, top)
+        a = agg[_vector_class(exact)]
+        a["nodes"] += 1
+        for key in ("exact_n", "index_n", "common", "missing_ties", "extra_ties"):
+            a[key] += st[key]
+        a["missing_beyond"] += st["missing_beyond_ties"]
+        a["extra_beyond"] += st["extra_beyond_ties"]
+        a["max_score_diff"] = max(a["max_score_diff"], st["max_score_diff"] or 0.0)
+        if st["share_found"] is not None:
+            a["shares"].append(st["share_found"])
+        if (st["missing_beyond_ties"] or st["extra_beyond_ties"]) and len(beyond_nodes) < 20:
+            beyond_nodes.append(rid)
+        if component is not None:
+            sd = side["inside" if rid in component else "outside"]
+            sd["nodes"] += 1
+            sd["missing_beyond"] += st["missing_beyond_ties"]
+            sd["extra_beyond"] += st["extra_beyond_ties"]
+            sd["missing_ties"] += st["missing_ties"]
+            sd["extra_ties"] += st["extra_ties"]
+            sd["common"] += st["common"]
+            sd["exact_n"] += st["exact_n"]
+    total = {"nodes": 0, "exact_n": 0, "index_n": 0, "common": 0, "missing_ties": 0, "missing_beyond": 0, "extra_ties": 0, "extra_beyond": 0, "max_score_diff": 0.0}
+    classes: Dict[str, Any] = {}
+    for c, a in agg.items():
+        shares = a.pop("shares")
+        classes[c] = dict(a, mean_share_found=round(sum(shares) / len(shares), 4) if shares else None, max_score_diff=round(a["max_score_diff"], 6))
+        for key in total:
+            total[key] = max(total[key], a[key]) if key == "max_score_diff" else total[key] + a[key]
+    total["max_score_diff"] = round(total["max_score_diff"], 6)
+    return {"reference_found": True, "where": where, "informative": True, "k": k, "top": top, "reference_as_of": reference.get("as_of"), "index": reference.get("index"),
+            "index_options": reference.get("index_options"), "sample_rule": reference.get("sample_rule"), "queried": len(queried), "nodes_compared": total["nodes"],
+            "skipped_count": len(skipped), "skipped": skipped[:20], "classes": classes, "total": total, "nodes_with_beyond_differences": beyond_nodes,
+            "class_rule": f"full: {VECTOR_REFERENCE_FULL_AT} or more exact neighbours at {VECTOR_TOPK_THRESHOLD}; partial: 1 to {VECTOR_REFERENCE_FULL_AT - 1}; none: 0",
+            "tie_rule": f"a miss or an extra is a tie when its score is within {VECTOR_TOPK_TIE} of the lowest score of the other list",
+            "largest_component": ({"size": len(component), "sampled_inside": side["inside"]["nodes"], "sampled_outside": side["outside"]["nodes"], "inside": side["inside"],
+                                   "outside": side["outside"], "from": "the exact pair graph of the function vectors (pair_set_exact), at the threshold"}
+                                  if component is not None else {"available": False, "reason": "the exact pair set was not computed in this run"})}
+
+
+def vector_reference_evidence(s3: Any, bucket: str, prefix: str, run_ts: str, component: Optional[set] = None) -> Dict[str, Any]:
+    block = read_export(s3, bucket, prefix, "gamma", run_ts)[0]
+    ref, where = find_vector_reference(s3, bucket, prefix, block)
+    nodes = export_label_nodes(s3, bucket, prefix, ["Task"], run_ts)["Task"]
+    return vector_reference_check(nodes, ref, where, component=component)
 
 
 def keyword_top_check(model: Dict[str, Any], reference: Optional[Dict[str, Any]], scorer_index_factory: Callable[[Dict[str, Dict[str, Any]]], Any],
@@ -5511,8 +5659,10 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
             res = dict(second_pass[i], read_twice="differs on both FalkorDB reads")
         evidence["statements"].append({"id": i, "class": listed[i]["class"], "rule": canon.rule_of(listed[i]), "callers": listed[i]["callers"],
                                        **({"falkordb_form_from": fal[i]["form_from"]} if fal[i].get("form_from") else {}),
-                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms")},
-                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes")},
+                                       # ENC-TSK-T87-0H criterion 1: per statement and engine the time, row count, reply size and digest. The Neo4j digest
+                                       # file holds no reply size (the backup function writes rows, ms, digest and text hash only): reply_bytes is null there.
+                                       "neo4j": {"rows": neo[i]["n"], "ms": neo[i].get("ms"), "reply_bytes": neo[i].get("bytes"), "digest": neo[i].get("d")},
+                                       "falkordb": {"rows": fal[i]["n"], "ms": fal[i].get("ms"), "reply_bytes": fal[i].get("bytes"), "digest": fal[i].get("d")},
                                        "runs": len(fal[i]["runs"]), **res})
     for i, s in sorted(listed.items()):
         if s["class"] == "REFUSED":
@@ -5522,6 +5672,9 @@ def read_compare(fn: GraphFunction, s3: Any, bucket: str, prefix: str, run_id: s
             evidence["dialect"].append(_dialect_rejection(fn, i, s, canon))
     bad = canon.decide(evidence["statements"])
     unexpected = [d["id"] for d in evidence["dialect"] if d["result"] != "rejected_as_expected"]
+    evidence["neo4j_reply_size_in_digest"] = any("bytes" in neo[i] for i in run_ids)
+    if not evidence["neo4j_reply_size_in_digest"]:
+        evidence["neo4j_reply_size_note"] = "the Neo4j digest file holds no reply size per statement; its reply_bytes is null (the backup function is not changed for it)"
     evidence.update({"differing_statements": bad["differing_statements"],
                      "dialect_forms_compared": True, "dialect_unexpected": unexpected,
                      "passed": bool(bad["passed"] and not unexpected)})
@@ -5946,7 +6099,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     evidence_v2["run_id"], evidence_v2["parent_run_id"] = v2_run_id, run_id    # the id printed is the id written
                 except Exception as exc:  # noqa: BLE001
                     evidence_v2 = {"command": "compare-graphs", "part": "v2", "run_id": v2_run_id, "parent_run_id": run_id, "graph": a.graph,
-                                   "passed": False, "could_not_run": True, "error_type": type(exc).__name__}
+                                   "passed": False, "could_not_run": True, "error_type": type(exc).__name__, "error": str(exc)[:300]}
         elif a.cmd == "ensure-vector-indexes":
             try:
                 set_name, set_options = vector_set_for_key(a.graph)
@@ -5971,17 +6124,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             read_cache: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0Q: informative and read only; it never changes "passed"
                 read_cache["Task"] = read_label_nodes(fn, "Task", "enceladus")        # read once, used by vector_top_k and by the pair set below
-                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus", export_run_ts),
-                                                                 nodes_read=read_cache["Task"])
+                task_export_vectors = export_vectors_for(s3c, a.bucket, a.prefix.rstrip("/") + "/", "Task", "enceladus", export_run_ts)
+                evidence["vector_top_k"] = vector_top_k_evidence(fn, "Task", "enceladus", task_export_vectors, nodes_read=read_cache["Task"])
             except Exception as exc:  # noqa: BLE001
                 evidence["vector_top_k"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
                 read_cache.pop("Task", None)
+            components: Dict[str, Any] = {}
             try:  # ENC-TSK-T87-0U: the exact pair set of every label against the reader's own pairs and the export's; informative, own budget
                 evidence["pair_set_exact"] = pair_set_evidence(
                     fn, "enceladus", fn_nodes=read_cache,
-                    export_nodes=export_label_nodes(s3c, a.bucket, a.prefix.rstrip("/") + "/", list(_dedup_module().DEFAULT_LABEL_VECTOR_INDEXES), export_run_ts))
+                    export_nodes=export_label_nodes(s3c, a.bucket, a.prefix.rstrip("/") + "/", list(_dedup_module().DEFAULT_LABEL_VECTOR_INDEXES), export_run_ts),
+                    components_out=components)
             except Exception as exc:  # noqa: BLE001
                 evidence["pair_set_exact"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+            try:  # ENC-TSK-T87-0Q criterion 3: Neo4j's own index list (vector-reference.json) against the exact list from the export's vectors; informative.
+                # After the pair set: its largest component says which sampled nodes lie inside and outside it.
+                evidence["vector_reference"] = vector_reference_evidence(s3c, a.bucket, a.prefix.rstrip("/") + "/", export_run_ts, components.get("Task"))
+            except Exception as exc:  # noqa: BLE001
+                evidence["vector_reference"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
             try:  # ENC-TSK-T87-0S: the largest real answer of the reader's chunked node read; informative, read only
                 evidence["largest_answer_read"] = largest_answer_evidence(fn, "enceladus")
             except Exception as exc:  # noqa: BLE001
@@ -6025,8 +6185,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     if a.cmd == "compare-graphs" and not parity and not is_live_key(a.graph):  # the V2 proof is its own evidence document; a failure of either is a failure
         try:
-            emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=(a.evidence_stream + "-v2") if a.evidence_stream else None,
-                 sink=a.evidence_sink, fn=fn)
+            v2_stream = (a.evidence_stream + "-v2") if a.evidence_stream else None
+            if "error" in evidence_v2:
+                # The error text (cut to 300 characters) goes to the sink only: the public job log gets the document with the error type alone.
+                public_v2 = {k: v for k, v in evidence_v2.items() if k != "error"}
+                public_v2["error_text"] = "withheld from the job log; in the evidence sink"
+                emit(a.cmd, evidence_v2["run_id"], public_v2, None, sink="stdout")
+                if a.evidence_sink != "stdout":
+                    emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=v2_stream, out=io.StringIO(), sink=a.evidence_sink, fn=fn)
+            else:
+                emit(a.cmd, evidence_v2["run_id"], evidence_v2, a.evidence_log_group or None, stream=v2_stream, sink=a.evidence_sink, fn=fn)
         except Exception as exc:  # noqa: BLE001
             print(f"evidence sink failed (V2): {exc}", file=sys.stderr)
             return 2

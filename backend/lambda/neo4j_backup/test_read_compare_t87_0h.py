@@ -457,6 +457,19 @@ def test_equal_engines_pass_and_every_statement_is_accounted_for():
     assert ev["no_row_contents"] is True and "Fix the" not in json.dumps(ev)
 
 
+def test_each_statement_carries_both_digests_and_both_reply_sizes_and_says_the_neo4j_digest_holds_no_size():
+    """ENC-TSK-T87-0H criterion 1: per statement and engine the row count, time, reply size and digest."""
+    ev, _ = run_command()
+    for s in ev["statements"]:
+        for side in ("neo4j", "falkordb"):
+            assert set(s[side]) >= {"rows", "ms", "reply_bytes", "digest"}, (s["id"], side)
+            assert isinstance(s[side]["digest"], str) and s[side]["digest"], (s["id"], side)
+        if s["result"] == "equal" and s["rule"] not in ("meta", "row_exists", "flow"):
+            assert s["neo4j"]["digest"] == s["falkordb"]["digest"], s["id"]
+        assert s["neo4j"]["reply_bytes"] is None
+    assert ev["neo4j_reply_size_in_digest"] is False and "no reply size" in ev["neo4j_reply_size_note"]
+
+
 def test_a_difference_that_stays_on_the_second_read_is_reported_with_the_record_and_field_names():
     def tamper(sid, params, rows):
         return [dict(r, v=9.0) if sid == "R40" or r.get("rid") == "ENC-TSK-3" and sid == "R12" else r for r in rows]

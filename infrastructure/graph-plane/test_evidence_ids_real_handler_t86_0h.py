@@ -155,6 +155,39 @@ class RealHandlerAcceptsEveryDocument(unittest.TestCase):
         self.assertTrue(doc["could_not_run"])
         self.assertNotIn("bad evidence chunk", out + err)
 
+    def test_error_text_of_v2_goes_to_the_function_sink_cut_to_300_and_never_to_the_job_log(self):
+        text = "LONG-ERROR-" + "x" * 500
+        code, out, err = self.run_main(self.COMPARE, dict(self.COMMON, prove_v2={"side_effect": ValueError(text)}))
+        self.assertEqual(code, 1)
+        docs = evidence_lines(out)
+        v2 = next(d for d in docs.values() if d.get("part") == "v2")
+        self.assertEqual(v2["error_type"], "ValueError")
+        self.assertEqual(v2["error"], text[:300])                       # in the evidence sink, cut to 300 characters
+        self.assertEqual(len(v2["error"]), 300)
+        stdout_only = "\n".join(l for l in (out + err).splitlines() if not l.startswith("GRAPH_EVIDENCE "))
+        self.assertNotIn("LONG-ERROR", stdout_only)                     # never in the public job log
+        self.assertIn('"error_type": "ValueError"', stdout_only)         # the type is
+        self.assertIn("withheld from the job log", stdout_only)
+
+    def test_with_the_stdout_sink_the_error_text_is_written_nowhere(self):
+        argv = [a for a in self.COMPARE]
+        argv[argv.index("function")] = "stdout"
+        code, out, err = self.run_main(argv, dict(self.COMMON, prove_v2={"side_effect": ValueError("SECRET-TEXT")}))
+        self.assertEqual(code, 1)
+        self.assertNotIn("SECRET-TEXT", out + err)
+        self.assertIn('"error_type": "ValueError"', out)
+
+    def test_in_parity_mode_every_error_document_is_type_only_in_the_sink_too(self):
+        code, out, err = self.run_main(["export-load", "--plane", "gamma", "--graph", ops.PARITY_KEY, "--run-ts", ops.PARITY_RUN_TS, "--vectors", "skip",
+                                        "--evidence-sink", "function"], {"export_load": {"side_effect": ValueError("PARITY-SECRET")}}, parity=True)
+        self.assertEqual(code, 2)
+        docs = evidence_lines(out)
+        self.assertEqual(len(docs), 1)
+        doc = next(iter(docs.values()))
+        self.assertEqual(doc["error_type"], "ValueError")
+        self.assertNotIn("PARITY-SECRET", json.dumps(doc))              # not in the sink document
+        self.assertNotIn("PARITY-SECRET", out + err)                     # and not in the job log
+
     def test_a_suffixed_id_is_refused_by_the_real_handler_so_the_old_form_could_not_have_passed(self):
         with self.assertRaises(ValueError):
             HANDLER({"op": "evidence", "doc": "{}", "seq": 0, "total": 1, "run_id": "a" * 32 + "-v2", "command": "compare-graphs"}, None)
