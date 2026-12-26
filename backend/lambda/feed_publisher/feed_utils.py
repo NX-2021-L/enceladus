@@ -22,6 +22,7 @@ import datetime as dt
 from decimal import Decimal
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -108,6 +109,7 @@ _STATUS_TASK = {
     "deploy-init": "deploy-init", "deploy_init": "deploy-init",
     "deploy-success": "deploy-success", "deploy_success": "deploy-success",
     "coding-updates": "coding-updates", "coding_updates": "coding-updates",
+    "superseded": "superseded",  # ENC-TSK-V20: terminal; without it the record goes out as "open"
     "deployed": "deployed",  # legacy — present until TSK-704 migration; harmless after
     "closed": "closed",
 }
@@ -120,6 +122,7 @@ _STATUS_FEATURE = {
     "closed": "closed",
 }
 _STATUS_ISSUE = {
+    "superseded": "superseded",
     "open": "open",
     "in-progress": "in-progress", "in_progress": "in-progress", "in progress": "in-progress",
     "closed": "closed",
@@ -175,7 +178,9 @@ def write_json(path: Path, payload: Any, minify: bool = False) -> None:
     ``minify`` (ENC-TSK-R34, FEED_GZIP path only) writes the compact form with ``generated_at`` FIRST
     (see dumps_minified); the default is the indent=2 layout every other caller has always got."""
     if minify:
-        path.write_text(dumps_minified(payload), encoding="utf-8")
+        with path.open("w", encoding="utf-8") as fh:
+            for piece in _minified_pieces(payload):
+                fh.write(piece)
         return
     with path.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, sort_keys=True, default=_json_default)
@@ -192,6 +197,29 @@ def dumps_minified(payload: Any) -> str:
     body = json.dumps(rest, sort_keys=True, separators=(",", ":"), default=_json_default)
     stamp = json.dumps(payload["generated_at"])
     return '{"generated_at":' + stamp + ("," + body[1:] if rest else "}")
+
+
+def _minified_pieces(payload: Any):
+    """dumps_minified(payload) in pieces, a list member at a time: encoding a whole project's tasks in
+    one call needs several times the size of the result in memory (ENC-ISS-990)."""
+    def dumps(value: Any) -> str:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), default=_json_default)
+
+    if not isinstance(payload, dict) or "generated_at" not in payload:
+        yield dumps(payload)
+        return
+    yield '{"generated_at":' + json.dumps(payload["generated_at"])
+    for key in sorted(k for k in payload if k != "generated_at"):
+        value = payload[key]
+        yield "," + dumps(key) + ":"
+        if isinstance(value, list):
+            yield "["
+            for position, member in enumerate(value):
+                yield ("," if position else "") + dumps(member)
+            yield "]"
+        else:
+            yield dumps(value)
+    yield "}"
 
 
 def require_boto3() -> None:
@@ -369,7 +397,7 @@ def _ddb_item_to_yaml_record(item: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 _READ_UNITS: Dict[str, float] = {"total": 0.0}
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2  # ENC-TSK-U45-0B: line per item
 BATCH_GET_CHUNK = 100
 BATCH_GET_MAX_ATTEMPTS = 6
 
@@ -394,35 +422,46 @@ def read_units_total() -> float:
     return float(_READ_UNITS["total"])
 
 
-def group_project_items(raw_items: List[Dict]) -> Dict[str, Any]:
-    """Raw DynamoDB items of one project -> the artifact_payloads dict fetch_from_dynamodb returns.
-    Reference rows (and any unknown record_type) are skipped - they are metadata only."""
-    grouped: Dict[str, List[Dict]] = {"task": [], "issue": [], "feature": [], "lesson": [], "plan": []}
-    for raw in raw_items:
+class ProjectGrouper:
+    """Turn raw DynamoDB items into the artifact_payloads dict one at a time, so the raw item (several
+    times the size of the record built from it) can be dropped right away. Reference rows and unknown
+    record types are skipped. The result is ordered by record_id whatever order the items came in."""
+
+    _KINDS = {"task": "tasks", "issue": "issues", "feature": "features", "lesson": "lessons", "plan": "plans"}
+
+    def __init__(self) -> None:
+        self._grouped: Dict[str, List[tuple]] = {kind: [] for kind in self._KINDS}
+
+    def add(self, record_id: str, raw: Dict) -> None:
+        rtype = (raw.get("record_type") or {}).get("S")
+        if rtype not in self._grouped:
+            return
         item = _ddb_deserialize_item(raw)
-        rtype = item.get("record_type")
-        if rtype in grouped:
-            if rtype in ("task", "issue", "feature"):
-                grouped[rtype].append(_ddb_item_to_yaml_record(item))
-            else:
-                # lessons and plans: store raw deserialized item directly
-                grouped[rtype].append(item)
-    return {
-        "tasks": grouped["task"],
-        "issues": grouped["issue"],
-        "features": grouped["feature"],
-        "lessons": grouped["lesson"],
-        "plans": grouped["plan"],
-    }
+        if rtype in ("task", "issue", "feature"):
+            item = _ddb_item_to_yaml_record(item)  # lessons and plans stay as deserialized
+        self._grouped[rtype].append((record_id, item))
+
+    def result(self) -> Dict[str, Any]:
+        return {
+            plural: [item for _, item in sorted(self._grouped[kind], key=lambda pair: pair[0])]
+            for kind, plural in self._KINDS.items()
+        }
 
 
-def query_project_items(project_name: str, table: str, region: str) -> Dict[str, Dict]:
-    """Full per-project read of the tracker table as {record_id: raw item}. Unlike
-    fetch_from_dynamodb this RAISES on a failed read: a snapshot must never be built from a partial or
-    empty read."""
+def group_project_items(raw_items: List[Dict]) -> Dict[str, Any]:
+    """Raw DynamoDB items of one project -> the artifact_payloads dict fetch_from_dynamodb returns."""
+    grouper = ProjectGrouper()
+    for position, raw in enumerate(raw_items):
+        grouper.add((raw.get("record_id") or {}).get("S") or f"{position:09d}", raw)
+    return grouper.result()
+
+
+def iter_project_items(project_name: str, table: str, region: str):
+    """Full per-project read of the tracker table, one (record_id, raw item) at a time, a page in
+    memory. Unlike fetch_from_dynamodb this RAISES on a failed read: a snapshot must never be built
+    from a partial or empty read."""
     require_boto3()
     ddb = boto3.client("dynamodb", region_name=region, config=Config(retries={"max_attempts": 3, "mode": "standard"}))
-    items: Dict[str, Dict] = {}
     for page in ddb.get_paginator("query").paginate(
         TableName=table,
         IndexName=TRACKER_GSI_PROJECT_TYPE,
@@ -434,7 +473,34 @@ def query_project_items(project_name: str, table: str, region: str) -> Dict[str,
         for raw in page.get("Items", []):
             rid = (raw.get("record_id") or {}).get("S")
             if rid:
-                items[rid] = raw
+                yield rid, raw
+
+
+def query_project_items(project_name: str, table: str, region: str) -> Dict[str, Dict]:
+    """iter_project_items as one dict (small projects and tests only)."""
+    return dict(iter_project_items(project_name, table, region))
+
+
+def query_documents_since(project_id: str, position: str, table: str, region: str) -> List[Dict]:
+    """Raw document items of one project with updated_at >= ``position`` (all of them when empty),
+    newest first. Raises on a failed read."""
+    require_boto3()
+    ddb = boto3.client("dynamodb", region_name=region, config=Config(retries={"max_attempts": 3, "mode": "standard"}))
+    kwargs: Dict[str, Any] = {
+        "TableName": table,
+        "IndexName": DOCUMENTS_GSI,
+        "KeyConditionExpression": "project_id = :pid",
+        "ExpressionAttributeValues": {":pid": {"S": project_id}},
+        "ScanIndexForward": False,
+        "ReturnConsumedCapacity": "TOTAL",
+    }
+    if position:
+        kwargs["KeyConditionExpression"] += " AND updated_at >= :since"
+        kwargs["ExpressionAttributeValues"][":since"] = {"S": position}
+    items: List[Dict] = []
+    for page in ddb.get_paginator("query").paginate(**kwargs):
+        _note_consumed(page)
+        items.extend(page.get("Items", []))
     return items
 
 
@@ -474,29 +540,65 @@ def batch_get_tracker_items(
     return found
 
 
+class SnapshotWriter:
+    """gzip, one JSON line for the header and one per item, into ``fileobj``. write() raises TypeError
+    on a non-JSON attribute (e.g. binary): the caller then has no snapshot and keeps doing full reads."""
+
+    def __init__(self, fileobj: Any, project: str, full_read_at: float, saved_at: float, position: str = "") -> None:
+        self._gz = gzip.GzipFile(fileobj=fileobj, mode="wb", compresslevel=6)
+        self._line({
+            "v": SNAPSHOT_VERSION, "project": project, "full_read_at": float(full_read_at),
+            "saved_at": float(saved_at), "position": position,
+        })
+
+    def _line(self, value: Any) -> None:
+        self._gz.write(json.dumps(value, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    def write(self, record_id: str, raw: Dict) -> None:
+        self._line([record_id, raw])
+
+    def close(self) -> None:
+        self._gz.close()
+
+
+def snapshot_open(fileobj: Any, project: str):
+    """(header, iterator of (record_id, raw item)) of a snapshot of ``project``, or None. The iterator
+    raises on a truncated or damaged body."""
+    try:
+        gz = gzip.GzipFile(fileobj=fileobj, mode="rb")
+        header = json.loads(gz.readline())
+        if header.get("v") != SNAPSHOT_VERSION or header.get("project") != project:
+            return None
+        header["full_read_at"] = float(header.get("full_read_at") or 0.0)
+        header["saved_at"] = float(header.get("saved_at") or 0.0)
+    except Exception:  # noqa: BLE001
+        return None
+
+    def items():
+        for line in gz:
+            record_id, raw = json.loads(line)
+            yield record_id, raw
+
+    return header, items()
+
+
 def snapshot_encode(project: str, items: Dict[str, Dict], full_read_at: float, saved_at: float) -> bytes:
-    """gzip JSON of the raw items. Raises (TypeError) on a non-JSON attribute (e.g. binary): the
-    caller then simply has no snapshot and keeps doing full re-reads."""
-    payload = {
-        "v": SNAPSHOT_VERSION, "project": project, "full_read_at": float(full_read_at),
-        "saved_at": float(saved_at), "items": items,
-    }
-    return gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), compresslevel=6)
+    buf = io.BytesIO()
+    writer = SnapshotWriter(buf, project, full_read_at, saved_at)
+    for record_id, raw in items.items():
+        writer.write(record_id, raw)
+    writer.close()
+    return buf.getvalue()
 
 
 def snapshot_decode(blob: bytes, project: str) -> Optional[Dict[str, Any]]:
     """Inverse of snapshot_encode; None for anything that is not a valid snapshot of ``project``."""
+    opened = snapshot_open(io.BytesIO(blob), project)
+    if opened is None:
+        return None
+    header, items = opened
     try:
-        payload = json.loads(gzip.decompress(blob).decode("utf-8"))
-        if payload.get("v") != SNAPSHOT_VERSION or payload.get("project") != project:
-            return None
-        if not isinstance(payload.get("items"), dict):
-            return None
-        return {
-            "items": payload["items"],
-            "full_read_at": float(payload.get("full_read_at") or 0.0),
-            "saved_at": float(payload.get("saved_at") or 0.0),
-        }
+        return {"items": dict(items), "full_read_at": header["full_read_at"], "saved_at": header["saved_at"]}
     except Exception:  # noqa: BLE001
         return None
 
@@ -1117,34 +1219,30 @@ def _filter_stale_closed(
 # ---------------------------------------------------------------------------
 
 
-def _write_split_tasks(
-    tasks_by_project: List[tuple],
+def _write_project_tasks(
+    project_id: str,
+    tasks: List[Dict[str, Any]],
     generated_at: str,
     output_dir: Path,
     key_prefix: str,
     minify: bool,
 ) -> Dict[str, Any]:
-    """Write tasks/<project_id>.json for every project; return the tasks.json index manifest payload."""
-    tasks_dir = output_dir / "tasks"
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    projects: List[Dict[str, Any]] = []
-    for project_id, tasks in tasks_by_project:
-        name = urllib.parse.quote(str(project_id), safe="")
-        rel = f"tasks/{name}.json"
-        path = output_dir / rel
-        write_json(
-            path,
-            {"generated_at": generated_at, "version": MOBILE_FEED_VERSION, "project_id": project_id, "tasks": tasks},
-            minify=minify,
-        )
-        projects.append({
-            "project_id": project_id,
-            "key": f"{key_prefix.rstrip('/')}/{rel}" if key_prefix else rel,
-            "count": len(tasks),
-            "sha256": object_content_digest(path),
-            "bytes": path.stat().st_size,
-        })
-    return {"generated_at": generated_at, "version": MOBILE_FEED_VERSION, "split": True, "projects": projects}
+    """Write tasks/<project_id>.json; return that project's entry of the tasks.json index manifest."""
+    (output_dir / "tasks").mkdir(parents=True, exist_ok=True)
+    rel = f"tasks/{urllib.parse.quote(str(project_id), safe='')}.json"
+    path = output_dir / rel
+    write_json(
+        path,
+        {"generated_at": generated_at, "version": MOBILE_FEED_VERSION, "project_id": project_id, "tasks": tasks},
+        minify=minify,
+    )
+    return {
+        "project_id": project_id,
+        "key": f"{key_prefix.rstrip('/')}/{rel}" if key_prefix else rel,
+        "count": len(tasks),
+        "sha256": object_content_digest(path),
+        "bytes": path.stat().st_size,
+    }
 
 
 def load_tasks_feed(read_bytes: Any, tasks_key: str) -> Dict[str, Any]:
@@ -1195,7 +1293,7 @@ def generate_mobile_feeds(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     all_tasks: List[Dict[str, Any]] = []
-    tasks_by_project: List[tuple] = []
+    split_entries: List[Dict[str, Any]] = []
     all_issues: List[Dict[str, Any]] = []
     all_features: List[Dict[str, Any]] = []
     all_lessons: List[Dict[str, Any]] = []
@@ -1237,8 +1335,10 @@ def generate_mobile_feeds(
         _add_children_ids_to_items(issues, issue_children, "issue_id")
         _add_children_ids_to_items(features, feature_children, "feature_id")
 
-        all_tasks.extend(tasks)
-        tasks_by_project.append((entry.name, tasks))
+        if split_tasks:
+            split_entries.append(_write_project_tasks(entry.name, tasks, generated_at, output_dir, key_prefix, minify))
+        else:
+            all_tasks.extend(tasks)
         all_issues.extend(issues)
         all_features.extend(features)
         all_lessons.extend(lessons)
@@ -1259,7 +1359,9 @@ def generate_mobile_feeds(
 
     output_paths: Dict[str, Path] = {}
     if split_tasks:
-        feeds["tasks"] = _write_split_tasks(tasks_by_project, generated_at, output_dir, key_prefix, minify)
+        feeds["tasks"] = {
+            "generated_at": generated_at, "version": MOBILE_FEED_VERSION, "split": True, "projects": split_entries,
+        }
     for feed_name, payload in feeds.items():
         out_path = output_dir / f"{feed_name}.json"
         write_json(out_path, payload, minify=minify)
@@ -1874,6 +1976,17 @@ def publish_eventbridge_event(
     )
 
 
+def _write_indented_list(fh: Any, records: List[Any]) -> None:
+    """The bytes of json.dumps(records, indent=2, sort_keys=True), a record at a time."""
+    if not records:
+        fh.write(b"[]")
+        return
+    for position, record in enumerate(records):
+        text = json.dumps(record, indent=2, sort_keys=True).replace("\n", "\n  ")
+        fh.write(((",\n  " if position else "[\n  ") + text).encode("utf-8"))
+    fh.write(b"\n]")
+
+
 def write_analytics_sync_stage(
     project_name: str,
     project_data: Dict[str, Any],
@@ -1921,12 +2034,10 @@ def write_analytics_sync_stage(
 
         require_boto3()
         s3_client = boto3.client("s3", region_name=region)
-        s3_client.put_object(
-            Bucket=bucket,
-            Key=s3_key,
-            Body=json.dumps(records, indent=2, sort_keys=True).encode("utf-8"),
-            ContentType="application/json",
-        )
+        with tempfile.TemporaryFile() as body:
+            _write_indented_list(body, records)
+            body.seek(0)
+            s3_client.put_object(Bucket=bucket, Key=s3_key, Body=body, ContentType="application/json")
         log(
             "INFO",
             f"{LOG_PREFIX}: wrote analytics sync-stage "
