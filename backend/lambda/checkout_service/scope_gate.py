@@ -37,6 +37,7 @@ from component_ownership import ownership_class  # scope_store puts it on sys.pa
 from scope_store import ScopeUnavailable
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)  # its own: production's function has no log level setting, and the root logger drops INFO there
 
 OFF, OBSERVE, ENFORCE = "off", "observe", "enforce"
 _STRICTNESS = {OFF: 0, OBSERVE: 1, ENFORCE: 2}
