@@ -2417,7 +2417,7 @@ def _vector_row(rows: List[Dict[str, Any]], label: str, prop: str) -> Optional[D
 # ------------------------------------------------------------------------------------------------
 # ENC-TSK-T87-1F: named option sets of the vector index (ENC-ISS-A36: the live index missed neighbours beyond ties). The set is chosen by the ENDING of
 # the graph key, so no workflow input is needed: a key ending -ixa, -ixb, -ixc or -ixd takes that set; any other ending of the form -ix<word> is REFUSED; the live
-# key keeps LIVE_VECTOR_SET (default) until the lead changes that constant in a reviewed pull request. The evidence shows the options the ENGINE reports.
+# key takes LIVE_VECTOR_SET (set by a reviewed pull request). The evidence shows the options the ENGINE reports.
 #   default / ixa: no options beyond dimension and similarity (what a fresh build gives)          ixb: efRuntime 500, the rest default
 #   ixc: M 32, efConstruction 400, efRuntime 500                                           ixd: M 32, efConstruction 400, efRuntime 2000
 # ------------------------------------------------------------------------------------------------
@@ -2426,7 +2426,11 @@ VECTOR_SETS: Dict[str, Dict[str, int]] = {"default": {}, "ixa": {}, "ixb": {"efR
                                     "ixd": {"M": 32, "efConstruction": 400, "efRuntime": 2000}}
 VECTOR_KEY_ENDING_RE = re.compile(r"-(ix[a-z0-9]+)$")
 LIVE_GRAPH_KEY = "enceladus"
-LIVE_VECTOR_SET = "default"       # the lead's word changes this line (and the way back changes it again)
+# ENC-TSK-T87-1M: the live key takes set ixd (M 32, efConstruction 400, efRuntime 2000). Earlier experiments missed the limits of ENC-ISS-A36 by a little: ixb (efRuntime 500 alone,
+# evidence 0f47217dfbc848eb99afb3f3602bdb77: 15 missing beyond ties against 14, vector_search partial 0.9953 against 0.999) and ixc (evidence 8c494fee9ce14bc69653a5b69192d996:
+# one record beyond ties missing in vector_search, 212 of 213 = 0.9953). Evidence of the ixd read comparison (passed every fixed limit: 0 missing beyond ties, every share 1.0, longest call 2.6 s): read comparison run 51910419163, documents 2c5be4a86a28460a81b14c029fff8d41 (vectors, pairs) and 944f1eb2a7284dc7b8c95c9a94dc4f24 (statements); index build run 51910286703, evidence ad68e00e.
+# The way back is this line set to "default" and the same command (ensure-indexes, dry run first, then apply between :35 and :25): it rebuilds every index whose reported options differ from the defaults.
+LIVE_VECTOR_SET = "ixd"
 VECTOR_OPTION_KEYS = ("dimension", "similarityFunction", "M", "efConstruction", "efRuntime")
 
 
