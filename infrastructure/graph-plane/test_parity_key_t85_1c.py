@@ -158,7 +158,8 @@ class NoTitleLeaks(unittest.TestCase):
                 self.assertNotIn(HOST, text)
             doc = json.loads(out)
             self.assertTrue(doc["parity_key"])
-            self.assertEqual(doc["source"], "withheld (production export)")
+            self.assertNotIn("source", doc)                       # not on the public log at all
+            self.assertIn("source", doc["withheld_fields"])
             self.assertEqual(doc["export_rows"]["nodes"], 3)
 
     def test_the_lists_of_ids_of_the_load_go_to_the_function_sink_only(self):
@@ -350,6 +351,41 @@ class ComparisonEvidenceFirst(unittest.TestCase):
         code, emitted = self.run_it({})
         self.assertEqual(code, 0)
         self.assertEqual([e[1].get("part") for e in emitted], ["comparison", "v2"])
+
+
+class AllowListOnly(unittest.TestCase):
+    """The public job log gets a FIXED list of fields; anything else, however it got into the evidence, goes through the function sink only."""
+
+    def test_an_unknown_field_with_a_title_never_reaches_stdout_or_stderr(self):
+        for cmd, patch_name in (("export-load", "export_load"), ("compare-graphs", "keyword_parity_prod")):
+            evidence = {"command": cmd, "run_id": "r" * 32, "graph": ops.PARITY_KEY, "passed": None, "rows_read": 3,
+                        "mystery_field": TITLE, "notes": [TITLE, TITLE], "nested": {"title": TITLE}, "error": TITLE,
+                        "anchors": {"ENC-TSK-1": {"top20": [TITLE]}}, "not_loaded": [{"start": TITLE}], "anchors_scored": 1}
+            eng = FakeEngine()
+            argv = LOAD + ["--dry-run"] if cmd == "export-load" else ["compare-graphs", "--plane", "gamma", "--graph", ops.PARITY_KEY, "--run-ts", ops.PARITY_RUN_TS]
+            with mock.patch.object(ops, patch_name, return_value=dict(evidence)):
+                code, out, err = run_main(argv + ["--evidence-sink", "function"], prod_s3(), eng)
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(TITLE, out + err)
+            self.assertNotIn("ENC-TSK-1", out + err)
+            pub = json.loads(out)
+            self.assertEqual(pub["rows_read"], 3)
+            self.assertEqual(pub["not_loaded_count"], 1)
+            for name in ("mystery_field", "notes", "nested", "error", "anchors", "not_loaded"):
+                self.assertIn(name, pub["withheld_fields"])
+                self.assertNotIn(name, [k for k in pub if k != "withheld_fields"])
+            full = json.loads("".join(eng.evidence))
+            self.assertEqual(full["mystery_field"], TITLE)          # all of it is in the function sink
+
+    def test_only_allowed_names_with_scalar_values_pass(self):
+        ev = {"command": "x", "passed": True, "rows_read": 5, "export_rows": {"nodes": 1, "relationships": 2}, "graph_counts": {"nodes": "a title"},
+              "run_id": ["a", "list"], "scorer_sha256": "ab12", "dry_run": False, "extra": 1}
+        pub = ops.parity_public_view(ev)
+        self.assertEqual(pub["export_rows"], {"nodes": 1, "relationships": 2})
+        self.assertNotIn("graph_counts", pub)                      # a count map with a non-integer is dropped
+        self.assertNotIn("run_id", pub)                            # an allowed name with a list value is dropped
+        self.assertNotIn("extra", pub)
+        self.assertEqual(sorted(pub["withheld_fields"]), ["extra", "graph_counts", "run_id"])
 
 
 if __name__ == "__main__":

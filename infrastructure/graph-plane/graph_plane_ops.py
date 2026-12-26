@@ -5695,29 +5695,36 @@ def keyword_load_statement() -> str:
     raise RuntimeError("_KW_LOAD_PAGE_CYPHER was not found in graph_query_api/lambda_function.py")
 
 
-def parity_public_view(evidence: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The public (job log) form of a parity-mode evidence document: every list of record or element ids is replaced by its count. None when the
-    document holds none (then it is written as it is)."""
-    public = dict(evidence)
-    changed = False
-    for key in ("anchors", "not_scored", "not_loaded", "nodes_not_loaded"):
-        if key in public and isinstance(public[key], (list, dict)) and (key != "anchors" or public[key] or evidence.get("part") == "keyword-parity"):
-            if key == "anchors":
-                public["anchors"] = "withheld: the record ids go through the function sink only"
-                public["record_ids_in_this_document"] = False
-            else:
-                public[f"{key}_count"] = len(public[key])
-                del public[key]
-            changed = True
-    elm = public.get("endpoint_label_mismatches")
-    if isinstance(elm, dict) and elm.get("examples"):
-        public["endpoint_label_mismatches"] = {k: v for k, v in elm.items() if k != "examples"}
-        changed = True
-    npp = public.get("non_primitive_properties")
-    if isinstance(npp, dict) and "examples" in npp:
-        public["non_primitive_properties"] = {k: v for k, v in npp.items() if k != "examples"}
-        changed = True
-    return public if changed else None
+# What the public job log may carry in parity mode: a FIXED list. Every other field of an evidence document goes through the function sink only, so a
+# field added later, or one nobody thought of, can never reach the log. Scalars only (and the two small count maps); a list or any other value of an
+# allowed name is replaced by its count or left out.
+PARITY_PUBLIC_FIELDS = (
+    "command", "part", "run_id", "graph", "dry_run", "parity_key", "export_run_ts", "v2_gate", "passed", "could_not_run", "error_type",
+    "rows_read", "records_indexed", "anchors_scored", "not_scored_count", "scorer_sha256", "anchor_removed_from_its_list", "no_row_content",
+    "not_loaded_count", "nodes_not_loaded_count", "relationships_unexplained", "existing_nodes_in_target", "target_is_empty", "export_consistent",
+    "vectors_mode", "evaluator_ms", "ms", "elapsed_ms")
+PARITY_PUBLIC_COUNT_MAPS = ("export_rows", "graph_counts")      # {"nodes": n, "relationships": n}: integers only
+PARITY_LIST_COUNTS = {"not_scored": "not_scored_count", "not_loaded": "not_loaded_count", "nodes_not_loaded": "nodes_not_loaded_count"}
+
+
+def parity_public_view(evidence: Dict[str, Any]) -> Dict[str, Any]:
+    """The public (job log) form of a parity-mode evidence document: only the fixed allowed fields, scalars and the two count maps. Lists of record
+    or element ids become counts; everything else is left out and only its NAME is listed (withheld_fields)."""
+    public: Dict[str, Any] = {}
+    for key in PARITY_PUBLIC_FIELDS:
+        v = evidence.get(key)
+        if key in evidence and (v is None or isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 200)):
+            public[key] = v
+    for key in PARITY_PUBLIC_COUNT_MAPS:
+        v = evidence.get(key)
+        if isinstance(v, dict) and all(isinstance(x, int) and not isinstance(x, bool) for x in v.values()):
+            public[key] = dict(v)
+    for lst, count_key in PARITY_LIST_COUNTS.items():
+        if isinstance(evidence.get(lst), list):
+            public[count_key] = len(evidence[lst])
+    public["record_ids_in_this_document"] = False
+    public["withheld_fields"] = sorted(str(k) for k in evidence if k not in public)
+    return public
 
 
 def keyword_parity_prod(fn: "GraphFunction", run_id: str) -> Dict[str, Any]:
@@ -5996,15 +6003,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"evidence sink failed too: {type(exc2).__name__ if parity else exc2}", file=sys.stderr)
         return 2
     try:
-        public = parity_public_view(evidence) if parity else None
-        if public is not None:
-            # The job log is public: it gets the counts only. Lists of record ids and element ids (the top 20 of each anchor, the relationships not
-            # loaded) name records of other projects: they go through the function sink alone; with any other sink they are written nowhere.
+        if parity and a.cmd in PARITY_COMMANDS:
+            # The job log is public: it gets the fixed allowed fields only. Everything else (lists of record and element ids, any field not named in
+            # PARITY_PUBLIC_FIELDS) goes through the function sink alone; with any other sink it is written nowhere.
+            public = parity_public_view(evidence)
             emit(a.cmd, run_id, public, None, sink="stdout")
             if a.evidence_sink == "function":
                 emit(a.cmd, run_id, evidence, None, stream=a.evidence_stream or None, out=io.StringIO(), sink="function", fn=fn)
-            else:
-                print("the lists of ids were not written: use --evidence-sink function for them", file=sys.stderr)
+            elif public["withheld_fields"]:
+                print("the withheld fields were not written: use --evidence-sink function for them", file=sys.stderr)
         else:
             emit(a.cmd, run_id, evidence, a.evidence_log_group or None, stream=a.evidence_stream or None,
                  sink=a.evidence_sink, fn=fn)
