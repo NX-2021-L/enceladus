@@ -100,6 +100,7 @@ import math
 import os
 import urllib.error
 import urllib.request
+from operator import mul as _mul
 from typing import Dict, List, Optional, Sequence
 
 __all__ = [
@@ -310,14 +311,60 @@ def compute_corroboration_counts(
     contribute to another candidate's corroborator count (excluded from the
     similarity pool automatically — ``cosine_similarity`` returns ``None`` for
     falsy/missing embeddings).
+
+    ENC-TSK-T87-1V: the same numbers with less Python. ``count_corroborators`` over every candidate recomputed both norms and one dot
+    product for every ordered pair (about 3 x 256 multiply-adds per pair, twice per pair), and again for every dispersion check. Here each
+    vector is converted and normed once and each unordered pair gets ONE dot product, kept for the dispersion checks. The arithmetic is
+    the same operations in the same order (left-to-right sums of float products, ``dot / (norm_a * norm_b)``, the same clamp), and a
+    product or a sum of two floats does not depend on the order of its operands, so every similarity is bit-identical to
+    ``cosine_similarity``; ``test_corroboration_fast_t87_1v.py`` proves equal counts against ``count_corroborators`` on random sets.
     """
+    ids = list(embeddings_by_rid)
+    vecs: List[Optional[List[float]]] = []
+    norms: List[float] = []
+    for rid in ids:
+        emb = embeddings_by_rid[rid]
+        if emb:
+            v = [float(x) for x in emb]
+            vecs.append(v)
+            norms.append(math.sqrt(sum(map(_mul, v, v))))
+        else:
+            vecs.append(None)
+            norms.append(0.0)
+    sims: Dict[tuple, Optional[float]] = {}
+
+    def _sim(i: int, j: int) -> Optional[float]:
+        if i > j:
+            i, j = j, i
+        key = (i, j)
+        if key in sims:
+            return sims[key]
+        a, b = vecs[i], vecs[j]
+        if not a or not b or len(a) != len(b) or norms[i] <= 0.0 or norms[j] <= 0.0:
+            out = None
+        else:
+            out = max(-1.0, min(1.0, sum(map(_mul, a, b)) / (norms[i] * norms[j])))
+        sims[key] = out
+        return out
+
     counts: Dict[str, int] = {}
-    for rid, emb in embeddings_by_rid.items():
-        counts[rid] = count_corroborators(
-            rid, emb, embeddings_by_rid,
-            similarity_threshold=similarity_threshold,
-            dispersion_min_distance=dispersion_min_distance,
-        )
+    for i, rid in enumerate(ids):
+        if not vecs[i]:
+            counts[rid] = 0
+            continue
+        similar: List[tuple] = []
+        for j, other in enumerate(ids):
+            if j == i or not vecs[j]:
+                continue
+            sim = _sim(i, j)
+            if sim is not None and sim >= similarity_threshold:
+                similar.append((sim, other, j))
+        similar.sort(key=lambda t: (-t[0], t[1]))
+        accepted: List[int] = []
+        for _sim_v, _rid, j in similar:
+            if all(((lambda d: 0.0 if d is None else 1.0 - d)(_sim(j, k))) >= dispersion_min_distance for k in accepted):
+                accepted.append(j)
+        counts[rid] = len(accepted)
     return counts
 
 

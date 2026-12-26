@@ -66,29 +66,56 @@ def test_the_keyword_load_is_read_in_pages_below_the_limit_and_every_node_once()
     assert {c[1]["page"] for c in eng.calls} == {5}
 
 
-def test_the_default_page_is_500_rows_so_one_reply_stays_under_half_of_the_invoke_limit():
+def test_the_first_page_is_1000_rows_and_even_the_worst_row_keeps_it_under_the_reply_rule():
     eng = _Engine(_kw_handler(_nodes(3)))
     lf._kw_load_rows(_Repo(eng))
-    assert eng.calls[0][1]["page"] == lf._KW_LOAD_PAGE_ROWS == 500
+    assert eng.calls[0][1]["page"] == lf._KW_LOAD_PAGE_ROWS == 1000
     # worst case per row: intent 1,000 + description 2,000 characters (graph_sync TEXT_PROJECTION_CAPS) plus a long title and the ids
     worst_row = 1000 + 2000 + 400
-    assert 500 * worst_row < 6 * 1024 * 1024 / 2
+    assert 1000 * worst_row < lf._KW_LOAD_PAGE_BYTES
 
 
-def test_a_page_whose_reply_is_over_2_mb_halves_the_next_page():
-    eng = _Engine(_kw_handler(_nodes(1300)), cap=10000)
-    import itertools
-    sizes = itertools.chain([3 * 1024 * 1024], itertools.repeat(100))
-
+def _sized(eng, per_row_bytes):
     orig = eng.query
 
     def q(cypher, params=None, read_only=False):
         out = orig(cypher, params, read_only)
-        eng.last_response_bytes = next(sizes)
+        eng.last_response_bytes = per_row_bytes * len(out)
         return out
     eng.query = q
+
+
+def test_the_next_pages_are_sized_from_the_bytes_per_row_and_the_same_rows_come_back_in_far_fewer_pages():
+    nodes = _nodes(7900)                                   # about the gamma graph
+    eng = _Engine(_kw_handler(nodes), cap=None)
+    _sized(eng, 700)                                       # 700 bytes per row: a page of 5,100 rows would fit, the maximum is 2,500
     rows = lf._kw_load_rows(_Repo(eng))
-    assert len(rows) == 1300 and [c[1]["page"] for c in eng.calls] == [500] + [250] * (len(eng.calls) - 1) and len(eng.calls) == 5
+    assert [r["rid"] for r in rows] == [n["rid"] for n in nodes]
+    pages = [c[1]["page"] for c in eng.calls]
+    assert pages[0] == 1000 and pages[1:] == [2500] * (len(pages) - 1) and len(pages) == 4      # was 16 pages of 500
+    heavy = _Engine(_kw_handler(nodes), cap=None)
+    _sized(heavy, 3400)                                    # long descriptions: 4,500,000 * 0.8 / 3,400 = 1,058 rows
+    rows = lf._kw_load_rows(_Repo(heavy))
+    assert len(rows) == 7900 and [c[1]["page"] for c in heavy.calls][1:] == [1058] * (len(heavy.calls) - 1)
+    assert all(p * 3400 <= lf._KW_LOAD_PAGE_BYTES for p in [c[1]["page"] for c in heavy.calls])
+
+
+def test_a_page_the_function_refuses_as_too_large_is_read_again_at_half_the_rows():
+    nodes = _nodes(300)
+    eng = _Engine(_kw_handler(nodes), cap=None)
+    orig = eng.query
+    state = {"refused": 0}
+
+    def q(cypher, params=None, read_only=False):
+        if params["page"] > 400 and state["refused"] < 1:
+            state["refused"] += 1
+            eng.calls.append((cypher, dict(params)))
+            raise graph_repo.GraphReplyTooLarge("too large")
+        return orig(cypher, params, read_only)
+    eng.query = q
+    rows = lf._kw_load_rows(_Repo(eng))
+    assert [r["rid"] for r in rows] == [n["rid"] for n in nodes]
+    assert [c[1]["page"] for c in eng.calls][:2] == [1000, 500]
 
 
 def test_the_refresh_read_keeps_its_since_parameter():

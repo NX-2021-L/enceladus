@@ -2599,32 +2599,49 @@ _KW_LOAD_PAGE_CYPHER = (
     "n.title AS title, n.intent AS intent, n.description AS description, n.updated_at AS updated_at "
     "ORDER BY eid LIMIT $page"
 )
-_KW_LOAD_PAGE_ROWS = 500
-_KW_LOAD_PAGE_BYTES = 2 * 1024 * 1024
+_KW_LOAD_PAGE_ROWS = 1000            # the first page; the next ones are sized from the bytes per row the function reported (below)
+_KW_LOAD_PAGE_MAX_ROWS = 2500
+_KW_LOAD_PAGE_MIN_ROWS = 50
+_KW_LOAD_PAGE_BYTES = 4_500_000       # ENC-TSK-T87-1V: a page's reply stays under this (the function's own refusal is at 5.5 MB)
+_KW_LOAD_PAGE_FILL = 0.8              # a page is sized to fill this share of that, by the largest bytes per row seen so far
 
 
 def _kw_load_rows(repo, since: Any = None) -> List[Any]:
-    """The rows of the keyword index load: one statement on Neo4j, pages by node id on the function engine."""
+    """The rows of the keyword index load: one statement on Neo4j, pages by node id on the function engine.
+
+    ENC-TSK-T87-1V: the same rows in far fewer pages. Pages of 500 rows (about 15 sequential reads per cold container) read a reply of a few
+    hundred KB each; a page now takes as many rows as fit the reply size rule: the first one 1,000, the next ones sized from the bytes per
+    row of the pages read so far (the largest seen, so a run of long descriptions shrinks the next page), never over ENGINE row cap - 1.
+    A page the function refuses as too large is read again at half the rows. The statement, its order and the cursor are unchanged."""
     fe = _graph_repo.function_engine_of(repo)
     if fe is None:
         if since:
             return repo.query(_KW_LOAD_CYPHER.format(since="AND n.updated_at > $since "), since=since)
         return repo.query(_KW_LOAD_CYPHER.format(since=""))
     cap = fe.result_cap()
-    page = min(_KW_LOAD_PAGE_ROWS, cap - 1) if cap else _KW_LOAD_PAGE_ROWS
+    limit = min(_KW_LOAD_PAGE_MAX_ROWS, cap - 1) if cap else _KW_LOAD_PAGE_MAX_ROWS
+    page = min(_KW_LOAD_PAGE_ROWS, limit)
     text = _KW_LOAD_PAGE_CYPHER.format(since="AND n.updated_at > $since " if since else "")
     params: Dict[str, Any] = {"since": since} if since else {}
     rows: List[Any] = []
     after = 0
+    row_bytes = 0.0
     while True:
         used = page
-        batch = fe.query(text, dict(params, after=after, page=used), read_only=True)
+        try:
+            batch = fe.query(text, dict(params, after=after, page=used), read_only=True)
+        except _graph_repo.GraphReplyTooLarge:
+            if used <= _KW_LOAD_PAGE_MIN_ROWS:
+                raise
+            page = max(_KW_LOAD_PAGE_MIN_ROWS, used // 2)
+            continue
         rows.extend(batch)
         if len(batch) < used:
             return rows
         after = int(batch[-1]["eid"]) + 1   # ">=" and a start of 0: "id(x) > negative" wraps on FalkorDB
-        if fe.last_response_bytes > _KW_LOAD_PAGE_BYTES:
-            page = max(50, page // 2)
+        row_bytes = max(row_bytes, fe.last_response_bytes / max(len(batch), 1))
+        if row_bytes > 0:
+            page = int(max(_KW_LOAD_PAGE_MIN_ROWS, min(limit, (_KW_LOAD_PAGE_BYTES * _KW_LOAD_PAGE_FILL) // row_bytes)))
 
 
 def _keyword_index(repo) -> "_keyword_scorer.KeywordIndex":
