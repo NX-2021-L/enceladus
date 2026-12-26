@@ -143,8 +143,11 @@ def test_the_block_runs_end_to_end_and_finds_what_differs():
     # an engine that answers nothing equals an export of nothing only; here the export holds records, so every part 2 read differs and says so
     for name in ("laplacian vertex selection by query", "keyword index load (whole and paged)", "path relationship type allowlist"):
         assert res[name]["equal"] is False, name
-    # part 1 compares the reader with the listed text on the same (empty) key: equal
-    for sid in ("R01", "R13", "R14", "R15", "R04", "R17", "R02", "R11", "R40", "R34", "R39", "R26"):
+    # part 1 compares the reader with the listed text on the same (empty) key: the answers agree, but an empty expected set proves nothing: named empty, never equal
+    for sid in ("R01", "R13", "R14", "R15", "R04", "R17", "R02", "R26"):
+        assert res[sid]["equal"] is False and res[sid]["result"] == "empty" and res[sid]["cases"] >= 1, sid
+        assert sid in out["summary"]["empty"] and sid not in out["summary"]["differing"]
+    for sid in ("R11", "R40", "R34", "R39"):
         assert res[sid]["equal"] is True and res[sid]["cases"] >= 1, sid
     assert out["summary"]["reads"] == len([r for r in out["results"] if r["equal"] is not None])
     assert out["falkordb_only"] and out["informative"] and out["read_only"]
@@ -303,6 +306,74 @@ def test_keyword_compares_record_nodes_and_counts_the_project_neighbour():
     extra = keyword_answer([match], [nb, project], [1, 2, 4], {1: match, 2: nb, 4: _node(4, "ENC-TSK-M4")})
     res = by_statement(rt.run_block(make_ctx(Fake(extra), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
     assert res["equal"] is False and res["details"][0]["only_got"] == ["ENC-TSK-M4"]
+
+
+# ---- ENC-TSK-T87-2C part 2: matches without the mark, empty cases, joined ids, the neo4j_backup reference reads
+def test_a_match_listed_as_an_earlier_matchs_neighbour_has_no_mark_and_is_counted_not_failed():
+    m1, m2 = _node(1, "ENC-TSK-M1"), _node(2, "ENC-TSK-M2")
+    # listed: both are matches and each is the other's neighbour. The reader walks m1 (match), m2 (neighbour of m1: kept without the mark), then the row of m2 (seen: skipped)
+    answer = keyword_answer([m1, m2], [m1, m2], [1, 2], {1: m1, 2: m2})
+
+    def two_rows(cy, params):
+        if "AS nid" in cy and "nbrs" in cy:
+            return {"header": [[1, "nid"], [2, "nbrs"]], "rows": [[1, [2]], [2, [1]]], "counters": {}}
+        return answer(cy, params)
+
+    res = by_statement(rt.run_block(make_ctx(Fake(two_rows), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
+    assert res["equal"] is True, res.get("details")
+    assert res["counts"] == {"matches_without_mark": 1}
+    # a reference match that is not in the answer at all still fails, as does a marked node that is no reference match
+    gone = keyword_answer([m1, m2], [m1, m2], [1], {1: m1})
+    bad = by_statement(rt.run_block(make_ctx(Fake(gone), tiny_graph(), anchors=("ENC-TSK-C64",))))["R17"]
+    assert bad["equal"] is False and bad["details"][0]["only_expected_matches"] == ["ENC-TSK-M2"]
+
+
+def test_an_empty_expected_set_is_named_empty_and_a_fill_anchor_with_rows_makes_the_read_count():
+    nodes = {1: "ENC-TSK-A1", 2: "ENC-TSK-A2", 3: "ENC-TSK-A3"}
+
+    def answer(cy, params):
+        has_rows = params.get("record_id") == "ENC-TSK-FILL"
+        if "RETURN DISTINCT n" in cy and "AS nid" not in cy:
+            return {"header": [[1, "n"]], "rows": [[_typed(i, nodes[i])] for i in nodes] if has_rows else [], "counters": {}}
+        if "RETURN DISTINCT id(n) AS nid" in cy:
+            return {"header": [[1, "nid"]], "rows": [[i] for i in nodes] if has_rows else [], "counters": {}}
+        if "id(n) IN $ids RETURN id(n) AS nid, n" in cy:
+            return {"header": [[1, "nid"], [2, "n"]], "rows": [[i, _typed(i, nodes[i])] for i in params["ids"]], "counters": {}}
+        return None
+
+    ctx = make_ctx(Fake(answer), tiny_graph(), anchors=("ENC-TSK-C64", "ENC-TSK-D68"))
+    out = rt.run_block(ctx)
+    assert by_statement(out)["R01"]["result"] == "empty" and by_statement(out)["R01"]["equal"] is False          # no anchor had rows: proves nothing
+    ctx = make_ctx(Fake(answer), tiny_graph(), anchors=("ENC-TSK-C64", "ENC-TSK-D68"))
+    ctx.fill_anchors = ["ENC-TSK-OTHER", "ENC-TSK-FILL"]
+    r = by_statement(rt.run_block(ctx))["R01"]
+    assert r["equal"] is True and r["empty_cases"] == ["ENC-TSK-C64", "ENC-TSK-D68", "ENC-TSK-OTHER"] and r["cases"] == 4 and r["cases_with_rows"] == 1
+
+
+def test_the_induced_edge_reads_use_a_joined_id_set_and_an_empty_expectation_proves_nothing():
+    g = tiny_graph()
+    ids = rt.expected_hub_vertices(g, "ENC-TSK-D68")
+    assert ids == ["ENC-ISS-001", "ENC-TSK-C64", "ENC-TSK-D68"]                                # the hub and its direct project neighbours, by record id
+    assert rt.expected_induced_pairs(g, ids)                                                   # joined by construction
+
+    def pairs(cy, params):
+        if "AS s, b.record_id AS t" in cy:
+            want = {("ENC-TSK-C64", "ENC-TSK-D68"), ("ENC-TSK-D68", "ENC-TSK-C64"), ("ENC-TSK-D68", "ENC-ISS-001"), ("ENC-ISS-001", "ENC-TSK-D68")}
+            return {"header": [[1, "s"], [2, "t"]], "rows": [[a, b] for a, b in sorted(want) if "etypes" not in params or True], "counters": {}}
+        return None
+
+    res = by_statement(rt.run_block(make_ctx(Fake(pairs), g, anchors=("ENC-TSK-D68", "ENC-TSK-C64"))))
+    no_types = [r for r in rt.run_block(make_ctx(Fake(pairs), g, anchors=("ENC-TSK-D68", "ENC-TSK-C64")))["results"] if r["statement"] == "laplacian induced edges, without edge types"][0]
+    assert no_types["equal"] is True and no_types["rows"] == 4
+    lone = ev.ExportGraph([("e1", ["Task"], {"record_id": "ENC-TSK-LONE", "project_id": "enceladus"})], [])
+    empty = [r for r in rt.run_block(make_ctx(Fake(), lone, anchors=("ENC-TSK-LONE",)))["results"] if r["statement"] == "laplacian induced edges, without edge types"][0]
+    assert empty["equal"] is False and empty["result"] == "empty"
+
+
+def test_the_backup_functions_own_reference_reads_are_listed_as_not_run():
+    out = rt.run_block(make_ctx(Fake(), tiny_graph()))
+    hit = [r for r in out["results"] if r["statement"].startswith("neo4j_backup's own keyword and vector reference reads")]
+    assert hit and hit[0]["equal"] is None and "Neo4j side only" in hit[0]["reason"]
 
 
 def test_pending_cycle_equal_unequal_and_absent():
