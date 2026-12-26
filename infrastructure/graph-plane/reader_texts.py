@@ -46,6 +46,8 @@ NOT_RUN = [
      "reason": "the function must not run on a plane without Neo4j (ENC-TSK-U07-0Z)"},
     {"statement": "backup node and relationship counts, index and schema reads", "function": "neo4j_backup",
      "reason": "engine specific (Neo4j SHOW INDEXES, FalkorDB schema reads); the counts are covered by compare-graphs"},
+    {"statement": "neo4j_backup's own keyword and vector reference reads", "function": "neo4j_backup",
+     "reason": "they read the Neo4j side only: they are the source of the comparison, not a FalkorDB reader"},
     {"statement": "vector search, vector neighbours, paged ids, index listing, dedup pair query", "function": "graph_query_api",
      "reason": "compared by the vector and pair sections of read-compare, not as statements"},
     {"statement": "GDS projection statements, id lookup after PageRank, probe_standing_projection", "function": "graph_query_api",
@@ -163,11 +165,22 @@ def compare_limited(expected: Iterable[Any], got: Iterable[Any], limit: int) -> 
 
 
 def entry(statement: str, function: str, compared_with: str, cases: int, differing: List[str], rows: int, reason: str = "", **extra: Any) -> Dict[str, Any]:
-    out = {"statement": statement, "function": function, "compared_with": compared_with, "cases": cases, "equal": bool(cases) and not differing,
+    """A case whose expected set is EMPTY (and the answer empty) proves nothing: it is named empty and never counted equal. A read whose every case is empty
+    is not equal either: result "empty"."""
+    empty = list(extra.get("empty_cases") or [])
+    compared = cases - len(empty)
+    out = {"statement": statement, "function": function, "compared_with": compared_with, "cases": cases, "equal": compared > 0 and not differing,
            "rows": rows, "reason": reason}
+    if empty:
+        out["cases_with_rows"] = compared
     if differing:
         out["differing"] = differing[:MAX_IDS_SHOWN]
+    if cases and compared <= 0 and not differing:
+        out["result"] = "empty"
+        out["reason"] = (reason + "; " if reason else "") + "EMPTY: the expected set is empty in every case, so this proves nothing; not counted equal"
     out.update(extra)
+    if "empty_cases" in out:
+        out["empty_cases"] = out["empty_cases"][:MAX_IDS_SHOWN]
     return out
 
 
@@ -209,6 +222,12 @@ class Ctx:
                  extras: Optional[Dict[str, Any]] = None) -> None:
         self.fn, self.m, self.listed, self.canon, self.execute, self.forms_text = fn, m, listed, canon, execute, forms_text
         self.extras = dict(extras or {})
+        self.details: List[Dict[str, Any]] = []                  # per differing case: counts and up to 10 ids of each side (see run_extras)
+        self.dropped: Dict[str, int] = {}                        # nodes without a record id, by label, dropped by the reader by design
+        self.dropped_total = 0
+        self.empty: List[str] = []                               # cases whose expected set was empty (proves nothing)
+        self.counts: Dict[str, int] = {}                         # named counts a read reports (for example matches that came without the _match mark)
+        self.fill_anchors: List[str] = []                        # more anchors, tried only while fewer than 3 cases have rows
         self.anchors, self.deadline, self.graph, self.clock = anchors, deadline, graph, clock
         self.memory_ok = memory_ok or (lambda: (True, ""))
         self.repo = make_repo(m, fn)
@@ -225,10 +244,17 @@ class Ctx:
         return "" if ok else why
 
 
-def _run_per_anchor(ctx: Ctx, work: Callable[[str], Optional[Dict[str, Any]]], with_text: bool = True) -> Tuple[int, List[str], int, str]:
-    """work(anchor) -> {"equal": bool, "rows": n} or None (skipped). Returns (cases, differing anchors, rows, stop reason)."""
+def _run_per_anchor(ctx: Ctx, work: Callable[[str], Optional[Dict[str, Any]]], with_text: bool = True, fill: bool = False) -> Tuple[int, List[str], int, str]:
+    """work(anchor) -> {"equal": bool, "rows": n, "empty": bool?, "detail": {...}?, "dropped": {...}?, "counts": {...}?} or None (skipped). With ``fill`` further anchors
+    (ctx.fill_anchors) are tried while fewer than 3 cases had rows: a read that is empty on the first anchors must not be called equal. Returns (cases,
+    differing anchors, rows, stop reason)."""
     cases, differing, rows, stop = 0, [], 0, ""
-    for a in ctx.anchors:
+    ctx.details, ctx.dropped, ctx.dropped_total, ctx.empty, ctx.counts = [], {}, 0, [], {}
+    with_rows = 0
+    queue_ = list(ctx.anchors)
+    fill_queue = list(ctx.fill_anchors) if fill else []
+    while queue_ or (fill_queue and with_rows < 3):
+        a = queue_.pop(0) if queue_ else fill_queue.pop(0)
         stop = ctx.guard()
         if stop:
             break
@@ -242,9 +268,56 @@ def _run_per_anchor(ctx: Ctx, work: Callable[[str], Optional[Dict[str, Any]]], w
             continue
         cases += 1
         rows += int(res.get("rows", 0))
+        for label, n in (res.get("dropped") or {}).items():       # nodes without a record id: the reader drops them by design, counted here, never silently
+            ctx.dropped[label] = ctx.dropped.get(label, 0) + n
+            ctx.dropped_total += n
+        for name, n in (res.get("counts") or {}).items():
+            ctx.counts[name] = ctx.counts.get(name, 0) + n
+        if res.get("empty") and res.get("equal"):
+            ctx.empty.append(a)
+        elif res.get("equal"):
+            with_rows += 1
         if not res.get("equal"):
             differing.append(a)
+            if res.get("detail") and len(ctx.details) < MAX_IDS_SHOWN:
+                ctx.details.append(dict(res["detail"], anchor=a))
     return cases, differing, rows, stop
+
+
+def run_extras(ctx: "Ctx") -> Dict[str, Any]:
+    """The counts every differing case names (expected, got, up to 10 record ids of each side) and the nodes the reader drops by design, by label."""
+    out: Dict[str, Any] = {}
+    if getattr(ctx, "details", None):
+        out["details"] = ctx.details
+    if getattr(ctx, "empty", None):
+        out["empty_cases"] = list(ctx.empty)
+    if getattr(ctx, "counts", None):
+        out["counts"] = dict(ctx.counts)
+    if getattr(ctx, "dropped_total", 0):
+        out["dropped_by_reader_by_design"] = {"nodes_without_record_id": ctx.dropped_total, "by_label": dict(sorted(ctx.dropped.items())),
+                                              "why": "the reader keeps a neighbour only when it has a record id (graph_query_api lambda_function: _query_neighbors, _query_keyword); "
+                                                     "they are left out of the comparison and counted here"}
+    return out
+
+
+def set_detail(expected: Iterable[Any], got: Iterable[Any], **more: Any) -> Dict[str, Any]:
+    e, g = set(expected), set(got)
+    return dict({"expected": len(e), "got": len(g), "only_expected": sorted(map(str, e - g))[:MAX_IDS_SHOWN], "only_got": sorted(map(str, g - e))[:MAX_IDS_SHOWN]}, **more)
+
+
+def split_by_record(nodes: Iterable[Dict[str, Any]], labels_of: Callable[[Dict[str, Any]], List[str]]) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """(record nodes by key, count of nodes without a record id by label): a Project node has a project id and no record id."""
+    rec: Dict[str, Dict[str, Any]] = {}
+    none: Dict[str, int] = {}
+    for n in nodes:
+        props = n if "record_id" in n or "project_id" in n else node_props(n)
+        rid = props.get("record_id")
+        if isinstance(rid, str) and rid:
+            rec[nkey(props)] = props
+        else:
+            lab = ",".join(sorted(labels_of(n))) or "(no label)"
+            none[lab] = none.get(lab, 0) + 1
+    return rec, none
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -270,13 +343,21 @@ def case_traversal(ctx: Ctx) -> List[Dict[str, Any]]:
                 raise RuntimeError("the reader refused: " + str(ans["error"])[:80])
             got = {nkey(n) for n in ans["nodes"]}
             if ans.get("truncated"):
-                return {"equal": got <= ref, "rows": len(got)}        # a cut answer can only be a subset: not claimed equal
-            return {"equal": got == ref, "rows": len(got)}
+                return {"equal": got <= ref, "rows": len(got), "detail": set_detail(ref, got, cut=True)}        # a cut answer can only be a subset: not claimed equal
+            return {"equal": got == ref, "rows": len(got), "detail": set_detail(ref, got), "empty": not ref}
 
-        cases, differing, rows, stop = _run_per_anchor(ctx, work)
+        cases, differing, rows, stop = _run_per_anchor(ctx, work, fill=True)
         out.append(entry(sid, "graph_query_api._query_traversal", "the listed FalkorDB text, nodes by record id", cases, differing, rows,
-                         "the reader walks engine ids, then reads the nodes by id in chunks; the listed text returns the nodes" + (f"; stopped: {stop}" if stop else "")))
+                         "the reader walks engine ids, then reads the nodes by id in chunks; the listed text returns the nodes" + (f"; stopped: {stop}" if stop else ""),
+                         **run_extras(ctx)))
     return out
+
+
+def _labels_of(n: Any) -> List[str]:
+    """Labels of a typed node value of the function, or of a reader's node dict (_labels), or of a keys row (labels)."""
+    if isinstance(n, dict):
+        return list(n.get("labels") or n.get("_labels") or [])
+    return []
 
 
 def case_keyword(ctx: Ctx) -> List[Dict[str, Any]]:
@@ -292,26 +373,42 @@ def case_keyword(ctx: Ctx) -> List[Dict[str, Any]]:
         def work(a: str, text: str = text, rtype: str = rtype) -> Dict[str, Any]:
             query = titles.get(a) or a
             _, rows = ctx.execute(text, {"project_id": PROJECT, "search_query": query, "limit": ctx.canon.LIMIT_ALL})
-            matches = {nkey(node_props(r["n"])) for r in rows}
-            allk = set(matches)
-            for r in rows:
-                allk |= {nkey(node_props(x)) for x in (r.get("neighbors") or []) if x is not None}
+            # RECORD NODES ONLY are compared: a node without a record id (the Project node has a project id and none) is dropped by the reader by design
+            # (graph_query_api _query_keyword keeps a neighbour only with a record id); those are counted by label, never silently
+            m_rec, m_none = split_by_record([r["n"] for r in rows], _labels_of)
+            n_rec, n_none = split_by_record([x for r in rows for x in (r.get("neighbors") or []) if x is not None], _labels_of)
+            dropped: Dict[str, int] = dict(n_none)
+            for lab, c in m_none.items():
+                dropped["match:" + lab] = c
+            ref_matches = set(m_rec)
+            ref_all = ref_matches | set(n_rec)
             ans = ctx.lf._query_keyword(ctx.repo, PROJECT, {"query": query, "record_type": rtype})
             if "error" in ans:
                 raise RuntimeError("the reader refused")
-            got_m = {nkey(n) for n in ans["nodes"] if n.get("_match")}
-            got_all = {nkey(n) for n in ans["nodes"]}
-            if len(matches) > KEYWORD_CAP:
-                ok = got_m <= matches and len(got_m) == KEYWORD_CAP and bool(ans.get("truncated"))     # the cap, and the reader says so (ENC-TSK-T87-1Z)
+            got_m = {nkey(n) for n in ans["nodes"] if n.get("_match") and n.get("record_id")}
+            got_all = {nkey(n) for n in ans["nodes"] if n.get("record_id")}
+            # a match already listed as an EARLIER match's neighbour is skipped by the reader's 'seen' test and never gets the _match mark (the Neo4j loop does the same):
+            # the _match set is not required to equal the reference matches. Required: every marked node is a reference match; every reference match is in the answer,
+            # marked or not; all record nodes returned are the matches and their neighbours. The matches that came without the mark are counted.
+            unmarked = (ref_matches & got_all) - got_m
+            match_rows = len(ref_matches) + sum(m_none.values())
+            if match_rows > KEYWORD_CAP:
+                # over the cap: a subset that says it is cut; the matches present (marked or not) number at least 100 less the rows without a record id
+                lo = KEYWORD_CAP - sum(m_none.values())
+                ok = got_m <= ref_matches and got_all <= ref_all and bool(ans.get("truncated")) and lo <= len(ref_matches & got_all)
             elif ans.get("truncated"):
-                ok = got_m <= matches and got_all <= allk
+                ok = got_m <= ref_matches and got_all <= ref_all
             else:
-                ok = got_m == matches and got_all == allk
-            return {"equal": ok, "rows": len(got_all)}
+                ok = got_m <= ref_matches and ref_matches <= got_all and got_all == ref_all
+            detail = set_detail(ref_all, got_all, matches_expected=len(ref_matches), matches_marked=len(got_m), matches_without_mark=len(unmarked), match_rows=match_rows,
+                                reader_says_truncated=bool(ans.get("truncated")), only_expected_matches=sorted(ref_matches - got_all)[:MAX_IDS_SHOWN],
+                                marked_but_not_a_match=sorted(got_m - ref_matches)[:MAX_IDS_SHOWN])
+            return {"equal": ok, "rows": len(got_all), "detail": detail, "dropped": dropped, "counts": {"matches_without_mark": len(unmarked)}, "empty": not ref_all}
 
-        cases, differing, rows, stop = _run_per_anchor(ctx, work, with_text=False)
-        out.append(entry(sid, "graph_query_api._query_keyword", "the listed FalkorDB text, matches and their neighbours by record id", cases, differing, rows,
-                         "the reader walks engine ids, then reads the nodes by id in chunks; over 100 matches it must cut at 100 and say so" + (f"; stopped: {stop}" if stop else "")))
+        cases, differing, rows, stop = _run_per_anchor(ctx, work, with_text=False, fill=True)
+        out.append(entry(sid, "graph_query_api._query_keyword", "the listed FalkorDB text, matches and their neighbours, record nodes only", cases, differing, rows,
+                         "the reader walks engine ids, then reads the nodes by id in chunks; over 100 match rows it must cut and say so (the count may be short by the matches "
+                         "without a record id)" + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx)))
     return out
 
 
@@ -321,22 +418,34 @@ def case_neighbors(ctx: Ctx) -> List[Dict[str, Any]]:
     def work(a: str) -> Dict[str, Any]:
         _, rows = ctx.execute(walk, {"record_id": a, "project_id": PROJECT, "limit": ctx.canon.LIMIT_ALL})
         ids = [int(r["nid"]) for r in rows]
-        ref: Set[str] = set()
+        krows: List[Dict[str, Any]] = []
         for i in range(0, len(ids), 500):
-            _, krows = ctx.execute(keys_text, {"ids": ids[i:i + 500]})
-            ref |= {nkey(r) for r in krows}
+            _, part = ctx.execute(keys_text, {"ids": ids[i:i + 500]})
+            krows.extend(part)
+        # RECORD NODES ONLY: a neighbour without a record id (the Project node) is dropped by the reader by design (_query_neighbors keeps one only with a
+        # record id); counted by label, never silently. The walk's rows (neighbours, the start itself when a cycle returns it) are what the cap counts.
+        ref_rec, none = split_by_record(krows, _labels_of)
+        start_in_walk = a in ref_rec
         ans = ctx.lf._query_neighbors(ctx.repo, PROJECT, {"record_id": a, "depth": "2"})
         if "error" in ans:
             raise RuntimeError("the reader refused")
-        got = {nkey(n) for n in ans["nodes"]} - {a}
-        ref_n = ref - {a}
-        # the reader cuts at 100 neighbours ordered by distance only: a cut answer is a subset of the right size that says so
-        ok = got <= ref_n and (got == ref_n if len(ref_n) <= KEYWORD_CAP else (len(got) == KEYWORD_CAP and bool(ans.get("truncated"))))
-        return {"equal": ok, "rows": len(got)}
+        got = {nkey(n) for n in ans["nodes"] if n.get("record_id")} - {a}
+        ref_n = set(ref_rec) - {a}
+        walk_rows = len(ids)
+        if walk_rows > KEYWORD_CAP:
+            # cut at 100 rows ordered by distance only: a subset of record nodes that says it is cut; the count is 100 less the rows that are not returned as records
+            lo = KEYWORD_CAP - (sum(none.values()) + (1 if start_in_walk else 0))
+            ok = got <= ref_n and bool(ans.get("truncated")) and lo <= len(got) <= KEYWORD_CAP
+        else:
+            ok = got == ref_n
+        detail = set_detail(ref_n, got, walk_rows=walk_rows, reader_says_truncated=bool(ans.get("truncated")), start_in_walk=start_in_walk,
+                            without_record_id=sum(none.values()))
+        return {"equal": ok, "rows": len(got), "detail": detail, "dropped": dict(none), "empty": not ref_n and not none}
 
-    cases, differing, rows, stop = _run_per_anchor(ctx, work)
-    return [entry("R02", "graph_query_api._query_neighbors", "the plane's two-step walk of the listed form (ids, then nodes by id)", cases, differing, rows,
-                  "over 100 neighbours: a subset of exactly 100 that says it is cut; which equally near neighbours are kept is not claimed" + (f"; stopped: {stop}" if stop else ""))]
+    cases, differing, rows, stop = _run_per_anchor(ctx, work, fill=True)
+    return [entry("R02", "graph_query_api._query_neighbors", "the plane's two-step walk of the listed form (ids, then nodes by id), record nodes only", cases, differing, rows,
+                  "over 100 neighbour rows: a subset of record nodes that says it is cut, 100 less the rows without a record id (and the start when the walk returns it) to 100; "
+                  "which equally near neighbours are kept is not claimed" + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx))]
 
 
 def case_paged(ctx: Ctx) -> List[Dict[str, Any]]:
@@ -429,12 +538,12 @@ def case_pathway(ctx: Ctx) -> List[Dict[str, Any]]:
         res = ctx.lf._reconstruct_pathway_edges(ctx.repo, PROJECT, a, [r for r in rids if r != a])
         edges = res[0] if isinstance(res, (list, tuple)) and res else []
         got = {(e.get("type"), e.get("start"), e.get("end")) for e in edges}
-        return {"equal": got == ref, "rows": len(got)}
+        return {"equal": got == ref, "rows": len(got), "detail": set_detail(ref, got), "empty": not ref}
 
-    cases, differing, rows, stop = _run_per_anchor(ctx, work)
+    cases, differing, rows, stop = _run_per_anchor(ctx, work, fill=True)
     return [entry("R26", "graph_query_api._reconstruct_pathway_edges", "the listed FalkorDB form, shared columns (type, start, end)", cases, differing, rows,
                   "where several shortest paths of equal length exist an engine may pick differently between two texts (as R26); such a case is named here and not counted equal"
-                  + (f"; stopped: {stop}" if stop else ""))]
+                  + (f"; stopped: {stop}" if stop else ""), **run_extras(ctx))]
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -504,6 +613,22 @@ def expected_giant_component(g: Any, limit: int) -> Dict[str, Any]:
     return {"ids": order[:limit], "component_size": len(order)}
 
 
+def expected_hub_vertices(g: Any, hub: str, k: int = 30) -> List[str]:
+    """The ids of the induced-edge reads: one well connected record and up to ``k`` of its direct neighbours (project records, not placeholders, by record id),
+    so the expected set is NOT empty by construction."""
+    starts = [e for e, n in _project_nodes(g).items() if n["properties"].get("record_id") == hub]
+    near: Set[str] = set()
+    for e in starts:
+        for i in g.adj.get(e, ()):
+            r = g.rels[i]
+            other = r["end"] if r["start"] == e else r["start"]
+            n = g.nodes[other]
+            rid = n["properties"].get("record_id")
+            if rid and rid != hub and n["properties"].get("project_id") == PROJECT and _real(n):
+                near.add(rid)
+    return sorted({hub} | set(sorted(near)[:k]))
+
+
 def expected_induced_pairs(g: Any, ids: Sequence[str], etypes: Optional[Set[str]] = None) -> Set[Tuple[str, str]]:
     """The undirected pairs (a, b) of the DISTINCT induced read: any relationship between two of the ids."""
     want = set(ids)
@@ -570,7 +695,7 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
     limit = lf.LAPLACIAN_MAX_VERTICES
     out = []
     qs = _anchor_queries(ctx)
-    cases, differing, rows = 0, [], 0
+    cases, differing, rows, empty = 0, [], 0, []
     for q in qs:
         stop = ctx.guard()
         if stop:
@@ -581,25 +706,29 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
             exp = expected_vertices_by_query(g, q, limit)
             rows += len(got)
             if sorted(got) != exp:
-                differing.append(q)
+                differing.append(f"{q}: expected {len(exp)}, got {len(got)}; only expected {sorted(set(exp) - set(got))[:MAX_IDS_SHOWN]}, only got {sorted(set(got) - set(exp))[:MAX_IDS_SHOWN]}")
+            elif not exp:
+                empty.append(q)
         except Exception as exc:  # noqa: BLE001
             differing.append(f"{q}: {_exc_text(exc)}")
     out.append(entry("laplacian vertex selection by query", "graph_query_api._laplacian_select_vertices", "the export: records whose title or id contains the words, by record id", cases, differing, rows,
-                     "title words are not shown; the anchors' record ids minus the last character are used"))
+                     "title words are not shown; the anchors' record ids minus the last character are used", empty_cases=empty))
     stop = ctx.guard()
-    cases, differing = 0, []
+    cases, differing, empty = 0, [], []
     if not stop:
         cases += 1
         try:
             got = lf._laplacian_select_vertices(ctx.repo, PROJECT, {"record_ids": ",".join(ctx.anchors), "limit": str(limit)})["ids"]
             exp = expected_explicit_vertices(g, ctx.anchors, limit)
             if sorted(got) != exp:
-                differing.append(f"explicit ids: {len(got)} against {len(exp)}")
+                differing.append(f"explicit ids: expected {len(exp)}, got {len(got)}; only expected {sorted(set(exp) - set(got))[:MAX_IDS_SHOWN]}, only got {sorted(set(got) - set(exp))[:MAX_IDS_SHOWN]}")
+            elif not exp:
+                empty.append("explicit ids")
         except Exception as exc:  # noqa: BLE001
             differing.append(_exc_text(exc))
-    out.append(entry("laplacian vertex selection, explicit ids", "graph_query_api._laplacian_select_vertices", "the export", cases, differing, len(ctx.anchors)))
+    out.append(entry("laplacian vertex selection, explicit ids", "graph_query_api._laplacian_select_vertices", "the export", cases, differing, len(ctx.anchors), empty_cases=empty))
     # the hop reads (whole and paged) through the giant component sample
-    cases, differing = 0, []
+    cases, differing, empty, nrows, per_case = 0, [], [], 0, []
     for lim in (limit, 50):
         if ctx.guard():
             break
@@ -607,12 +736,17 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
         try:
             got = lf._laplacian_giant_component_sample(ctx.repo, PROJECT, lim)
             exp = expected_giant_component(g, lim)
+            nrows += len(exp["ids"])
+            per_case.append({"limit": lim, "sample_size_expected": len(exp["ids"]), "component_size_expected": exp["component_size"],
+                             "sample_size_got": len(got["ids"]) if got else None, "component_size_got": got["component_size"] if got else None})
             if got is None or got["ids"] != exp["ids"] or got["component_size"] != exp["component_size"]:
-                differing.append(f"limit {lim}: {len(got['ids']) if got else None}/{got['component_size'] if got else None} against {len(exp['ids'])}/{exp['component_size']}")
+                differing.append(f"limit {lim}: expected {len(exp['ids'])} ids of a component of {exp['component_size']}, got {len(got['ids']) if got else None} of {got['component_size'] if got else None}")
+            elif not exp["ids"]:
+                empty.append(f"limit {lim}")
         except Exception as exc:  # noqa: BLE001
             differing.append(_exc_text(exc))
-    out.append(entry("laplacian seed and hop reads (giant component sample)", "graph_query_api._laplacian_giant_component_sample", "the export: seed by degree, levels walked in order", cases, differing, 0,
-                     "the order of the sample is part of the claim"))
+    out.append(entry("laplacian seed and hop reads (giant component sample)", "graph_query_api._laplacian_giant_component_sample", "the export: seed by degree, levels walked in order", cases, differing, nrows,
+                     "the order of the sample is part of the claim", empty_cases=empty, per_case=per_case))
     # the induced edge reads: the reader's own text, taken from its function
     path = os.path.join(GQA_DIR, "lambda_function.py")
     for label, etypes in (("with edge types", {"RELATED_TO", "CHILD_OF"}), ("without edge types", None)):
@@ -622,7 +756,7 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
         try:
             texts = [c for c in string_constants(path, "_query_laplacian") if "AS s, b.record_id AS t" in c or "RETURN DISTINCT a.record_id AS s" in c]
             text = next(c for c in texts if ("type(r) IN $etypes" in c) == bool(etypes))
-            ids = expected_explicit_vertices(g, ctx.anchors, limit)
+            ids = expected_hub_vertices(g, ctx.anchors[0])           # the best connected anchor and some of its direct neighbours: joined by construction
             params: Dict[str, Any] = {"project_id": PROJECT, "ids": ids}
             if etypes:
                 params["etypes"] = sorted(etypes)
@@ -630,8 +764,9 @@ def case_laplacian(ctx: Ctx) -> List[Dict[str, Any]]:
             got = {(r["s"], r["t"]) for r in rows_}
             exp = expected_induced_pairs(g, ids, etypes)
             cmp = compare_sets(exp, got)
-            out.append(entry(f"laplacian induced edges, {label}", "graph_query_api._query_laplacian", "the export: pairs of records joined by a relationship", 1,
-                             [] if cmp["equal"] else [f"{cmp['expected']} expected, {cmp['got']} got"], len(got)))
+            out.append(entry(f"laplacian induced edges, {label}", "graph_query_api._query_laplacian", "the export: pairs of records joined by a relationship (the best connected anchor and its direct neighbours)", 1,
+                             [] if cmp["equal"] else [f"expected {cmp['expected']} pairs, got {cmp['got']}; only expected {cmp['only_expected']}, only got {cmp['only_got']}"], len(got),
+                             f"{len(ids)} ids", empty_cases=[] if exp else [ctx.anchors[0]]))
         except Exception as exc:  # noqa: BLE001
             out.append(entry(f"laplacian induced edges, {label}", "graph_query_api._query_laplacian", "the export", 1, [_exc_text(exc)], 0))
     return out
@@ -650,7 +785,7 @@ def case_sheaf(ctx: Ctx) -> List[Dict[str, Any]]:
     lf._sheaf_cohomology = types.SimpleNamespace(compute_sheaf_h1=compute)      # only the rows the reader read are wanted, not the algebra
     out = []
     try:
-        cases, differing, rows = 0, [], 0
+        cases, differing, rows, empty = 0, [], 0, []
         for a in list(ctx.anchors) + [None]:
             if ctx.guard():
                 break
@@ -672,11 +807,13 @@ def case_sheaf(ctx: Ctx) -> List[Dict[str, Any]]:
                     ok_n = got_ids <= exp["record_ids"] and len(got_ids) == lf.MAX_RESULTS      # a LIMIT without an order: a valid subset of the right size
                     ok_e = got_edges <= set(exp["rels"])
                 if not (ok_n and ok_e):
-                    differing.append(a or "(whole project)")
+                    differing.append(f"{a or '(whole project)'}: nodes expected {total}, got {len(got_ids)}; edges expected {len(exp['rels'])}, got {len(captured.get('edges', []))}")
+                elif not total:
+                    empty.append(a or "(whole project)")
             except Exception as exc:  # noqa: BLE001
                 differing.append(f"{a or '(whole project)'}: {_exc_text(exc)}")
         out.append(entry("sheaf vertex-set node read and induced edge read", "graph_query_api._query_sheaf_cohomology", "the export: records within three relationships of the anchor; subset and count where a LIMIT cuts", cases, differing, rows,
-                         "node ids 100 at most and edge rows 1000 at most; under the cap the sets are equal"))
+                         "node ids 100 at most and edge rows 1000 at most; under the cap the sets are equal", empty_cases=empty))
     finally:
         lf._sheaf_cohomology = saved
     return out
@@ -805,6 +942,9 @@ def run_block(ctx: Ctx, started: Optional[float] = None) -> Dict[str, Any]:
     return {"informative": True, "read_only": True, "falkordb_only": True, "project_id": PROJECT, "budget_s": BLOCK_BUDGET_S,
             "anchors": ctx.anchors, "export_used": ctx.graph is not None, "limits": LIMITS,
             "seconds": round(ctx.clock() - t0, 1), "part_one_ms": round(part_one_ms), "part_two_ms": round(part_two_ms),
-            "summary": {"reads": len(covered), "equal": sum(1 for r in covered if r["equal"]), "differing": [r["statement"] for r in covered if not r["equal"]],
+            "summary": {"reads": len(covered), "equal": sum(1 for r in covered if r["equal"]),
+                        "differing": [r["statement"] for r in covered if not r["equal"] and r.get("result") != "empty"],
+                        "empty": [r["statement"] for r in covered if r.get("result") == "empty"],
+                        "with_empty_cases": [r["statement"] for r in covered if r.get("empty_cases")],
                         "not_run": [r["statement"] for r in results if r["equal"] is None]},
             "results": results}

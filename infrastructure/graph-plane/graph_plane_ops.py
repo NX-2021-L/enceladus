@@ -6125,6 +6125,8 @@ def reader_texts_evidence(fn: Any, s3: Any, bucket: str, prefix: str, export_run
 
     ctx = rt.Ctx(fn, rt.load_readers(), listed, canon, execute, forms.text, anchors, clock() + rt.BLOCK_BUDGET_S, graph, clock, memory_ok,
                  extras={"NEIGHBOR_WALK": NEIGHBOR_WALK, "NEIGHBOR_NODE_KEYS": NEIGHBOR_NODE_KEYS})
+    # more anchors, tried only while fewer than 3 cases of a read had rows (a read that is empty on the first anchors proves nothing): the next best connected
+    ctx.fill_anchors = [a["rid"] for a in walk_check_anchors(degrees, best=16, sample=0) if a["rid"] not in anchors]
     out = rt.run_block(ctx, t0)
     out["export_run_ts"] = export_run_ts or None
     out["function_reply_bytes_listed_texts"] = stats["bytes"]
