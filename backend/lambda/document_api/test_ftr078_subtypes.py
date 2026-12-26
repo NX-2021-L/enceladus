@@ -58,6 +58,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -939,6 +940,7 @@ class LegacyRecordReadTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class LegacyRecordPatchTests(unittest.TestCase):
     """AC #22 (p) + AC-19: patches that don't touch validated fields pass through."""
 
@@ -1195,6 +1197,7 @@ class IntegrationContextNodeBoundaryTests(unittest.TestCase):
                          {"N": str(document_api.CAP_CONTEXT_NODE)})
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: stand-in, no live system
 class IntegrationLegacyToIdeaPatchTests(unittest.TestCase):
     """Integration: PATCH a legacy 'general' record to 'idea' in one step."""
 

@@ -79,6 +79,7 @@ function toLensRow(row: { id: string; type?: string; title?: string | null; fiel
     created_at: text(f.created_at),
     first_checked_out_at: text(f.first_checked_out_at),
     closed_at: text(f.closed_at),
+    superseded_at: text(f.superseded_at),
     // ENC-TSK-T60: every corpus row carries updated_at, and a live event moves it.
     updated_at: text(f.updated_at),
   }
@@ -126,11 +127,14 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
   const arc = times?.transition_type ?? null
   // ENC-TSK-T60: updated_at only moves forward, so the newer of the corpus row and the plan-scoped read wins.
   const updated = newest(times?.updated_at, row.updated_at)
+  // ENC-TSK-V19: the read's `superseded` holds until the corpus row reports a later write (a supersession can be reverted).
+  const superseded = times?.superseded === true && updated === (times.updated_at ?? null)
   if (
     created === (row.created_at ?? null) &&
     firstOut === (row.first_checked_out_at ?? null) &&
     closed === (row.closed_at ?? null) &&
     updated === (row.updated_at ?? null) &&
+    !superseded &&
     count === null &&
     arc === null
   ) {
@@ -142,6 +146,7 @@ function withTimes(row: PlansRow, times: PlanScopeTimes | undefined, seen: PlanS
     first_checked_out_at: firstOut,
     closed_at: closed,
     updated_at: updated,
+    ...(superseded ? { status: 'superseded', superseded_at: times.superseded_at ?? row.superseded_at ?? null } : {}),
     ...(count !== null ? { checkout_count: count } : {}),
     ...(arc !== null ? { transition_type: arc } : {}),
   }
@@ -214,6 +219,8 @@ export const __resetReseedGuard = (): void => {
 export interface PlansLensOptions {
   /** Project filter; empty or absent means all projects. */
   project?: string | null
+  /** One plan's page (phones): only this plan is visible, whatever the filter and the count. */
+  only?: string
   /** How many plans are visible: PLAN_PAGE_SIZE, plus PLAN_PAGE_SIZE per "Show older plans". */
   count?: number
 }
@@ -254,7 +261,7 @@ const addAll = (held: ReadonlySet<string>, ids: readonly string[]): ReadonlySet<
   return next
 }
 
-export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLensOptions = {}): PlansLens {
+export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE, only }: PlansLensOptions = {}): PlansLens {
   const corpus = useEnceladusCorpus()
   const [times, setTimes] = useState<ReadonlyMap<string, PlanScopeTimes>>(() => new Map())
   /** Ids whose POST has settled, well or badly. A settled id is never asked for again (write-once facts). */
@@ -314,7 +321,7 @@ export function usePlansLens({ project = null, count = PLAN_PAGE_SIZE }: PlansLe
   const corpusSettled = SETTLED.has(corpus.status)
   const plans = rows.filter((r) => r.record_type.toLowerCase() === 'plan')
   const plansDated = plans.every((p) => p.created_at)
-  const selection = selectPlans(rows, { project: project || null, count })
+  const selection = only ? { plans: plans.filter((p) => p.item_id === only) } : selectPlans(rows, { project: project || null, count })
   const wanted = planScopeIds(selection.plans, rows)
   // Each id travels with the project from its own corpus row: the server keys the read by it (ENC-TSK-T46 follow-up).
   const projectOf = new Map(rows.map((r) => [r.item_id, r.project_id ?? '']))

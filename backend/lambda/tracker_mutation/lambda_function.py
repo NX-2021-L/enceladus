@@ -6195,6 +6195,50 @@ def _normalize_acceptance_criterion(entry: Any, index: int) -> Tuple[Optional[Di
     }, None
 
 
+def _set_cannot_accept_refusal(project_id: str, record_type: str, record_id: str,
+                               criteria: List[Any]) -> Optional[Dict]:
+    """ENC-TSK-U76: rewriting the list never accepts a criterion; tracker.set_acceptance_evidence does.
+
+    The whole list is re-sent on every edit, so a criterion already accepted on the record, with the same
+    description and evidence, passes through unchanged.
+    """
+    accepted = [(i, c) for i, c in enumerate(criteria) if isinstance(c, dict) and c.get("evidence_acceptance")]
+    if not accepted:
+        return None
+    try:
+        record = _get_record_full(project_id, record_type, record_id)
+    except Exception as exc:  # noqa: BLE001 - what is accepted cannot be told, so nothing is written
+        logger.warning("acceptance_criteria: record unreadable for %s: %s", record_id, type(exc).__name__)
+        return _error(503, f"{record_id} could not be read, so nothing was written; retry.",
+                      code="RECORD_UNREADABLE", retryable=True)
+    if record is None:
+        return None  # the write that follows answers 404
+    held = [
+        (str(c.get("description") or "").strip(), str(c.get("evidence") or ""))
+        for c in record.get("acceptance_criteria") or []
+        if isinstance(c, dict) and c.get("evidence_acceptance")
+    ]
+    new = []
+    for index, criterion in accepted:
+        pair = (criterion["description"], criterion["evidence"])
+        if pair in held:
+            held.remove(pair)
+        else:
+            new.append(index)
+    if not new:
+        return None
+    return _tracker_field_validation_error(
+        f"tracker.set cannot set evidence_acceptance to true (acceptance_criteria {new}). Send those with "
+        "evidence_acceptance false and accept each with tracker.set_acceptance_evidence. A criterion already "
+        "accepted stays accepted only with its description and evidence unchanged.",
+        field="acceptance_criteria",
+        record_id=record_id,
+        record_type=record_type,
+        expected_type="array",
+        expected_format="criteria whose evidence_acceptance is true only where the record already has it",
+    )
+
+
 def _normalize_acceptance_criteria_value(record_type: str, raw_value: Any) -> Tuple[Optional[List[Any]], Optional[str]]:
     """Normalize PATCH acceptance_criteria payloads, including JSON-stringified arrays."""
     parsed_value = raw_value
@@ -6923,6 +6967,9 @@ def _handle_update_field(
                 expected_type="array",
                 expected_format="non-empty array of criteria",
             )
+        refusal = _set_cannot_accept_refusal(project_id, record_type, record_id, normalized_criteria)
+        if refusal:
+            return refusal
         value = normalized_criteria
 
     # ENC-TSK-783 / ENC-ISS-099: Coerce evidence JSON strings to proper List type so the

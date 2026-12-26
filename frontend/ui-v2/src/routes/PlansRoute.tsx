@@ -17,8 +17,33 @@ import { PlansPage } from '../plans/PlansPage'
 import { usePlansLens } from '../plans/usePlansLens'
 import { useNowTick } from '../plans/clock'
 import { useDesktopViewport } from '../plans/useDesktopViewport'
+import { PlansList } from '../plans/PlansList'
+import { usePhoneShell } from '../shell/phoneShell'
 
 export function PlansRoute() {
+  const phone = usePhoneShell()
+  return phone ? <PhonePlans /> : <WidePlans />
+}
+
+/** ENC-TSK-U94, board E8: the list needs no times, so it asks for none (count 0) and draws from the device copy. */
+function PhonePlans() {
+  const { project } = useSearch({ from: '/plans' }) as { project: string }
+  const navigate = useNavigate()
+  const lens = usePlansLens({ count: 0 })
+  const now = useNowTick()
+  return (
+    <PlansList
+      corpus={lens.rows}
+      now={now}
+      loading={lens.loading}
+      error={lens.error}
+      project={project ?? ''}
+      onProjectChange={(next) => void navigate({ to: '/plans', search: next ? { project: next } : {}, replace: true })}
+    />
+  )
+}
+
+function WidePlans() {
   const { project } = useSearch({ from: '/plans' }) as { project: string }
   const navigate = useNavigate()
   // The visible count resets to the first page whenever the filter changes (the page did this itself before T47).

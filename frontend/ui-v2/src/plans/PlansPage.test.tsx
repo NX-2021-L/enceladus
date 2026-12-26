@@ -74,7 +74,7 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
     expect(q('.pl-tools .pl-filter .ev2-select__value', head).textContent).toBe('All projects')
   })
 
-  it('draws the legend as a labelled list of nine marks, the bar colours by status (ENC-TSK-T55)', () => {
+  it('draws the legend as a labelled list of ten marks, the bar colours by status (ENC-TSK-T55)', () => {
     show(buildDemoCorpus(), createWaveOverrideStore(() => null))
     const legend = q('ul.pl-legend')
     expect(legend.getAttribute('aria-label')).toBe('How to read a lane')
@@ -87,10 +87,11 @@ describe('structure of Main.dc.html (acceptance criterion 1, structural)', () =>
       'Coding updates',
       'Checked out to closed',
       'Closed',
+      'Superseded',
       'Wave window',
       'Folded idle gap',
     ])
-    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-work', 'pl-work', 'pl-z', 'pl-band', 'pl-gap'])
+    expect(items.map((li) => q('.pl-key > span', li).className)).toEqual(['pl-c', 'pl-wait', 'pl-work', 'pl-work', 'pl-work', 'pl-work', 'pl-z', 'pl-z', 'pl-band', 'pl-gap'])
     // The not-started key is the dashed (open) wait line, as on a lane.
     expect(q('.pl-key > .pl-wait').dataset.open).toBe('true')
     expect(qa('.pl-key > .pl-work').map((m) => [m.dataset.role, m.dataset.open])).toEqual([
@@ -819,5 +820,33 @@ describe('the first paint after the gate runs no FLIP and no enter transition (P
     // A redraw with the same rows moves nothing either.
     show(buildDemoCorpus(), s, { loading: false, desktop: true })
     expect(qa('.pl-list [data-flip-key]').filter((r) => r.style.transform !== '')).toEqual([])
+  })
+})
+
+describe('ENC-TSK-V19: superseded tasks on the page', () => {
+  const t = (id: string, extra: Partial<PlansRow>): PlansRow => ({ item_id: id, record_type: 'task', title: `${id} title`, project_id: 'enceladus', created_at: '2026-11-10T01:00:00Z', first_checked_out_at: '2026-11-10T02:00:00Z', wave: 'W1', ...extra })
+  const corpus: PlansRow[] = [
+    { item_id: 'ENC-PLN-900', record_type: 'plan', title: 'Done', project_id: 'enceladus', status: 'complete', created_at: '2026-11-10T00:00:00Z', objectives_set: ['ENC-TSK-901', 'ENC-TSK-902'] },
+    t('ENC-TSK-901', { status: 'closed', closed_at: '2026-11-10T04:00:00Z' }),
+    t('ENC-TSK-902', { status: 'superseded', superseded_at: '2026-11-10T05:00:00Z' }),
+  ]
+  it('the wave is full and green, the sentences name both, and the row and its tip say superseded', () => {
+    show(corpus, createWaveOverrideStore(() => null))
+    const card = q('#ENC-PLN-900')
+    const wave = waveRow(card, 'W1')
+    expect(qa('.pl-tally', wave).map((e) => [e.textContent, e.dataset.complete])).toEqual([['2/2', 'true'], ['2/2', 'true']])
+    expect(q<SVGElement>('.pl-pie', wave).dataset.complete).toBe('true')
+    expect(q('.pl-band', wave).dataset.open).toBeUndefined()
+    expect(q('.pl-sum', card).textContent).toContain('2 tree tasks in 1 wave, 1 closed, 1 superseded.')
+    expect(q('.pl-lead').textContent).toContain('2 tree tasks, 1 closed, 1 superseded.')
+    const row = qa('.pl-task', card).find((r) => r.textContent?.includes('ENC-TSK-902')) as HTMLElement
+    expect(q('.pl-ttl', row).textContent).toBe('Superseded: ENC-TSK-902 title')
+    expect([q('.pl-work', row).dataset.role, q('.pl-work', row).dataset.open, q('.pl-z', row).dataset.superseded]).toEqual(['retired', undefined, 'true'])
+    expect(q('button', row).getAttribute('aria-label')).toBe('Copy ENC-TSK-902')
+    click(q('.pl-track', row))
+    const tip = q('.pl-tip').textContent
+    expect(tip).toContain('superseded')
+    expect(tip).toContain('SupersededNov 9 21:00 PST')
+    expect(tip).not.toContain('Closed')
   })
 })

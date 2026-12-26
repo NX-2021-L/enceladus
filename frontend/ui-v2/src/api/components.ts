@@ -41,6 +41,7 @@ export interface RegistryComponent {
   deprecated_reason?: string
   restored_at?: string
   restored_by?: string
+  required_checks?: string[]
   edges?: ComponentEdge[]
 }
 
@@ -109,6 +110,8 @@ export interface ComponentProposal {
   /* Ownership claims (ENC-TSK-U25-0G; shapes of build contract DOC-55C8B13918F7 section 9). Absent on older proposals. */
   proposal_type?: 'component' | 'manifest' | string
   ownership_claims?: string[]
+  /** Workflow files a merged-main move requires (ENC-TSK-U84). Approval keeps the proposal's list. */
+  required_checks?: string[]
   changes?: ProposalChange[]
   repo?: string
   review?: ProposalReview
@@ -118,6 +121,7 @@ export interface ProposalChange {
   action: 'create' | 'set_claims' | string
   component_id: string
   ownership_claims?: string[]
+  required_checks?: string[]
   display_name?: string
 }
 
@@ -191,6 +195,13 @@ export async function getProposal(ref: string, init?: { signal?: AbortSignal }):
   return toProposal(body.proposal)
 }
 
+/** A refusal lists every problem (contract DOC-55C8B13918F7 section 6); each message is kept, one per line. */
+function refusalText(json: Record<string, unknown>, status: number): string {
+  const problems = Array.isArray(json.problems) ? (json.problems as { message?: string; code?: string }[]) : []
+  const listed = problems.map((p) => p.message || p.code).filter(Boolean).join('\n')
+  return listed || (typeof json.error === 'string' ? json.error : typeof json.message === 'string' ? json.message : `Request failed (${status})`)
+}
+
 /** POST a decision with If-Match bound to the proposal version. 412 carries the refreshed proposal when the API sends one. */
 export async function decideProposal(
   item: ComponentProposal,
@@ -217,10 +228,7 @@ export async function decideProposal(
   if (res.status === 401) throw new SessionExpiredError()
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
-    // A refusal lists every problem (contract section 6); each message is kept, one per line.
-    const problems = Array.isArray(json.problems) ? (json.problems as { message?: string; code?: string }[]) : []
-    const listed = problems.map((p) => p.message || p.code).filter(Boolean).join('\n')
-    const message = listed || (typeof json.error === 'string' ? json.error : typeof json.message === 'string' ? json.message : `Request failed (${res.status})`)
+    const message = refusalText(json, res.status)
     const rawFresh = (json.proposal ?? json.current) as Record<string, unknown> | undefined
     const fresh = rawFresh ? toProposal(rawFresh) : undefined
     throw new ApprovalDecisionError<ComponentProposal>(res.status, message, res.status === 412 ? fresh : undefined)
@@ -302,4 +310,66 @@ export function registerComponent(input: RegisterInput) {
   if (!body.component_id?.trim()) delete body.component_id
   if (!body.description?.trim()) delete body.description
   return postJson(`${API_BASE}/coordination/components`, body)
+}
+
+/** ENC-TSK-U84-0B: the decider-only PATCH, with nothing but the list in it. An empty list clears. */
+export async function saveRequiredChecks(id: string, checks: string[]) {
+  const res = await fetch(`${API_BASE}/coordination/components/${encodeURIComponent(id)}`, {
+    method: 'PATCH', credentials: 'include', cache: 'no-store',
+    headers: { accept: 'application/json', 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest' },
+    body: JSON.stringify({ required_checks: checks }),
+  })
+  if (res.status === 401) throw new SessionExpiredError()
+  if (!res.ok) throw new ComponentsFetchError(res.status, refusalText((await res.json().catch(() => ({}))) as Record<string, unknown>, res.status))
+}
+
+/* ---- Scope check settings (ENC-TSK-U28-0G; contract DOC-BAB9E188BDBD section 6) ------------------------------- */
+
+export type ScopeMode = 'off' | 'observe' | 'enforce'
+export type ScopeStage = 'A' | 'B'
+export interface SharedFile { path: string; rule: string }
+
+/** The row for checks that have no repository. */
+export const NO_REPOSITORY = '*'
+
+export interface ScopeSettings {
+  repo: string
+  mode: ScopeMode
+  stage: ScopeStage
+  version: number
+  updated_at?: string | null
+  /** Files any task of the repository may change. */
+  companions: SharedFile[]
+  companions_version: number
+}
+
+export async function listScopeSettings(init?: { signal?: AbortSignal }): Promise<ScopeSettings[]> {
+  const body = await getJson<{ repos?: ScopeSettings[] }>(`${API_BASE}/coordination/components?kind=scope`, init)
+  // A server without this read answers with the component list: never show that as "nothing refuses".
+  if (!Array.isArray(body.repos)) throw new ComponentsFetchError(501, 'This server does not offer the scope check settings yet.')
+  return body.repos
+}
+
+/** Both writes name the version that was read; the server answers 412 when another one is stored. */
+async function patchScope(route: 'scope-mode' | 'companion-list', version: number, body: unknown): Promise<Record<string, unknown>> {
+  const res = await fetch(`${API_BASE}/coordination/components/${route}`, {
+    method: 'PATCH', credentials: 'include', cache: 'no-store',
+    headers: {
+      accept: 'application/json', 'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest',
+      'If-Match': String(version),
+    },
+    body: JSON.stringify(body),
+  })
+  if (res.status === 401) throw new SessionExpiredError()
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+  if (!res.ok) throw new ComponentsFetchError(res.status, refusalText(json, res.status))
+  return json
+}
+
+export async function saveScopeMode(row: ScopeSettings, mode: ScopeMode, stage: ScopeStage) {
+  return (await patchScope('scope-mode', row.version, { repo: row.repo, mode, stage })) as unknown as Pick<ScopeSettings, 'repo' | 'mode' | 'stage' | 'version'>
+}
+
+export async function saveSharedFiles(row: ScopeSettings, entries: SharedFile[]) {
+  return (await patchScope('companion-list', row.companions_version, { repo: row.repo, entries })) as unknown as { repo: string; version: number; entries: SharedFile[] }
 }

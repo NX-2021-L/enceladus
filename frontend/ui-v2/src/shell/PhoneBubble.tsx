@@ -8,9 +8,9 @@ import type { IndexRow } from '@io-kit/search'
 import type { ProjectSummary } from '../api/projects'
 import type { CockpitFeed } from '../routes/escalationCockpit'
 import { countByBucket, toEscalationRows } from '../routes/escalationRows'
-import { feedRecordHref } from '../routes/feedRecordTypes'
+import { recentSearches, rememberSearch } from '../search/recentSearches'
 import { useUiStore } from '../store/uiStore'
-import { BubbleMenu, type BubbleSuggestion } from './BubbleMenu'
+import { BubbleMenu } from './BubbleMenu'
 import { buildHeaderSuggestions } from './HeaderSearch'
 import { usePhoneShellStore } from './phoneShell'
 import enceladusMarkUrl from '../../../design-system-2/assets/logos/enceladus-mark.svg'
@@ -34,7 +34,6 @@ const MENU_ICONS: Record<string, ReactNode> = Object.fromEntries(
   }).map(([href, Icon]) => [href, <Icon key={href} aria-hidden="true" />]),
 )
 
-const RECENTS_SHOWN = 5
 const COUNT_REFRESH_MS = 5 * 60_000
 
 /** ESCALATION_FEED_KEY, written out: importing it would pull in the gate client, which is large. */
@@ -127,14 +126,7 @@ export function PhoneBubble({
   const setMenuIcons = usePhoneShellStore((s) => s.setMenuIcons)
   useEffect(() => setMenuIcons(MENU_ICONS), [setMenuIcons])
   const toggleSidebar = useUiStore((s) => s.toggleSidebar)
-  const recentItems = useUiStore((s) => s.recentItems)
   const waiting = useWaitingCount(pathname)
-  const recents = (): BubbleSuggestion[] =>
-    recentItems.slice(0, RECENTS_SHOWN).flatMap((item) => {
-      const href = feedRecordHref(item.projectId, item.recordType, item.recordId)
-      if (!href) return []
-      return [{ id: item.recordId, title: item.title || item.recordId, recordId: item.recordId, kind: item.recordType, href }]
-    })
   return (
     <BubbleMenu
       pathname={pathname}
@@ -151,7 +143,8 @@ export function PhoneBubble({
       onNavigate={onNavigate}
       onBack={onBack}
       suggest={(text) => buildHeaderSuggestions(text, rows, projects)}
-      recents={recents}
+      recents={recentSearches}
+      onSearched={rememberSearch}
       searchHref={(text) => `/feed?q=${encodeURIComponent(text)}`}
     />
   )

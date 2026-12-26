@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import json
 import os
@@ -103,6 +104,7 @@ class ExternalDeployEvidenceGateTests(unittest.TestCase):
         self.assertIn("at least 20", json.loads(resp["body"])["error_envelope"]["message"])
 
 
+@pytest.mark.usefixtures("offline_aws")  # ENC-TSK-U46: the required checks read the registry; no live AWS
 class DocumentationEvidenceGateTests(unittest.TestCase):
     def _task_sequence(self):
         initial = {

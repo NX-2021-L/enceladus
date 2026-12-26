@@ -42,6 +42,7 @@ DEFAULT layer, never a forced override.
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
@@ -130,6 +131,19 @@ _PROFILES: Dict[str, EnvironmentProfile] = {
 }
 
 
+_NOTIFIED_ALIASES: set = set()
+
+
+def _notice_deprecated_alias(old: str) -> None:
+    """One stderr line per process for a deprecated profile name. stderr, so --json output stays parseable."""
+    if old not in _NOTIFIED_ALIASES:
+        _NOTIFIED_ALIASES.add(old)
+        print(
+            f"elr: profile {old!r} is deprecated and will be removed; use {DEPRECATED_PROFILE_ALIASES[old]!r}",
+            file=sys.stderr,
+        )
+
+
 def get_environment_profile(name: Optional[str] = None) -> EnvironmentProfile:
     """Resolve an ENVIRONMENT profile by name.
 
@@ -140,7 +154,9 @@ def get_environment_profile(name: Optional[str] = None) -> EnvironmentProfile:
     VALID_ENVIRONMENT_PROFILES, per AC-1's fail-fast requirement.
     """
     resolved = (name or "").strip() or os.environ.get(ENV_PROFILE_ENV_VAR, "").strip() or PROFILE_PROD
-    resolved = DEPRECATED_PROFILE_ALIASES.get(resolved, resolved)
+    if resolved in DEPRECATED_PROFILE_ALIASES:
+        _notice_deprecated_alias(resolved)
+        resolved = DEPRECATED_PROFILE_ALIASES[resolved]
     try:
         return _PROFILES[resolved]
     except KeyError as exc:

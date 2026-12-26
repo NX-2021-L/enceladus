@@ -23,6 +23,9 @@ permissions:
 jobs:
   grant:
     name: Grant governance-version-gamma GetItem to coordination-api-gamma role
+    # ENC-TSK-U07-0K (G5): takes cloud credentials, so it waits at Environment prod like the other IAM patch workflows.
+    # A gamma grant: dispatched from v4/** it runs in Environment gamma, from main in prod (statically provable, ref only).
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'gamma' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 

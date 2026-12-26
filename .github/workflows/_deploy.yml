@@ -55,8 +55,14 @@ on:
       target_environment:
         description: "Target environment"
         type: choice
-        options: [prod, gamma, prod]
+        options: [prod, gamma]
         required: true
+      function:
+        # ENC-TSK-U03-0E: the rule. Empty = every function (as before). A name = that one function only; a name that is not a
+        # directory of backend/lambda with a lambda_function.py at commit_sha is refused and nothing deploys.
+        description: "One function to deploy (backend/lambda directory name). Empty = all functions"
+        type: string
+        required: false
       commit_sha:
         description: "40-char hex SHA to deploy (must be pre-built by _build.yml)"
         type: string
@@ -105,7 +111,8 @@ concurrency:
   group: deploy-${{ inputs.target_environment || 'gamma' }}
   # ENC-TSK-R25: gamma (v4/main push) runs are superseded by the newest merge;
   # prod (main / prod dispatches) stay queued and never cancel in flight.
-  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'gamma') == 'gamma' }}
+  # ENC-TSK-U03-0E: a one-function run never cancels a running deploy, which may be carrying other functions.
+  cancel-in-progress: ${{ github.ref == 'refs/heads/v4/main' && (inputs.target_environment || 'gamma') == 'gamma' && !inputs.function }}
 
 env:
   AWS_REGION: us-west-2
@@ -197,7 +204,13 @@ jobs:
   # build rather than running anyway (a plain `if:` replaces the implicit
   # success() gate GitHub Actions would otherwise apply from `needs:`).
   # ---------------------------------------------------------------------------
-  build:
+  # ---------------------------------------------------------------------------
+  # SCOPE (ENC-ISS-973) — which functions this run builds and deploys. Computed
+  # once, so the build and the resolve probe can never disagree. Only a push to
+  # gamma is narrowed; production and every manual dispatch deploy all.
+  # ---------------------------------------------------------------------------
+  scope:
+    name: Scope (${{ inputs.target_environment || 'gamma' }})
     needs: [promote_preflight]
     if: |
       needs.promote_preflight.result == 'success' &&
@@ -206,9 +219,90 @@ jobs:
         github.event_name == 'workflow_dispatch' ||
         github.event_name == 'workflow_call'
       )
+    runs-on: ubuntu-latest
+    outputs:
+      full_scope:              ${{ steps.affected.outputs.full_scope }}
+      affected_functions_json: ${{ steps.affected.outputs.affected_functions_json }}
+      lambdas_to_build:        ${{ steps.build_list.outputs.lambdas_to_build }}
+    steps:
+      # Full history: the diff against the last deployed commit fails on a one-commit
+      # checkout, and a failed diff deploys everything.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Compute affected-set (ENC-TSK-J40)
+        id: affected
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
+          TARGET: ${{ inputs.target_environment || 'gamma' }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ inputs.commit_sha || github.sha }}
+          REPO: ${{ github.repository }}
+          FUNCTION: ${{ inputs.function }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${FUNCTION:-}" ]]; then
+            if [[ ! "$FUNCTION" =~ ^[A-Za-z0-9_]+$ || ! -f "backend/lambda/$FUNCTION/lambda_function.py" ]]; then
+              echo "::error::'$FUNCTION' is not a function directory of backend/lambda at $HEAD_SHA; nothing is deployed."
+              exit 1
+            fi
+            echo "full_scope=false" >> "$GITHUB_OUTPUT"
+            echo "affected_functions_json=[\"$FUNCTION\"]" >> "$GITHUB_OUTPUT"
+            echo "One-function deploy: $FUNCTION (target=$TARGET)."
+            exit 0
+          fi
+          if [[ "$TARGET" != "gamma" || "$EVENT_NAME" != "push" ]]; then
+            echo "full_scope=true" >> "$GITHUB_OUTPUT"
+            echo "affected_functions_json=[]" >> "$GITHUB_OUTPUT"
+            echo "Full-scope deploy: only a push to gamma is narrowed (target=$TARGET, event=$EVENT_NAME)."
+            exit 0
+          fi
+          MANIFEST="envs/${TARGET}.yaml"
+          ENV=$(grep -E "^environment:" "$MANIFEST" | head -1 | sed 's/^[^:]*: *//' | tr -d "\"'")
+          python3 tools/compute_affected_targets.py \
+            --environment "$ENV" \
+            --head-sha "$HEAD_SHA" \
+            --repo "$REPO"
+
+      - name: List the functions to build
+        id: build_list
+        shell: bash
+        env:
+          FULL_SCOPE: ${{ steps.affected.outputs.full_scope }}
+          AFFECTED_JSON: ${{ steps.affected.outputs.affected_functions_json }}
+        run: |
+          set -euo pipefail
+          # _build.yml reads an empty list as "all", so "none" needs a name no directory has.
+          LIST=$(python3 - <<'PY'
+          import json, os
+          full = os.environ["FULL_SCOPE"]
+          if full == "true":
+              print("")
+          elif full == "false":
+              print(",".join(json.loads(os.environ["AFFECTED_JSON"])) or "__none__")
+          else:
+              raise SystemExit(f"unexpected full_scope={full!r}")
+          PY
+          )
+          echo "lambdas_to_build=$LIST" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [promote_preflight, scope]
+    if: |
+      needs.promote_preflight.result == 'success' &&
+      needs.scope.result == 'success' &&
+      (
+        (github.event_name == 'push' && github.ref_name == 'v4/main') ||
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'workflow_call'
+      )
     uses: ./.github/workflows/_build.yml
     with:
       commit_sha: ${{ inputs.commit_sha || github.sha }}
+      lambdas_to_build: ${{ needs.scope.outputs.lambdas_to_build }}
 
   # ---------------------------------------------------------------------------
   # RESOLVE — parse env manifest, probe S3 for artifacts, emit deploy inputs.
@@ -216,7 +310,7 @@ jobs:
   # ---------------------------------------------------------------------------
   resolve:
     name: Resolve artifacts (${{ inputs.target_environment || 'gamma' }})
-    needs: [build, promote_preflight]
+    needs: [build, promote_preflight, scope]
     # ENC-TSK-I60: build now runs on every deploy path (push-to-v4/main,
     # workflow_dispatch, workflow_call), so resolve simply requires it to have
     # succeeded. push-to-main is preserved as a no-op: build is skipped there, so
@@ -242,8 +336,8 @@ jobs:
       environment_suffix:    ${{ steps.manifest.outputs.environment_suffix }}
       codedeploy_app_name:   ${{ steps.manifest.outputs.codedeploy_app_name }}
       enable_snapstart:      ${{ steps.manifest.outputs.enable_snapstart }}
-      full_scope:            ${{ steps.affected.outputs.full_scope }}
-      affected_functions_json: ${{ steps.affected.outputs.affected_functions_json }}
+      full_scope:            ${{ needs.scope.outputs.full_scope }}
+      affected_functions_json: ${{ needs.scope.outputs.affected_functions_json }}
 
     steps:
       # ENC-TSK-I60: pin to the target SHA so the `find backend/lambda` probe
@@ -340,27 +434,15 @@ jobs:
           echo "Target=$TARGET  Arch=$ARCH  Runtime=$RUNTIME  Role=$ROLE"
           echo "function_name_map: $(echo "$FNMAP_JSON" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(f"{len(m)} entries")')"
 
-      - name: Compute affected-set (ENC-TSK-J40)
-        id: affected
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
-        run: |
-          set -euo pipefail
-          python3 tools/compute_affected_targets.py \
-            --environment "${{ steps.manifest.outputs.environment }}" \
-            --head-sha "${{ steps.sha.outputs.commit_sha }}" \
-            --repo "${{ github.repository }}"
-
       - name: Assert component deploy_targets coverage (ENC-TSK-J40 AC-2)
-        if: steps.affected.outputs.full_scope == 'false'
+        if: needs.scope.outputs.full_scope == 'false'
         shell: bash
         env:
           COORDINATION_INTERNAL_API_KEY: ${{ secrets.COORDINATION_INTERNAL_API_KEY }}
         run: |
           set -euo pipefail
           python3 tools/assert_deploy_target_coverage.py \
-            --affected-functions-json '${{ steps.affected.outputs.affected_functions_json }}'
+            --affected-functions-json '${{ needs.scope.outputs.affected_functions_json }}'
 
       - name: Configure AWS credentials (build role — S3 artifact probe)
         uses: aws-actions/configure-aws-credentials@v4
@@ -379,8 +461,8 @@ jobs:
           PY="${{ steps.manifest.outputs.py_version }}"
           KEY_PREFIX="${{ env.ARTIFACT_KEY_PREFIX }}/${ARCH}-py${PY}"
           BUCKET="${{ env.ARTIFACT_BUCKET }}"
-          FULL_SCOPE="${{ steps.affected.outputs.full_scope }}"
-          AFFECTED_JSON='${{ steps.affected.outputs.affected_functions_json }}'
+          FULL_SCOPE="${{ needs.scope.outputs.full_scope }}"
+          AFFECTED_JSON='${{ needs.scope.outputs.affected_functions_json }}'
 
           mapfile -t ALL_FNS < <(find backend/lambda -maxdepth 2 -name lambda_function.py \
             | sed -E 's|backend/lambda/([^/]+)/lambda_function.py|\1|' | sort -u)
@@ -546,6 +628,7 @@ jobs:
           GH_TOKEN: ${{ secrets.DM_GITHUB_READ_TOKEN || github.token }}
           SHA: ${{ needs.resolve.outputs.commit_sha }}
           ENV: ${{ needs.resolve.outputs.environment }}
+          FUNCTION: ${{ inputs.function }}
         run: |
           set -euo pipefail
 
@@ -564,7 +647,9 @@ jobs:
               # environment/sha via their `apply` job's `environment:` attribute. Keep this
               # string in sync with LAMBDA_CODE_DEPLOY_TASK in
               # tools/compute_affected_targets.py.
-              'task': 'lambda-artifacts',
+              # ENC-TSK-U03-0E: a one-function run says nothing about the other functions, so it is recorded under its own
+              # task and never becomes the commit the next narrowed push diffs from.
+              'task': 'lambda-artifacts-named' if os.environ.get('FUNCTION') else 'lambda-artifacts',
           }))
           PY
           )
@@ -1426,11 +1511,13 @@ jobs:
     # ENC-TSK-Q21 FR-10: also record a prod promote deploy (dispatched by
     # promote-merged-dispatch.yml after the promote PR merges to main), not
     # only the gamma push path. The gamma DPL behaviour below is unchanged.
+    # ENC-TSK-T84-0C (ENC-ISS-914): a dispatched gamma deploy is recorded too.
     if: >-
       always() && needs.deploy.result == 'success' &&
       (
         (github.event_name == 'push' && github.ref_name == 'v4/main') ||
-        (github.event_name == 'workflow_dispatch' && inputs.target_environment == 'prod')
+        (github.event_name == 'workflow_dispatch' &&
+          (inputs.target_environment == 'prod' || inputs.target_environment == 'gamma'))
       )
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -1450,6 +1537,17 @@ jobs:
           echo "governance_hash=${HASH}" >> "$GITHUB_OUTPUT"
           echo "Governance hash: ${HASH:-(fetch failed)}"
 
+      # ENC-ISS-964: the pull-request pick is one tested script (tools/pick_merged_pr.py), shared with
+      # _ui_deploy.yml. This job had no checkout, so fetch just that file at the ref the workflow runs on
+      # (the deployed commit on the gamma push; main on the prod promote dispatch, where the file arrives
+      # with this workflow on the same promote).
+      - name: Checkout the pull-request picker
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tools/pick_merged_pr.py
+          sparse-checkout-cone-mode: false
+
       - name: Extract PR number and merge time for the deployed commit
         id: pr_info
         env:
@@ -1457,28 +1555,23 @@ jobs:
           COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
           HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          # Primary: GitHub API — the PR(s) associated with this merge commit.
-          # ENC-ISS-914: ONE call answers both questions, because .number and
-          # .merged_at sit on the same element. merged_at is resolved here so a
-          # DIRECT workflow_dispatch can still submit a DPL record: that path
-          # carries neither inputs.merged_at (only promote-merged-dispatch.yml
-          # passes it) nor github.event.head_commit (push events only), so
-          # before this both fallbacks were empty and the submit failed 400.
-          # Parsed with gh's own --jq rather than python json: a PR body can
-          # contain raw control characters, which python's strict json.loads
-          # rejects outright. That was verified against PR #1881, whose body
-          # breaks json.loads at char 1764 while --jq reads it cleanly.
-          PR_INFO=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls" \
-            --jq 'if length > 0 then "\(.[0].number)\t\(.[0].merged_at // "")" else "\t" end' \
-            2>/dev/null || printf '\t')
+          # ENC-ISS-964: GitHub's list of pull requests that contain the commit also holds every open
+          # pull request of another lane that merely contains it, so .[0] named the wrong one (or none).
+          # tools/pick_merged_pr.py takes only a pull request that is merged AND whose merge_commit_sha is
+          # this commit; else the number in the commit message's "Merge pull request #N" line; never an
+          # open one. ENC-ISS-914: the same answer carries merged_at, so a direct workflow_dispatch (no
+          # inputs.merged_at, no head_commit) can still submit a DPL record. The list is read with a
+          # --jq projection (never the PR body: raw control characters in a body break python json) and
+          # --paginate (a commit can be contained by more than 30 pull requests).
+          gh api --paginate "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}/pulls?per_page=100" \
+            --jq '.[] | {number, merged_at, merge_commit_sha, state}' > pulls.jsonl 2>/dev/null || : > pulls.jsonl
+          MSG="$HEAD_COMMIT_MESSAGE"
+          if [ -z "$MSG" ]; then
+            MSG=$(gh api "/repos/$GITHUB_REPOSITORY/commits/${COMMIT_SHA}" --jq '.commit.message' 2>/dev/null || true)
+          fi
+          PR_INFO=$(python3 tools/pick_merged_pr.py --commit "$COMMIT_SHA" --pulls pulls.jsonl --message "$MSG" || printf '\t')
           PR_NUMBER=$(printf '%s' "$PR_INFO" | cut -f1)
           PR_MERGED_AT=$(printf '%s' "$PR_INFO" | cut -f2)
-
-          # Fallback: parse "(#NNN)" or "Merge pull request #NNN" from commit message
-          if [ -z "$PR_NUMBER" ]; then
-            MSG="$HEAD_COMMIT_MESSAGE"
-            PR_NUMBER=$(echo "$MSG" | grep -oE '(^Merge pull request #|#)[0-9]+' | grep -oE '[0-9]+' | head -1 || true)
-          fi
 
           echo "pr_number=${PR_NUMBER:-0}" >> "$GITHUB_OUTPUT"
           echo "merged_at=${PR_MERGED_AT}" >> "$GITHUB_OUTPUT"
@@ -1509,7 +1602,6 @@ jobs:
           # (empty on the gamma push path -- the python below treats "" as
           # "not carried").
           GAMMA_SHA: ${{ inputs.gamma_sha }}
-          TRIGGER_EVENT: ${{ github.event_name }}
         run: |
           BODY=$(python3 - <<'PY'
           import json, os, sys
@@ -1535,8 +1627,9 @@ jobs:
           # ENC-TSK-Q21 FR-8/FR-10: the gamma push path deploys github.sha
           # straight off v4/main; the prod promote path deploys a main
           # merge commit that was dispatched (never pushed) -- record which
-          # lane this DPL record came from.
-          branch = 'main' if os.environ.get('TRIGGER_EVENT') == 'workflow_dispatch' else 'v4/main'
+          # lane this DPL record came from. By environment, not by trigger: a gamma
+          # deploy can also be dispatched (ENC-TSK-T84-0C).
+          branch = 'main' if env == 'prod' else 'v4/main'
           changes = [
               f"commit_sha: {sha}",
               f"branch: {branch}",

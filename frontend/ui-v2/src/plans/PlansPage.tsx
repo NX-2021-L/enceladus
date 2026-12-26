@@ -16,6 +16,7 @@ import { formatFreshStamp, toMs } from './format'
 import type { TimeInput } from './lens/layoutTime'
 import { PLAN_PAGE_SIZE, nextPlanCount, selectPlans } from './lens/selectPlans'
 import { PlanCard } from './PlanCard'
+import { PlansLegend } from './PlansLegend'
 import { PlanTipProvider } from './PlanTip'
 import { pageStatsOf, type PlansRow } from './planView'
 import { planViewsOf } from './planViews'
@@ -200,7 +201,7 @@ export function PlansPage({
           ) : (
             'across all projects'
           )}
-          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed.
+          : <b>{lead.nTasks}</b> tree tasks, <b>{lead.nClosed}</b> closed{lead.nSuperseded > 0 ? <>, <b>{lead.nSuperseded}</b> superseded</> : null}.
           {lead.medianWait ? (
             <>
               {' '}
@@ -222,63 +223,7 @@ export function PlansPage({
       ) : null}
 
       {gated ? null : (
-      <ul className="pl-legend" aria-label="How to read a lane">
-        <li>
-          <span className="pl-key">
-            <span className="pl-c" style={{ left: '50%' }} />
-          </span>
-          Created
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-wait" data-open="true" style={{ left: 0, width: '100%' }} />
-          </span>
-          Not started, waiting for checkout
-        </li>
-        {/* ENC-TSK-T55 (io): bar colour is the task's status role. */}
-        <li>
-          <span className="pl-key">
-            <span className="pl-work" data-role="active" data-open="true" style={{ left: 0, width: '100%' }} />
-          </span>
-          In progress
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-work" data-role="waiting" data-open="true" style={{ left: 0, width: '100%' }} />
-          </span>
-          In PR
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-work" data-role="caution" data-open="true" style={{ left: 0, width: '100%' }} />
-          </span>
-          Coding updates
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-work" data-role="done" style={{ left: 0, width: '100%' }} />
-          </span>
-          Checked out to closed
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-z" style={{ left: '50%' }} />
-          </span>
-          Closed
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-band" style={{ left: 0, width: '100%' }} />
-          </span>
-          Wave window
-        </li>
-        <li>
-          <span className="pl-key">
-            <span className="pl-gap" style={{ left: 0, width: '100%', top: 0, bottom: 0 }} />
-          </span>
-          Folded idle gap
-        </li>
-      </ul>
+      <PlansLegend />
       )}
 
       {storageFault ? (

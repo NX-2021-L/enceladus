@@ -1648,6 +1648,7 @@ WRITE_AUDIT_TOOLS = frozenset({
     "github_commit_create",  # ENC-TSK-T66-0O
     "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
+    "github_pr_ready", "github_pr_label",  # ENC-TSK-U07
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -4388,7 +4389,9 @@ def _code_mode_tool_catalog() -> list[Tool]:
                 "github.pr.merge merges it (when io has told you to merge this pull request, pass io_word true with the head_sha you read), "
                 "github.pr.update_branch brings its head up to date, "
                 "github.pr.update sets its title and description (the desk keeps its own CCI block), "
-                "github.pr.close and github.pr.reopen close and reopen it. "
+                "github.pr.close and github.pr.reopen close and reopen it, "
+                "github.pr.ready takes a draft out of draft (io_word with head_sha for a pull request that is not the task's own or is into main), "
+                "github.pr.label sets cost-approved or cost-approved-prod (always io_word with head_sha). "
                 "Runs: github.run.rerun re-runs a finished run, github.run.start starts one GitHub holds as action_required, "
                 "github.run.dispatch starts a workflow_dispatch workflow; an Environment gate is always io's."
             ),
@@ -11946,6 +11949,16 @@ async def _github_pr_close(args: dict) -> list[TextContent]:
     return await _desk_write("github.pr.close", args)
 
 
+async def _github_pr_ready(args: dict) -> list[TextContent]:
+    """github.pr.ready: take a draft pull request out of draft (ENC-TSK-U07)."""
+    return await _desk_write("github.pr.ready", args)
+
+
+async def _github_pr_label(args: dict) -> list[TextContent]:
+    """github.pr.label: add or remove cost-approved or cost-approved-prod, on io's word only (ENC-TSK-U07)."""
+    return await _desk_write("github.pr.label", args)
+
+
 async def _github_pr_reopen(args: dict) -> list[TextContent]:
     """github.pr.reopen: reopen the task's own closed, unmerged pull request (ENC-TSK-T66-0Q)."""
     return await _desk_write("github.pr.reopen", args)
@@ -12024,6 +12037,8 @@ async def _component_propose(args: dict) -> list[TextContent]:
     # Passed on whenever the caller supplies them, empty values included: the server owns every rule.
     if args.get("ownership_claims") is not None:
         payload["ownership_claims"] = args["ownership_claims"]
+    if args.get("required_checks") is not None:  # ENC-TSK-U84
+        payload["required_checks"] = args["required_checks"]
     if args.get("proposal_type") is not None:
         payload["proposal_type"] = args["proposal_type"]
     if args.get("repo") is not None:
@@ -12404,6 +12419,8 @@ _TOOL_HANDLERS = {
     "github_pr_update": _github_pr_update,
     "github_pr_close": _github_pr_close,
     "github_pr_reopen": _github_pr_reopen,
+    "github_pr_ready": _github_pr_ready,
+    "github_pr_label": _github_pr_label,
     "component_get": _component_get,
     "component_list": _component_list,
     "component_owner": _component_owner,
