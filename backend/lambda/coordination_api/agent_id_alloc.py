@@ -37,6 +37,7 @@ ENC-TSK-I40. The allocator is dormant until I38 wires an invocation path.
 from __future__ import annotations
 
 import datetime as dt
+import hmac
 import json
 import re
 import uuid
@@ -83,6 +84,7 @@ __all__ = [
     "claim_session",
     "retire_session",
     "retire_session_with_checkout_release",
+    "SessionHoldsTasks",
     "SCI_PREFIX",
     "SCI_TTL_SECONDS",
     "mint_sci",
@@ -689,10 +691,22 @@ def _checkout_release_transact_items(
     return items
 
 
+class SessionHoldsTasks(Exception):
+    """ENC-TSK-U28-0P: the session holds tasks and the caller may not release them."""
+
+    def __init__(self, session_id: str, task_ids: List[str]) -> None:
+        super().__init__(f"Session {session_id!r} holds {len(task_ids)} checked-out task(s)")
+        self.task_ids = task_ids
+
+
 def retire_session_with_checkout_release(
-    session_id: str, *, reason: str = "explicit_retire"
+    session_id: str, *, reason: str = "explicit_retire", claim: Any = None, may_release: bool = True
 ) -> Dict[str, Any]:
     """Retire a live session and atomically release task checkouts it owns.
+
+    ENC-TSK-U28-0P: without ``may_release`` a session that holds tasks is retired only when ``claim`` is its own
+    Session Claim ID (SessionHoldsTasks otherwise, and nothing is written). The sweeps keep the default: they end a
+    session because its time is over, not because somebody asked.
 
     The transaction includes the append-only session retirement, SCI revocation
     when an unrevoked SCI exists, and every task checkout release currently held
@@ -714,6 +728,10 @@ def retire_session_with_checkout_release(
     now = _now_z()
     tasks = _checked_out_tasks_for_session(session_id)
     task_ids = [_task_display_id(task) for task in tasks]
+    own_claim = str(session.get("sci_token_id") or "").strip()
+    is_own = bool(own_claim) and hmac.compare_digest(own_claim.encode(), str(claim or "").strip().encode())
+    if task_ids and not may_release and not is_own:
+        raise SessionHoldsTasks(session_id, task_ids)
 
     transact_items: List[Dict[str, Any]] = [{
         "Update": {

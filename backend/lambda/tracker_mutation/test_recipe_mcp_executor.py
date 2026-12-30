@@ -127,6 +127,10 @@ def test_session_register_claim_heartbeat_retire():
     assert fake.calls[1][0] == "search"  # governance_hash fetched for agent.claim
     assert fake.calls[2] == ("coordination", {"action": "agent.claim", "arguments": {"session_id": "ENC-SES-RUN1", "governance_hash": fake.hash}})
     exe.heartbeat("devops", "ENC-SES-RUN1")
+    exe.retire("devops", "ENC-SES-RUN1", "SCI-9")
     exe.retire("devops", "ENC-SES-RUN1")
     assert fake.calls[3] == ("coordination", {"action": "escalation.watch", "arguments": {"session_id": "ENC-SES-RUN1", "project_id": "devops"}})
-    assert fake.calls[4][1]["action"] == "agent.retire"
+    assert fake.calls[4][1] == {"action": "agent.retire", "arguments": {
+        "session_id": "ENC-SES-RUN1", "project_id": "devops", "sci": "SCI-9"}}  # ENC-TSK-U28-0P
+    assert fake.calls[5][1] == {"action": "agent.retire", "arguments": {
+        "session_id": "ENC-SES-RUN1", "project_id": "devops"}}

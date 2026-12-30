@@ -30,7 +30,7 @@ def build(fake):
         escalation=lambda p, e: None, execute=execute, governance_hash=exe.governance_hash, server_hash=True,
         session_start=lambda p, r: exe.register_session(p, r["run_id"], r.get("governance_hash_last")),
         session_heartbeat=lambda p, r: exe.heartbeat(p, r["runner_session_id"]),
-        session_end=lambda p, r: exe.retire(p, r["runner_session_id"]))
+        session_end=lambda p, r: exe.retire(p, r["runner_session_id"], r.get("runner_sci")))
     return ctx, holder
 
 

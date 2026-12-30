@@ -65,7 +65,7 @@ def test_checkout_pins_the_component_list_in_every_mode(world, mode):
 def test_a_second_checkout_with_the_same_list_writes_nothing(world):
     w = world("enforce")
     w.checkout()
-    w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+    w.release()
     before = len(w.patches), len(w.worklog)
     w.checkout()
     fields = [f for f, _ in w.patches[before[0]:]]
@@ -349,7 +349,7 @@ def test_at7_a_new_checkout_with_the_owner_clears_the_latch_and_applies_the_owne
     head = w.push({"docs/d.md": "d2", "strict/s.py": "s"})
     _, _, env = envelope(w.committed(head))
     assert env["details"]["owners_needed"] == ["comp-strict"]
-    w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+    w.release()
     assert w.task["scope_latch"]  # a release alone clears nothing
     status, _ = w.checkout("comp-docs", "comp-strict")
     assert status == 400 and w.task["scope_latch"]  # code_only is too weak for the owner: its own rule holds
@@ -397,7 +397,7 @@ def test_another_commit_that_fails_too_moves_the_latch(world):
 def test_worklog_and_release_stay_open(world):
     w, _ = latched(world)
     assert w.act("log", {"provider": SES, "sci": SCI, "description": "looking into it"})[0] == 200
-    assert w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")[0] == 200
+    assert w.release()[0] == 200
 
 
 @pytest.mark.parametrize("mode", ["observe", "off", None])
@@ -412,7 +412,7 @@ def test_a_latch_holds_nobody_when_the_mode_is_not_enforce(world, mode):
 def test_a_checkout_without_a_claim_does_not_clear_the_latch(world):
     w, _ = latched(world)
     w.mode("observe")
-    w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+    w.release()
     assert w.checkout(provider="github", sci=None)[0] == 200
     assert w.task["scope_latch"]
 
@@ -471,7 +471,7 @@ def test_a_pinned_component_that_owns_no_changed_file_is_refused(world):
     assert f"{REPO}|merged-main" not in w.task["scope_evidence"]
     assert envelope(w.merged_main(7))[1] == "SCOPE_LATCHED"
     # the way out the refusal names
-    w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+    w.release()
     w.task["status"] = "pr"
     assert w.checkout("comp-a")[0] == 200 and w.task["scope_latch"] is None
 
