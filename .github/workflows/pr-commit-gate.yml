@@ -351,17 +351,25 @@ jobs:
             VALID=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(str(d.get('valid',False)).lower())" 2>/dev/null || echo "false")
             if [ "$VALID" = "true" ]; then
               # ENC-TSK-U27-0F: the component scope verdict of this head. Only the server's enforce mode refuses.
+              # ENC-TSK-U28-0M: an answer whose verdict cannot be read does not say which mode it is, so it fails.
               SCOPE=$(printf '%s' "$HTTP_BODY" | python3 -c "
           import sys, json
-          s = json.load(sys.stdin).get('scope') or {}
-          refuse = bool(s.get('would_refuse'))
-          print('refuse' if refuse and s.get('mode') == 'enforce' else 'notice' if refuse else 'ok')
+          s = json.load(sys.stdin).get('scope')
+          refuse = s['would_refuse']
+          if s['mode'] not in ('off', 'observe', 'enforce') or not isinstance(refuse, bool):
+              sys.exit(1)
+          print('ok' if not refuse else 'refuse' if s['mode'] == 'enforce' else 'notice')
           print(' '.join(str(s.get('message') or '').split()).replace('%', '%25'))
-          " 2>/dev/null || echo "ok")
+          " 2>/dev/null) || SCOPE="unreadable"
               SCOPE_MESSAGE=$(printf '%s\n' "$SCOPE" | sed -n 2p)
               case "$(printf '%s\n' "$SCOPE" | sed -n 1p)" in
-                refuse) echo "::error::Component scope: $SCOPE_MESSAGE"; exit 1 ;;
+                ok) ;;
                 notice) echo "::notice::Component scope (observe, not refused): $SCOPE_MESSAGE" ;;
+                refuse) echo "::error::Component scope: $SCOPE_MESSAGE"; exit 1 ;;
+                *)
+                  echo "::error::Component scope: the checkout service's answer has no scope result this check can read."
+                  echo "::error::Run this check again. If it fails again, the scope check of the checkout service is at fault, not this pull request."
+                  exit 1 ;;
               esac
               TASK_ID=$(echo "$HTTP_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('task_id','unknown'))" 2>/dev/null || echo "unknown")
               echo "✅ commit-complete-id is valid. Associated task: $TASK_ID"
