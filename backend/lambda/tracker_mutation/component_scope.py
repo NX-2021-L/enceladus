@@ -6,7 +6,11 @@ and 10; BRD DOC-1CF837073748 sections 5.2 and 5.6). Three rules:
   * ``components`` of a task, at tracker.create and tracker.set, names live components of
     the registry, and a documentation component only of the task's own project (I7);
   * four task fields are written by the checkout service only;
-  * while a task carries a scope latch, tracker.set is refused to everyone else.
+  * while a task carries a scope latch, tracker.set is refused to everyone else, for every
+    field but ``components``, whose correction is one of the two ways out (ENC-ISS-A46).
+
+A task that was in work when a repository started to refuse is judged as in ``observe`` for
+at most 14 days (R5.2; the rule is ``component_ownership.exempt_until``).
 
 The mode of a check is a row of the component registry table, ``ownership-mode#<repo>``,
 or ``ownership-mode#*`` for a check without a repository. A missing row, an unknown value
@@ -35,6 +39,10 @@ logger = logging.getLogger()
 #: Task fields only the checkout service writes (contract section 7).
 SCOPE_FIELDS = ("checkout_components", "scope_evidence", "scope_latch", "scope_corrections")
 
+#: The one field a session may set while the task is latched: a checkout pins it, so it has to be
+#: right before the next one. The ownership of the task decides who may (the holder, while held).
+CORRECTION_FIELD = "components"
+
 MODE_KEY_PREFIX = "ownership-mode#"
 MODE_ALL = "*"
 _MODE_RECORD_KIND = "scope_mode"
@@ -61,14 +69,17 @@ def mode_key(repo: str) -> str:
     return MODE_KEY_PREFIX + str(repo or "").lower()
 
 
-def load_mode(ddb: Any, table: str, repo: str) -> str:
-    """``off``, ``observe`` or ``enforce``. Never raises."""
+def load_mode(ddb: Any, table: str, repo: str, task_id: str = "", closed_at: Any = None) -> str:
+    """``off``, ``observe`` or ``enforce``, and ``observe`` for a task that is exempt under the
+    row (R5.2). Never raises."""
     try:
         row = _rows(ddb, table, [mode_key(repo)]).get(mode_key(repo))
     except Exception as exc:  # noqa: BLE001 -- a read error never refuses
         logger.warning("[SCOPE] error=mode read for %s failed: %s", repo, type(exc).__name__)
         return "observe"
     if not row or row.get("record_kind") != _MODE_RECORD_KIND or row.get("mode") not in _MODES:
+        return "observe"
+    if component_ownership.exempt_until(row, task_id, closed_at=closed_at):
         return "observe"
     return row["mode"]
 
@@ -160,6 +171,7 @@ def check_components(
     project_id: str,
     point: str,
     task_id: str = "",
+    closed_at: Any = None,
 ) -> Tuple[Any, Optional[Dict[str, Any]]]:
     """(value to store, refusal). The refusal is None to accept the write, or
     ``{message, code, details}`` to refuse it with 400.
@@ -170,7 +182,7 @@ def check_components(
     value = raw
     try:
         value = coerce_components(raw)
-        mode = load_mode(ddb, table, MODE_ALL)
+        mode = load_mode(ddb, table, MODE_ALL, task_id, closed_at)
         if mode == "off":
             return value, None
         problems = _component_problems(ddb, table, value, project_id)
@@ -218,7 +230,7 @@ def latch_refusal(ddb: Any, table: str, task: Mapping[str, Any], *, task_id: str
         if not isinstance(latch, Mapping) or not latch:
             return None
         repo = str(latch.get("repo") or "")
-        mode = load_mode(ddb, table, repo) if repo else "observe"
+        mode = load_mode(ddb, table, repo, task_id, task.get("closed_at")) if repo else "observe"
         logger.info(
             "[SCOPE] point=tracker.set mode=%s repo=%s task=%s result=latched would_refuse=true codes=SCOPE_LATCHED",
             mode, repo.lower() or "-", task_id,
@@ -231,8 +243,9 @@ def latch_refusal(ddb: Any, table: str, task: Mapping[str, Any], *, task_id: str
             "message": (
                 f"{task_id} is latched: commit {str(found['head'] or '')[:12]} of {repo} failed the "
                 "scope check. Clear it in one of two ways: remove the files outside scope and push a "
-                "new commit, or release the task and check it out again with the components that own "
-                "them. A worklog line, a release and a checkout stay open."
+                "new commit, or set the task's components to those that own the changed files "
+                "(tracker.set, field components), release the task and check it out again. Every other "
+                "field is closed until then; a worklog line, a release and a checkout stay open."
             ),
             "details": {"scope_latch": found},
         }

@@ -138,6 +138,23 @@ class DirectInvokeTests(unittest.TestCase):
             self.assertEqual(co._WA["extra"]["invoke_mode"], "direct_fallback")
             self.assertEqual(co._WA["extra"]["hops"], 2)
 
+    def test_a_status_refused_over_http_is_a_503_that_can_be_sent_again(self):
+        """ENC-TSK-U28-0I: HTTP cannot carry the mark of this service, so the tracker takes no task status there."""
+        refused = {"error": "x", "error_envelope": {"code": "CHECKOUT_SERVICE_REQUIRED", "retryable": False}}
+        other = {"error": "x", "error_envelope": {"code": "PERMISSION_DENIED"}}
+        for mode in ("direct", "http"):
+            self.client.invoke.side_effect = _client_error("TooManyRequestsException")
+            with mock.patch.object(co, "_tracker_invoke_mode", return_value=mode):
+                with mock.patch.object(co, "_tracker_request_http", return_value=(403, refused)) as http:
+                    status, body = co._set_task_field("enceladus", "T", "status", "pr", provider="ENC-SES-1")
+                self.assertEqual((status, http.call_count), (503, 1))
+                self.assertIn("was not changed. Try again", body["error"])
+                for answer in ((403, other), (403, {"error": "forbidden"}), (400, refused), (200, {"success": True})):
+                    with mock.patch.object(co, "_tracker_request_http", return_value=answer):
+                        self.assertEqual(co._tracker_request("PATCH", "/enceladus/task/T", {"x": 1}), answer)
+        envelope = json.loads(co._error(503, body["error"])["body"])["error_envelope"]
+        self.assertTrue(envelope["retryable"])
+
     def test_4xx_body_from_tool_does_not_fall_back(self):
         self.client.invoke.return_value = _lambda_resp(409, {"error": "version conflict"})
         with self._http_patch() as http:

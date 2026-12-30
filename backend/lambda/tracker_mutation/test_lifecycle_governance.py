@@ -83,9 +83,13 @@ def _mock_checked_out_task(status="open", item_id="ENC-TSK-001", agent_id="codex
     return _mock_ddb_item(status=status, record_type="task", item_id=item_id, extra=task_extra)
 
 
+#: What the checkout service's direct invoke carries: the one caller that sets a task's status (ENC-TSK-U28-0I).
+CHECKOUT_SERVICE = {"enceladus_internal_caller": "checkout_service"}
+
+
 def _call_update_field(project_id, record_type, record_id, body):
-    """Directly invoke _handle_update_field."""
-    return tracker_mutation._handle_update_field(project_id, record_type, record_id, body)
+    """Directly invoke _handle_update_field, as the checkout service."""
+    return tracker_mutation._handle_update_field(project_id, record_type, record_id, body, event=CHECKOUT_SERVICE)
 
 
 def _valid_deploy_evidence(**overrides):
@@ -519,10 +523,7 @@ class TestMergedMainGate(unittest.TestCase):
         }
         mock_ddb.update_item.return_value = {}
         with patch.object(tracker_mutation, "_get_ddb", return_value=mock_ddb):
-            with patch.object(tracker_mutation, "_is_checkout_service_request", return_value=False):
-                result = _call_update_field(
-                    "enceladus", "task", "ENC-TSK-001", body
-                )
+            result = tracker_mutation._handle_update_field("enceladus", "task", "ENC-TSK-001", body)
         return json.loads(result.get("body", "{}"))
 
     def test_missing_merge_evidence_returns_checkout_service_redirect(self):

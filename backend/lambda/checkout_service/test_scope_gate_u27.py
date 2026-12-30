@@ -206,10 +206,10 @@ class World:
             self.tables.put("component-registry", co.manifest_key(name),
                             co.compile_manifest(name, rows, COMPANIONS if name == REPO else []))
 
-    def mode(self, mode, stage="A", repo=REPO):
+    def mode(self, mode, stage="A", repo=REPO, **more):
         self.tables.put("component-registry", scope_store.mode_key(repo),
                         {"component_id": scope_store.mode_key(repo), "record_kind": "scope_mode", "repo": repo,
-                         "mode": mode, "stage": stage, "version": 1})
+                         "mode": mode, "stage": stage, "version": 1, **more})
 
     def claim(self, sci, session, **over):
         self.tables.put("enceladus-checkout-tokens", sci,

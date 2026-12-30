@@ -171,17 +171,20 @@ def _word(value: Any) -> str:
 class _Run:
     """One pass of the gate over one request: its mode, its time budget and its log line."""
 
-    def __init__(self, deps: Deps, point: str, project_id: str, task_id: str, *, keep: float = KEEP_SECONDS):
+    def __init__(self, deps: Deps, point: str, project_id: str, task_id: str, task: Mapping[str, Any],
+                 *, keep: float = KEEP_SECONDS):
         self.deps = deps
         self.point = point
         self.project_id = project_id
         self.task_id = task_id
+        self.task = task
         self.keep = keep
         self.spent = 0.0
         self.repo: Optional[str] = None
         self.entry: Optional[Mapping[str, Any]] = None
         self.no_entry = "repo_unresolved"  # why ``entry`` is None
         self.mode, self.stage = OBSERVE, sv.STAGE_A
+        self.exempt_until: Optional[str] = None  # set: in work when the repository started to refuse (R5.2)
         self.claimed = False
 
     # -- time -------------------------------------------------------------
@@ -227,13 +230,19 @@ class _Run:
     def _mode_of(self, repo: str) -> Dict[str, Any]:
         seconds = min(MODE_SECONDS, TOTAL_SECONDS[self.mode] - self.spent)
         try:
-            return self.call(seconds, scope_store.load_mode, self.deps.ddb, self.deps.components_table, repo)
+            return self.call(seconds, scope_store.load_mode, self.deps.ddb, self.deps.components_table, repo,
+                             self.task_id, self.task.get("closed_at"), self.deps.now())
         except Exception as exc:  # noqa: BLE001 -- an unreadable row reads as observe (R4.6)
             logger.warning("[SCOPE] error=mode_unreadable point=%s type=%s", self.point, type(exc).__name__)
             return {"mode": OBSERVE, "stage": sv.STAGE_A}
 
     def _take_mode(self, row: Mapping[str, Any]) -> None:
         self.mode, self.stage = str(row["mode"]), str(row["stage"])
+        self.exempt_until = row.get("exempt_until")
+
+    def exemption(self) -> Dict[str, str]:
+        """What an answer says about a task that finishes without refusal."""
+        return {"exempt_until": self.exempt_until} if self.exempt_until else {}
 
     def open(self, named: Optional[str], own: Callable[[], Tuple[Optional[str], Optional[str]]],
              entry: Optional[Mapping[str, Any]] = None) -> None:
@@ -306,6 +315,8 @@ class _Run:
         """Log the result. Return the refusal, or None. The only place that makes one, and only in enforce."""
         codes = list(result.get("codes") or [])
         reason = f" reason={result['reason']}" if result.get("reason") else ""
+        if self.exempt_until:
+            reason += f" exempt_until={self.exempt_until}"
         logger.info(
             "[SCOPE] point=%s mode=%s stage=%s repo=%s task=%s result=%s would_refuse=%s codes=%s files=%s "
             "outside=%s unowned=%s%s",
@@ -328,7 +339,7 @@ class _Run:
         detail = result.get("detail") or {}
         out = {
             "mode": self.mode, "stage": self.stage, "repo": self.repo, "point": self.point,
-            "result": result.get("result"), "would_refuse": bool(codes), "codes": codes,
+            "result": result.get("result"), "would_refuse": bool(codes), "codes": codes, **self.exemption(),
         }
         for name in ("files", "companions", "outside", "unowned", "owners", "idle", "reason"):
             if result.get(name) is not None:
@@ -365,6 +376,10 @@ class _Run:
             change = github.change_set(head, base)
             if change["ahead_by"] > 0:
                 break  # else this base already holds the head: the next one, if any, may not
+        if tightness and not change["paths"] and not change["ahead_by"]:
+            # every base holds the head, so only its last commit was read: that is not the whole pull request,
+            # and no file in it does not make the merge an empty one
+            raise ScopeUnavailable("pull:head_in_base")
         return sv.verdict(
             manifest, pinned, change["paths"], repo=github.repo, merge_base=change["merge_base"], head=change["head"],
             stage=self.stage, tightness=tightness, elsewhere=elsewhere,
@@ -479,7 +494,7 @@ def checkout_before(deps: Deps, project_id: str, task_id: str, task: Mapping[str
     while there is nothing to undo. Else a task would be held with the list of an earlier checkout, and be judged
     against that. In observe nothing is written here.
     """
-    run = _Run(deps, CHECKOUT, project_id, task_id)
+    run = _Run(deps, CHECKOUT, project_id, task_id, task)
     pinned = _ids(components)
     state = CheckoutState(run, judged=False)
 
@@ -554,7 +569,7 @@ def checkout_after(deps: Deps, state: Optional[CheckoutState], project_id: str, 
     if not state.judged:
         return None
     return _plain({"mode": run.mode, "stage": run.stage, "repo": run.repo, "components": state.claims,
-                   **_not_stored(run, missing)})
+                   **run.exemption(), **_not_stored(run, missing)})
 
 
 def _not_stored(run: _Run, missing: List[str]) -> Dict[str, Any]:
@@ -578,7 +593,7 @@ def latch_refusal(deps: Deps, project_id: str, task_id: str, task: Mapping[str, 
         sha = str(given or "").strip().lower()
         if _SHA_RE.match(sha) and sha != str(held.get("head") or "").lower():
             return None
-    run = _Run(deps, point, project_id, task_id)
+    run = _Run(deps, point, project_id, task_id, task)
     run.repo = str(held.get("repo") or "") or None
     if run.repo:
         run._take_mode(run._mode_of(run.repo))
@@ -597,7 +612,7 @@ class AdvanceState:
 def judge_advance(deps: Deps, point: str, project_id: str, task_id: str, task: Mapping[str, Any], provider: str,
                   sci: Any, repo: str, *, commit_sha: str = "", pr_id: int = 0) -> AdvanceState:
     """The verdict at ``committed`` (one commit) or ``merged-main`` (one merged pull request, with tightness)."""
-    run = _Run(deps, point, project_id, task_id)
+    run = _Run(deps, point, project_id, task_id, task)
     state = AdvanceState(run)
     pinned = _ids(task.get("checkout_components"))
 
@@ -694,7 +709,7 @@ def close_refusal(deps: Deps, project_id: str, task_id: str, task: Mapping[str, 
     There is no repository here, so the mode is that of the row ``ownership-mode#*``. A read that fails refuses
     nothing, in enforce too.
     """
-    run = _Run(deps, CLOSED, project_id, task_id)
+    run = _Run(deps, CLOSED, project_id, task_id, task)
     run.repo = scope_store.NO_REPO
     run._take_mode(run._mode_of(run.repo))
     if run.mode == OFF:
@@ -736,12 +751,12 @@ def validate_commit_complete(deps: Deps, token: Mapping[str, Any], query: Any) -
     if not repo or not head:
         return None
     project_id, task_id = str(token.get("project_id") or ""), str(token.get("task_id") or "")
-    run = _Run(deps, PR_GATE, project_id, task_id, keep=2.0)
+    run = _Run(deps, PR_GATE, project_id, task_id, {}, keep=2.0)
     task: Dict[str, Any] = {}
     result: Dict[str, Any] = {}
     try:
         status, found = run.read(deps.get_task, project_id, task_id)
-        task = found if status == 200 and isinstance(found, dict) else {}
+        run.task = task = found if status == 200 and isinstance(found, dict) else {}
         run.open(repo, lambda: deps.task_repo(task, project_id))
         if run.mode == OFF:
             result = {"result": "none", "codes": []}
@@ -755,7 +770,7 @@ def validate_commit_complete(deps: Deps, token: Mapping[str, Any], query: Any) -
         result = run.unavailable(exc)
     run.decide(result)
     refused = sv.refusal(result, task_id=task_id, point=PR_GATE)
-    out = {**result, "mode": run.mode, "stage": run.stage, "would_refuse": bool(refused)}
+    out = {**result, "mode": run.mode, "stage": run.stage, "would_refuse": bool(refused), **run.exemption()}
     if out.get("detail"):
         out["detail"] = {kind: paths[:MAX_DETAIL_PATHS] for kind, paths in out["detail"].items()}
     if refused:
@@ -782,7 +797,7 @@ def commit_refusal(deps: Deps, project_id: str, task_id: str, task: Mapping[str,
     The desk has checked the caller's claim and checkout already (``desk_writes.check_caller``, no pass for an
     old session). A latch does not close this door: it is how a session without git repairs its branch.
     """
-    run = _Run(deps, DESK_COMMIT, project_id, task_id, keep=KEEP_SECONDS_DESK_COMMIT)
+    run = _Run(deps, DESK_COMMIT, project_id, task_id, task, keep=KEEP_SECONDS_DESK_COMMIT)
     pinned = _ids(task.get("checkout_components"))
 
     def check() -> Optional[Dict[str, Any]]:

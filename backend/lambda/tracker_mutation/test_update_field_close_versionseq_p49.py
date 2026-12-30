@@ -139,7 +139,8 @@ class UpdateFieldCloseVersionSeqTests(unittest.TestCase):
 
         with mock.patch.object(tm, "_ddb", _SpyDdb()):
             resp = tm._handle_update_field(
-                "enceladus", "task", "ENC-TSK-949", self._close_body()
+                "enceladus", "task", "ENC-TSK-949", self._close_body(),
+                event={"enceladus_internal_caller": "checkout_service"},
             )
         self.assertEqual(resp["statusCode"], 200, msg=str(resp))
         expr = captured.get("UpdateExpression", "")
@@ -155,7 +156,8 @@ class UpdateFieldCloseVersionSeqTests(unittest.TestCase):
         """End-to-end through moto: the close commits, counter and vseq stamp."""
         self.put_task()
         resp = tm._handle_update_field(
-            "enceladus", "task", "ENC-TSK-949", self._close_body()
+            "enceladus", "task", "ENC-TSK-949", self._close_body(),
+                event={"enceladus_internal_caller": "checkout_service"},
         )
         self.assertEqual(resp["statusCode"], 200, msg=str(resp))
         item = self.get_task()

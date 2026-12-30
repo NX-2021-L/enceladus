@@ -33,6 +33,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 __all__ = [
@@ -64,6 +65,10 @@ __all__ = [
     "split_proposal_problems",
     "problem_status",
     "validate_companion_entries",
+    "EXEMPT_DAYS",
+    "WORK_STATUSES",
+    "exemption_end",
+    "exempt_until",
 ]
 
 MANIFEST_KEY_PREFIX = "ownership-manifest#"
@@ -837,3 +842,57 @@ def validate_companion_entries(entries: Any) -> Tuple[List[Dict[str, str]], List
         else:
             clean[path] = rule
     return [{"path": p, "rule": clean[p]} for p in sorted(clean)], problems
+
+
+# ---------------------------------------------------------------------------
+# Tasks in work when a repository starts to refuse (BRD R5.2, ENC-TSK-U28-0E)
+# ---------------------------------------------------------------------------
+
+#: Days after the switch to ``enforce`` when the exemption of the tasks then in work ends.
+#: io ruled 14 at the latest (DOC-6147AC528330, question 2.4).
+EXEMPT_DAYS = 14
+
+#: The statuses of a task in work: every one between open and closed, the two older names
+#: included. A task that is checked out always has one of them.
+WORK_STATUSES = ("in-progress", "coding-complete", "committed", "pushed", "pr", "merged-main",
+                 "deploy-init", "deploy-success", "deployed", "coding-updates")
+
+_STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _moment(value: Any) -> Optional[datetime]:
+    try:
+        moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def exemption_end(since: str) -> str:
+    """The end of an exemption that starts at ``since``. Raises ValueError for another form."""
+    return (datetime.strptime(since, _STAMP) + timedelta(days=EXEMPT_DAYS)).strftime(_STAMP)
+
+
+def exempt_until(row: Optional[Mapping[str, Any]], task_id: str, *, closed_at: Any = None,
+                 now: Optional[datetime] = None) -> Optional[str]:
+    """When the exemption of one task under one scope mode row ends, or None when it has none.
+
+    ``row`` is a stored mode row. At the write that made it refuse, it got the ids of the tasks
+    then in work (``exempt_tasks``), that moment (``enforce_since``) and the end
+    (``exempt_until``). No later write adds an id or moves the end. An exempt task is judged as
+    in observe. It stops being exempt at the end, or once it was closed after the switch, so a
+    reopened task is judged like a new one. Anything missing or malformed is no exemption.
+    """
+    if not row or row.get("mode") != "enforce" or not task_id:
+        return None
+    listed = row.get("exempt_tasks")
+    if not isinstance(listed, (list, tuple, set)) or str(task_id).upper() not in listed:
+        return None
+    since, end = _moment(row.get("enforce_since")), _moment(row.get("exempt_until"))
+    if since is None or end is None or (now or datetime.now(timezone.utc)) >= end:
+        return None
+    if closed_at:
+        closed = _moment(closed_at)
+        if closed is None or closed >= since:
+            return None
+    return end.astimezone(timezone.utc).strftime(_STAMP)

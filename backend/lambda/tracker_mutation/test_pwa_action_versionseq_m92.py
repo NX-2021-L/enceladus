@@ -193,7 +193,7 @@ class CloseBranchTests(PwaActionVersionSeqBase):
         # closed_count :one` clause (SET ... , version_seq=:vseq ADD ...).
         self.put_task(status="in-progress")
         resp = tm._handle_pwa_action(
-            "enceladus", "task", "ENC-TSK-901", {}, "close",
+            "enceladus", "task", "ENC-TSK-901", {}, "close", {"auth_mode": "cognito", "sub": "sub-io"},
         )
         self.assertEqual(resp["statusCode"], 200)
         item = self.get_task()
@@ -207,7 +207,7 @@ class ReopenBranchTests(PwaActionVersionSeqBase):
     def test_reopen_stamps_version_seq_and_feed_scope(self):
         self.put_task(status="closed")
         resp = tm._handle_pwa_action(
-            "enceladus", "task", "ENC-TSK-901", {}, "reopen",
+            "enceladus", "task", "ENC-TSK-901", {}, "reopen", {"auth_mode": "cognito", "sub": "sub-io"},
         )
         self.assertEqual(resp["statusCode"], 200)
         item = self.get_task()

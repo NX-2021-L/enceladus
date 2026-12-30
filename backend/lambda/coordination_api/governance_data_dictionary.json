@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-26.88",
-  "updated_at": "2026-12-26T18:00:00Z",
-  "last_change_summary": "ENC-TSK-V35 (ENC-ISS-A47): the deny route takes the note from guidance_note or, when that is empty, from reason, the field gates.schema DecideRequest requires for a deny; before, a client that followed the contract lost its note and the record said denied. approve is unchanged. No field added, renamed or removed. ENC-TSK-V27 (ENC-ISS-A42): FEED_ANALYTICS_SYNC_ENABLED added to feed_publisher.public_list_files; false stops the analytics sync-stage copy and its SNS and EventBridge signals. ENC-TSK-V27 (ENC-ISS-A42): new entity feed_publisher.public_list_files; with FEED_S3_PUBLISH_ENABLED=false the mobile/v1 list files, the deploy-pending feed and the reference copies are not built, measured or published; the analytics sync-stage write is unchanged. ENC-TSK-T87-2A: the node reads of graph_query_api whose answer drops the embedding anyway (traversal and keyword node chunks, neighbors) ask the graph function to leave it out of the reply: the function's query op takes an optional omit_properties (a list of at most 8 property names, default none) and a node that had one carries omitted: [names]. No request, response or error shape of graphsearch changes (the answer never carried the embedding); with the field absent the function's reply is exactly what it was, an older function ignores the field and answers with the embedding as before. Both release orders are safe; graph_query_api goes first here (a merge releases it), the graph function follows by Graph Plane Deploy. Reads that use the vector (hybrid corroboration) never send it. The embeddings_for statement moves from the handler into the module constant _EMBEDDINGS_FOR_CYPHER (text unchanged). cost_class C0.",
+  "version": "2026-12-30.89",
+  "updated_at": "2026-12-30T20:00:00Z",
+  "last_change_summary": "ENC-TSK-U28-0E, U28-0H, U28-0I, U28-0J (ENC-PLN-116, ENC-ISS-A46), what the component scope check needs before a repository refuses. In every mode: the tracker takes the status of a task from the checkout service or from a signed-in person only, and close and reopen of a task from a signed-in person only (403 CHECKOUT_SERVICE_REQUIRED for the shared internal key, which passed while CHECKOUT_SERVICE_KEY is unset); the checkout service answers a retryable 503 when a status cannot be written because its direct invoke is unavailable. Only where a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. ENC-TSK-V35 (ENC-ISS-A47): the deny route takes the note from guidance_note or, when that is empty, from reason, the field gates.schema DecideRequest requires for a deny; before, a client that followed the contract lost its note and the record said denied. approve is unchanged. No field added, renamed or removed. ENC-TSK-V27 (ENC-ISS-A42): FEED_ANALYTICS_SYNC_ENABLED added to feed_publisher.public_list_files; false stops the analytics sync-stage copy and its SNS and EventBridge signals. ENC-TSK-V27 (ENC-ISS-A42): new entity feed_publisher.public_list_files; with FEED_S3_PUBLISH_ENABLED=false the mobile/v1 list files, the deploy-pending feed and the reference copies are not built, measured or published; the analytics sync-stage write is unchanged. ENC-TSK-T87-2A: the node reads of graph_query_api whose answer drops the embedding anyway (traversal and keyword node chunks, neighbors) ask the graph function to leave it out of the reply: the function's query op takes an optional omit_properties (a list of at most 8 property names, default none) and a node that had one carries omitted: [names]. No request, response or error shape of graphsearch changes (the answer never carried the embedding); with the field absent the function's reply is exactly what it was, an older function ignores the field and answers with the embedding as before. Both release orders are safe; graph_query_api goes first here (a merge releases it), the graph function follows by Graph Plane Deploy. Reads that use the vector (hybrid corroboration) never send it. The embeddings_for statement moves from the handler into the module constant _EMBEDDINGS_FOR_CYPHER (text unchanged). cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -159,7 +159,7 @@
             "superseded"
           ],
           "definition": "Task lifecycle status. ENC-FTR-035 replaced 'deployed' with the deploy-init / deploy-success / coding-updates arcs. 'deployed' is a legacy value retained for backward compatibility during the TSK-704 migration window; new tasks must use the updated arc. ENC-FTR-037 renamed 'pushed' to 'pr' — backward compat read supported; new tasks must use 'pr'. ENC-TSK-I07 (Dedup P3): 'superseded' is an alternate TERMINAL state set ONLY by the supersession operation (soft, reversible duplicate collapse via POST/DELETE of a superseded-by typed edge between same-type same-project records) — never via the normal advance arc or a direct tracker_set. STATUS_RANK 8 (terminal, satisfies subtask gates). See tracker.relationship superseded-by and DOC-DF651F07D5C2 §7. ENC-TSK-I08 (Dedup P4): the io-facing governed entry point is POST /{project}/dedup-review op=approve, io-Cognito-gated (the internal-key/agent path is rejected, never self-authorizes); it supersedes io-approved T-MID (whole-cluster plan) or T-LOW (whole-or-per-record) duplicates into the canonical. Cross-type/cross-project are never surfaced; ENC-TSK-I09 (Dedup P5): T-HIGH (certificate-certified) pairs are now auto-superseded MECHANICALLY by the arc-walker via op=auto-merge — flag-gated (enable_dedup_auto_merge; dark/shadow until certified), kill-switch-halted (dedup_auto_merge_kill_switch), opt-out-latch-skipped (auto_walk_opt_out demotes to ATTESTATION), and gated per-pair on a passing certificate with precision LCB >= 0.999 against the CHOSEN canonical (no transitive chain-drag); each merge streams to the record.dedup.auto_merged audit feed and an io walk-back permanently latches auto_walk_opt_out. See tracker.dedup_auto_merge and DOC-DF651F07D5C2 sec 5/8/P5.",
-          "usage_guidance": "Task transitions MUST use advance_task_status MCP tool (checkout service) — direct tracker_set for task status is rejected with 403 (ENC-FTR-037). Full arc: open -> in-progress -> coding-complete -> committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed. Re-entry: coding-updates -> coding-complete -> committed -> pr -> merged-main. The MCP path to it and to the revert moves is checkout.advance (ENC-TSK-T66-0P): deploy-success -> coding-updates by the checkout holder, and the backward moves with transition_evidence.revert_reason; see checkout_service.nonforward_moves. The exact allowed statuses and evidence requirements per gate depend on task.transition_type (ENC-ISS-092) — see checkout_service.transition_type_matrix. Human override: user_initiated=true in transition_evidence (Cognito JWT required; internal API key returns 403). ENC-ISS-266: agent callers must pass active_agent_session_id through the MCP surface — the MCP advance_task_status handler forwards it into the checkout-service /advance POST body where it is required for ownership-match enforcement. Same requirement applies to plan.advance (plan lifecycle). checkout.append_worklog forwards it defensively."
+          "usage_guidance": "Task transitions MUST use advance_task_status MCP tool (checkout service) — direct tracker_set for task status is rejected with 403 CHECKOUT_SERVICE_REQUIRED (ENC-FTR-037), for the shared internal key whatever else the request says, and so are the actions close and reopen on a task without a signed-in person (ENC-TSK-U28-0I). Full arc: open -> in-progress -> coding-complete -> committed -> pr -> merged-main -> deploy-init -> deploy-success -> closed. Re-entry: coding-updates -> coding-complete -> committed -> pr -> merged-main. The MCP path to it and to the revert moves is checkout.advance (ENC-TSK-T66-0P): deploy-success -> coding-updates by the checkout holder, and the backward moves with transition_evidence.revert_reason; see checkout_service.nonforward_moves. The exact allowed statuses and evidence requirements per gate depend on task.transition_type (ENC-ISS-092) — see checkout_service.transition_type_matrix. Human override: user_initiated=true in transition_evidence (Cognito JWT required; internal API key returns 403). ENC-ISS-266: agent callers must pass active_agent_session_id through the MCP surface — the MCP advance_task_status handler forwards it into the checkout-service /advance POST body where it is required for ownership-match enforcement. Same requirement applies to plan.advance (plan lifecycle). checkout.append_worklog forwards it defensively."
         },
         "priority": {
           "type": "enum",
@@ -623,7 +623,7 @@
         },
         "scope_latch": {
           "type": "object",
-          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service; checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service, for every field but components, whose correction is a way out and does not clear the latch (ENC-TSK-U28-0J); checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
         },
         "scope_corrections": {
           "type": "integer",
@@ -3776,11 +3776,11 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version, and in enforce exempt_tasks (a number) and exempt_until}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, in enforce exempt_tasks (a number) and exempt_until, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
         },
         "scope_mode": {
           "type": "object",
-          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
+          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by; and while the mode is enforce exempt_tasks, enforce_since, exempt_until. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
           "properties": {
             "mode": {
               "type": "enum",
@@ -3798,12 +3798,24 @@
                 "B"
               ],
               "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
+            },
+            "exempt_tasks": {
+              "type": "array",
+              "definition": "Ids of the tasks that were in work (any status between open and closed, of every project) when this row began to refuse. Such a task is judged as in observe (BRD R5.2, ENC-TSK-U28-0E). Written once, by the write that takes the row to enforce; no later write adds an id; a write to observe or off drops it. A task stops being exempt at exempt_until, or once it was closed after enforce_since. Reads give the count, not the ids."
+            },
+            "enforce_since": {
+              "type": "string",
+              "definition": "When the row began to refuse (ISO 8601, UTC)."
+            },
+            "exempt_until": {
+              "type": "string",
+              "definition": "The end of the exemption: 14 days after enforce_since. A change of stage keeps it."
             }
           }
         },
         "scope_mode_route": {
           "type": "string",
-          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
+          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. The write that takes a row to enforce stores the tasks then in work as exempt, and its answer gives exempt_tasks (their number) and exempt_until. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given; 503 reason tasks_in_work_unreadable (the tasks in work could not be listed, so the row was not changed)."
         }
       }
     },
@@ -11718,25 +11730,26 @@
       "fields": {
         "components_check": {
           "type": "rule",
-          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
+          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts, and so does enforce for a task that is exempt under that row; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
         },
         "error_code": {
           "type": "string",
           "enum": [
+            "CHECKOUT_SERVICE_REQUIRED",
             "COMPONENT_NOT_REGISTERED",
             "DOCUMENTATION_COMPONENT_FOREIGN",
             "INVALID_INPUT",
             "RESERVED_FIELD",
             "SCOPE_LATCHED"
           ],
-          "definition": "400 COMPONENT_NOT_REGISTERED (an id is not a live component), 400 DOCUMENTATION_COMPONENT_FOREIGN (a documentation component of another project), 400 INVALID_INPUT (components is not a list of ids): these three only in enforce. 400 RESERVED_FIELD (one of the four scope fields, in every mode). 409 SCOPE_LATCHED (see tracker.task scope_latch)."
+          "definition": "400 COMPONENT_NOT_REGISTERED (an id is not a live component), 400 DOCUMENTATION_COMPONENT_FOREIGN (a documentation component of another project), 400 INVALID_INPUT (components is not a list of ids): these three only in enforce. 400 RESERVED_FIELD (one of the four scope fields, in every mode). 409 SCOPE_LATCHED (see tracker.task scope_latch). 403 CHECKOUT_SERVICE_REQUIRED (in every mode, ENC-TSK-U28-0I): the status of a task set by anyone but the checkout service, or the action close or reopen on a task without a signed-in person; a person's user_initiated advance stays."
         },
         "internal_caller": {
           "type": "string",
           "enum": [
             "checkout_service"
           ],
-          "definition": "Top-level key enceladus_internal_caller of the event of a direct Lambda invoke. It names the checkout service as the caller for the four scope fields and for a latched task. API Gateway builds the event of an HTTP request, so its caller can never set a top-level key; the same name in a header, body or query counts for nothing, and so does the shared internal key."
+          "definition": "Top-level key enceladus_internal_caller of the event of a direct Lambda invoke. It names the checkout service as the caller for the four scope fields, for a latched task and for the status of a task. API Gateway builds the event of an HTTP request, so its caller can never set a top-level key; the same name in a header, body or query counts for nothing, and so does the shared internal key."
         },
         "COMPONENTS_TABLE": {
           "type": "string",
@@ -11758,7 +11771,7 @@
             "merged-main",
             "closed"
           ],
-          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned. closed checks documentation components under the mode of ownership-mode#*."
+          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned, and a merge that changes no file fails no component (ENC-TSK-U28-0H). closed checks documentation components under the mode of ownership-mode#*."
         },
         "error_code": {
           "type": "string",
@@ -11773,19 +11786,19 @@
             "SCOPE_CHANGE_SET_UNAVAILABLE",
             "DOCUMENTATION_COMPONENT_FOREIGN"
           ],
-          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
+          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files; never for a merge without files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
         },
         "checkout_answer": {
           "type": "object",
-          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], and in enforce not_stored (scope fields the tracker did not take)."
+          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], in enforce not_stored (scope fields the tracker did not take), and exempt_until when the task is exempt (then mode is observe)."
         },
         "advance_answer": {
           "type": "object",
-          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, and in enforce not_stored."
+          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, in enforce not_stored, and exempt_until when the task is exempt (then mode is observe)."
         },
         "pr_gate": {
           "type": "object",
-          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message. The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
+          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message, and exempt_until when the task is exempt (then mode is observe). The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
         },
         "SCOPE_REGISTRY_TABLE": {
           "type": "string",
@@ -11793,7 +11806,11 @@
         },
         "log_line": {
           "type": "string",
-          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names; exempt_until= at the end when the task is exempt. A check that could not run logs [SCOPE] error=."
+        },
+        "status_write": {
+          "type": "rule",
+          "definition": "The status of a task reaches the tracker by direct Lambda invoke only (ENC-TSK-U28-0I). When that invoke is not available and the one retry over HTTP is refused with CHECKOUT_SERVICE_REQUIRED, the answer is a retryable 503: the status was not changed, and the same request can be sent again."
         }
       }
     },
@@ -13652,6 +13669,11 @@
       "version": "2026-12-26.85",
       "date": "2026-12-26",
       "summary": "ENC-TSK-T87-2A: the node reads of graph_query_api whose answer drops the embedding anyway (traversal and keyword node chunks, neighbors) ask the graph function to leave it out of the reply: the function's query op takes an optional omit_properties (a list of at most 8 property names, default none) and a node that had one carries omitted: [names]. No request, response or error shape of graphsearch changes (the answer never carried the embedding); with the field absent the function's reply is exactly what it was, an older function ignores the field and answers with the embedding as before. Both release orders are safe; graph_query_api goes first here (a merge releases it), the graph function follows by Graph Plane Deploy. Reads that use the vector (hybrid corroboration) never send it. The embeddings_for statement moves from the handler into the module constant _EMBEDDINGS_FOR_CYPHER (text unchanged). cost_class C0."
+    },
+    {
+      "version": "2026-12-30.89",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-U28-0E, U28-0H, U28-0I, U28-0J (ENC-PLN-116, ENC-ISS-A46), what the component scope check needs before a repository refuses. In every mode: the tracker takes the status of a task from the checkout service or from a signed-in person only, and close and reopen of a task from a signed-in person only (403 CHECKOUT_SERVICE_REQUIRED for the shared internal key, which passed while CHECKOUT_SERVICE_KEY is unset); the checkout service answers a retryable 503 when a status cannot be written because its direct invoke is unavailable. Only where a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. cost_class C0."
     }
   ]
 }

@@ -25,13 +25,14 @@ import re
 import sys
 import time
 import urllib.parse
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 try:  # vendored to the function root by .build_extras
-    from component_ownership import MANIFEST_RECORD_KIND, manifest_key
+    from component_ownership import MANIFEST_RECORD_KIND, exempt_until, manifest_key
 except ImportError:  # repo checkout: the one source lives beside coordination_api
     sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "coordination_api"))
-    from component_ownership import MANIFEST_RECORD_KIND, manifest_key
+    from component_ownership import MANIFEST_RECORD_KIND, exempt_until, manifest_key
 
 __all__ = [
     "SCOPE_MODE_KEY_PREFIX",
@@ -102,11 +103,15 @@ def _get_row(ddb: Any, table: str, key: str) -> Optional[Dict[str, Any]]:
     return {name: deserializer.deserialize(value) for name, value in item.items()}
 
 
-def load_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
+def load_mode(ddb: Any, table: str, repo: str, task_id: str = "", closed_at: Any = None,
+              now: Optional[datetime] = None) -> Dict[str, Any]:
     """``{repo, mode, stage, version}`` of one repository (or of NO_REPO). Never raises.
 
     A missing row, an unknown value or a read error is observe, stage A, version 0
     (R4.6: a deploy cannot start refusing by accident). Nothing is cached.
+
+    For a task that was in work when the repository started to refuse, the mode is observe,
+    with ``exempt_until``, the end of that exemption (R5.2).
     """
     default = {"repo": str(repo).lower(), "mode": _DEFAULT_MODE, "stage": _DEFAULT_STAGE, "version": 0}
     try:
@@ -116,7 +121,9 @@ def load_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
         if row.get("mode") not in MODES or row.get("stage") not in STAGES:
             logger.warning("[SCOPE] error=mode_row_unknown_value repo=%s", default["repo"])
             return default
-        return {**default, "mode": row["mode"], "stage": row["stage"], "version": int(row.get("version") or 0)}
+        found = {**default, "mode": row["mode"], "stage": row["stage"], "version": int(row.get("version") or 0)}
+        end = exempt_until(row, task_id, closed_at=closed_at, now=now)
+        return {**found, "mode": "observe", "exempt_until": end} if end else found
     except Exception as exc:  # noqa: BLE001 -- an unreadable row reads as observe
         logger.warning("[SCOPE] error=mode_unreadable repo=%s type=%s", default["repo"], type(exc).__name__)
         return default
