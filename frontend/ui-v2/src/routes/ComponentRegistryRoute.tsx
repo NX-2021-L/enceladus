@@ -19,6 +19,7 @@ import {
   type RegistrySegment, type SortField,
 } from './componentRegistry'
 import { RequiresIoQueue } from './RequiresIoQueue'
+import { ScopeCheckCard } from './ScopeCheckCard'
 import { ComponentActions, EdgeList, LifecycleTrack, RegisterComponent } from './ComponentActions'
 import './componentRegistry.css'
 import { RecordId } from '../components/RecordId'
@@ -97,6 +98,7 @@ export function ComponentRegistryRoute() {
         </Alert>
       )}
       <RequiresIoQueue />
+      <ScopeCheckCard />
       <input
         className="ev2-reg__search" type="search" value={q} aria-label="Search components"
         placeholder="Search by name, ID or project"

@@ -9655,6 +9655,8 @@ def _handle_components_list(event: Dict[str, Any]) -> Dict[str, Any]:
     proposal_status_filter = (params.get("proposal_status") or "").strip().lower()
     if kind_filter == "ownership":  # ENC-TSK-U25-0F
         return _ownership_api.ownership_read(_HOST, params)
+    if kind_filter == "scope":  # ENC-TSK-U28-0G
+        return _ownership_api.scope_settings_read(_HOST)
     if kind_filter == "proposal":
         # status filters the component 'status' attribute; for proposals it is proposal_status.
         status_filter = ""
