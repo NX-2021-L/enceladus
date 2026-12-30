@@ -6,8 +6,9 @@ checkout only when the current holder's agent session is server-verified
 TERMINAL: absent, already 'retired', or past the SCI TTL by idle-reference
 timestamp even though no sweep has run yet. A LIVE holder must still reject
 third-party recovery — this is a narrow recovery path, not a blanket
-force-release. Every successful third-party recovery writes an audit worklog
-naming the prior holder BEFORE the checkout clears.
+force-release. Every successful third-party recovery hands an audit line
+naming the prior holder to the tracker with the release (ENC-TSK-U28-0Q);
+tracker_mutation/test_release_audit_u28_0q.py shows that the line is stored.
 
 Covers:
   * _session_terminal_state: absent / retired / sci_ttl_elapsed / live.
@@ -194,13 +195,12 @@ class HandleReleaseRecoverTests(RecoveryBase):
         self.assertTrue(body["recovered"])
         self.assertEqual(body["prior_holder"], HOLDER)
         self.assertEqual(body["reason"], "retired")
-        # Audit worklog written naming the prior holder, BEFORE release.
-        log_task.assert_called_once()
-        audit_args, audit_kwargs = log_task.call_args
-        self.assertIn(HOLDER, audit_args[2])
-        self.assertIn("RECOVERY", audit_args[2])
-        self.assertEqual(audit_kwargs.get("provider"), CALLER)
-        release_task.assert_called_once_with("enceladus", "ENC-TSK-999", provider=CALLER)
+        # The audit line goes with the release: a log call of its own is refused while the ended session holds the task.
+        log_task.assert_not_called()
+        release_task.assert_called_once_with("enceladus", "ENC-TSK-999", provider=CALLER, audit=mock.ANY)
+        audit = release_task.call_args.kwargs["audit"]
+        for part in ("[RECOVERY] checkout.recover", HOLDER, "reason=retired", CALLER):
+            self.assertIn(part, audit)
 
     def test_absent_holder_session_recovery_succeeds(self):
         self._valid_caller()
@@ -386,7 +386,7 @@ class HandleReleaseTests(RecoveryBase):
             self.assertIn("Nothing was changed", body["error"])
         self.assertEqual(self.writes(), [])
 
-    def test_an_ended_holders_task_is_released_with_the_audit_line_first(self):
+    def test_an_ended_holders_task_is_released_with_the_audit_line(self):
         old = _iso(datetime.now(timezone.utc) - timedelta(days=2))
         for reason in ("absent", "retired", "sci_ttl_elapsed"):
             if reason == "retired":
@@ -398,11 +398,11 @@ class HandleReleaseTests(RecoveryBase):
                 status, body = self.release({"provider": provider, "sci": VALID_SCI})
                 self.assertEqual((status, body["released"], body["recovered"], body["prior_holder"], body["reason"]),
                                  (200, True, True, HOLDER, reason), body)
-                log, release = self.writes()
-                self.assertEqual((log[:2], log[2]["provider"]), (("POST", "log"), CALLER))
+                (release,) = self.writes()
+                self.assertEqual((release[:2], sorted(release[2]), release[2]["provider"]),
+                                 (("DELETE", "checkout"), ["provider", "release_audit"], CALLER))
                 self.assertIn(f"checkout.release (ENC-TSK-O37/ENC-ISS-597): prior holder '{HOLDER}'",
-                              log[2]["description"])
-                self.assertEqual(release, ("DELETE", "checkout", {"provider": CALLER}))
+                              release[2]["release_audit"])
 
     def test_a_holder_that_cannot_be_read_has_not_ended(self):
         """A throttled read is no proof: neither route lifts the checkout, and the caller may try again."""
