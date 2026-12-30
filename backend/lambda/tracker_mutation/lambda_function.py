@@ -7762,6 +7762,15 @@ def _handle_update_field(
                 "timestamp": _ser_s(now), "status": _ser_s("worklog"),
                 "description": _ser_s(release_note),
             }}
+            entries = [history_entry]
+            # ENC-TSK-U28-0Q: who lifted the checkout of an ended session, and why. Only the checkout service has
+            # checked that; from any other caller the text is ignored.
+            audit = body.get("release_audit")
+            if record_type == "task" and isinstance(audit, str) and audit.strip() and _is_checkout_service_writer(event):
+                entries.insert(0, {"M": {
+                    "timestamp": _ser_s(now), "status": _ser_s("worklog"),
+                    "description": _ser_s(audit.strip()[:1000]),
+                }})
             ddb.update_item(
                 TableName=DYNAMODB_TABLE, Key=key,
                 UpdateExpression=(
@@ -7778,7 +7787,7 @@ def _handle_update_field(
                     ":now": _ser_s(now), ":note": _ser_s(release_note),
                     ":wsrc": _build_write_source(body),
                     ":zero": {"N": "0"}, ":one": {"N": "1"},
-                    ":hentry": {"L": [history_entry]}, ":empty_l": {"L": []},
+                    ":hentry": {"L": entries}, ":empty_l": {"L": []},
                 },
             )
             return _response(200, {

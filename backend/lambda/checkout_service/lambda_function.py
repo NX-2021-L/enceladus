@@ -1057,15 +1057,18 @@ def _checkout_task(project_id: str, task_id: str, provider: str) -> Tuple[int, d
 
 
 def _release_task(
-    project_id: str, task_id: str, provider: Optional[str] = None
+    project_id: str, task_id: str, provider: Optional[str] = None, audit: Optional[str] = None
 ) -> Tuple[int, dict]:
     """DELETE .../checkout. ``provider`` (ENC-TSK-O37) is optional and, when
     given, is forwarded so tracker_mutation's release path attributes
     checked_in_by to the ACTING caller rather than falling back to the prior
     holder's active_agent_session_id — needed for an accurate audit trail on
     third-party stale-holder recovery. Omitted, this preserves the pre-O37
-    self-release payload exactly (empty body)."""
+    self-release payload exactly (empty body). ``audit`` (ENC-TSK-U28-0Q) is
+    a history line that the tracker writes in the same update."""
     payload: dict = {"provider": provider} if provider else {}
+    if audit:
+        payload["release_audit"] = audit
     return _tracker_request("DELETE", f"/{project_id}/task/{task_id}/checkout", payload)
 
 
@@ -2406,19 +2409,19 @@ def _claimed_session(sci: Any) -> Tuple[str, Optional[dict]]:
 
 
 def _clear_checkout_of(
-    project_id: str, task_id: str, holder: str, reason: str, caller: str, action: str, governance_hash: Any,
+    project_id: str, task_id: str, holder: str, reason: str, caller: str, action: str,
 ) -> Optional[dict]:
     """Release a task for ``caller`` that ``holder`` can no longer release. Returns the refusal, or None.
 
-    The audit worklog is written BEFORE the checkout clears, so the record's history always carries the evidence
-    even if the release fails and must be retried."""
+    ENC-TSK-U28-0Q: the audit line travels with the release, and the tracker writes both in one update. A log call
+    of its own cannot carry it: until the release the ended session still holds the task, and the tracker refuses
+    a line from anyone but the holder."""
     audit_note = (
         f"[RECOVERY] {action} (ENC-TSK-O37/ENC-ISS-597): prior holder "
         f"'{holder}' verified TERMINAL (reason={reason}); checkout cleared by "
         f"'{caller}'."
     )
-    _log_task(project_id, task_id, audit_note, provider=caller, governance_hash=governance_hash)
-    rel_status, rel_result = _release_task(project_id, task_id, provider=caller)
+    rel_status, rel_result = _release_task(project_id, task_id, provider=caller, audit=audit_note)
     if rel_status not in (200, 201):
         return _error(
             rel_status,
@@ -2469,7 +2472,7 @@ def _handle_release(project_id: str, task_id: str, body: dict, *, signed_in: boo
                     details={"holder": holder, "holder_state": reason},
                 )
             refused = _clear_checkout_of(
-                project_id, task_id, holder, reason, caller, "checkout.release", body.get("governance_hash"))
+                project_id, task_id, holder, reason, caller, "checkout.release")
             return refused or _response(200, {
                 "success": True, "task_id": task_id, "released": True, "recovered": True,
                 "prior_holder": holder, "reason": reason,
@@ -2492,8 +2495,9 @@ def _handle_release_recover(project_id: str, task_id: str, body: dict) -> dict:
     idle-reference timestamp is already past the SCI TTL even though no sweep
     has run yet. A LIVE holder's checkout is never touched by a third party —
     this is a narrow recovery path, not a blanket force-release. Every
-    successful third-party recovery writes an audit worklog on the task naming
-    the prior holder and the terminality evidence BEFORE the checkout clears.
+    successful third-party recovery writes an audit line on the task naming the
+    prior holder and the terminality evidence, in the update that clears the
+    checkout (ENC-TSK-U28-0Q).
 
     Body: {"provider": "<caller's own ENC-SES id>", "sci": "<caller's SCI>",
     "governance_hash": "<optional>"}.
@@ -2578,7 +2582,7 @@ def _handle_release_recover(project_id: str, task_id: str, body: dict) -> dict:
         )
 
     refused = _clear_checkout_of(
-        project_id, task_id, holder, reason, caller, "checkout.recover", body.get("governance_hash"))
+        project_id, task_id, holder, reason, caller, "checkout.recover")
     if refused:
         return refused
     return _response(200, {
