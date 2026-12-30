@@ -23,13 +23,15 @@ import os
 import re
 import urllib.parse
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from component_ownership import (
     COMPANION_RECORD_KIND,
     MANIFEST_RECORD_KIND,
+    WORK_STATUSES,
     companion_key,
     compile_manifest,
+    exemption_end,
     manifest_key,
     validate_companion_entries,
 )
@@ -54,6 +56,8 @@ __all__ = [
     "load_scope_mode",
     "scope_mode_transact_items",
     "load_scope_settings",
+    "starts_to_refuse",
+    "tasks_in_work",
 ]
 
 logger = logging.getLogger()
@@ -66,6 +70,8 @@ SCOPE_MODE_ALL = "*"
 SCOPE_MODES = ("off", "observe", "enforce")
 SCOPE_STAGES = ("A", "B")
 _DEFAULT_MODE, _DEFAULT_STAGE = "observe", "A"
+#: On a row that refuses: the tasks that finish without refusal, since when, and until when (R5.2).
+_EXEMPTION_FIELDS = ("exempt_tasks", "enforce_since", "exempt_until")
 
 #: transport(path) -> (status, parsed JSON body) for a GitHub REST GET.
 Transport = Callable[[str], Tuple[int, Any]]
@@ -249,7 +255,10 @@ def scope_mode_of(row: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         version = int(row.get("version") or 0)
     except (TypeError, ValueError):
         return default
-    return {"mode": row["mode"], "stage": row["stage"], "version": version}
+    found = {"mode": row["mode"], "stage": row["stage"], "version": version}
+    if row["mode"] == "enforce" and row.get("exempt_until"):  # R5.2: how many tasks finish without refusal
+        found.update({"exempt_tasks": len(row.get("exempt_tasks") or []), "exempt_until": row["exempt_until"]})
+    return found
 
 
 def read_scope_mode(ddb: Any, table: str, repo: str) -> Dict[str, Any]:
@@ -305,6 +314,36 @@ def load_scope_settings(ddb: Any, table: str) -> Dict[str, Dict[str, Any]]:
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
 
+def starts_to_refuse(before: Mapping[str, Any], mode: str) -> bool:
+    """Does this write make the repository refuse? Then the tasks in work are exempt (R5.2)."""
+    return mode == "enforce" and scope_mode_of(before)["mode"] != "enforce"
+
+
+def tasks_in_work(ddb: Any, tracker_table: str) -> List[str]:
+    """The id of every task between open and closed, of every project: a task may change a
+    repository that is not its project's. Raises on a read error.
+
+    The index holds id and status, so no task row is read. It follows the table by a moment: a
+    task checked out within that moment is not listed, and is judged like one that starts later.
+    """
+    found: List[str] = []
+    names = {f":s{i}": {"S": status} for i, status in enumerate(WORK_STATUSES)}
+    kwargs: Dict[str, Any] = {
+        "TableName": tracker_table, "IndexName": "type-updated-index",
+        "KeyConditionExpression": "record_type = :task",
+        "FilterExpression": f"#status IN ({', '.join(names)})",
+        "ProjectionExpression": "item_id",
+        "ExpressionAttributeNames": {"#status": "status"},
+        "ExpressionAttributeValues": {":task": {"S": "task"}, **names},
+    }
+    while True:
+        resp = ddb.query(**kwargs)
+        found.extend(str(item["item_id"]["S"]).upper() for item in resp.get("Items", []) if item.get("item_id"))
+        if not resp.get("LastEvaluatedKey"):
+            return sorted(set(found))
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+
 def scope_mode_transact_items(
     before: Mapping[str, Any],
     mode: str,
@@ -313,9 +352,14 @@ def scope_mode_transact_items(
     now: str,
     *,
     table: Optional[str] = None,
+    in_work: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """The put of one mode row. Empty when neither value changes. ``before`` is what
     ``read_scope_mode`` returned; ``mode`` and ``stage`` are already checked.
+
+    ``in_work`` is needed when the repository starts to refuse (``starts_to_refuse``): the
+    tasks that finish without refusal, for at most ``EXEMPT_DAYS`` days. A later write
+    that keeps enforce carries the list and its end over as they are; any other drops them.
 
     The caller compares ``expected_version`` with ``before['version']`` (412); the
     condition here covers a write that lands in between.
@@ -323,9 +367,17 @@ def scope_mode_transact_items(
     if (before.get("mode"), before.get("stage")) == (mode, stage):
         return []
     version = int(before.get("version") or 0)
+    exemption: Dict[str, Any] = {}
+    if starts_to_refuse(before, mode):
+        if in_work is None:
+            raise ValueError("the tasks in work are needed when a repository starts to refuse")
+        exemption = {"exempt_tasks": list(in_work), "enforce_since": now, "exempt_until": exemption_end(now)}
+    elif mode == "enforce":
+        exemption = {name: before[name] for name in _EXEMPTION_FIELDS if name in before}
     put: Dict[str, Any] = {
         "TableName": _table_name(table),
         "Item": _serialize({
+            **exemption,
             "component_id": scope_mode_key(before["repo"]),
             "record_kind": SCOPE_MODE_RECORD_KIND,
             "repo": before["repo"],

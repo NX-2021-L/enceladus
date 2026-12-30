@@ -155,6 +155,17 @@ def test_an_idle_component_is_listed_always_and_fails_only_with_tightness():
     assert "comp-tracker" in sv.refusal(tight, task_id="ENC-TSK-1", point="merged-main")["message"]
 
 
+@pytest.mark.parametrize("pinned", [["comp-checkout"], ["comp-checkout", "comp-tracker"], ["comp-unknown"]])
+def test_a_merge_without_a_changed_file_makes_no_component_idle(pinned):
+    """ENC-TSK-U28-0H: a sync of one branch into another changes no file."""
+    empty = judge(pinned, [], tightness=True)
+    assert (empty["result"], empty["codes"], empty["idle"]) == ("pass", [], sorted(pinned))
+    assert empty["files"] == 0
+    # one file, a companion included, is a change again
+    for path in ("backend/checkout/x.py", DICTIONARY, "nobody/owns.py"):
+        assert sv.SCOPE_COMPONENT_IDLE in judge(["comp-checkout", "comp-web"], [path], tightness=True)["codes"], path
+
+
 def test_a_component_that_owns_files_in_another_repository_is_not_idle():
     result = judge(["comp-checkout", "comp-web"], ["backend/checkout/x.py"], tightness=True,
                    elsewhere=["comp-web", "comp-not-pinned"])
@@ -226,6 +237,20 @@ def test_latch():
     }
 
 
+def assert_in_order(way, first):
+    """ENC-ISS-A46: the steps in the order that works. A checkout pins the list, so it is corrected before."""
+    at = [way.index(step) for step in (first, "tracker.set, field components", "release the task", "check it out again")]
+    assert at == sorted(at), way
+
+
+def test_every_way_out_through_the_components_names_the_steps_in_the_order_that_works():
+    idle = sv.refusal(judge(["comp-checkout", "comp-tracker"], ["backend/checkout/x.py"], tightness=True),
+                      task_id="T", point="merged-main")
+    assert_in_order(idle["details"]["ways_to_clear"][-1], "Take the components that own none of the changed files off the task.")
+    latched = sv.refusal({"codes": [sv.SCOPE_LATCHED], "latch": {}}, task_id="T", point="pr")
+    assert_in_order(latched["details"]["ways_to_clear"][-1], "Give the task the components that own the files.")
+
+
 def test_refusal_names_fifty_files_and_the_full_count_and_both_ways_out():
     paths = [f"backend/tracker/f{n:03d}.py" for n in range(73)] + [DICTIONARY]
     said = sv.refusal(judge(["comp-checkout"], paths), task_id="ENC-TSK-9", point="committed")
@@ -234,7 +259,7 @@ def test_refusal_names_fifty_files_and_the_full_count_and_both_ways_out():
     assert said["message"].count("(owned by comp-tracker)") == sv.MAX_NAMED_PATHS == 50
     assert f"Companion path(s) left out of the check: {DICTIONARY}." in said["message"]
     assert "Remove those files from the branch and push a new commit." in said["message"]
-    assert "Release the task and check it out again with the components that own the files: comp-tracker." in said["message"]
+    assert_in_order(said["details"]["ways_to_clear"][1], "add the components that own the files to the task: comp-tracker.")
     details = said["details"]
     assert len(details["outside_paths"]) == 50 and details["outside_count"] == 73
     assert details["owners_needed"] == ["comp-tracker"]

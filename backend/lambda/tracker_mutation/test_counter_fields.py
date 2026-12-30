@@ -65,7 +65,8 @@ def _mock_ddb_task(status="open", item_id="ENC-TSK-001", checkout_count=0,
 
 
 def _call_update_field(project_id, record_type, record_id, body):
-    return tracker_mutation._handle_update_field(project_id, record_type, record_id, body)
+    return tracker_mutation._handle_update_field(
+        project_id, record_type, record_id, body, event={"enceladus_internal_caller": "checkout_service"})
 
 
 def _captured_update_expression(mock_ddb):
@@ -250,7 +251,7 @@ class TestPwaCloseIncrementsClosedCount(unittest.TestCase):
                               }):
                 result = tracker_mutation._handle_pwa_action(
                     "enceladus", "task", "ENC-TSK-001",
-                    {"action": "close"}, "close",
+                    {"action": "close"}, "close", {"auth_mode": "cognito", "sub": "sub-io"},
                 )
         self.assertEqual(result.get("statusCode"), 200)
         expr = _captured_update_expression(mock_ddb)

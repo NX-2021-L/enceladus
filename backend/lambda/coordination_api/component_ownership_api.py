@@ -1314,6 +1314,7 @@ def scope_settings_read(host: Any) -> Dict[str, Any]:
             repos.append({
                 "repo": names.get(key, key), "mode": held["mode"], "stage": held["stage"],
                 "version": held["version"], "updated_at": held.get("updated_at"),
+                **{field: held[field] for field in ("exempt_tasks", "exempt_until") if field in held},
                 "companions": [{"path": e.get("path"), "rule": e.get("rule")} for e in held.get("companions", [])],
                 "companions_version": held.get("companions_version", 0),
             })
@@ -1391,11 +1392,24 @@ def write_companion_list(host: Any, event: Dict[str, Any], claims: Dict[str, Any
         return host._error(500, f"Failed to write the companion list: {exc}")
 
 
+def _tasks_in_work(host: Any, repo: str) -> List[str]:
+    """The tasks a repository that starts to refuse lets finish. Without the list the switch is
+    not made: it would refuse work that began under the old rule (R5.2)."""
+    try:
+        return store.tasks_in_work(host._get_ddb(), host.TRACKER_TABLE)
+    except Exception as exc:
+        logger.warning("[SCOPE] error=tasks in work unreadable for %s: %s", repo, type(exc).__name__)
+        raise Refused(503, "The tasks now in work could not be listed, so the scope mode was not changed. Try again.",
+                      reason="tasks_in_work_unreadable") from exc
+
+
 def write_scope_mode(host: Any, event: Dict[str, Any], claims: Dict[str, Any]) -> Dict[str, Any]:
     """PATCH /components/scope-mode (ENC-TSK-U27-0H/0K; contract DOC-BAB9E188BDBD section 6):
     io sets the mode and stage of one repository, or of ``*``, the checks without one.
 
     The same human-principal guard as component approval (R4.10); no agent action exists.
+    A repository that starts to refuse lets the tasks then in work finish without refusal,
+    for at most 14 days (R5.2, ENC-TSK-U28-0E).
     """
     denied = host._require_component_decider(claims)
     if denied:
@@ -1436,17 +1450,18 @@ def write_scope_mode(host: Any, event: Dict[str, Any], claims: Dict[str, Any]) -
                 raise Refused(412, "The scope mode changed; re-read it and retry.",
                               reason="scope_mode_changed", expected_version=expected,
                               version=current["version"])
+            in_work = _tasks_in_work(host, name) if store.starts_to_refuse(current, mode) else None
             items = store.scope_mode_transact_items(current, mode, stage, actor, now,
-                                                    table=host.COMPONENTS_TABLE)
+                                                    table=host.COMPONENTS_TABLE, in_work=in_work)
             stored = host._ddb_to_py(items[0]["Put"]["Item"]) if items else current
-            answer = {"success": True, "repo": name, "mode": mode, "stage": stage,
-                      "version": int(stored["version"]), "updated_at": stored.get("updated_at"),
-                      "updated_by": stored.get("updated_by")}
+            answer = {"success": True, "repo": name, **store.scope_mode_of(stored), "mode": mode, "stage": stage,
+                      "updated_at": stored.get("updated_at"), "updated_by": stored.get("updated_by")}
             return items, ["scope_mode"] * len(items), answer
 
         result = transact(host, build)
-        logger.info("[SCOPE] mode write repo=%s mode=%s stage=%s version=%s by=%s",
-                    name, mode, stage, result["version"], actor)
+        logger.info("[SCOPE] mode write repo=%s mode=%s stage=%s version=%s by=%s exempt=%s until=%s",
+                    name, mode, stage, result["version"], actor,
+                    result.get("exempt_tasks", "-"), result.get("exempt_until", "-"))
         return host._response(200, result)
     except Refused as refused:
         return refused.response(host)

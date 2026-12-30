@@ -131,7 +131,8 @@ def verdict(
     ``pinned``     the component ids pinned at checkout.
     ``paths``      every path of the change set, companion paths included.
     ``stage``      "B" also fails a path without an owner; anything else is stage A.
-    ``tightness``  (at merged-main) a pinned component that owns no changed path fails.
+    ``tightness``  (at merged-main) a pinned component that owns no changed path fails,
+                   unless the change set has no path at all.
     ``elsewhere``  ids of components that own changed paths in another repository of the
                    same task, for tightness only. At merged-main pass the union of the
                    ``owners`` keys of the task's stored evidence for other repositories.
@@ -171,7 +172,8 @@ def verdict(
         codes.append(SCOPE_OUTSIDE)
     if unowned_paths and stage == STAGE_B:
         codes.append(SCOPE_UNOWNED)
-    if tightness and set(idle) - set(excused):
+    # a merge without a changed file (a sync of one branch into another) has nothing for a component to own
+    if tightness and path_list and set(idle) - set(excused):
         codes.append(SCOPE_COMPONENT_IDLE)
 
     result: Dict[str, Any] = {
@@ -241,6 +243,11 @@ def latch(result: Mapping[str, Any], *, point: str, at: str) -> Dict[str, Any]:
     }
 
 
+#: The order that works: a checkout pins the task's ``components``, and that field stays open under a latch.
+_CORRECTION = ("Set its components (tracker.set, field components), release the task and check it out again, "
+               "which pins the new list.")
+
+
 def _named(items: List[str], total: int) -> str:
     text = ", ".join(items)
     return f"{text} (and {total - len(items)} more)" if total > len(items) else text
@@ -286,8 +293,8 @@ def refusal(result: Mapping[str, Any], *, task_id: str, point: str) -> Optional[
         ways.append("Remove those files from the branch and push a new commit.")
     if SCOPE_OUTSIDE in codes:
         ways.append(
-            "Release the task and check it out again with the components that own the files: "
-            f"{', '.join(owners_needed)}."
+            f"If the change is meant, add the components that own the files to the task: {', '.join(owners_needed)}. "
+            + _CORRECTION
         )
     if SCOPE_UNOWNED in codes:
         ways.append(
@@ -295,7 +302,7 @@ def refusal(result: Mapping[str, Any], *, task_id: str, point: str) -> Optional[
             "then check the task out again."
         )
     if SCOPE_COMPONENT_IDLE in codes:
-        ways.append("Release the task and check it out again without the components that own nothing.")
+        ways.append(f"Take the components that own none of the changed files off the task. {_CORRECTION}")
 
     if code == SCOPE_NO_CLAIMS:
         parts.append(
@@ -326,7 +333,7 @@ def refusal(result: Mapping[str, Any], *, task_id: str, point: str) -> Optional[
             f"({held.get('repo')} at {held.get('head')}, {', '.join(held.get('codes') or [])})."
         )
         ways.append("Remove the stray files, push a new commit and advance to committed with it.")
-        ways.append("Release the task and check it out again with the components that own the files.")
+        ways.append(f"Give the task the components that own the files. {_CORRECTION}")
 
     if companions:
         parts.append(

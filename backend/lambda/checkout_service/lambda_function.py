@@ -924,9 +924,25 @@ def _tracker_request(
         except _TrackerInvokeUnavailable as exc:
             logger.warning("Tracker direct invoke unavailable (%s); falling back to HTTP once: %s", exc.reason, exc.detail[:200])
             _wa_note_invoke_mode("direct_fallback", exc.reason)
-            return _tracker_request_http(method, path, payload)
+            return _tracker_request_unmarked(method, path, payload)
     _wa_note_invoke_mode("http")
-    return _tracker_request_http(method, path, payload)
+    return _tracker_request_unmarked(method, path, payload)
+
+
+def _tracker_request_unmarked(method: str, path: str, payload: Optional[dict]) -> Tuple[int, dict]:
+    """The call over HTTP, which cannot carry the mark of this service (see _build_tracker_event).
+
+    ENC-TSK-U28-0I: the tracker takes a task status from this service only, so without the mark (and without
+    CHECKOUT_SERVICE_KEY) it refuses that one write. Nothing is wrong with the caller's request then, and nothing
+    was written: say so, and that it can be sent again.
+    """
+    status, body = _tracker_request_http(method, path, payload)
+    refused = (body.get("error_envelope") or {}).get("code") if isinstance(body, dict) else None
+    if status == 403 and refused == "CHECKOUT_SERVICE_REQUIRED":
+        logger.warning("Tracker refused a status write over HTTP (%s): the direct invoke is the only way for it", path)
+        return 503, {"error": "The tracker could not be reached by direct call, the only way it takes a task status. "
+                              "The status was not changed. Try again in a moment."}
+    return status, body
 
 
 def _tracker_request_http(
