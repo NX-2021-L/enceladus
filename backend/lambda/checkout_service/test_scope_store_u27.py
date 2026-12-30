@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from urllib.parse import unquote
 
 import pytest
@@ -222,6 +223,19 @@ def test_an_unreadable_mode_row_reads_as_observe(error, caplog):
     assert ss.load_mode(FakeDdb(error=error), TABLE, REPO)["mode"] == "observe"
     assert "[SCOPE] error=mode_unreadable" in caplog.text
     assert ss.load_mode(None, TABLE, REPO)["mode"] == "observe"
+
+
+def test_a_task_in_work_at_the_switch_reads_observe_until_the_exemption_ends():
+    """BRD R5.2, ENC-TSK-U28-0E."""
+    since, end = datetime(2027, 1, 1, tzinfo=timezone.utc), datetime(2027, 1, 15, tzinfo=timezone.utc)
+    ddb = FakeDdb(mode_row(exempt_tasks=["ENC-TSK-1"], enforce_since="2027-01-01T00:00:00Z",
+                           exempt_until="2027-01-15T00:00:00Z"))
+    during = ss.load_mode(ddb, TABLE, REPO, "ENC-TSK-1", now=since)
+    assert during == {"repo": REPO, "mode": "observe", "stage": "B", "version": 4, "exempt_until": "2027-01-15T00:00:00Z"}
+    refuses = {"repo": REPO, "mode": "enforce", "stage": "B", "version": 4}
+    assert ss.load_mode(ddb, TABLE, REPO, "ENC-TSK-1", now=end) == refuses
+    assert ss.load_mode(ddb, TABLE, REPO, "ENC-TSK-1", "2027-01-02T00:00:00Z", since) == refuses  # closed since, and reopened
+    assert ss.load_mode(ddb, TABLE, REPO, "ENC-TSK-2", now=since) == ss.load_mode(ddb, TABLE, REPO) == refuses
 
 
 def test_the_off_mode_is_read():

@@ -6,8 +6,10 @@ Same harness as test_component_ownership_api.py: no network, no AWS.
 
 import json
 import unittest
+from datetime import datetime, timedelta
 from unittest import mock
 
+import component_ownership as rules
 from test_component_ownership_api import (
     AGENT, API, APP, HUMAN, KIT, L, Base, body_of, claims_of, code_of, component, event,
 )
@@ -15,6 +17,10 @@ from test_component_ownership_api import (
 store = API.store
 ROUTE = "/api/v1/coordination/components/scope-mode"
 APP_KEY = f"ownership-mode#{APP}"
+
+
+def moment(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
 class ScopeModeBase(Base):
@@ -124,6 +130,87 @@ class ModeRowTests(ScopeModeBase):
         self.assertEqual(resp["statusCode"], 403, resp["body"])
 
 
+class TasksInWorkTests(ScopeModeBase):
+    """BRD R5.2, ENC-TSK-U28-0E: a repository that starts to refuse lets the tasks then in work finish."""
+
+    IN_WORK = {"ENC-TSK-1": "in-progress", "ENC-TSK-2": "pr", "MOD-TSK-3": "deployed", "ENC-TSK-4": "coding-updates"}
+    NOT_IN_WORK = {"ENC-TSK-5": "open", "ENC-TSK-6": "closed", "ENC-TSK-7": "superseded"}
+
+    def setUp(self):
+        super().setUp()
+        for task_id, status in {**self.IN_WORK, **self.NOT_IN_WORK}.items():
+            self.task(task_id, status)
+        self.put(L.TRACKER_TABLE, {"project_id": "enceladus", "record_id": "issue#ENC-ISS-1", "item_id": "ENC-ISS-1",
+                                   "record_type": "issue", "status": "in-progress"})
+
+    def task(self, task_id, status):
+        self.put(L.TRACKER_TABLE, {"project_id": "p", "record_id": f"task#{task_id}", "item_id": task_id,
+                                   "record_type": "task", "status": status})
+
+    def test_the_switch_lists_them_and_the_end_is_fourteen_days_later(self):
+        with self.assertLogs(level="INFO") as logs:
+            out = body_of(self.write())
+        row = self.row(APP_KEY)
+        self.assertEqual(sorted(row["exempt_tasks"]), sorted(self.IN_WORK))
+        self.assertEqual(row["enforce_since"], row["updated_at"])
+        self.assertEqual(moment(row["exempt_until"]) - moment(row["enforce_since"]), timedelta(days=14))
+        self.assertEqual((out["exempt_tasks"], out["exempt_until"]), (4, row["exempt_until"]))
+        self.assertTrue(any("exempt=4" in m and row["exempt_until"] in m for m in logs.output))
+        # production has no read kind=scope yet (ENC-TSK-U28-0G): the ownership read shows the same two values
+        got = {repo: self.read(kind="ownership", repo=repo) for repo in (APP, KIT)}
+        mode = body_of(got[APP])["scope_mode"]
+        self.assertEqual((mode["exempt_tasks"], mode["exempt_until"]), (4, row["exempt_until"]))
+        self.assertNotIn("exempt_until", body_of(got[KIT])["scope_mode"])
+        self.assertNotIn("ENC-TSK-1", got[APP]["body"])  # the count, not the list
+
+    def test_a_later_write_adds_no_task_and_moves_no_end(self):
+        self.write()
+        before = self.row(APP_KEY)
+        self.task("ENC-TSK-8", "in-progress")
+        with mock.patch.object(self.ddb, "query", side_effect=AssertionError("not read again")):
+            self.assertEqual(self.write(stage="B", version=1)["statusCode"], 200)
+        after = self.row(APP_KEY)
+        self.assertEqual(after["stage"], "B")
+        for name in ("exempt_tasks", "enforce_since", "exempt_until"):
+            self.assertEqual(after[name], before[name], name)
+
+    def test_log_only_or_off_drops_the_list(self):
+        for version, mode in ((0, "observe"), (2, "off")):
+            self.write(version=version)
+            self.assertEqual(self.write(mode=mode, version=version + 1)["statusCode"], 200)
+            self.assertFalse({"exempt_tasks", "enforce_since", "exempt_until"} & set(self.row(APP_KEY)), mode)
+
+    def test_without_the_list_the_switch_is_not_made(self):
+        with mock.patch.object(self.ddb, "query", side_effect=RuntimeError("boom")), \
+                self.assertLogs(level="WARNING"):
+            resp = self.write()
+            self.assertEqual((resp["statusCode"], body_of(resp)["reason"]), (503, "tasks_in_work_unreadable"))
+            self.assertEqual(self.transactions, [])
+            self.assertIsNone(self.row(APP_KEY))
+            self.assertEqual(self.write(mode="off")["statusCode"], 200)  # what refuses nothing needs no list
+        with self.assertRaises(ValueError):
+            store.scope_mode_transact_items({"repo": APP, "mode": "observe", "stage": "A"}, "enforce", "A", "io",
+                                            "2026-12-30T00:00:00Z")
+
+    def test_who_is_exempt_and_until_when(self):
+        self.write()
+        row = self.row(APP_KEY)
+        since, end = moment(row["enforce_since"]), moment(row["exempt_until"])
+        day = timedelta(days=1)
+        for want, task_id, more in (
+            (True, "ENC-TSK-1", {}), (True, "enc-tsk-1", {}), (True, "ENC-TSK-1", {"now": end - day}),
+            (False, "ENC-TSK-1", {"now": end}), (False, "ENC-TSK-5", {}), (False, "", {}),
+            (True, "ENC-TSK-1", {"closed_at": (since - day).isoformat()}),  # closed and opened again before the switch
+            (False, "ENC-TSK-1", {"closed_at": since.isoformat()}), (False, "ENC-TSK-1", {"closed_at": "long ago"}),
+        ):
+            found = rules.exempt_until(row, task_id, **{"now": since + day, **more})
+            self.assertEqual(found, row["exempt_until"] if want else None, (task_id, more))
+        for broken in ({"mode": "observe"}, {"exempt_tasks": "ENC-TSK-1"}, {"exempt_until": None},
+                       {"enforce_since": "x"}, {"exempt_until": "2999-01-01"}):
+            self.assertIsNone(rules.exempt_until({**row, **broken}, "ENC-TSK-1", now=since + day), broken)
+        self.assertIsNone(rules.exempt_until(None, "ENC-TSK-1"))
+
+
 class ModeReadTests(ScopeModeBase):
     def ownership(self, repo=APP, **params):
         resp = self.read(kind="ownership", repo=repo, **params)
@@ -144,7 +231,8 @@ class ModeReadTests(ScopeModeBase):
         self.assertEqual(self.ownership()["scope_mode"], {"mode": "observe", "stage": "A", "version": 0})
         self.write(stage="B")
         whole = self.ownership(repo="ACME/APP")
-        self.assertEqual(whole["scope_mode"], {"mode": "enforce", "stage": "B", "version": 1})
+        self.assertEqual(whole["scope_mode"], {"mode": "enforce", "stage": "B", "version": 1, "exempt_tasks": 0,
+                                               "exempt_until": self.row(APP_KEY)["exempt_until"]})
         owners = self.ownership(paths=json.dumps(["api/x.py"]))
         self.assertEqual(owners["scope_mode"], whole["scope_mode"])
         self.assertEqual(owners["owners"][0]["component_id"], "comp-api")  # every earlier field stays

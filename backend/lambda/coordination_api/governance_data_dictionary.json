@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-30.90",
-  "updated_at": "2026-12-30T20:46:00Z",
-  "last_change_summary": "ENC-TSK-U28-0K (ENC-TSK-U28-0I, ENC-PLN-116), production 1 of 2: in every scope mode the tracker takes the status of a task from the checkout service or from a signed-in person only, and close and reopen of a task from a signed-in person only (403 CHECKOUT_SERVICE_REQUIRED for the shared internal key, which passed while CHECKOUT_SERVICE_KEY is unset). The checkout service answers a retryable 503 when a status cannot be written because its direct invoke is unavailable. No field is removed or renamed. cost_class C0.",
+  "version": "2026-12-30.91",
+  "updated_at": "2026-12-30T20:50:00Z",
+  "last_change_summary": "ENC-TSK-U28-0L (ENC-TSK-U28-0E, U28-0H, U28-0J, ENC-ISS-A46, ENC-PLN-116), production 2 of 2, what the component scope check needs before a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. cost_class C0.",
   "owners": [
     "enceladus-platform"
   ],
@@ -606,7 +606,7 @@
         },
         "scope_latch": {
           "type": "object",
-          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service; checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
+          "definition": "Set when a verdict failed in enforce: repo, head, point, codes, manifest_hash, set_at. Absent, null or empty is no latch. While it is set and the repository is still in enforce, tracker.set answers 409 SCOPE_LATCHED to anyone but the checkout service, for every field but components, whose correction is a way out and does not clear the latch (ENC-TSK-U28-0J); checkout, release and worklog stay open. A passing commit or a new checkout clears it (ENC-TSK-U27-0G). Written by the checkout service only; anyone else gets 400 RESERVED_FIELD, at tracker.create too (contract DOC-BAB9E188BDBD section 7)."
         },
         "scope_corrections": {
           "type": "integer",
@@ -11657,11 +11657,11 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version, and in enforce exempt_tasks (a number) and exempt_until}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
         },
         "scope_mode": {
           "type": "object",
-          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
+          "definition": "Row ownership-mode#{owner/repo in lower case}, or ownership-mode#* for checks that have no repository (tracker.create, tracker.set, the close), record_kind scope_mode (ENC-TSK-U27-0H): whether the scope check of that repository refuses. Fields: repo; mode; stage; version; updated_at; updated_by; and while the mode is enforce exempt_tasks, enforce_since, exempt_until. No row, an unknown value or a failed read is mode observe, stage A, version 0. Written only by PATCH /api/v1/coordination/components/scope-mode with the human decider guard; no agent action writes it.",
           "properties": {
             "mode": {
               "type": "enum",
@@ -11679,12 +11679,24 @@
                 "B"
               ],
               "definition": "A (the default): a changed file that no component owns is reported and passes. B: it fails (SCOPE_UNOWNED)."
+            },
+            "exempt_tasks": {
+              "type": "array",
+              "definition": "Ids of the tasks that were in work (any status between open and closed, of every project) when this row began to refuse. Such a task is judged as in observe (BRD R5.2, ENC-TSK-U28-0E). Written once, by the write that takes the row to enforce; no later write adds an id; a write to observe or off drops it. A task stops being exempt at exempt_until, or once it was closed after enforce_since. Reads give the count, not the ids."
+            },
+            "enforce_since": {
+              "type": "string",
+              "definition": "When the row began to refuse (ISO 8601, UTC)."
+            },
+            "exempt_until": {
+              "type": "string",
+              "definition": "The end of the exemption: 14 days after enforce_since. A change of stage keeps it."
             }
           }
         },
         "scope_mode_route": {
           "type": "string",
-          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given."
+          "definition": "PATCH /api/v1/coordination/components/scope-mode. Body: repo (owner/repo or *), mode, stage, expected_version (or If-Match). A write that changes nothing writes no row. The write that takes a row to enforce stores the tasks then in work as exempt, and its answer gives exempt_tasks (their number) and exempt_until. Refusals: 403 COMPONENT_DECIDER_REQUIRED; 400 SCOPE_MODE_INVALID (mode or stage is not an allowed value); 422 CLAIM_REPO_UNKNOWN; 412 reason scope_mode_changed (another version is stored); 428 when no version is given; 503 reason tasks_in_work_unreadable (the tasks in work could not be listed, so the row was not changed)."
         }
       }
     },
@@ -11693,7 +11705,7 @@
       "fields": {
         "components_check": {
           "type": "rule",
-          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
+          "definition": "At tracker.create and tracker.set of components on a task, under the mode of ownership-mode#*: every id is a live component (not proposed, rejected or archived), and a documentation component belongs to the project of the task. observe logs one [SCOPE] line and accepts, and so does enforce for a task that is exempt under that row; an escalation apply only logs. The stored value is a list: a JSON string or one id sent to tracker.set is converted, as create does."
         },
         "error_code": {
           "type": "string",
@@ -11734,7 +11746,7 @@
             "merged-main",
             "closed"
           ],
-          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned. closed checks documentation components under the mode of ownership-mode#*."
+          "definition": "Where the check runs, as named in the [SCOPE] log line and in a latch. checkout.task pins the components for a caller with a valid session claim. github.commit.create and committed compare the changed files with the pinned components, a desk commit before anything is written to GitHub. github.pr: the pull request verbs are closed while the task is latched. pr-commit-gate answers the workflow. merged-main judges the merged pull request, from the first parent of its merge commit, and also fails a pinned component that owns none of the changed files; a file on the companion list counts as owned, and a merge that changes no file fails no component (ENC-TSK-U28-0H). closed checks documentation components under the mode of ownership-mode#*."
         },
         "error_code": {
           "type": "string",
@@ -11749,19 +11761,19 @@
             "SCOPE_CHANGE_SET_UNAVAILABLE",
             "DOCUMENTATION_COMPONENT_FOREIGN"
           ],
-          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
+          "definition": "Refusals in enforce, and the codes of a would-be refusal in observe. 409: SCOPE_OUTSIDE (a file another component owns), SCOPE_UNOWNED (a file nobody owns, stage B only), SCOPE_COMPONENT_IDLE (a pinned component owns none of the merged files; never for a merge without files), SCOPE_NO_CLAIMS (no pinned component has a claim), SCOPE_NOT_PINNED (the task has no pin, or it could not be stored), SCOPE_LATCHED (an earlier verdict failed and nothing has cleared it), DOCUMENTATION_COMPONENT_FOREIGN (at the close; details.components has component_id and project_id). 403: SCOPE_CLAIM_REQUIRED (no valid session claim of the holder). 503: SCOPE_CHANGE_SET_UNAVAILABLE (the changed files or the ownership could not be read; not judged is never a pass). Details name the files, their owners and ways_to_clear."
         },
         "checkout_answer": {
           "type": "object",
-          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], and in enforce not_stored (scope fields the tracker did not take)."
+          "definition": "The scope key of checkout.task: mode, stage, repo, components [{component_id, claims}], in enforce not_stored (scope fields the tracker did not take), and exempt_until when the task is exempt (then mode is observe)."
         },
         "advance_answer": {
           "type": "object",
-          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, and in enforce not_stored."
+          "definition": "The scope key of checkout.advance at committed and merged-main: mode, stage, repo, point, result (pass, fail, none, unavailable), would_refuse, codes, files, companions, outside, unowned, owners, idle, reason, up to 50 outside_paths, ways_to_clear, in enforce not_stored, and exempt_until when the task is exempt (then mode is observe)."
         },
         "pr_gate": {
           "type": "object",
-          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message. The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
+          "definition": "The scope key of GET /validate/commit-complete/{cci} when the query names repo and head (base is optional): mode, stage, result, codes, detail (at most 500 paths of each kind), would_refuse, message, and exempt_until when the task is exempt (then mode is observe). The workflow pr-commit-gate.yml sends that query from ENC-TSK-U27-0F on, and then fails the pull request only when would_refuse is true and mode is enforce; otherwise it prints a notice. The status code and the other fields stay as they are."
         },
         "SCOPE_REGISTRY_TABLE": {
           "type": "string",
@@ -11769,7 +11781,7 @@
         },
         "log_line": {
           "type": "string",
-          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names. A check that could not run logs [SCOPE] error=."
+          "definition": "[SCOPE] point= mode= stage= repo= task= result= would_refuse= codes= files= outside= unowned=, one line per check, without file names; exempt_until= at the end when the task is exempt. A check that could not run logs [SCOPE] error=."
         },
         "status_write": {
           "type": "rule",
@@ -13342,6 +13354,11 @@
       "version": "2026-12-30.90",
       "date": "2026-12-30",
       "summary": "ENC-TSK-U28-0K (ENC-TSK-U28-0I, ENC-PLN-116), production 1 of 2: in every scope mode the tracker takes the status of a task from the checkout service or from a signed-in person only, and close and reopen of a task from a signed-in person only (403 CHECKOUT_SERVICE_REQUIRED for the shared internal key, which passed while CHECKOUT_SERVICE_KEY is unset). The checkout service answers a retryable 503 when a status cannot be written because its direct invoke is unavailable. No field is removed or renamed. cost_class C0."
+    },
+    {
+      "version": "2026-12-30.91",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-U28-0L (ENC-TSK-U28-0E, U28-0H, U28-0J, ENC-ISS-A46, ENC-PLN-116), production 2 of 2, what the component scope check needs before a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. cost_class C0."
     }
   ]
 }

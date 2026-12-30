@@ -362,6 +362,18 @@ def test_at7_a_new_checkout_with_the_owner_clears_the_latch_and_applies_the_owne
     assert w.committed(head)[0] == 200
 
 
+def test_the_components_are_corrected_while_the_latch_holds_and_the_next_checkout_pins_them(world):
+    """ENC-ISS-A46, ENC-TSK-U28-0J: the steps the refusal names, in its order."""
+    w, head = latched(world)
+    w.task["components"] = ["comp-a", "comp-b"]  # tracker.set, by the session that holds the task
+    assert envelope(w.advance("pr"))[1] == "SCOPE_LATCHED" and w.task["checkout_components"] == ["comp-a"]
+    assert w.release()[0] == 200 and w.task["scope_latch"]
+    assert w.checkout()[0] == 200
+    assert w.task["scope_latch"] is None and w.task["scope_corrections"] == 1
+    assert w.task["checkout_components"] == ["comp-a", "comp-b"]
+    assert w.advance("coding-complete")[0] == 200 and w.committed(head)[0] == 200
+
+
 def test_a_latched_task_takes_no_other_step(world):
     w, head = latched(world)
     seen = len(w.calls)
@@ -462,6 +474,106 @@ def test_a_pinned_component_that_owns_no_changed_file_is_refused(world):
     w.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
     w.task["status"] = "pr"
     assert w.checkout("comp-a")[0] == 200 and w.task["scope_latch"] is None
+
+
+def in_step(w):
+    """A branch of its own commits whose files are those of the branch it is merged into: what a sync merges."""
+    ours = w.push({"a/one.py": "a2"})
+    w.tip = w.hub.change(w.tip, {"a/one.py": "a2"}, "v4/main")  # the same change came in another way
+    return w.hub.commit(w.hub.files_of(w.tip), (w.tip, ours), branch=BRANCH)
+
+
+@pytest.mark.parametrize("pinned", [("comp-a",), ("comp-a", "comp-b", "comp-docs")], ids=["one", "several"])
+@pytest.mark.parametrize("make", [in_step, lambda w: w.push({})], ids=["sync", "empty commit"])
+def test_a_merge_that_changes_no_file_passes(world, caplog, make, pinned):
+    """ENC-TSK-U28-0H: ENC-TSK-U05-0O and U05-0P merged two such pull requests; under refusal they could not go on."""
+    caplog.set_level(logging.INFO)
+    w = world("enforce", "B").ready(*pinned)
+    assert w.committed(make(w))[0] == 200 and w.advance("pr")[0] == 200
+    w.merge(7)
+    status, body = w.merged_main(7)
+    assert status == 200 and w.task["status"] == "merged-main" and w.task.get("scope_latch") is None
+    assert (body["scope"]["result"], body["scope"]["codes"], body["scope"]["files"]) == ("pass", [], 0)
+    stored = w.task["scope_evidence"][f"{REPO}|merged-main"]
+    assert (stored["result"], stored["files"], stored["pinned"]) == ("pass", 0, sorted(pinned))
+    assert "point=merged-main" in scope_lines(caplog)[-1] and "result=pass would_refuse=false" in scope_lines(caplog)[-1]
+
+
+def test_one_changed_file_is_enough_to_ask_what_every_component_owns(world):
+    w = world("enforce").ready("comp-a", "comp-b")
+    in_step(w)
+    assert w.committed(w.push({"a/two.py": "n"}))[0] == 200 and w.advance("pr")[0] == 200
+    w.merge(7)
+    _, code, env = envelope(w.merged_main(7))
+    assert code == "SCOPE_COMPONENT_IDLE" and env["details"]["idle"] == ["comp-b"]
+
+
+def test_a_pull_request_whose_change_cannot_be_told_is_not_an_empty_one(world):
+    """Both bases hold the head already and its last commit changes nothing: what the others changed was not read."""
+    w = world("enforce").ready("comp-a", "comp-b")
+    w.push({"a/one.py": "a2"})
+    head = w.push({})
+    assert w.committed(head)[0] == 200 and w.advance("pr")[0] == 200
+    w.hub.refs["v4/main"] = head  # the head is on the branch before GitHub calls the pull request merged
+    w.merge(7, head=head)
+    status, code, env = envelope(w.merged_main(7))
+    assert (status, code, env["details"]["reason"]) == (503, "SCOPE_CHANGE_SET_UNAVAILABLE", "pull:head_in_base")
+    assert w.task["status"] == "pr" and not w.task.get("scope_latch")
+
+
+# ---------------------------------------------------------------------------
+# Tasks in work when the repository started to refuse (R5.2, ENC-TSK-U28-0E)
+# ---------------------------------------------------------------------------
+
+
+def moment(days):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + days * 86400))
+
+
+def exemption(*tasks, since=-1, end=13):
+    return {"exempt_tasks": list(tasks), "enforce_since": moment(since), "exempt_until": moment(end)}
+
+
+def test_a_task_in_work_at_the_switch_finishes_as_under_log_only(world, caplog):
+    caplog.set_level(logging.INFO)
+    given = exemption(TASK)
+    end = given["exempt_until"]
+    w = world()
+    for repo in (REPO, scope_store.NO_REPO):
+        w.mode("enforce", "A", repo, **given)
+    status, body = w.checkout("comp-a", "comp-b", "comp-their-docs")
+    assert status == 200 and (body["scope"]["mode"], body["scope"]["exempt_until"]) == ("observe", end)
+    assert w.advance("coding-complete")[0] == 200
+    status, body = w.committed(w.push({"a/one.py": "a2", "docs/d.md": "stray"}))
+    assert status == 200 and body["scope"]["would_refuse"] is True and body["scope"]["exempt_until"] == end
+    assert gate(w)["exempt_until"] == end and gate(w)["mode"] == "observe"
+    assert w.advance("pr")[0] == 200
+    w.merge(7)
+    assert w.merged_main(7)[0] == 200 and not w.task.get("scope_latch")
+    w.task["status"] = "deploy-success"
+    assert w.close()[0] == 200
+    lines = scope_lines(caplog)
+    assert {re.search(r"point=(\S+)", line)[1] for line in lines} == {
+        sg.CHECKOUT, sg.COMMITTED, sg.PR_GATE, sg.MERGED, sg.CLOSED}
+    assert all("mode=observe" in line and f"exempt_until={end}" in line for line in lines)
+
+
+@pytest.mark.parametrize("given", [
+    exemption("PRJ-TSK-2"), exemption(TASK, since=-15, end=-1), {}, {"exempt_tasks": [TASK]},
+], ids=["another task", "ended", "no list", "no end"])
+def test_every_other_task_is_refused(world, given):
+    w = world()
+    w.mode("enforce", **given)
+    w.ready()
+    status, code, env = envelope(w.committed(w.push({"b/two.py": "stray"})))
+    assert (status, code) == (409, "SCOPE_OUTSIDE") and "exempt_until" not in env["details"]
+
+
+def test_a_task_closed_after_the_switch_and_opened_again_is_a_new_one(world):
+    w = world(closed_at=moment(0))
+    w.mode("enforce", **exemption(TASK))
+    w.ready()
+    assert envelope(w.committed(w.push({"b/two.py": "stray"})))[1] == "SCOPE_OUTSIDE"
 
 
 @pytest.mark.parametrize("how", ["merge", "squash"])

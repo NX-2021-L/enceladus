@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 os.environ.setdefault("AWS_DEFAULT_REGION", "us-west-2")
@@ -60,10 +61,10 @@ class FakeDDB:
         row.update(over)
         self.components[cid] = typed(row)
 
-    def mode(self, repo, mode):
+    def mode(self, repo, mode, **over):
         key = scope.mode_key(repo)
         self.components[key] = typed({"component_id": key, "record_kind": "scope_mode",
-                                      "repo": repo, "mode": mode, "stage": "A", "version": 1})
+                                      "repo": repo, "mode": mode, "stage": "A", "version": 1, **over})
 
     def task(self, record_id=TASK, **over):
         row = {"project_id": "enceladus", "record_id": f"task#{record_id}", "item_id": record_id,
@@ -407,6 +408,9 @@ class Latched(Base):
 
     def setUp(self):
         super().setUp()
+        self.setUp_task()
+
+    def setUp_task(self):
         self.ddb.task(scope_latch=self.LATCH, active_agent_session=True,
                       active_agent_session_id="codex")
 
@@ -414,13 +418,58 @@ class Latched(Base):
         self.ddb.mode(REPO, "enforce")
         for evt, claims in ((MCP, INTERNAL), (SHARED_KEY_HTTP, INTERNAL), (event("Mozilla/5.0"), HUMAN),
                             *((forged, INTERNAL) for forged in FORGED)):
-            for field, value in (("priority", "P1"), ("components", ["comp-api"]), ("title", "x")):
+            for field, value in (("priority", "P1"), ("transition_type", "code_only"), ("title", "x"),
+                                 ("components_note", "x"), ("status", "pr")):
                 response = self.set(field, value, evt=evt, claims=claims)
                 self.assertEqual((response["statusCode"], code_of(response)), (409, "SCOPE_LATCHED"), field)
         self.assertEqual(self.ddb.updates, [])
         message = body_of(self.set("priority", "P1"))["error"]
-        for part in ("bbbbbbbbbbbb", REPO.lower(), "push a new commit", "release the task"):
+        for part in ("bbbbbbbbbbbb", REPO.lower(), "push a new commit"):
             self.assertIn(part, message)
+        # ENC-ISS-A46: the second way out, in the order that works
+        steps = [message.index(part) for part in
+                 ("set the task's components", "field components", "release the task", "check it out again")]
+        self.assertEqual(steps, sorted(steps))
+
+    def test_the_components_can_be_corrected_and_the_latch_stays(self):
+        """ENC-TSK-U28-0J: a checkout pins the list, so it has to be right before the next one."""
+        self.ddb.mode(REPO, "enforce")
+        response = self.set("components", ["comp-api", "comp-web"])  # by the session that holds the task
+        self.assertEqual(response["statusCode"], 200, response["body"])
+        self.assertEqual(self.ddb.stored_value(), ["comp-api", "comp-web"])
+        self.assertNotIn("scope_latch", json.dumps(self.ddb.updates))
+        self.assertEqual(code_of(self.set("priority", "P1")), "SCOPE_LATCHED")
+        self.ddb.task(scope_latch=self.LATCH)  # released: any session, as for every task that nobody holds
+        self.assertEqual(self.set("components", ["comp-web"], provider="another")["statusCode"], 200)
+
+    def test_a_correction_keeps_every_other_rule_of_the_field(self):
+        self.ddb.mode(REPO, "enforce")
+        self.ddb.mode("*", "enforce")
+        self.assertNotEqual(self.set("components", ["comp-web"], provider="another")["statusCode"], 200)
+        self.assertEqual(code_of(self.set("components", ["comp-nowhere"])), "COMPONENT_NOT_REGISTERED")
+        self.assertEqual(code_of(self.set("components", ["comp-devops-docs"])), "DOCUMENTATION_COMPONENT_FOREIGN")
+        self.assertEqual(self.ddb.updates, [])
+
+    def test_a_task_in_work_at_the_switch_is_not_refused_until_the_exemption_ends(self):
+        """R5.2, ENC-TSK-U28-0E."""
+        def moment(days):
+            return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        listed = {"exempt_tasks": [TASK], "enforce_since": moment(-1), "exempt_until": moment(13)}
+        for repo, field, value in ((REPO, "priority", "P1"), ("*", "components", ["comp-nowhere"])):
+            for over, status in ((listed, 200), ({**listed, "exempt_tasks": ["ENC-TSK-002"]}, 0),
+                                 ({**listed, "exempt_until": moment(-1)}, 0)):
+                self.ddb.mode(repo, "enforce", **over)
+                code = self.set(field, value)["statusCode"]
+                self.assertEqual(code == 200, status == 200, (repo, over))
+            self.ddb.mode(repo, "enforce", **listed)
+            self.ddb.task(scope_latch=self.LATCH, active_agent_session=True, active_agent_session_id="codex",
+                          closed_at=moment(0))  # closed after the switch and opened again: a new piece of work
+            self.assertNotEqual(self.set(field, value)["statusCode"], 200, repo)
+            self.ddb.mode(repo, "observe")
+            self.setUp_task()
+        self.ddb.mode("*", "enforce", **listed)
+        self.assertEqual(code_of(self.create(["comp-nowhere"])), "COMPONENT_NOT_REGISTERED")  # a new task never is
 
     def test_the_checkout_service_passes_and_clears_it(self):
         self.ddb.mode(REPO, "enforce")
