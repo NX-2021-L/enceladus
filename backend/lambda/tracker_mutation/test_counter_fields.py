@@ -251,7 +251,7 @@ class TestPwaCloseIncrementsClosedCount(unittest.TestCase):
                               }):
                 result = tracker_mutation._handle_pwa_action(
                     "enceladus", "task", "ENC-TSK-001",
-                    {"action": "close"}, "close", {"auth_mode": "cognito", "sub": "sub-io"},
+                    {"action": "close"}, "close", {"token_use": "id", "sub": "sub-io", "email": "io@example.com"},
                 )
         self.assertEqual(result.get("statusCode"), 200)
         expr = _captured_update_expression(mock_ddb)

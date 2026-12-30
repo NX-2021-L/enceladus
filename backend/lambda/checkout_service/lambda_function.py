@@ -658,6 +658,21 @@ def _has_internal_key(headers: dict) -> bool:
     return False
 
 
+def _signed_in_person(headers: dict) -> bool:
+    """A valid session cookie of a person, and not of the user made for agents (ENC-TSK-U28-0P).
+
+    An agent can ask coordination_api for a session of that user, and its ID token is as real as a person's. The
+    rule is that of coordination_api _is_human_cognito_principal; _validate_jwt checks signature, expiry and
+    audience. Fail-closed: anybody else releases a task with a Session Claim ID."""
+    token = _extract_jwt_cookie(headers)
+    _, claims = _validate_jwt(token) if token else (False, None)
+    if not claims or str(claims.get("token_use") or "").strip().lower() != "id":
+        return False
+    name, _, domain = str(claims.get("email") or "").strip().lower().rpartition("@")
+    machine = os.environ.get("ESCALATION_MACHINE_EMAIL_DOMAINS", "enceladus.internal").lower().split(",")
+    return bool(name) and domain not in {d.strip() for d in machine}
+
+
 def _write_origins() -> set:
     """Origins that may write on a cookie session (ENC-TSK-U19)."""
     return cookie_write_guard.allowed_origins(
@@ -932,16 +947,17 @@ def _tracker_request(
 def _tracker_request_unmarked(method: str, path: str, payload: Optional[dict]) -> Tuple[int, dict]:
     """The call over HTTP, which cannot carry the mark of this service (see _build_tracker_event).
 
-    ENC-TSK-U28-0I: the tracker takes a task status from this service only, so without the mark (and without
-    CHECKOUT_SERVICE_KEY) it refuses that one write. Nothing is wrong with the caller's request then, and nothing
-    was written: say so, and that it can be sent again.
+    ENC-TSK-U28-0I, U28-0P: the tracker takes a task's status, checkout and release from this service only, so
+    without the mark (and without CHECKOUT_SERVICE_KEY) it refuses these writes. Nothing is wrong with the caller's
+    request then, and nothing was written: say so, and that it can be sent again.
     """
     status, body = _tracker_request_http(method, path, payload)
     refused = (body.get("error_envelope") or {}).get("code") if isinstance(body, dict) else None
     if status == 403 and refused == "CHECKOUT_SERVICE_REQUIRED":
-        logger.warning("Tracker refused a status write over HTTP (%s): the direct invoke is the only way for it", path)
-        return 503, {"error": "The tracker could not be reached by direct call, the only way it takes a task status. "
-                              "The status was not changed. Try again in a moment."}
+        logger.warning("Tracker refused a write over HTTP (%s): the direct invoke is the only way for it", path)
+        what = "a checkout or release of a task" if path.endswith("/checkout") else "a task status"
+        return 503, {"error": f"The tracker could not be reached by direct call, the only way it takes {what}. "
+                              "Nothing was changed. Try again in a moment."}
     return status, body
 
 
@@ -1726,8 +1742,11 @@ def _lookup_sci(sci_id: str) -> Optional[dict]:
     }
 
 
-def _get_agent_session(session_id: str) -> Optional[dict]:
+def _get_agent_session(session_id: str, *, unreadable_raises: bool = False) -> Optional[dict]:
     """Fetch an agent-session record (ENC-FTR-117 store; key session_id).
+
+    None means "no such session", and also "the read failed" unless ``unreadable_raises``: a caller that refuses on
+    None is safe either way, one that lets something happen on None must tell the two apart (_holder_state).
 
     ENC-TSK-O37: also surfaces ``last_activity_at`` / ``claimed_at`` so callers
     can compute an idle-reference timestamp (mirrors agent_id_alloc._idle_reference's
@@ -1740,6 +1759,8 @@ def _get_agent_session(session_id: str) -> Optional[dict]:
         )
     except ClientError as exc:
         logger.warning("Agent-session lookup failed for %s: %s", session_id, exc)
+        if unreadable_raises:
+            raise
         return None
     item = resp.get("Item")
     if not item:
@@ -1953,6 +1974,21 @@ def _session_terminal_state(session: Optional[dict]) -> Tuple[bool, str]:
                 return True, "sci_ttl_elapsed"
 
     return False, "live"
+
+
+def _holder_state(holder: str, task_id: str) -> Tuple[bool, str, Optional[dict]]:
+    """(ended, reason, refusal) for the agent session that holds a task. ENC-TSK-U28-0P.
+
+    A session that cannot be read has not ended: a throttled read is a retryable 503, never "absent"."""
+    try:
+        return (*_session_terminal_state(_get_agent_session(holder, unreadable_raises=True)), None)
+    except ClientError:
+        return False, "unreadable", _error(
+            503,
+            f"The session '{holder}' that holds {task_id} could not be read. Nothing was changed. "
+            "Try again in a moment.",
+            details={"holder": holder},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2352,20 +2388,104 @@ def _handle_checkout(
     })
 
 
-def _handle_release(project_id: str, task_id: str, body: dict) -> dict:
-    """DELETE .../checkout — Release checkout."""
-    status, result = _release_task(project_id, task_id)
+def _claimed_session(sci: Any) -> Tuple[str, Optional[dict]]:
+    """(session, None) for the live session a Session Claim ID belongs to, else ("", refusal). ENC-TSK-U28-0P.
+
+    The session comes from the claim, never from ``provider``: that field is a name anybody can write, and callers
+    that clean up after an ended session put its id there."""
+    sci_id = str(sci or "").strip()
+    token = _lookup_sci(sci_id) if _SCI_TOKEN_RE.match(sci_id) else None
+    session_id = str((token or {}).get("session_id") or "").strip()
+    if not _AGENT_SESSION_ID_RE.match(session_id):
+        return "", _sci_error(
+            "unknown_sci" if sci_id else "missing_sci",
+            "Releasing a task needs the Session Claim ID (sci) of your own live session. Nothing was changed.",
+        )
+    refused = _validate_sci_gate(session_id, sci_id, strict=True)
+    return ("", refused) if refused else (session_id, None)
+
+
+def _clear_checkout_of(
+    project_id: str, task_id: str, holder: str, reason: str, caller: str, action: str, governance_hash: Any,
+) -> Optional[dict]:
+    """Release a task for ``caller`` that ``holder`` can no longer release. Returns the refusal, or None.
+
+    The audit worklog is written BEFORE the checkout clears, so the record's history always carries the evidence
+    even if the release fails and must be retried."""
+    audit_note = (
+        f"[RECOVERY] {action} (ENC-TSK-O37/ENC-ISS-597): prior holder "
+        f"'{holder}' verified TERMINAL (reason={reason}); checkout cleared by "
+        f"'{caller}'."
+    )
+    _log_task(project_id, task_id, audit_note, provider=caller, governance_hash=governance_hash)
+    rel_status, rel_result = _release_task(project_id, task_id, provider=caller)
+    if rel_status not in (200, 201):
+        return _error(
+            rel_status,
+            rel_result.get("error", f"Recovery release failed (HTTP {rel_status})"),
+        )
+    logger.info(
+        "[SUCCESS] %s project=%s task=%s prior_holder=%s reason=%s by=%s",
+        action, project_id, task_id, holder, reason, caller,
+    )
+    return None
+
+
+def _handle_release(project_id: str, task_id: str, body: dict, *, signed_in: bool = False) -> dict:
+    """DELETE .../checkout — Release checkout.
+
+    ENC-TSK-U28-0P: a signed-in person releases any task. An agent session releases with its own claim: the task it
+    holds, or one whose holder has ended (the rule and the audit line of _handle_release_recover). A task that
+    another live session or a person holds stays held: a checkout binds the task's components, so lifting it is
+    for its holder.
+    """
+    caller = ""
+    if not signed_in:
+        caller, refused = _claimed_session(body.get("sci"))
+        if refused:
+            return refused
+        status, task = _get_task(project_id, task_id)
+        if status != 200:
+            return _error(status, task.get("error", f"Task not found: {task_id}"))
+        if not task.get("active_agent_session", False):
+            return _response(200, {
+                "success": True, "task_id": task_id, "released": False,
+                "message": f"{task_id} is not checked out; nothing was changed.",
+            })
+        holder = str(task.get("active_agent_session_id") or "").strip()
+        if holder != caller:
+            ended, reason, refused = (
+                _holder_state(holder, task_id)
+                if _AGENT_SESSION_ID_RE.match(holder) else (False, "not_a_session", None)
+            )
+            if refused:
+                return refused
+            if not ended:
+                return _error(
+                    409,
+                    f"Task {task_id} is held by '{holder}', not by your session. Ask the holder to release it, wait "
+                    "until its session has ended, or ask io to release it in the app. Nothing was changed.",
+                    code="CONFLICT",
+                    details={"holder": holder, "holder_state": reason},
+                )
+            refused = _clear_checkout_of(
+                project_id, task_id, holder, reason, caller, "checkout.release", body.get("governance_hash"))
+            return refused or _response(200, {
+                "success": True, "task_id": task_id, "released": True, "recovered": True,
+                "prior_holder": holder, "reason": reason,
+            })
+    status, result = _release_task(project_id, task_id, provider=caller or None)
     if status not in (200, 201):
         return _error(status, result.get("error", f"Release failed (HTTP {status})"))
-    return _response(200, {"success": True, "task_id": task_id})
+    return _response(200, {"success": True, "task_id": task_id, "released": True})
 
 
 def _handle_release_recover(project_id: str, task_id: str, body: dict) -> dict:
     """POST .../checkout/recover — ENC-TSK-O37 / ENC-ISS-597.
 
     Governed recovery for a checkout wedged behind a dead agent session.
-    Unlike DELETE .../checkout (unconditional release — no ownership check
-    today), this endpoint authorizes a THIRD PARTY to clear someone else's
+    Like DELETE .../checkout since ENC-TSK-U28-0P, this endpoint authorizes a
+    THIRD PARTY to clear someone else's
     checkout ONLY when the current holder's agent session is server-verified
     TERMINAL (see _session_terminal_state): the session record is absent,
     already flipped to 'retired' (idle-sweep / unclaim-sweep), or its
@@ -2444,8 +2564,9 @@ def _handle_release_recover(project_id: str, task_id: str, body: dict) -> dict:
             details={"holder": holder},
         )
 
-    holder_session = _get_agent_session(holder)
-    is_terminal, reason = _session_terminal_state(holder_session)
+    is_terminal, reason, refused = _holder_state(holder, task_id)
+    if refused:
+        return refused
     if not is_terminal:
         return _error(
             409,
@@ -2456,29 +2577,10 @@ def _handle_release_recover(project_id: str, task_id: str, body: dict) -> dict:
             details={"holder": holder, "holder_state": reason},
         )
 
-    # Terminal holder confirmed — write the audit worklog BEFORE clearing the
-    # checkout, so the record's history always carries the recovery evidence
-    # even if the release call below fails and must be retried.
-    audit_note = (
-        f"[RECOVERY] checkout.recover (ENC-TSK-O37/ENC-ISS-597): prior holder "
-        f"'{holder}' verified TERMINAL (reason={reason}); checkout cleared by "
-        f"'{caller}'."
-    )
-    _log_task(
-        project_id, task_id, audit_note,
-        provider=caller, governance_hash=body.get("governance_hash"),
-    )
-
-    rel_status, rel_result = _release_task(project_id, task_id, provider=caller)
-    if rel_status not in (200, 201):
-        return _error(
-            rel_status,
-            rel_result.get("error", f"Recovery release failed (HTTP {rel_status})"),
-        )
-    logger.info(
-        "[SUCCESS] checkout.recover project=%s task=%s prior_holder=%s reason=%s by=%s",
-        project_id, task_id, holder, reason, caller,
-    )
+    refused = _clear_checkout_of(
+        project_id, task_id, holder, reason, caller, "checkout.recover", body.get("governance_hash"))
+    if refused:
+        return refused
     return _response(200, {
         "success": True, "task_id": task_id,
         "released": True, "recovered": True, "prior_holder": holder, "reason": reason,
@@ -5853,7 +5955,10 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             if method == "POST":
                 return _handle_checkout(project_id, task_id, body)
             elif method == "DELETE":
-                return _handle_release(project_id, task_id, body)
+                headers = event.get("headers") or {}
+                return _handle_release(
+                    project_id, task_id, body,
+                    signed_in=not _has_internal_key(headers) and _signed_in_person(headers))
             return _error(405, f"Method {method} not allowed for checkout")
 
         if action == "recover":

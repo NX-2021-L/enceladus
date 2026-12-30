@@ -226,6 +226,66 @@ class SciNeverLeavesTest(unittest.TestCase):
         result = alloc.retire_session_with_checkout_release(sid, reason="test")
         self.assertEqual(result.get("released_tasks"), ["OTH-TSK-001"])
 
+    # -- ENC-TSK-U28-0P: ending a session releases its tasks, so it takes its claim or a person -------
+    def _holding_session(self, tasks=1, **kwargs):
+        sid = self._session(**kwargs)
+        for n in range(tasks):
+            self.ddb.put_item(TableName=config.TRACKER_TABLE, Item={
+                "project_id": {"S": "enceladus"}, "record_id": {"S": f"task#ENC-TSK-H{n:02d}"},
+                "item_id": {"S": f"ENC-TSK-H{n:02d}"}, "record_type": {"S": "task"},
+                "active_agent_session": {"BOOL": True}, "active_agent_session_id": {"S": sid},
+                "checkout_state": {"S": "checked_out"}, "status": {"S": "in-progress"},
+            })
+        return sid
+
+    def _held(self, sid):
+        items = self.ddb.scan(TableName=config.TRACKER_TABLE)["Items"]
+        return [i for i in items if i.get("active_agent_session_id", {}).get("S") == sid]
+
+    def test_a_session_that_holds_tasks_is_not_ended_without_its_claim(self):
+        sid = self._holding_session(tasks=22)
+        for body in ({}, {"sci": ""}, {"sci": None}, {"sci": "SCI-" + "0" * 32}, {"sci": [MARKER]}, {"sci": "\u00e9"},
+                     {"provider": sid}):
+            for claims in ({}, {"auth_mode": "internal-key"}, {"token_use": "access", "client_id": "c"}):
+                resp = coord._handle_agent_session_retire(sid, {"body": json.dumps(body)}, claims)
+                answer = json.loads(resp["body"])
+                self.assertEqual((resp["statusCode"], answer["error_envelope"]["code"]), (403, "SCI_REQUIRED"), answer)
+                self.assertIn("holds 22 checked-out task(s)", answer["error"])
+                self.assertIn("Nothing was changed", answer["error"])
+                self._assert_clean(answer)
+        self.assertEqual(alloc.get_session(sid)["status"], "claimed")
+        self.assertEqual(len(self._held(sid)), 22)
+
+    def test_its_own_claim_or_a_signed_in_person_ends_it(self):
+        for who in ("claim", "person"):
+            sid = self._holding_session(marker=MARKER if who == "claim" else PLAIN_MARKER)
+            event = {"body": json.dumps({"sci": MARKER} if who == "claim" else {})}
+            with mock.patch.object(coord, "_is_human_cognito_principal", return_value=who == "person"):
+                body = self._body(coord._handle_agent_session_retire(sid, event, {}))
+            self.assertEqual((body["session"]["status"], body["released_tasks"]), ("retired", ["ENC-TSK-H00"]))
+            self.assertEqual(self._held(sid), [])
+            self._assert_clean(body)
+
+    def test_a_session_without_a_stored_claim_is_not_ended_by_an_empty_one(self):
+        minted = alloc.mint_session_id(agent_type_id="ENC-AGT-001", runtime="test", status="claimed")
+        with mock.patch.object(self, "_session", return_value=minted["session_id"]):
+            sid = self._holding_session()
+        for sci in ("", None):
+            resp = coord._handle_agent_session_retire(sid, {"body": json.dumps({"sci": sci})}, {})
+            self.assertEqual(resp["statusCode"], 403)
+
+    def test_a_session_that_holds_nothing_is_ended_as_before(self):
+        sid = self._session()
+        body = self._body(coord._handle_agent_session_retire(sid, {"body": "{}"}, {"auth_mode": "internal-key"}))
+        self.assertEqual(body["session"]["status"], "retired")
+
+    def test_the_idle_sweep_still_frees_the_tasks_of_a_session_that_went_silent(self):
+        sid = self._holding_session()
+        real = alloc.sweep_idle_sessions
+        with mock.patch.object(alloc, "sweep_idle_sessions", side_effect=lambda **kw: real(now=FUTURE, **kw)):
+            summary = coord._handle_agent_session_idle_sweep({"idle_threshold_seconds": 3600})
+        self.assertEqual((summary["retired_count"], self._held(sid)), (1, []))
+
     def test_idle_sweep_survives_a_failed_projects_read_and_keeps_session_live(self):
         sid = self._session()
         real = alloc.sweep_idle_sessions
