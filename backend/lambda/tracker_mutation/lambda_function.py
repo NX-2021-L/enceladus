@@ -915,6 +915,7 @@ def _apply_direct_state_override(project_id: str, escalation: Dict, target: Dict
         component_scope.check_components(
             _get_ddb(), COMPONENTS_TABLE, clean_field_values["components"],
             project_id=project_id, point="escalation.apply", task_id=str(target.get("item_id") or ""),
+            closed_at=target.get("closed_at"),
         )
     after = {"status": target_status, "field_values": sorted(clean_field_values.keys()),
              "escalated_closure": is_closure}
@@ -7026,7 +7027,10 @@ def _handle_update_field(
 
     # --- ENC-TSK-U27-0G (R4.5): while a scope latch is set, only the checkout service writes
     # fields. Checkout and release stay open, and so does io's signed-in advance above (R4.8).
-    if (record_type == "task" and field != "active_agent_session" and item_data.get("scope_latch")
+    # ENC-TSK-U28-0J (ENC-ISS-A46): and so does the correction of the task's components, under
+    # the ownership rule below. The latch stays until the next checkout.
+    if (record_type == "task" and field not in ("active_agent_session", component_scope.CORRECTION_FIELD)
+            and item_data.get("scope_latch")
             and not _is_checkout_service_writer(event)):
         _latched = component_scope.latch_refusal(_get_ddb(), COMPONENTS_TABLE, item_data, task_id=record_id)
         if _latched:
@@ -7572,7 +7576,7 @@ def _handle_update_field(
     if field == "components" and record_type == "task":
         value, _components_refused = component_scope.check_components(
             _get_ddb(), COMPONENTS_TABLE, value,
-            project_id=project_id, point="tracker.set", task_id=record_id,
+            project_id=project_id, point="tracker.set", task_id=record_id, closed_at=item_data.get("closed_at"),
         )
         if _components_refused:
             return _error(

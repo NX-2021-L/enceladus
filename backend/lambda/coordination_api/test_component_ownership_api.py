@@ -74,6 +74,13 @@ class FakeDDB:
         return {"Items": copy.deepcopy(list(self.tables[TableName].values()))}
 
     def query(self, TableName, ExpressionAttributeValues, **_):
+        if ":task" in ExpressionAttributeValues:  # tasks_in_work: id only, one item to a page
+            values = {tuple(v.items()) for v in ExpressionAttributeValues.values()}
+            items = [i for i in self.tables[TableName].values()
+                     if tuple(i["record_type"].items()) in values and tuple(i["status"].items()) in values]
+            at = int((_.get("ExclusiveStartKey") or {"at": 0})["at"])
+            return {"Items": [{"item_id": i["item_id"]} for i in items[at:at + 1]],
+                    **({"LastEvaluatedKey": {"at": at + 1}} if len(items) > at + 1 else {})}
         wanted = ExpressionAttributeValues.get(":pid")
         items = [i for i in self.tables[TableName].values() if wanted and i.get("project_id") == wanted]
         return {"Items": copy.deepcopy(items)}
