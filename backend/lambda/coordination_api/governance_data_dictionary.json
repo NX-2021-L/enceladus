@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-30.91",
-  "updated_at": "2026-12-30T20:50:00Z",
-  "last_change_summary": "ENC-TSK-U28-0L (ENC-TSK-U28-0E, U28-0H, U28-0J, ENC-ISS-A46, ENC-PLN-116), production 2 of 2, what the component scope check needs before a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. cost_class C0.",
+  "version": "2026-12-30.92",
+  "updated_at": "2026-12-30T22:20:00Z",
+  "last_change_summary": "ENC-TSK-U28-0O (ENC-TSK-U28-0G, ENC-PLN-116 stage S4, BRD DOC-1CF837073748), production: the read behind io's switch card for the component scope check. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes, and no repository's mode changes. cost_class C1.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11657,7 +11657,7 @@
         },
         "read_route": {
           "type": "string",
-          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version, and in enforce exempt_tasks (a number) and exempt_until}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest."
+          "definition": "GET /api/v1/coordination/components?kind=ownership. With repo: manifest_hash, scope_mode {mode, stage, version, and in enforce exempt_tasks (a number) and exempt_until}, compiled_at, claims, companions [{path, rule}]. With repo and paths (JSON array, at most 50): owners of each path. With proposal_ref (and component_id, cursor): the full list of files a proposal would newly own, computed at the reviewed commit, in pages. MCP reads: component.list, component.owner, component.manifest. GET ...?kind=scope (ENC-TSK-U28-0G, io's switch card): repos [{repo, mode, stage, version, updated_at, in enforce exempt_tasks (a number) and exempt_until, companions [{path, rule}], companions_version}], the row * first, then every repository of the code registry; a failed read is an error, never observe; who set a mode is not returned."
         },
         "scope_mode": {
           "type": "object",
@@ -13359,6 +13359,11 @@
       "version": "2026-12-30.91",
       "date": "2026-12-30",
       "summary": "ENC-TSK-U28-0L (ENC-TSK-U28-0E, U28-0H, U28-0J, ENC-ISS-A46, ENC-PLN-116), production 2 of 2, what the component scope check needs before a repository refuses, which none does: components can be corrected with tracker.set on a latched task, and the refusals name the steps in the order that works; a merge without changed files makes no component idle; the tasks in work at the switch to enforce are judged as in observe for at most 14 days (scope mode row: exempt_tasks, enforce_since, exempt_until). No field is removed or renamed. cost_class C0."
+    },
+    {
+      "version": "2026-12-30.92",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-U28-0O (ENC-TSK-U28-0G, ENC-PLN-116 stage S4, BRD DOC-1CF837073748), production: the read behind io's switch card for the component scope check. New: GET /components?kind=scope lists every repository with its scope mode, stage, shared files and the two versions a write has to name. No write, permission or stored field changes, and no repository's mode changes. cost_class C1."
     }
   ]
 }
