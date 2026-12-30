@@ -479,10 +479,10 @@ class Latched(Base):
 
     def test_release_and_checkout_stay_open(self):
         self.ddb.mode(REPO, "enforce")
-        released = tm._handle_release("enceladus", "task", TASK, {"provider": "codex"}, event=MCP)
+        released = tm._handle_release("enceladus", "task", TASK, {"provider": "codex"}, event=DIRECT)
         self.assertEqual(released["statusCode"], 200, released["body"])
         self.ddb.task(scope_latch=self.LATCH)
-        checked_out = tm._handle_checkout("enceladus", "task", TASK, {"provider": "codex"}, event=MCP)
+        checked_out = tm._handle_checkout("enceladus", "task", TASK, {"provider": "codex"}, event=DIRECT)
         self.assertEqual(checked_out["statusCode"], 200, checked_out["body"])
 
     def test_ios_signed_in_advance_stays(self):
@@ -602,6 +602,58 @@ class ThroughTheRoute(Base):
         response = self.patch_field("status", "coding-complete", top=MARKER)
         self.assertEqual(response["statusCode"], 200, response["body"])
         self.assertEqual(self.ddb.stored_value(), "coding-complete")
+
+    #: The three ways to name a release or a checkout of a task at the tracker.
+    def holder_calls(self, value, **kwargs):
+        method = "POST" if value else "DELETE"
+        yield self.call(method, f"{self.BASE}/{TASK}/checkout", {"provider": "codex", **MARKER}, **kwargs)
+        yield self.patch_field("active_agent_session", value, **kwargs)
+        yield self.call("PATCH", f"{self.BASE}/{TASK}", {"field": "active_agent_session", "value": value,
+                                                          "provider": "ENC-SES-1", "sci": "SCI-" + "a" * 32}, **kwargs)
+
+    def test_the_shared_key_neither_releases_nor_checks_out_a_task(self):
+        """ENC-TSK-U28-0P: the checkout service asks for the holder's claim, the tracker cannot."""
+        for value in (False, True):
+            self.ddb.task(active_agent_session=not value, active_agent_session_id="" if value else "ENC-SES-1")
+            for kwargs in ({}, {"headers": MARKER}, {"query": MARKER}, {"top": {"enceladus_internal_caller": "io"}}):
+                for response in self.holder_calls(value, **kwargs):
+                    self.assertEqual((response["statusCode"], code_of(response)), (403, "CHECKOUT_SERVICE_REQUIRED"),
+                                     (value, kwargs, response["body"]))
+        # the heartbeat of the session that asked is all that is written (as before any refusal)
+        self.assertEqual({u["TableName"] for u in self.ddb.updates}, {tm.AGENT_SESSIONS_TABLE})
+
+    def test_the_checkout_service_and_a_signed_in_person_do(self):
+        for value in (False, True):
+            for who in ("service", "person"):
+                self.ddb.task(active_agent_session=not value, active_agent_session_id="" if value else "ENC-SES-1")
+                self.ddb.updates.clear()
+                if who == "service":
+                    method = "POST" if value else "DELETE"
+                    response = self.call(method, f"{self.BASE}/{TASK}/checkout", {"provider": "codex"}, top=MARKER)
+                else:
+                    with mock.patch.object(tm, "_authenticate", return_value=(HUMAN, None)):
+                        response = self.call("POST" if value else "DELETE", f"{self.BASE}/{TASK}/checkout",
+                                             {"provider": "io"})
+                self.assertEqual(response["statusCode"], 200, (value, who, response["body"]))
+                self.assertEqual(len(self.ddb.updates), 1, (value, who))
+
+    def test_nobody_writes_the_fields_that_record_the_holder(self):
+        self.ddb.task(active_agent_session=True, active_agent_session_id="ENC-SES-1")
+        self.assertEqual(len(tm._TASK_HOLDER_FIELDS), 7)
+        for field in sorted(tm._TASK_HOLDER_FIELDS):
+            for kwargs in ({}, {"top": MARKER}):
+                response = self.patch_field(field, "ENC-SES-2", **kwargs)
+                self.assertEqual((response["statusCode"], code_of(response)), (400, "RESERVED_FIELD"),
+                                 (field, response["body"]))
+        self.assertEqual(self.ddb.updates, [])
+
+    def test_another_record_types_holder_is_not_touched_by_this(self):
+        self.ddb.records[("enceladus", "plan#ENC-PLN-001")] = typed({
+            "project_id": "enceladus", "record_id": "plan#ENC-PLN-001", "item_id": "ENC-PLN-001",
+            "status": "started", "record_type": "plan", "sync_version": 1, "history": [],
+            "active_agent_session": True, "active_agent_session_id": "codex"})
+        response = self.call("DELETE", "/api/v1/tracker/enceladus/plan/ENC-PLN-001/checkout", {"provider": "codex"})
+        self.assertNotIn("CHECKOUT_SERVICE_REQUIRED", response["body"])
 
     def test_another_record_types_status_is_not_touched_by_this(self):
         self.ddb.records[("enceladus", "issue#ENC-ISS-001")] = typed({

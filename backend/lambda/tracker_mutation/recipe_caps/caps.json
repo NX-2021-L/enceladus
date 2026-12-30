@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-24T23:15:07Z",
+  "generatedAt": "2026-12-30T23:02:46Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -189,6 +189,10 @@
           "session_id": {
             "type": "string",
             "description": "Session id (ENC-SES-...) to retire."
+          },
+          "sci": {
+            "type": "string",
+            "description": "The session's own Session Claim ID. Required when it still holds checked-out tasks."
           }
         },
         "required": [
@@ -580,6 +584,10 @@
           "provider": {
             "type": "string",
             "description": "Provider releasing the task."
+          },
+          "sci": {
+            "type": "string",
+            "description": "Your Session Claim ID returned by agent.claim. Required to release a task."
           },
           "governance_hash": {
             "type": "string",

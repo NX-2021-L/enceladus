@@ -413,7 +413,13 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "agent_type_id": _str("Filter by agent type id."),
         },
     ),
-    "agent_retire": _schema({"session_id": _str("Session id (ENC-SES-...) to retire.")}, ["session_id"]),
+    "agent_retire": _schema(
+        {
+            "session_id": _str("Session id (ENC-SES-...) to retire."),
+            "sci": _str("The session's own Session Claim ID. Required when it still holds checked-out tasks."),
+        },
+        ["session_id"],
+    ),
     "agent_checkout_release_backfill": _schema(
         {
             "dry_run": _bool("If true, report the checkouts that would be released without releasing them."),

@@ -321,7 +321,7 @@ class World:
         return self
 
     def release(self):
-        return self.act("checkout", {"provider": SES, "active_agent_session_id": SES}, "DELETE")
+        return self.act("checkout", {"provider": SES, "sci": SCI}, "DELETE")
 
     def close(self, **over):
         """With the evidence that every arc and every component asks for."""

@@ -354,6 +354,7 @@ class CheckoutRouteTests(unittest.TestCase):
             subresource="checkout",
             method="POST",
         )
+        event["enceladus_internal_caller"] = "checkout_service"  # ENC-TSK-U28-0P: a checkout comes from that service
         with patch.object(tracker_mutation, "COORDINATION_INTERNAL_API_KEY", "valid-key"), patch.object(
             tracker_mutation,
             "COORDINATION_INTERNAL_API_KEYS",
@@ -389,6 +390,7 @@ class CheckoutRouteTests(unittest.TestCase):
             method="POST",
             internal_key="legacy-key",
         )
+        event["enceladus_internal_caller"] = "checkout_service"  # ENC-TSK-U28-0P: a checkout comes from that service
         with patch.object(tracker_mutation, "COORDINATION_INTERNAL_API_KEY", "active-key"), patch.object(
             tracker_mutation,
             "COORDINATION_INTERNAL_API_KEYS",

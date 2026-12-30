@@ -2671,6 +2671,44 @@ def _scope_field_refusal(field: str) -> Dict:
     )
 
 
+# ENC-TSK-U28-0P: who holds a task. Only the checkout and release branch of _handle_update_field writes these.
+_TASK_HOLDER_FIELDS = frozenset({
+    "active_agent_session_id", "active_agent_session_parent", "checkout_state",
+    "checked_out_by", "checked_out_at", "checked_in_by", "checked_in_at",
+})
+
+
+def _task_holder_refusal(
+    record_id: str, field: str, event: Optional[Dict], claims: Optional[Dict]
+) -> Optional[Dict]:
+    """ENC-TSK-U28-0P: who may change the holder of a task, the same rule as for its status (ENC-TSK-U28-0I).
+
+    The checkout service asks for the holder's claim; the tracker cannot. So a checkout or a release comes from
+    that service or from a signed-in person, and the fields that record the holder come from no caller at all.
+    """
+    if field in _TASK_HOLDER_FIELDS:
+        return _error(
+            400,
+            f"Field '{field}' records who holds a task. It is written by checkout and release and is not "
+            "writable via tracker.set.",
+            code="RESERVED_FIELD",
+            field=field,
+            reason="server_side_only",
+            rule_citation="ENC-TSK-U28-0P",
+        )
+    if field != "active_agent_session" or _is_checkout_service_writer(event) or _is_human_request(claims):
+        return None
+    return _error(
+        403,
+        "A task is checked out and released with checkout.task and checkout.release (the checkout service), "
+        "or by a signed-in person. Nothing was changed.",
+        code="CHECKOUT_SERVICE_REQUIRED",
+        field=field,
+        record_id=record_id,
+        record_type="task",
+    )
+
+
 def _extract_token(event: Dict) -> Optional[str]:
     """Extract enceladus_id_token from Cookie header or API Gateway v2 cookies."""
     headers = event.get("headers") or {}
@@ -6848,6 +6886,11 @@ def _handle_update_field(
     if field in component_scope.SCOPE_FIELDS and not _is_checkout_service_writer(event):
         return _scope_field_refusal(field)
 
+    if record_type == "task":
+        _holder_refused = _task_holder_refusal(record_id, field, event, claims)
+        if _holder_refused:
+            return _holder_refused
+
     # ENC-FTR-052: Lesson append-only mutation enforcement
     if record_type == "lesson":
         if not ENABLE_LESSON_PRIMITIVE:
@@ -8546,13 +8589,14 @@ def _handle_checkout(
     record_id: str,
     body: Dict,
     event: Optional[Dict] = None,
+    claims: Optional[Dict] = None,
 ) -> Dict:
     """POST /{project}/{type}/{id}/checkout — session checkout."""
     body["field"] = "active_agent_session"
     body["value"] = True
     # ENC-TSK-J93: pass event through so the SCI gate can honor the
     # X-Checkout-Service-Key exemption on the ENC-FTR-037 checkout chain.
-    return _handle_update_field(project_id, record_type, record_id, body, event=event)
+    return _handle_update_field(project_id, record_type, record_id, body, event=event, claims=claims)
 
 
 def _handle_release(
@@ -8561,11 +8605,12 @@ def _handle_release(
     record_id: str,
     body: Dict,
     event: Optional[Dict] = None,
+    claims: Optional[Dict] = None,
 ) -> Dict:
     """DELETE /{project}/{type}/{id}/checkout — session release."""
     body["field"] = "active_agent_session"
     body["value"] = False
-    return _handle_update_field(project_id, record_type, record_id, body, event=event)
+    return _handle_update_field(project_id, record_type, record_id, body, event=event, claims=claims)
 
 
 def _handle_acceptance_evidence(project_id: str, record_type: str, record_id: str, body: Dict) -> Dict:
@@ -12247,7 +12292,8 @@ def _recipe_mcp_ctx_kwargs() -> Dict[str, Any]:
     return {"governance_hash": exe.governance_hash, "server_hash": True,
             "session_start": lambda project, run: exe.register_session(project, str(run.get("run_id") or ""), run.get("governance_hash_last")),
             "session_heartbeat": lambda project, run: exe.heartbeat(project, run.get("runner_session_id")),
-            "session_end": lambda project, run: exe.retire(project, run.get("runner_session_id"))}
+            "session_end": lambda project, run: exe.retire(
+                project, run.get("runner_session_id"), run.get("runner_sci"))}
 
 
 def _recipe_run_scheduled_sweep(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -12586,9 +12632,9 @@ def _lambda_handler_inner(event: Dict, context: Any) -> Dict:
         elif sub == "extend" and method == "POST" and record_type == "lesson":
             return _handle_lesson_extend(project_id, record_id, body)
         elif sub == "checkout" and method == "POST":
-            return _handle_checkout(project_id, record_type, record_id, body, event=event)
+            return _handle_checkout(project_id, record_type, record_id, body, event=event, claims=claims)
         elif sub == "checkout" and method == "DELETE":
-            return _handle_release(project_id, record_type, record_id, body, event=event)
+            return _handle_release(project_id, record_type, record_id, body, event=event, claims=claims)
         elif sub == "acceptance-evidence" and method == "POST":
             return _handle_acceptance_evidence(project_id, record_type, record_id, body)
         elif sub == "lifecycle-backfill" and method == "POST":
