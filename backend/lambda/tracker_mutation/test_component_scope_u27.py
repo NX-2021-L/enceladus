@@ -36,7 +36,10 @@ REPO = "Acme/App"
 TASK = "ENC-TSK-001"
 MCP_UA = "enceladus-mcp-server/1.2.0"
 INTERNAL = {"auth_mode": "internal-key"}
-HUMAN = {"auth_mode": "cognito", "token_use": "id", "cognito:username": "io", "sub": "sub-io"}
+HUMAN = {"auth_mode": "cognito", "token_use": "id", "cognito:username": "io", "sub": "sub-io",
+         "email": "io@example.com"}
+#: The sign-in that coordination_api hands to a caller with the shared key: a real ID token, but no person.
+AGENT_USER = {"token_use": "id", "cognito:username": "agent", "sub": "sub-agent", "email": "agent@Enceladus.Internal"}
 
 
 def typed(row):
@@ -636,6 +639,25 @@ class ThroughTheRoute(Base):
                                              {"provider": "io"})
                 self.assertEqual(response["statusCode"], 200, (value, who, response["body"]))
                 self.assertEqual(len(self.ddb.updates), 1, (value, who))
+
+    def test_the_sign_in_made_for_agents_is_no_person(self):
+        """Release, checkout, close, reopen and user_initiated each change who holds a task or lift the hold."""
+        no_person = (AGENT_USER, {**HUMAN, "email": ""}, {**HUMAN, "token_use": "access"}, {"sub": "x"})
+        note = {"user_initiated": True, "user_note": "n"}
+        for claims in no_person:
+            self.ddb.task(status="in-progress", active_agent_session=True, active_agent_session_id="ENC-SES-1")
+            with mock.patch.object(tm, "_authenticate", return_value=(claims, None)):
+                answers = [
+                    self.call("DELETE", f"{self.BASE}/{TASK}/checkout", {"provider": "io"}),
+                    self.call("POST", f"{self.BASE}/{TASK}/checkout", {"provider": "io"}),
+                    self.patch_field("active_agent_session", False),
+                    self.call("PATCH", f"{self.BASE}/{TASK}", {"action": "close"}),
+                    self.call("PATCH", f"{self.BASE}/{TASK}", {"action": "reopen"}),
+                    self.call("PATCH", f"{self.BASE}/{TASK}", {
+                        "field": "status", "value": "closed", "provider": "io", "transition_evidence": note}),
+                ]
+            self.assertEqual([a["statusCode"] for a in answers], [403] * 6, claims)
+        self.assertEqual(self.ddb.updates, [])
 
     def test_nobody_writes_the_fields_that_record_the_holder(self):
         self.ddb.task(active_agent_session=True, active_agent_session_id="ENC-SES-1")

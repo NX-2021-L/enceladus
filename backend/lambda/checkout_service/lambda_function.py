@@ -658,6 +658,21 @@ def _has_internal_key(headers: dict) -> bool:
     return False
 
 
+def _signed_in_person(headers: dict) -> bool:
+    """A valid session cookie of a person, and not of the user made for agents (ENC-TSK-U28-0P).
+
+    An agent can ask coordination_api for a session of that user, and its ID token is as real as a person's. The
+    rule is that of coordination_api _is_human_cognito_principal; _validate_jwt checks signature, expiry and
+    audience. Fail-closed: anybody else releases a task with a Session Claim ID."""
+    token = _extract_jwt_cookie(headers)
+    _, claims = _validate_jwt(token) if token else (False, None)
+    if not claims or str(claims.get("token_use") or "").strip().lower() != "id":
+        return False
+    name, _, domain = str(claims.get("email") or "").strip().lower().rpartition("@")
+    machine = os.environ.get("ESCALATION_MACHINE_EMAIL_DOMAINS", "enceladus.internal").lower().split(",")
+    return bool(name) and domain not in {d.strip() for d in machine}
+
+
 def _write_origins() -> set:
     """Origins that may write on a cookie session (ENC-TSK-U19)."""
     return cookie_write_guard.allowed_origins(
@@ -5940,9 +5955,10 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             if method == "POST":
                 return _handle_checkout(project_id, task_id, body)
             elif method == "DELETE":
-                # Past the auth check without the internal key means on the session cookie: a signed-in person.
+                headers = event.get("headers") or {}
                 return _handle_release(
-                    project_id, task_id, body, signed_in=not _has_internal_key(event.get("headers") or {}))
+                    project_id, task_id, body,
+                    signed_in=not _has_internal_key(headers) and _signed_in_person(headers))
             return _error(405, f"Method {method} not allowed for checkout")
 
         if action == "recover":

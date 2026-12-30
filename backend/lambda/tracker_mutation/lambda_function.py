@@ -2696,7 +2696,7 @@ def _task_holder_refusal(
             reason="server_side_only",
             rule_citation="ENC-TSK-U28-0P",
         )
-    if field != "active_agent_session" or _is_checkout_service_writer(event) or _is_human_request(claims):
+    if field != "active_agent_session" or _is_checkout_service_writer(event) or _is_person(claims):
         return None
     return _error(
         403,
@@ -3430,6 +3430,19 @@ def _is_human_request(claims: Optional[Dict]) -> bool:
     """A human (Cognito) request, as opposed to an internal-key / agent request. ENC-TSK-H83:
     the auto_walk_opt_out latch fires only on human-initiated non-forward transitions."""
     return bool(claims) and claims.get("auth_mode") != "internal-key"
+
+
+def _is_person(claims: Optional[Dict]) -> bool:
+    """A signed-in person, and not the agents' own user (ENC-TSK-U28-0P, ENC-ISS-A52 (d)).
+
+    An agent can ask coordination_api for a session of the user made for agents. Its ID token is as real as a
+    person's, so what only a person may do to a task asks for this. The rule is that of coordination_api
+    _is_human_cognito_principal; signature, expiry and audience are checked by _verify_token. Fail-closed."""
+    if not claims or str(claims.get("token_use") or "").strip().lower() != "id":
+        return False
+    name, _, domain = str(claims.get("email") or "").strip().lower().rpartition("@")
+    machine = os.environ.get("ESCALATION_MACHINE_EMAIL_DOMAINS", "enceladus.internal").lower().split(",")
+    return bool(name) and domain not in {d.strip() for d in machine}
 
 
 def _human_actor(claims: Optional[Dict]) -> str:
@@ -6479,12 +6492,12 @@ def _apply_user_initiated_advance(
     applies the status change, then restores the prior agent checkout (or releases if
     the task was not previously checked out; always releases on close).
     """
-    # Auth check: Cognito only — internal API key is explicitly rejected
-    if not claims or claims.get("auth_mode") == "internal-key":
+    # Auth check: a person only — the internal API key and the agents' own Cognito user are rejected
+    if not _is_person(claims):
         return _error(
             403,
-            "user_initiated transitions require Cognito authentication. "
-            "This path is reserved for UI use and cannot be accessed via internal API keys.",
+            "user_initiated transitions require Cognito authentication of a person. This path is reserved for "
+            "UI use and cannot be accessed via internal API keys or with the sign-in made for agents.",
         )
 
     # Extract Cognito username for audit trail
@@ -8062,13 +8075,13 @@ def _handle_pwa_action(project_id: str, record_type: str, record_id: str, body: 
                        claims: Optional[Dict] = None) -> Dict:
     """Handle legacy PWA mutations: close, note, reopen.
 
-    ENC-TSK-U28-0I: close and reopen of a task are for a signed-in person only. This route runs
+    ENC-TSK-U28-0I, U28-0P: close and reopen of a task are for a signed-in person only (_is_person). This route runs
     no gate of the task lifecycle, so for the internal key it was a way around all of them.
     """
     if action not in ("close", "note", "reopen", "worklog"):
         return _error(400, "Field 'action' must be 'close', 'note', 'reopen', or 'worklog'.")
 
-    if record_type == "task" and action in ("close", "reopen") and not _is_human_request(claims):
+    if record_type == "task" and action in ("close", "reopen") and not _is_person(claims):
         return _error(
             403,
             f"Action '{action}' on a task needs a signed-in person. An agent moves a task with "

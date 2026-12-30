@@ -437,17 +437,34 @@ class HandleReleaseTests(RecoveryBase):
         self.assertEqual((status, body["success"], body["released"]), (200, True, False), body)
         self.assertEqual(self.writes(), [])
 
+    def on_the_cookie(self, claims, body=None):
+        with mock.patch.object(checkout_lambda, "_validate_jwt", return_value=(True, claims)), \
+                mock.patch.object(checkout_lambda, "_extract_jwt_cookie", return_value="t"), \
+                mock.patch.object(checkout_lambda, "_cookie_write_refusal", return_value=None, create=True):
+            return self.release(body if body is not None else {}, key=None)
+
     def test_a_signed_in_person_releases_any_task(self):
         self.put_session(HOLDER, created_at=self.now, last_activity_at=self.now)
         for holder in (HOLDER, "github"):
             self.calls.clear()
             self.task = self.checked_out_task(holder=holder)
-            with mock.patch.object(checkout_lambda, "_validate_jwt", return_value=(True, {})), \
-                    mock.patch.object(checkout_lambda, "_extract_jwt_cookie", return_value="t"), \
-                    mock.patch.object(checkout_lambda, "_cookie_write_refusal", return_value=None, create=True):
-                status, body = self.release({}, key=None)
+            status, body = self.on_the_cookie({"token_use": "id", "email": "person@example.com"})
             self.assertEqual((status, body.get("released")), (200, True), body)
             self.assertEqual(self.writes(), [("DELETE", "checkout", {})])
+
+    def test_the_sign_in_made_for_agents_is_no_person(self):
+        """coordination_api hands it to a caller with the shared key, so it opens no more than that key does."""
+        self.put_session(HOLDER, created_at=self.now, last_activity_at=self.now)
+        for claims in ({"token_use": "id", "email": "Terminal-Agent@Enceladus.Internal"}, {"token_use": "id"},
+                       {"token_use": "id", "email": "@example.com"}, {"token_use": "id", "email": "no-address"},
+                       {"token_use": "access", "email": "person@example.com"}, {}, None):
+            status, body = self.on_the_cookie(claims)
+            self.assertEqual((status, body.get("sci_failure_mode")), (403, "missing_sci"), (claims, body))
+        self.assertEqual(self.writes(), [])
+        self.task = self.checked_out_task(holder=CALLER)  # with a claim it releases what that session holds
+        status, body = self.on_the_cookie({"token_use": "id", "email": "a@enceladus.internal"},
+                                          {"sci": VALID_SCI})
+        self.assertEqual((status, body.get("released")), (200, True), body)
 
     def test_the_trackers_refusal_is_passed_on(self):
         self.task = self.checked_out_task(holder=CALLER)
