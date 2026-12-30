@@ -528,6 +528,61 @@ class ThroughTheRoute(Base):
             response = self.patch_field(field, value, top=MARKER)
             self.assertEqual(response["statusCode"], 200, (field, response["body"]))
 
+    def test_the_shared_key_moves_no_task_status(self):
+        """ENC-TSK-U28-0I, side door 1. CHECKOUT_SERVICE_KEY is unset here, as on both planes."""
+        evidence = {"live_validation_evidence": "seen", "commit_sha": "a" * 40, "merge_evidence": "m"}
+        for current, target in (("open", "in-progress"), ("in-progress", "coding-complete"), ("deploy-success", "closed"),
+                                ("in-progress", "in-progress"), ("closed", "open"), ("pr", "Merged-Main")):
+            self.ddb.task(status=current, active_agent_session=True, active_agent_session_id="codex")
+            for kwargs in ({}, {"headers": MARKER}, {"query": MARKER}, {"top": {"enceladus_internal_caller": "io"}}):
+                response = self.call("PATCH", f"{self.BASE}/{TASK}", {
+                    "field": "status", "value": target, "provider": "codex", "transition_evidence": evidence,
+                    **MARKER}, **kwargs)
+                self.assertEqual((response["statusCode"], code_of(response)), (403, "CHECKOUT_SERVICE_REQUIRED"),
+                                 (current, target, response["body"]))
+                self.assertFalse(body_of(response)["error_envelope"]["retryable"])
+        # what a signed-in person may do is no way in for the key either
+        claimed = self.call("PATCH", f"{self.BASE}/{TASK}", {
+            "field": "status", "value": "open", "provider": "codex",
+            "transition_evidence": {"user_initiated": True, "user_note": "n"}})
+        self.assertEqual(claimed["statusCode"], 403, claimed["body"])
+        self.assertEqual(self.ddb.updates, [])
+
+    def test_the_checkout_service_still_moves_it(self):
+        self.ddb.task(active_agent_session=True, active_agent_session_id="codex")
+        response = self.patch_field("status", "coding-complete", top=MARKER)
+        self.assertEqual(response["statusCode"], 200, response["body"])
+        self.assertEqual(self.ddb.stored_value(), "coding-complete")
+
+    def test_another_record_types_status_is_not_touched_by_this(self):
+        self.ddb.records[("enceladus", "issue#ENC-ISS-001")] = typed({
+            "project_id": "enceladus", "record_id": "issue#ENC-ISS-001", "item_id": "ENC-ISS-001",
+            "status": "open", "record_type": "issue", "sync_version": 1, "history": []})
+        path = "/api/v1/tracker/enceladus/issue/ENC-ISS-001"
+        for body in ({"field": "status", "value": "in-progress", "provider": "codex"}, {"action": "close"}):
+            response = self.call("PATCH", path, body)
+            self.assertNotIn("CHECKOUT_SERVICE_REQUIRED", response["body"])
+        self.assertEqual(response["statusCode"], 200, response["body"])
+
+    def test_the_shared_key_neither_closes_nor_reopens_a_task(self):
+        """ENC-TSK-U28-0I, side door 2: the app's own route, which runs no gate of the lifecycle."""
+        self.ddb.mode(REPO, "enforce")
+        for status, action in (("in-progress", "close"), ("closed", "reopen")):
+            self.ddb.task(status=status, scope_latch=Latched.LATCH)
+            for kwargs in ({}, {"headers": MARKER}, {"query": MARKER}, {"top": MARKER}):
+                response = self.call("PATCH", f"{self.BASE}/{TASK}", {"action": action, **MARKER}, **kwargs)
+                self.assertEqual((response["statusCode"], code_of(response)), (403, "CHECKOUT_SERVICE_REQUIRED"),
+                                 (action, response["body"]))
+            self.assertEqual(self.ddb.updates, [])
+            with mock.patch.object(tm, "_authenticate", return_value=(HUMAN, None)), \
+                    mock.patch.object(tm, "_emit_reopen_event"):
+                response = self.call("PATCH", f"{self.BASE}/{TASK}", {"action": action})
+            self.assertEqual(response["statusCode"], 200, response["body"])
+            self.ddb.updates.clear()
+        for action in ("note", "worklog"):
+            response = self.call("PATCH", f"{self.BASE}/{TASK}", {"action": action, "note": "a line"})
+            self.assertEqual(response["statusCode"], 200, (action, response["body"]))
+
 
 class Packaging(unittest.TestCase):
     def test_the_ownership_rules_are_vendored_not_copied(self):

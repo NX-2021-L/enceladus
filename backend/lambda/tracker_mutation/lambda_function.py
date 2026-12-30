@@ -2625,7 +2625,8 @@ def _is_checkout_service_request(event: Optional[Dict]) -> bool:
     The checkout_service Lambda presents this key so tracker_mutation can allow
     status transitions that would otherwise be blocked for direct callers.
     If CHECKOUT_SERVICE_KEY is not configured, this gate is permissive (returns True)
-    to allow graceful rollout before the key is deployed.
+    to allow graceful rollout before the key is deployed. So it decides nothing about a
+    task status any more (ENC-TSK-U28-0I); that is _is_checkout_service_writer below.
     """
     if not CHECKOUT_SERVICE_KEY:
         # Key not yet configured — permissive mode until checkout_service is deployed
@@ -2642,7 +2643,8 @@ def _is_checkout_service_request(event: Optional[Dict]) -> bool:
 
 
 def _is_checkout_service_writer(event: Optional[Dict]) -> bool:
-    """ENC-TSK-U27-0B: who may write the scope fields and pass a scope latch.
+    """ENC-TSK-U27-0B: who may write the scope fields, pass a scope latch and set the status
+    of a task (ENC-TSK-U28-0I).
 
     The checkout service's direct invoke, marked by a top-level key of the event, or,
     while CHECKOUT_SERVICE_KEY is configured, a request that presents it. The shared
@@ -6727,7 +6729,7 @@ def _handle_update_field(
     # Detect PWA action vs MCP field update
     action = body.get("action")
     if action:
-        return _handle_pwa_action(project_id, record_type, record_id, body, action)
+        return _handle_pwa_action(project_id, record_type, record_id, body, action, claims)
 
     _normalize_write_source(body)
 
@@ -7141,13 +7143,16 @@ def _handle_update_field(
     if field == "status":
         # ENC-FTR-037: Task status transitions must go through checkout_service.
         # Direct calls (MCP tracker_set, PWA) are rejected with a clear redirect message.
-        # Gate is permissive if CHECKOUT_SERVICE_KEY is not yet configured (graceful rollout).
-        if record_type == "task" and not _is_checkout_service_request(event):
+        # ENC-TSK-U28-0I: also while CHECKOUT_SERVICE_KEY is not configured. The caller has to be
+        # the checkout service itself, so a holder of the shared internal key cannot move a task
+        # past the scope check. io's signed-in advance was answered above (user_initiated).
+        if record_type == "task" and not _is_checkout_service_writer(event):
             return _error(
                 403,
                 "Task status transitions must be made via the checkout service. "
                 "Use the advance_task_status MCP tool or POST "
                 "/api/v1/checkout/{project}/task/{task_id}/advance.",
+                code="CHECKOUT_SERVICE_REQUIRED",
                 field="status",
                 record_id=record_id,
                 record_type=record_type,
@@ -7217,7 +7222,7 @@ def _handle_update_field(
                 "transition_evidence": transition_evidence,
                 "components": item_data.get("components") or [],
                 "subtask_ids": item_data.get("subtask_ids") or [],
-                "is_checkout_service_request": _is_checkout_service_request(event),
+                "is_checkout_service_request": _is_checkout_service_writer(event),
             })
             if _lc_verdict is None:
                 return _error(
@@ -7248,7 +7253,7 @@ def _handle_update_field(
             # to include transition_type-specific shortcuts that bypass standard arc stages.
             # The checkout service already validated the transition against
             # ALLOWED_TRANSITIONS_BY_TYPE; here we just allow the write to succeed.
-            if record_type == "task" and _is_checkout_service_request(event):
+            if record_type == "task" and _is_checkout_service_writer(event):
                 task_tt = (item_data.get("transition_type") or "github_pr_deploy").strip().lower()
                 if task_tt == "no_code" and current_status == "coding-complete":
                     # no_code arc: coding-complete → closed (skips committed/pr/merged-main/deploy)
@@ -7395,7 +7400,7 @@ def _handle_update_field(
                 )
 
         if not _lifecycle_owned and not is_revert and record_type == "task" and new_lower == "merged-main" \
-                and not _is_checkout_service_request(event):
+                and not _is_checkout_service_writer(event):
             # ENC-ISS-095: Skip merge_evidence requirement for checkout-service requests.
             # The checkout service validates pr_id + merged_at via GitHub API before writing;
             # requiring a free-text merge_evidence string here adds no governance value and
@@ -7959,10 +7964,26 @@ def _handle_update_field(
     return _response(200, result)
 
 
-def _handle_pwa_action(project_id: str, record_type: str, record_id: str, body: Dict, action: str) -> Dict:
-    """Handle legacy PWA mutations: close, note, reopen."""
+def _handle_pwa_action(project_id: str, record_type: str, record_id: str, body: Dict, action: str,
+                       claims: Optional[Dict] = None) -> Dict:
+    """Handle legacy PWA mutations: close, note, reopen.
+
+    ENC-TSK-U28-0I: close and reopen of a task are for a signed-in person only. This route runs
+    no gate of the task lifecycle, so for the internal key it was a way around all of them.
+    """
     if action not in ("close", "note", "reopen", "worklog"):
         return _error(400, "Field 'action' must be 'close', 'note', 'reopen', or 'worklog'.")
+
+    if record_type == "task" and action in ("close", "reopen") and not _is_human_request(claims):
+        return _error(
+            403,
+            f"Action '{action}' on a task needs a signed-in person. An agent moves a task with "
+            "checkout.advance (POST /api/v1/checkout/{project}/task/{task_id}/advance).",
+            code="CHECKOUT_SERVICE_REQUIRED",
+            field="action",
+            record_id=record_id,
+            record_type=record_type,
+        )
 
     note_text = body.get("note", "")
     if action in ("note", "worklog"):
