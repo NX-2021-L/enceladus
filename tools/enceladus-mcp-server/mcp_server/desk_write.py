@@ -202,6 +202,8 @@ _R7 = ("GitHub rule 7: the gates are io's alone: Environment approvals, branch p
        "settings, variables and secrets, and anything under .github/workflows.")
 _R8 = "GitHub rule 8: io's marks bind. A repo io has not marked writable has no write verb."
 _R9 = "GitHub rule 9: a refusal is a signal, not an obstacle. Report it and whose step it is; do not reach the same end another way, and do not retry in a loop."
+_TRAIN = ("Trains (BRD DOC-90586B972525): one train at a time for each repository, built by the server and led by the one "
+          "session that holds the seat.")
 
 _LEASE_ASK = (
     "Ask io for the delivery lease: file an escalation (mutation_type delivery_lease, payload {repo, session_id}) "
@@ -262,7 +264,8 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "REPO_NOT_WRITABLE": (
         _R8,
         "io",
-        "The registry entry for this repo does not carry the desk's write flag. Report it; only io sets the flag.",
+        "The registry entry for this repo does not carry the desk's write flag. Only io turns it on. Report it; when he wants "
+        "it, file escalation.request with mutation_type repo_add and payload {repo, grant_write: true} against your task.",
     ),
     "REPO_NOT_REGISTERED": (
         "Repo registry (BRD 5.2): a repo no project lists is unclassified and fails closed.",
@@ -400,6 +403,8 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "CLAIM_CHECK_UNAVAILABLE": (_R9, "platform", "The session claim could not be checked, so nothing was done. Call again once; if it repeats, report it."),
     "REGISTRY_UNAVAILABLE": (_R9, "platform", "A registry the verb needs could not be read, so nothing was done. Call again once; if it repeats, report it and say which registry."),
     "TRACKER_UNAVAILABLE": (_R9, "platform", "The task could not be read, so nothing was done. Call again once; if it repeats, report it."),
+    # ENC-TSK-V50: the pull request of a train.
+    "TRAIN_PR_USE_TRAIN_VERB": (_TRAIN, "caller", "Read github.train.status: it names the conductor, who uses github.train.merge or github.train.drop."),
 }
 _DEFAULT_REFUSAL = _REFUSALS["DESK_WRITE_ERROR"]
 
