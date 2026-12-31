@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1.0",
   "surface": "enceladus",
-  "generatedAt": "2026-12-31T10:44:08Z",
+  "generatedAt": "2026-12-31T12:14:23Z",
   "actions": [
     {
       "name": "actions.schemas",
@@ -4509,7 +4509,7 @@
             "type": "string",
             "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
           },
-          "dry_run": {
+          "preview": {
             "type": "boolean",
             "description": "true shows which lanes would leave and why the others wait, and writes nothing."
           },
@@ -4574,7 +4574,7 @@
             "type": "string",
             "description": "Session Claim ID returned by agent.claim; forwarded as-is (ENC-ISS-441)."
           },
-          "dry_run": {
+          "preview": {
             "type": "boolean",
             "description": "true reports the failure and the lane it names, and writes nothing."
           },

@@ -36,7 +36,7 @@ CALLS = {
     "github.train.board": {"record_id": TASK, **WHO, "test_statement": STATEMENT, "urgent": True},
     "github.train.leave": {"record_id": TASK, **WHO},
     "github.train.seat": {"record_id": PLAN, **WHO, "repo": REPO, "merge_clerk": "ENC-SES-1NK"},
-    "github.train.depart": {"record_id": PLAN, **WHO, "repo": REPO, "dry_run": True, "ride_together": {"task_ids": ["A", "B"], "reason": "r"}, "accept_merges": [SHA], "io_word": True},
+    "github.train.depart": {"record_id": PLAN, **WHO, "repo": REPO, "preview": True, "ride_together": {"task_ids": ["A", "B"], "reason": "r"}, "accept_merges": [SHA], "io_word": True},
     "github.train.drop": {"record_id": PLAN, **WHO, "repo": REPO, "task_ids": [TASK], "reason": "its test fails", "failing_path": "a/test_b.py"},
     "github.train.merge": {"record_id": PLAN, **WHO, "repo": REPO, "pr_number": 7, "io_word": True, "head_sha": SHA},
 }
@@ -84,7 +84,7 @@ def test_each_write_is_one_post_with_every_argument_passed_on(action):
     (path, payload, timeout), = post.calls
     kind = "task" if action in dt.BUILDER_ACTIONS else "plan"
     assert path == f"/enceladus/{kind}/{CALLS[action]['record_id']}/{dt.VERBS[action]}"
-    assert payload == {k: v for k, v in CALLS[action].items() if k != "record_id"}
+    assert payload == {{"preview": "dry_run"}.get(k, k): v for k, v in CALLS[action].items() if k != "record_id"}
     assert timeout <= 28
 
 
@@ -190,6 +190,17 @@ def test_every_action_is_registered_with_the_arguments_the_client_takes():
     assert not [a for a in everything if "train" in a and a not in dt.ACCEPTED_ARGS]  # no land, and nothing that turns trains on
 
 
+def test_the_preview_has_a_name_the_execute_tool_does_not_answer_itself():
+    """ENC-TSK-V59: execute answers a call with a true dry_run itself, so no train action may name its preview that."""
+    assert not [a for a, accepted in dt.ACCEPTED_ARGS.items() if "dry_run" in accepted]
+    for action in ("github.train.depart", "github.train.drop"):
+        args = {"record_id": PLAN, **WHO, "repo": REPO, "preview": True}
+        post = Post()
+        post.write(action, args)
+        assert post.calls[0][1]["dry_run"] is True and "preview" not in post.calls[0][1]
+    assert "did you mean 'preview'" in wrong("github.train.depart", {"dry_run": False})["message"]
+
+
 # ------------------------------------------------------------------------------------- against the checkout service's code
 
 @pytest.fixture(scope="module")
@@ -211,7 +222,7 @@ def test_every_argument_is_one_the_route_reads_and_none_is_missing(route):
     read = set(re.findall(r'(?:body|query)(?:\.get\(|\[)"([a-z_]+)"', source))
     read -= {"commits", "ahead_by", "behind_by", "error_envelope", "code", "error", "message"}  # answers of GitHub and the tracker
     read |= {"bisect", "rebuild", "abandon", "task_ids"}  # read by name from one list of choices
-    offered = {a for accepted in dt.ACCEPTED_ARGS.values() for a in accepted} - {"record_id"}
+    offered = {dt._ROUTE_NAMES.get(a, a) for accepted in dt.ACCEPTED_ARGS.values() for a in accepted} - {"record_id"}
     assert offered - read <= {"pr_number", "head_sha"}  # read by the pull request verbs' own helpers
     assert read - offered == set()
 
