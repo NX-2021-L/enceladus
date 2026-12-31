@@ -528,6 +528,11 @@ async def get_compact_context_meta(args: dict) -> list[TextContent]:
                     "query_source": query_source,
                     "query_head": query_text[:80],
                 }
+                # ENC-TSK-V41-0B: a partial answer says so; absent when every signal succeeded.
+                if hybrid_resp.get("degraded_signals"):
+                    context["hybrid_retrieval"]["degraded_signals"] = hybrid_resp["degraded_signals"]
+                    warnings.append("hybrid retrieval degraded: failed signals "
+                                    + ", ".join(hybrid_resp["degraded_signals"]))
         except Exception as exc:
             warnings.append(f"hybrid retrieval failed: {exc}")
 
