@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.18",
-  "updated_at": "2026-12-31T10:49:02Z",
-  "last_change_summary": "ENC-TSK-U28-0X (ENC-PLN-116): projects.code_repos says that an approved repo_add card with grant_write true turns on the write flag of the entry it names. Text only; the refusal REPO_NOT_WRITABLE names that card in its hint.",
+  "version": "2026-12-31.19",
+  "updated_at": "2026-12-31T10:56:29Z",
+  "last_change_summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE).",
   "owners": [
     "enceladus-platform"
   ],
@@ -11638,6 +11638,18 @@
         "refusals": {
           "type": "behavior",
           "definition": "Every refusal carries owner (who acts next) and next_step."
+        },
+        "train_depart": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V48 (BRD DOC-90586B972525 3.2). POST .../plan/{planId}/train_depart, by the session that holds the seat. Body: repo, provider, sci, governance_hash, dry_run?, ride_together? {task_ids, reason}, accept_merges? with io_word true. Builds one branch train/<base>-<n> from the base tip and each task's validated commit, opens one pull request with every task's CCI, and moves each task to pr. A task that no longer passes stays behind with its reason. TRAIN_NOT_READY before 3 tasks wait or the oldest has waited 20 minutes; TRAIN_IN_FLIGHT while another train of that base is not over. dry_run answers the same choice and writes nothing. A call that was cut off is sent again as it is."
+        },
+        "train_drop": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V48 (BRD 3.4). POST .../plan/{planId}/train_drop. One choice per call: task_ids with a reason (these tasks and every task built on them leave), bisect (a red train is halved), rebuild (the base moved), outside_cause (one re-run of the failed checks), abandon with a reason. With no choice, or dry_run: the failed jobs, and with failing_path the task they point to. A task that leaves goes back to committed and can board again. The same tasks on the same base are never built twice: SAME_TRAIN_RETRY."
+        },
+        "unrecorded_merge": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V48. A departure first looks at what was merged on the base since the last one. A merge without io's recorded word stops it with UNRECORDED_MERGE_ON_BASE (next step io's), which names the merges; it goes on when io says so, with accept_merges and io_word true."
         }
       }
     },
@@ -13922,6 +13934,11 @@
       "version": "2026-12-31.18",
       "date": "2026-12-31",
       "summary": "ENC-TSK-U28-0X (ENC-PLN-116): projects.code_repos says that an approved repo_add card with grant_write true turns on the write flag of the entry it names. Text only; the refusal REPO_NOT_WRITABLE names that card in its hint."
+    },
+    {
+      "version": "2026-12-31.19",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE)."
     }
   ]
 }
