@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.09",
-  "updated_at": "2026-12-31T09:09:00Z",
-  "last_change_summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval.",
+  "version": "2026-12-31.13",
+  "updated_at": "2026-12-31T09:28:00Z",
+  "last_change_summary": "ENC-TSK-U28-0U (ENC-PLN-116): component_registry.propose_contract describes the proposal and its approval as they work today: a pending proposal with ownership_claims, single or for a whole repository, decided only by a signed-in person; approval creates the component. No field or rule changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5733,7 +5733,7 @@
       }
     },
     "component_registry.propose_contract": {
-      "description": "Agent-proposable component registry contract (ENC-FTR-076 / ENC-TSK-E08+E09). Introduces lifecycle_status (proposed, approved, active, rejected, deprecated, archived) on component records plus an atomic COMPONENT_PROPOSED_BY typed-relationship edge from the component to the proposing_agent_session_id. E09 adds the Cognito-only approve/reject decision endpoints. Gated by ENABLE_COMPONENT_PROPOSAL feature flag (default off in prod, on in gamma). Downstream phases add checkout gate on proposed/rejected (E10), SNS notification (E11), backfill script setting existing records to lifecycle_status=active (E12), and PWA pending-approval UI (E13).",
+      "description": "Agent-proposable component registry contract (ENC-FTR-076, ENC-PLN-107, ENC-PLN-116). component.propose stores a pending proposal (cprop- reference), not a component; only a signed-in person on the approver allowlist approves or rejects it, and approval creates the component at lifecycle_status=approved. A code component carries ownership_claims; claims never overlap. proposal_type=manifest proposes a whole repository's ownership as one decision. Claims change only by a proposal that a signed-in person approves. no_code is not an accepted component policy on new proposals.",
       "fields": {
         "lifecycle_status_enum": {
           "type": "enum",
@@ -13819,6 +13819,11 @@
       "version": "2026-12-31.09",
       "date": "2026-12-31",
       "summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval."
+    },
+    {
+      "version": "2026-12-31.13",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-U28-0U (ENC-PLN-116): component_registry.propose_contract describes the proposal and its approval as they work today: a pending proposal with ownership_claims, single or for a whole repository, decided only by a signed-in person; approval creates the component. No field or rule changes."
     }
   ]
 }
