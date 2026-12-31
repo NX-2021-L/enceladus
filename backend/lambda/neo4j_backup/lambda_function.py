@@ -1076,6 +1076,24 @@ def _export_data(driver, s3, bucket, run_prefix, database, stage, fk, gap=None):
             "consistency": consistency}
 
 
+def _replay_check(client=None):
+    """ENC-TSK-V41-0G: second-engine writes still waiting for replay (queue) or given up on (dead-letter queue). None without a queue."""
+    urls = [os.environ.get(k, "").strip() for k in ("GRAPH_REPLAY_QUEUE_URL", "GRAPH_REPLAY_DLQ_URL")]
+    if not all(urls):
+        return None
+    names = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"]
+    try:
+        client = client or boto3.client("sqs", region_name=os.environ.get("AWS_REGION", "us-west-2"))
+        queued, dead = (sum(int(client.get_queue_attributes(QueueUrl=u, AttributeNames=names)["Attributes"].get(n, 0)) for n in names)
+                        for u in urls)
+        result = {"status": "unreplayed" if queued or dead else "ok", "queued": queued, "dead": dead}
+    except Exception as exc:  # noqa: BLE001 - a failed count never fails the backup
+        result = {"status": "could_not_run", "error": type(exc).__name__}
+    log = logger.info if result["status"] == "ok" else logger.error
+    log("[REPLAY-CHECK] %s", " ".join("%s=%s" % kv for kv in result.items()))
+    return result
+
+
 def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metric=True):
     s3 = _get_s3()
     started = datetime.now(timezone.utc)
@@ -1200,8 +1218,10 @@ def _run_export(driver, cfg, creds, database, stage, time_left_s=None, emit_metr
         bucket, run_prefix, node_count, rel_count, total_bytes, duration_s,
     )
     gap_result = _gap_report(gap, s3, bucket, run_prefix, started, time_left_s) if gap is not None else None
+    replay_result = _replay_check() if emit_metric else None  # ENC-TSK-V41-0G: once a night, with the primary's run
     return {
         **({"gap_report": gap_result} if gap_result is not None else {}),
+        **({"replay_check": replay_result} if replay_result is not None else {}),
         "statusCode": 200,
         "ok": True,
         "env": cfg["env"],

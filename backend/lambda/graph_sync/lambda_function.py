@@ -88,6 +88,7 @@ logger.setLevel(logging.INFO)
 import datetime as _wa_dt
 
 import graph_repo as _graph_repo  # ENC-TSK-S47-0C: batched graph transaction seam
+import replay as _replay  # ENC-TSK-V41-0G
 import time as _wa_time
 
 
@@ -2298,7 +2299,7 @@ def _extract_stream_record(sqs_body: Dict) -> Optional[Dict]:
 
 def _stage_entity_record(repo, record: Dict[str, Any], record_type: str, record_id: str,
                          new_image: Dict[str, Any], incoming_vseq: Optional[int],
-                         stale_placeholder_refs: Set[PlaceholderRef], event_name: str) -> None:
+                         stale_placeholder_refs: Set[PlaceholderRef], event_name: str, stream_record: Optional[Dict] = None) -> None:
     """ENC-TSK-S47-0C: the entity INSERT/MODIFY projection, staged into the batch transaction.
 
     Same statements, same order as the per-record path in _process_record (project node,
@@ -2314,6 +2315,7 @@ def _stage_entity_record(repo, record: Dict[str, Any], record_type: str, record_
         if stored_vseq is not None and incoming_vseq <= stored_vseq:
             logger.info("[INFO] Skipped stale %s %s (version_seq %s <= stored %s)",
                         record_type, record_id, incoming_vseq, stored_vseq)
+            _queue_if_dual_write(repo, stream_record)
             return
     staged = repo.begin_record((label, bare))
     tx = staged.capture()
@@ -2345,7 +2347,7 @@ def _stage_entity_record(repo, record: Dict[str, Any], record_type: str, record_
     staged.guard_stats = _edge_guard_audit_fields()
 
     def _after_commit() -> None:
-        if incoming_vseq is not None:  # ENC-TSK-S28-0E: projected marker on the source item
+        if incoming_vseq is not None and not _REPLAYING:  # ENC-TSK-S28-0E: projected marker on the source item
             _wa_m0 = _wa_time.perf_counter()
             try:
                 _mark_source_projected(new_image, incoming_vseq)
@@ -2356,6 +2358,41 @@ def _stage_entity_record(repo, record: Dict[str, Any], record_type: str, record_
 
     staged.post_commit = _after_commit
     repo.stage(staged, version_seq=record.get("version_seq"), embedding_hash=new_hash)
+
+
+# ENC-TSK-V41-0G: set while a queued write is replayed on the second engine; the primary's projection marker is not this run's to write
+_REPLAYING = False
+
+
+def _queue_if_dual_write(driver, stream_record: Dict) -> None:
+    """The primary already holds this version, which says nothing about the second engine: its own guard decides, at replay."""
+    if stream_record and isinstance(driver, _graph_repo.DualWriteNeo4jRepository) and driver._sink is not None:
+        _replay.enqueue(stream_record, "the primary already holds this version")
+
+
+def _replay_record(repo, stream_record: Dict) -> None:
+    """Write one queued record through ``repo``, which is the second engine alone (ENC-TSK-V41-0G)."""
+    global _REPLAYING
+    _REPLAYING = True
+    try:
+        _process_record(repo, stream_record)
+    finally:
+        _REPLAYING = False
+    new_image = (stream_record.get("dynamodb") or {}).get("NewImage") or {}
+    vseq = _image_version_seq(new_image)
+    if vseq is not None:
+        _mark_source_secondary(new_image, vseq, True)
+
+
+def _drain_replay_queue(context: Any) -> Dict[str, int]:
+    engine = _graph_repo.function_engine_from_env()
+    if engine is None or not _replay.queue_url_from_env():
+        return {"replayed": 0, "failed": 0}
+    repo = _graph_repo.bind_repository(engine, engine="falkordb", batching=False)
+    left = getattr(context, "get_remaining_time_in_millis", None)
+    out = _replay.drain(lambda record: _replay_record(repo, record), time_left_ms=left)
+    logger.info("[INFO] Secondary replay: replayed=%d, failed=%d", out["replayed"], out["failed"])
+    return out
 
 
 def _process_record(driver, stream_record: Dict) -> None:
@@ -2458,7 +2495,7 @@ def _process_record(driver, stream_record: Dict) -> None:
         incoming_vseq = _image_version_seq(new_image)
         if isinstance(driver, _graph_repo.GraphRepository) and driver.batching:  # ENC-TSK-S47-0C
             _stage_entity_record(driver, record, record_type, record_id, new_image, incoming_vseq,
-                                 stale_placeholder_refs, event_name)
+                                 stale_placeholder_refs, event_name, stream_record)
             return
         with driver.session() as session:
             if incoming_vseq is not None:  # ENC-TSK-S28-0E: duplicate / out-of-order delivery -> skip
@@ -2468,6 +2505,7 @@ def _process_record(driver, stream_record: Dict) -> None:
                 if stored_vseq is not None and incoming_vseq <= stored_vseq:
                     logger.info("[INFO] Skipped stale %s %s (version_seq %s <= stored %s)",
                                 record_type, record_id, incoming_vseq, stored_vseq)
+                    _queue_if_dual_write(driver, stream_record)
                     return
             # Ensure project node exists
             project_id = record.get("project_id", "")
@@ -2524,7 +2562,7 @@ def _process_record(driver, stream_record: Dict) -> None:
             _project_mutated_edge(session, record)
             session.execute_write(lambda tx: _set_node_version_seq(tx, record))  # ENC-TSK-V41-0F: last
 
-        if incoming_vseq is not None:  # ENC-TSK-S28-0E: projected marker on the source item
+        if incoming_vseq is not None and not _REPLAYING:  # ENC-TSK-S28-0E: projected marker on the source item
             _wa_m0 = _wa_time.perf_counter()
             try:
                 _mark_source_projected(new_image, incoming_vseq)
@@ -2624,6 +2662,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     global _WA_COLD
     _wa_t_batch = _wa_now_ms()  # ENC-TSK-S46-0A
     _wa_cold, _WA_COLD = _WA_COLD, False
+    if event.get("graph_replay"):  # ENC-TSK-V41-0G: the replay schedule
+        return _drain_replay_queue(context)
     records = event.get("Records", [])
     if not records:
         return {"statusCode": 200, "body": "no records"}
@@ -2651,6 +2691,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     processed = 0
     errors = 0
     failed_identifiers: List[str] = []
+    current: List[Optional[Dict[str, Any]]] = [None]
 
     def _wa_stage(position: int, raw: Dict[str, Any], t_rec_start: int, marker_only: bool = False,
                   basis: str = "record", fallback: bool = False) -> Dict[str, Any]:
@@ -2703,7 +2744,11 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     def _on_secondary(outcomes: List[Any]) -> None:
         """ENC-TSK-T85-0C: record each record's secondary outcome as its own marker."""
         for o in outcomes:
-            if o.record is None:  # a direct-session write has no source-item marker; the failure is logged
+            if not o.ok:  # ENC-TSK-V41-0G: queued for replay; a direct-session write belongs to the record now being processed
+                source_record = o.record.meta[2] if o.record is not None else current[0]
+                if source_record is not None:
+                    _replay.enqueue(source_record, o.error or "secondary write failed")
+            if o.record is None:  # a direct-session write has no source-item marker
                 continue
             try:
                 srec = o.record.meta[2]
@@ -2749,6 +2794,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
                                   phase="marker_skipped", stage=_wa_stage(_wa_pos, raw_record, _wa_t_recv, True))
                 continue  # ENC-TSK-S28-0E loop guard: consumer-originated projection marker write
             if stream_record and "dynamodb" in stream_record:
+                current[0] = stream_record
                 _process_record(repo, stream_record)
                 processed += 1
                 staged = repo.take_last_staged()
