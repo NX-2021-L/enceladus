@@ -1,0 +1,7 @@
+[
+  {
+    "ResourceType": "AWS::IAM::ManagedPolicy",
+    "LogicalResourceId": "GraphPlaneDeployPolicy",
+    "ResourceIdentifier": { "PolicyArn": "arn:aws:iam::<ACCOUNT_ID>:policy/enceladus-cfn-deploy-graph-plane" }
+  }
+]
