@@ -426,7 +426,7 @@ class NoSinkLineTests(unittest.TestCase):
         self.assertEqual(ops.property_digest({"name": "m", "last_watermark_epoch_ms": 1, "last_refresh": "a"}),
                          ops.property_digest({"name": "m", "last_watermark_epoch_ms": 2, "last_refresh": "b"}))
         self.assertNotEqual(a, ops.property_digest({"title": "u", "flow_weight": 0.7}))  # every other property still counts
-        self.assertEqual(sorted(ops.COMPARE_LEFT_OUT_PROPERTIES), ["flow_weight", "last_refresh", "last_watermark_epoch_ms"])
+        self.assertEqual(sorted(ops.COMPARE_LEFT_OUT_PROPERTIES), ["flow_cycle", "flow_weight", "last_refresh", "last_watermark_epoch_ms"])
 
 
 class StatementRunTests(unittest.TestCase):

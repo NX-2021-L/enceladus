@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-30.99",
-  "updated_at": "2026-12-31T00:56:29Z",
+  "version": "2026-12-31.01",
+  "updated_at": "2026-12-31T01:07:51Z",
   "last_change_summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns.",
   "owners": [
     "enceladus-platform"
@@ -5691,6 +5691,10 @@
         "health_metrics": {
           "type": "object",
           "definition": "CloudWatch namespace EnceladusBackup, dimension Environment: Neo4jSnapshotSucceeded (1 per committed run), SnapshotBytes, NodeCount, RelCount. Neo4jSnapshotFreshnessAlarm (prod) fires when Sum(Neo4jSnapshotSucceeded) < 1 over 26 h, missing data breaching, to SNS enceladus-deploy-alerts."
+        },
+        "gap_report_status": {
+          "type": "rule",
+          "definition": "gap-report.json status: ok (nothing unexplained), differences (totals or unexplained non-zero), skipped, failed. tracker-check.json (same prefix) status: ok, differences, not_permitted, skipped, failed; classes node_missing, node_placeholder, node_different, node_extra, relationship_missing, relationship_extra. Gamma only, stage dual-write."
         }
       }
     },
@@ -13726,6 +13730,11 @@
     {
       "version": "2026-12-30.99",
       "date": "2026-12-30",
+      "summary": "ENC-TSK-V40-0C (ENC-PLN-117): the gamma nightly gap report leaves out flow_cycle with the other flow-weight properties and answers status differences, not ok, when any record is missing, different, extra or ambiguous. The same FalkorDB read is checked against gamma's tracker and documents tables and written to tracker-check.json with status ok, differences, not_permitted (no scan right yet), skipped or failed. No record field is added, removed or renamed."
+    },
+    {
+      "version": "2026-12-31.01",
+      "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns."
     }
   ]
