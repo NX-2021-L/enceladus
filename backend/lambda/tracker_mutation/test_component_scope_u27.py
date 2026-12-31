@@ -638,7 +638,7 @@ class ThroughTheRoute(Base):
                         response = self.call("POST" if value else "DELETE", f"{self.BASE}/{TASK}/checkout",
                                              {"provider": "io"})
                 self.assertEqual(response["statusCode"], 200, (value, who, response["body"]))
-                self.assertEqual(len(self.ddb.updates), 1, (value, who))
+                self.assertEqual(len([u for u in self.ddb.updates if u["Key"]["record_id"]["S"] != "counter#version_seq"]), 1, (value, who))
 
     def test_the_sign_in_made_for_agents_is_no_person(self):
         """Release, checkout, close, reopen and user_initiated each change who holds a task or lift the hold."""

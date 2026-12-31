@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-31.07",
-  "updated_at": "2026-12-31T08:40:00Z",
+  "version": "2026-12-31.08",
+  "updated_at": "2026-12-31T08:55:00Z",
   "last_change_summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it.",
   "owners": [
     "enceladus-platform"
@@ -11887,6 +11887,15 @@
         }
       }
     },
+    "tracker_mutation.version_seq_writers": {
+      "description": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it.",
+      "fields": {
+        "version_seq": {
+          "type": "integer",
+          "definition": "Monotonic cursor on a tracker record. Every write that changes a record takes a new one; marker writes (write_kind=marker) do not. No consumer may derive a count from it."
+        }
+      }
+    },
     "graph_sync.related_id_fields": {
       "description": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character.",
       "fields": {
@@ -13794,6 +13803,11 @@
     },
     {
       "version": "2026-12-31.07",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it."
+    },
+    {
+      "version": "2026-12-31.08",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it."
     }

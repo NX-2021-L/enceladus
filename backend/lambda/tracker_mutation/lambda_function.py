@@ -791,7 +791,7 @@ def _apply_deploy_arc_change(project_id: str, escalation: Dict, target: Dict) ->
     update_parts.append("write_kind = :wk")  # ENC-TSK-S47-0B
     values[":wk"] = {"S": "governed"}
 
-    _get_ddb().update_item(
+    _update_sequenced(_get_ddb(),
         TableName=DYNAMODB_TABLE,
         Key={"project_id": _ser_s(project_id), "record_id": _ser_s(target_sk)},
         UpdateExpression="SET " + ", ".join(update_parts),
@@ -1817,6 +1817,19 @@ def _mirror_version_seq_parts() -> Tuple[str, Dict[str, Dict[str, str]]]:
         except Exception:  # noqa: BLE001
             logger.exception("[ENC-ISS-A21] version_seq allocation failed; mirrored write left unsequenced")
     return ", write_kind = :vsq_wkind", {":vsq_wkind": {"S": "governed"}}
+
+
+def _update_sequenced(ddb: Any, **kwargs: Any) -> Any:
+    """ENC-TSK-V41-0I: ``update_item`` for a write that changes a tracker record. It takes a new version_seq, or graph_sync (which
+    skips a version it already holds) never shows the change. Fails open like _sequencing_parts_or_governed."""
+    values = dict(kwargs.get("ExpressionAttributeValues") or {})
+    values.pop(":wk", None)  # the sequencing clause stamps write_kind itself; naming it twice is rejected
+    expr = re.sub(r"(?<=SET )write_kind = :wk, |, write_kind = :wk\b", "", kwargs["UpdateExpression"])
+    clause, clause_values = _sequencing_parts_or_governed()
+    set_part, *rest = re.split(r"(?= (?:ADD|REMOVE) )", expr, maxsplit=1)
+    kwargs["UpdateExpression"] = set_part.rstrip() + clause + "".join(rest)
+    kwargs["ExpressionAttributeValues"] = {**values, **clause_values}
+    return ddb.update_item(**kwargs)
 
 
 _CLOSED_AT_VALUE_KEY = ":cl_at"
@@ -6552,7 +6565,7 @@ def _apply_user_initiated_advance(
     now = _now_z()
 
     # Step 1: Temporarily take ownership as the Cognito user (borrow)
-    ddb.update_item(
+    _update_sequenced(ddb,
         TableName=DYNAMODB_TABLE, Key=key,
         UpdateExpression=(
             "SET write_kind = :wk, active_agent_session = :t, active_agent_session_id = :aid, "
@@ -6646,7 +6659,7 @@ def _apply_user_initiated_advance(
     # Step 3: Restore or release checkout (borrow-and-restore)
     if new_lower == "closed":
         # Always release on close — closed tasks must not remain checked out
-        ddb.update_item(
+        _update_sequenced(ddb,
             TableName=DYNAMODB_TABLE, Key=key,
             UpdateExpression=(
                 "SET write_kind = :wk, active_agent_session = :f, active_agent_session_id = :empty_s, "
@@ -6662,7 +6675,7 @@ def _apply_user_initiated_advance(
         )
     elif was_checked_out and previous_session_id and previous_session_id != cognito_user:
         # Restore previous agent's checkout so in-flight work is not disrupted
-        ddb.update_item(
+        _update_sequenced(ddb,
             TableName=DYNAMODB_TABLE, Key=key,
             UpdateExpression="SET write_kind = :wk, active_agent_session_id = :prev_id, updated_at = :now",
             ExpressionAttributeValues={
@@ -6672,7 +6685,7 @@ def _apply_user_initiated_advance(
         )
     else:
         # Task was not checked out before — release our temporary borrow
-        ddb.update_item(
+        _update_sequenced(ddb,
             TableName=DYNAMODB_TABLE, Key=key,
             UpdateExpression=(
                 "SET write_kind = :wk, active_agent_session = :f, active_agent_session_id = :empty_s, "
@@ -7744,7 +7757,7 @@ def _handle_update_field(
                 )
                 checkout_update_expr += " ADD checkout_count :one"
             try:
-                ddb.update_item(
+                _update_sequenced(ddb,
                     TableName=DYNAMODB_TABLE, Key=key,
                     UpdateExpression=checkout_update_expr,
                     ConditionExpression="active_agent_session <> :t OR attribute_not_exists(active_agent_session)",
@@ -7786,7 +7799,7 @@ def _handle_update_field(
                     "timestamp": _ser_s(now), "status": _ser_s("worklog"),
                     "description": _ser_s(audit.strip()[:1000]),
                 }})
-            ddb.update_item(
+            _update_sequenced(ddb,
                 TableName=DYNAMODB_TABLE, Key=key,
                 UpdateExpression=(
                     "SET write_kind = :wk, active_agent_session = :f, active_agent_session_id = :empty_s, "
@@ -8597,7 +8610,7 @@ def _handle_lesson_extend(project_id: str, record_id: str, body: Dict) -> Dict:
             expr_values[":scored"] = {"S": "scored"}
 
     try:
-        ddb.update_item(
+        _update_sequenced(ddb,
             TableName=DYNAMODB_TABLE, Key=key,
             UpdateExpression=", ".join(update_parts),
             ExpressionAttributeValues=expr_values,
@@ -9605,7 +9618,7 @@ def _apply_supersession(project_id: str, b_id: str, a_id: str, ctx: Dict, body: 
     migrated = _migrate_typed_edges(project_id, b_id, a_id, body)
     note = f"Superseded into {a_id}{_write_source_note_suffix(body)}"
     hist = {"M": {"timestamp": _ser_s(now), "status": _ser_s("superseded"), "description": _ser_s(note)}}
-    _get_ddb().update_item(
+    _update_sequenced(_get_ddb(),
         TableName=DYNAMODB_TABLE, Key=_build_key(project_id, b_type, b_id),
         UpdateExpression=(
             "SET write_kind = :wk, #st = :superseded, superseded_by = :canon, superseded_at = :now, "
@@ -9691,7 +9704,7 @@ def _revert_supersession(project_id: str, b_id: str, body: Dict) -> Optional[Dic
     set_clause += "REMOVE superseded_by, superseded_at, pre_supersession_status, superseded_migrated_edges"
     eav[":h"] = {"L": hist_entries}
 
-    _get_ddb().update_item(
+    _update_sequenced(_get_ddb(),
         TableName=DYNAMODB_TABLE, Key=_build_key(project_id, b_type, b_id),
         UpdateExpression=set_clause,
         ExpressionAttributeNames={"#st": "status"},
