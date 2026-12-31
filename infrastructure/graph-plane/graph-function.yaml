@@ -179,7 +179,7 @@ Resources:
           _MAX_EVIDENCE = 200000
           _MAX_REPLY = 5500000  # Lambda's reply limit is 6 MB; a reply over this is refused whole, never cut
           # Must equal the ops script's EVIDENCE_COMMANDS and the workflow's command options (a test compares the three).
-          _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
+          _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare", "delete-junk-nodes")
           _COUNTERS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
           _QUEUE_FULL = "Max pending queries exceeded"  # the engine's refusal at admission, exact text
           _HEAVY_SLOTS, _HEAVY_WAITERS, _HEAVY_WAIT_S, _HEAVY_TTL_MS = 1, 3, 4.0, 20000  # ENC-TSK-V41-0A
