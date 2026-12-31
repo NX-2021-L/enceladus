@@ -110,6 +110,8 @@ export interface ComponentProposal {
   /* Ownership claims (ENC-TSK-U25-0G; shapes of build contract DOC-55C8B13918F7 section 9). Absent on older proposals. */
   proposal_type?: 'component' | 'manifest' | string
   ownership_claims?: string[]
+  /** Those of the claims the proposer named as planned (ENC-TSK-U28-0T). `review.planned_claims` says which match no file. */
+  planned_claims?: string[]
   /** Workflow files a merged-main move requires (ENC-TSK-U84). Approval keeps the proposal's list. */
   required_checks?: string[]
   changes?: ProposalChange[]
@@ -121,6 +123,7 @@ export interface ProposalChange {
   action: 'create' | 'set_claims' | string
   component_id: string
   ownership_claims?: string[]
+  planned_claims?: string[]
   required_checks?: string[]
   display_name?: string
 }
@@ -148,6 +151,8 @@ export interface ProposalReview {
   conflicts?: ClaimConflict[]
   pending_conflicts?: ClaimConflict[]
   warnings?: (string | { message?: string })[]
+  /** Claims that match no file yet and count from approval (ENC-TSK-U28-0T). Absent on older responses. */
+  planned_claims?: { component_id?: string; claim?: string }[]
   existence?: string | { status?: string; reason?: string }
   existence_reason?: string
 }
