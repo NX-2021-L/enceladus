@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-31.12",
+  "version": "2026-12-31.14",
   "updated_at": "2026-12-31T09:50:15Z",
   "last_change_summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded.",
   "owners": [
@@ -13897,7 +13897,7 @@
       "summary": "ENC-TSK-U28-0U (ENC-PLN-116): component_registry.propose_contract describes the proposal and its approval as they work today: a pending proposal with ownership_claims, single or for a whole repository, decided only by a signed-in person; approval creates the component. No field or rule changes."
     },
     {
-      "version": "2026-12-31.12",
+      "version": "2026-12-31.14",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded."
     }
