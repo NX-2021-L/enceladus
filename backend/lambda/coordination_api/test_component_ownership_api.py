@@ -637,6 +637,44 @@ class ProposalTests(Base):
         self.assertEqual((review["conflicts"], review["existence"]), ([], "checked"))
         self.assertEqual(len(review["commit"]), 40)
 
+    def test_a_planned_claim_is_marked_and_counts_from_approval(self):
+        """ENC-TSK-U28-0T."""
+        body = proposal_body("comp-new", claims_of("new/**", "api/**"))
+        resp = self.propose(body)
+        self.assertEqual((resp["statusCode"], code_of(resp)), (422, "CLAIM_PATH_NOT_FOUND"), resp["body"])
+        body["planned_claims"] = [f"{APP.upper()}:new/**", *claims_of("api/**")]
+        ref = self.proposed(body)
+        view = self.view(ref)
+        self.assertEqual(view["planned_claims"], claims_of("api/**", "new/**"))
+        mark = {"component_id": "comp-new", "claim": f"{APP}:new/**"}  # api/** has files: not marked
+        self.assertEqual(view["review"]["planned_claims"], [mark])
+        self.assertIn(("CLAIM_PLANNED", "comp-new", f"{APP}:new/**"),
+                      [(w["code"], w["component_id"], w.get("claim")) for w in view["review"]["warnings"]])
+        self.assertEqual(view["review"]["newly_owned_count"], 2)
+        self.assertIsNone(self.manifest())
+        resp = self.approve(ref)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(self.manifest(), {f"{APP}:new/**": "comp-new", f"{APP}:api/**": "comp-new"})
+        self.assertNotIn("planned_claims", self.row("comp-new"))
+        owned = rules.owners_of(self.row(rules.manifest_key(APP)), ["new/first.py"])
+        self.assertEqual(owned[0]["component_id"], "comp-new", owned)
+
+    def test_a_planned_claim_is_judged_like_any_other(self):
+        self.seed(component("comp-tools", claims_of("tools/**")))
+        ref = self.proposed(proposal_body("comp-a", claims_of("tools/new/**"), planned_claims=claims_of("tools/new/**")))
+        self.assertEqual(self.view(ref)["review"]["conflicts"][0]["conflicts_with"]["component_id"], "comp-tools")
+        self.assertEqual(code_of(self.approve(ref)), "CLAIM_OVERLAP")
+        for claims, planned, code in (
+            (claims_of("new/**"), claims_of("other/**"), "CLAIM_SYNTAX"),  # not one of its claims
+            (claims_of("new/x*"), claims_of("new/x*"), "CLAIM_SYNTAX"),
+            (["acme/none:new/**"], ["acme/none:new/**"], "CLAIM_REPO_UNKNOWN"),
+            (claims_of("new/**", "gone/**"), claims_of("new/**"), "CLAIM_PATH_NOT_FOUND"),
+            (claims_of("new/**"), "new/**", "CLAIM_SYNTAX"),
+        ):
+            with self.subTest(claims=claims, planned=planned):
+                resp = self.propose(proposal_body("comp-b", claims, planned_claims=planned))
+                self.assertEqual((resp["statusCode"] in (400, 422), code_of(resp)), (True, code), resp["body"])
+
     def test_an_overlap_is_stored_shown_and_refused_at_approval(self):
         self.seed(component("comp-tools", claims_of("tools/**")))
         ref = self.proposed(proposal_body("comp-elr", claims_of("tools/elr/**")))
@@ -816,6 +854,32 @@ class ManifestProposalTests(Base):
         self.assertEqual(self.row("comp-elr")["lifecycle_status"], "approved")
         self.assertEqual(self.manifest()[f"{APP}:tools/elr/**"], "comp-elr")
         self.assertEqual(self.row(ref)["proposal_status"], "approved")
+
+    def test_planned_claims_of_a_manifest_belong_to_their_own_change(self):
+        """ENC-TSK-U28-0T."""
+        changes = [
+            {"action": "set_claims", "component_id": "comp-api", "ownership_claims": claims_of("api/**", "new/a.py"),
+             "planned_claims": claims_of("new/a.py")},
+            create_change("comp-web", claims_of("web/**", "web2/**"), component_repo_dir="web",
+                          planned_claims=claims_of("web2/**")),
+        ]
+        ref = self.proposed(self.manifest_body(changes))
+        self.assertEqual(self.view(ref)["review"]["planned_claims"], [
+            {"component_id": "comp-api", "claim": f"{APP}:new/a.py"},
+            {"component_id": "comp-web", "claim": f"{APP}:web2/**"}])
+        self.assertEqual(self.view(ref)["changes"][0]["planned_claims"], claims_of("new/a.py"))
+        resp = self.approve(ref)
+        self.assertEqual(resp["statusCode"], 200, resp["body"])
+        self.assertEqual(self.manifest()[f"{APP}:web2/**"], "comp-web")
+        self.assertNotIn("planned_claims", self.row("comp-web"))
+        # A later write keeps the claim although its folder is still missing.
+        self.assertEqual(self.patch("comp-web", {"ownership_claims": claims_of("web2/**")})["statusCode"], 200)
+        swapped = [{**changes[0], "ownership_claims": claims_of("api/**", "new2/**"), "planned_claims": []},
+                   {"action": "set_claims", "component_id": "comp-tools", "ownership_claims": claims_of("tools/*"),
+                    "planned_claims": claims_of("new2/**")}]
+        self.assertEqual(code_of(self.propose(self.manifest_body(swapped))), "CLAIM_SYNTAX")
+        swapped[1]["planned_claims"] = []
+        self.assertEqual(code_of(self.propose(self.manifest_body(swapped))), "CLAIM_PATH_NOT_FOUND")
 
     def test_claims_before_is_the_live_manifest_for_each_set_claims_component(self):
         """Contract section 13.2."""

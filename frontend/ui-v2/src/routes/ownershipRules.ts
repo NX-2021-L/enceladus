@@ -35,6 +35,10 @@ export function newlyOwnedFor(review: ProposalReview | undefined, componentId: s
   return review.newly_owned.filter((n) => n.component_id === componentId).reduce((sum, n) => sum + n.count, 0)
 }
 
+/** Claims for code that is still to be written (ENC-TSK-U28-0T); of one component when named. */
+export const plannedOf = (review: ProposalReview | undefined, componentId?: string): string[] =>
+  (review?.planned_claims ?? []).filter((c) => !componentId || c.component_id === componentId).map((c) => c.claim ?? '').filter(Boolean)
+
 /** Repositories compare without case, paths with case (contract section 3). */
 const claimKey = (claim: string) => {
   const i = claim.indexOf(':')
