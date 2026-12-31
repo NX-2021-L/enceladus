@@ -10415,6 +10415,28 @@ def _get_cost_digest() -> Dict[str, Any]:
         return _cost_digest_unavailable(f"read_error:{type(exc).__name__}")
 
 
+# ENC-TSK-V39-0B: what the gamma plane holds, declared here so a session reads it in its first health call.
+# Static on purpose (no table scan per call). Change it together with the gamma brief when gamma's data changes.
+def _gamma_data_profile() -> Dict[str, Any]:
+    return {
+        "plane": "gamma",
+        "seed_date": "2026-06-23",
+        "baseline_version": "seed-2026-06-23",
+        "baseline_built": False,
+        "record_counts": {
+            "measured_at": "2026-12-30",
+            "tracker_records": 6325,
+            "documents": 1396,
+            "graph_nodes": 7948,
+            "graph_relationships": 21149,
+        },
+        "read_by_id": "A tracker record gamma lacks is served from production; prove presence with a list.",
+        "brief_document_id": "DOC-02E97CA634C6",
+        "brief_version": "1.0",
+        "contract_document_id": "DOC-B5453EF7F96F",
+    }
+
+
 async def _connection_health(args: dict) -> list[TextContent]:
     # --- Phase 2d: HTTP API migration ---
     resp = _health_api_request()
@@ -10440,6 +10462,9 @@ async def _connection_health(args: dict) -> list[TextContent]:
     resp["code_capabilities"] = await asyncio.to_thread(_code_capabilities)
     # ENC-TSK-R32 (C2.8): compact cost digest from S3 (cached 1h per container); never a Cost Explorer call.
     resp["cost_digest"] = _get_cost_digest()
+    # ENC-TSK-V39-0B: gamma only; the production answer is unchanged.
+    if _is_gamma_environment():
+        resp["data_profile"] = _gamma_data_profile()
     return _result_text(resp)
 
 
