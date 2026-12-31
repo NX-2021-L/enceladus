@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-31.15",
-  "updated_at": "2026-12-31T10:00:20Z",
+  "version": "2026-12-31.16",
+  "updated_at": "2026-12-31T10:19:48Z",
   "last_change_summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded.",
   "owners": [
     "enceladus-platform"
@@ -13905,6 +13905,11 @@
     },
     {
       "version": "2026-12-31.15",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0J (ENC-ISS-A55): the graph plane ops gain delete-junk-nodes, a gamma-only command that lists or, with the graph key typed twice and the dry run's digest, deletes the approved set of one-character placeholder nodes. No record field or rule changes."
+    },
+    {
+      "version": "2026-12-31.16",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded."
     }

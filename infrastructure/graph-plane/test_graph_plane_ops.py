@@ -3302,5 +3302,102 @@ class EmitTests(unittest.TestCase):
             ops.main(["statement-run", "--plane", "prod", "--graph", "g"])
 
 
+class TestDeleteJunkNodes(unittest.TestCase):
+    """ENC-TSK-V41-0J: the guarded delete of the one-character placeholder nodes."""
+
+    class _G:
+        graph = "enceladus"
+
+        def __init__(self, split=None, stuck=False):
+            split = dict(ops.JUNK_APPROVED) if split is None else split
+            self.junk, nid = [], 0
+            for label, n in split.items():
+                for i in range(n):
+                    self.junk.append({"nid": nid, "labels": [label], "record_id": "abcdefghijklmnopqrst"[i], "project_id": "p"})
+                    nid += 1
+            self.stuck, self.deletes, self.nodes, self.rels = stuck, [], 1000, 5000
+
+        def query(self, cypher, params=None, graph=None):
+            if cypher == ops.JUNK_LIST:
+                return list(self.junk)
+            if cypher == ops.JUNK_EDGES:
+                return [{"c": 2 * len(self.junk)}]
+            if cypher == ops.JUNK_DELETE:
+                self.deletes.append(params["ids"])
+                if not self.stuck:
+                    self.nodes -= len(params["ids"])
+                    self.rels -= 2 * len(params["ids"])
+                    self.junk = [j for j in self.junk if j["nid"] not in params["ids"]]
+                return []
+            return [{"c": self.rels if "-[r]->" in cypher else self.nodes}]
+
+    def test_the_selection_is_narrow_and_the_delete_is_bound_to_the_listed_ids(self):
+        for text in (ops.JUNK_LIST, ops.JUNK_EDGES, ops.JUNK_DELETE):
+            self.assertIn(ops.JUNK_MATCH, text)
+        self.assertIn("id(n) IN $ids", ops.JUNK_DELETE)
+        self.assertIn("n.is_placeholder = true", ops.JUNK_MATCH)
+        self.assertIn("size(n.record_id) = 1", ops.JUNK_MATCH)
+        self.assertEqual(sum(ops.JUNK_APPROVED.values()), 38)
+
+    def test_a_dry_run_lists_and_deletes_nothing(self):
+        g = self._G()
+        ev = ops.delete_junk_nodes(g, "r")
+        self.assertEqual((ev["selected"]["count"], ev["selected"]["relationships"], ev["passed"]), (38, 76, None))
+        self.assertTrue(ev["is_approved_set_size"])
+        self.assertRegex(ev["selected"]["digest"], "^[0-9a-f]{64}$")
+        self.assertEqual(g.deletes, [])
+
+    def test_apply_with_the_dry_run_digest_deletes_exactly_that_set(self):
+        g = self._G()
+        digest = ops.delete_junk_nodes(g, "r")["selected"]["digest"]
+        ev = ops.delete_junk_nodes(g, "r", apply=True, digest=digest)
+        self.assertTrue(ev["passed"])
+        self.assertEqual((ev["nodes_deleted"], ev["relationships_deleted"], ev["selected_after"]), (38, 76, 0))
+        self.assertEqual(len(g.deletes), 1)
+        self.assertEqual(sorted(g.deletes[0]), list(range(38)))
+
+    def test_a_wrong_digest_deletes_nothing(self):
+        g = self._G()
+        ev = ops.delete_junk_nodes(g, "r", apply=True, digest="0" * 64)
+        self.assertFalse(ev["passed"])
+        self.assertEqual(g.deletes, [])
+
+    def test_a_changed_set_has_another_digest(self):
+        g = self._G()
+        digest = ops.delete_junk_nodes(g, "r")["selected"]["digest"]
+        g.junk[0]["record_id"] = "z"
+        self.assertFalse(ops.delete_junk_nodes(g, "r", apply=True, digest=digest)["passed"])
+        self.assertEqual(g.deletes, [])
+
+    def test_another_count_or_split_deletes_nothing_even_with_its_own_digest(self):
+        for split in ({"Feature": 10, "Issue": 18, "Task": 11}, {"Feature": 11, "Issue": 17, "Task": 10}, {}):
+            g = self._G(split)
+            digest = ops.delete_junk_nodes(g, "r")["selected"]["digest"]
+            ev = ops.delete_junk_nodes(g, "r", apply=True, digest=digest)
+            self.assertFalse(ev["passed"], split)
+            self.assertEqual(g.deletes, [], split)
+
+    def test_nodes_still_there_after_the_delete_is_red(self):
+        g = self._G(stuck=True)
+        digest = ops.delete_junk_nodes(g, "r")["selected"]["digest"]
+        self.assertFalse(ops.delete_junk_nodes(g, "r", apply=True, digest=digest)["passed"])
+
+    def test_the_cli_refuses_before_any_statement(self):
+        calls = []
+        orig = ops.GraphFunction._boto_invoke
+        ops.GraphFunction._boto_invoke = lambda self, payload: calls.append(payload) or {}
+        base = ["delete-junk-nodes", "--plane", "gamma", "--graph", "enceladus"]
+        try:
+            with self.assertRaises(SystemExit):
+                ops.main(["delete-junk-nodes", "--plane", "prod", "--graph", "enceladus"])
+            self.assertEqual(ops.main(base + ["--apply"]), 2)
+            self.assertEqual(ops.main(base + ["--apply", "--digest", "0" * 64]), 2)
+            self.assertEqual(ops.main(base + ["--apply", "--confirm-graph", "other", "--digest", "0" * 64]), 2)
+            self.assertEqual(ops.main(base + ["--apply", "--confirm-graph", "enceladus"]), 2)
+        finally:
+            ops.GraphFunction._boto_invoke = orig
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
