@@ -1,4 +1,5 @@
 """Tests for graph_plane_deploy.py (ENC-TSK-T84-0M). Run: python3 -m unittest infrastructure/graph-plane/test_graph_plane_deploy.py"""
+import sys
 import importlib.util
 import io
 import os
@@ -211,18 +212,18 @@ class OpsWorkflowTests(unittest.TestCase):
         for other in ("GraphSyncFunction", "GraphHealthMetricsFunction"):
             self.assertEqual(backup, site(other), other)  # the identical !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref AWS::NoValue]
         self.assertEqual(backup[0], "FalkorDBStageOn")
-        cond = template["Conditions"]["FalkorDBStageOn"]
-        # the tags are dropped by the loader: !And [ !Not [ !Equals [ !Ref A, "" ] ], !Not [ !Equals [ !Ref B, "neo4j" ] ] ] reads as
-        # [ [ ["A", ""] ], [ ["B", "neo4j"] ] ]: true when every referenced parameter differs from its value
-        terms = [(x[0][0], x[0][1]) for x in cond]
-        self.assertEqual(terms, [("EnvironmentSuffix", ""), ("GraphEngineStage", "neo4j")])
+        # ENC-TSK-V42-0A: the plane part of the condition is now a named condition, so the real template is evaluated, not read by shape
+        sys.path.insert(0, str(self.root / "tools"))
+        import cfn_env_resolver as R
+
+        full = R.load_template(self.root / "infrastructure" / "cloudformation" / "02-compute.yaml")
 
         def stage_on(suffix, stage):
-            vals = {"EnvironmentSuffix": suffix, "GraphEngineStage": stage}
-            return all(vals[ref] != value for ref, value in terms)
+            ctx = R.ResolveContext(R.build_params(full, {"EnvironmentSuffix": suffix, "GraphEngineStage": stage}))
+            return R.evaluate_conditions(full, ctx)["FalkorDBStageOn"]
 
         self.assertFalse(stage_on("", "neo4j"))            # production now: key absent
-        self.assertFalse(stage_on("", "dual-write"))       # production never carries the stage conditions
+        self.assertFalse(stage_on("", "dual-write"))       # production is closed to the stage conditions
         self.assertFalse(stage_on("-gamma", "neo4j"))      # gamma at stage neo4j: key absent, the function renders as before
         self.assertTrue(stage_on("-gamma", "dual-write"))  # gamma with dual-write on: key present
 

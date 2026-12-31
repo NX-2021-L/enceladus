@@ -168,6 +168,29 @@ def evaluate_plane(plane: str, expected: str, functions: Dict[str, Dict[str, Any
 
 
 STAGE_ORDER = ("neo4j", "dual-write", "falkordb")
+# ENC-TSK-V42-0A: the one condition that opens the production plane to the engine. It compares two literals.
+PRODUCTION_SWITCH = "ProductionGraphEngineOpen"
+
+
+def production_switch(template: Dict[str, Any]) -> Optional[bool]:
+    """True = open, False = closed, None = not the expected shape (Equals of two literal strings)."""
+    expr = (template.get("Conditions") or {}).get(PRODUCTION_SWITCH)
+    args = expr.get("Fn::Equals") if isinstance(expr, dict) and len(expr) == 1 else None
+    if not (isinstance(args, list) and len(args) == 2 and all(isinstance(a, str) for a in args)):
+        return None
+    return args[0] == args[1]
+
+
+def check_production_switch(template: Dict[str, Any], expected: Dict[str, str]) -> List[str]:
+    """The switch and the manifest change in the same commit (DOC-3E8A49AA7305 section 3): open exactly when production is declared
+    at a stage other than neo4j."""
+    is_open = production_switch(template)
+    if is_open is None:
+        return []  # check_template_shape reports the shape
+    if is_open == (expected["prod"] != IMPLICIT_ENGINE):
+        return []
+    return [f"Condition {PRODUCTION_SWITCH} is {'open' if is_open else 'closed'} but expected_graph_engine.prod={expected['prod']!r}: "
+            "change both in one commit"]
 
 
 def live_stage_of(fn: Dict[str, Any]) -> Optional[str]:
@@ -432,9 +455,10 @@ def live_plane(rendered: Dict[str, Dict[str, Any]], fetch: Callable[[str], Optio
 def check_template_shape(template: Dict[str, Any]) -> List[str]:
     """Static rules for how the engine is selected (ENC-TSK-T84-0U; DOC-3E8A49AA7305 section 2). Returns failures.
 
-      * the plane-keyed condition IsFalkorDB exists and is the bare duplicated plane expression (no Parameter, no Condition ref);
-      * no Parameter is named IsFalkorDB, and no Parameter value may be a bare engine selector: the only engine Parameter is
-        GraphEngineStage, which counts only where FalkorDBStageOn (the plane expression ANDed with it) is true;
+      * the condition IsFalkorDB is exactly: the duplicated plane expression OR the production switch (ENC-TSK-V42-0A), and the
+        switch compares two literals (never a Parameter or a Ref);
+      * no Parameter is named IsFalkorDB or ProductionGraphEngineOpen, and no Parameter value may be a bare engine selector: the only
+        engine Parameter is GraphEngineStage, which counts only where FalkorDBStageOn (IsFalkorDB ANDed with it) is true;
       * every GRAPH_ENGINE / FALKORDB_ environment value and every io-kit-graph layer attachment sits under an !If on a
         condition derived from the plane (FalkorDBStageOn or IsFalkorDB), never a bare value.
     """
@@ -442,13 +466,18 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
     conds = template.get("Conditions") or {}
     params = template.get("Parameters") or {}
     plane_expr = {"Fn::Not": [{"Fn::Equals": [{"Ref": "EnvironmentSuffix"}, ""]}]}
-    if "IsFalkorDB" in params:
-        failures.append("IsFalkorDB must be a Condition, never a Parameter")
-    if conds.get("IsFalkorDB") != plane_expr:
-        failures.append("Condition IsFalkorDB must be exactly Not(Equals(Ref EnvironmentSuffix, ''))")
+    for name in ("IsFalkorDB", PRODUCTION_SWITCH):
+        if name in params:
+            failures.append(f"{name} must be a Condition, never a Parameter")
+    if production_switch(template) is None:
+        failures.append(f"Condition {PRODUCTION_SWITCH} must be an Equals of two literal strings")
+    engine_plane = {"Condition": "IsFalkorDB"}
+    if conds.get("IsFalkorDB") != {"Fn::Or": [plane_expr, {"Condition": PRODUCTION_SWITCH}]}:
+        failures.append(f"Condition IsFalkorDB must be exactly Or(Not(Equals(Ref EnvironmentSuffix, '')), Condition {PRODUCTION_SWITCH})")
     stage = conds.get("FalkorDBStageOn")
-    if not (isinstance(stage, dict) and plane_expr in (stage.get("Fn::And") or [])):
-        failures.append("Condition FalkorDBStageOn must AND the plane expression with the stage")
+    stage_on = {"Fn::Not": [{"Fn::Equals": [{"Ref": "GraphEngineStage"}, "neo4j"]}]}
+    if stage != {"Fn::And": [engine_plane, stage_on]}:
+        failures.append("Condition FalkorDBStageOn must AND IsFalkorDB with the stage")
     allowed = {"FalkorDBStageOn", "IsFalkorDB"} | {v[2] for v in READERS.values()}
     # ENC-TSK-T87-0G: the four reader settings: parameters empty by default with exactly two values, conditions that AND the plane, the
     # stage and the reader's own setting (inline: the env resolver rejects !Condition), and no other parameter that selects an engine.
@@ -457,9 +486,9 @@ def check_template_shape(template: Dict[str, Any]) -> List[str]:
         pd = params.get(param) or {}
         if pd.get("Default") != "" or list(pd.get("AllowedValues") or []) != list(READER_VALUES):
             failures.append(f"Parameter {param} must default to empty and allow exactly {list(READER_VALUES)}")
-        want = {"Fn::And": [plane_expr, stage_expr, {"Fn::Equals": [{"Ref": param}, "falkordb"]}]}
+        want = {"Fn::And": [engine_plane, stage_expr, {"Fn::Equals": [{"Ref": param}, "falkordb"]}]}
         if conds.get(cond) != want:
-            failures.append(f"Condition {cond} must AND the plane expression, a stage other than neo4j and {param} = falkordb")
+            failures.append(f"Condition {cond} must AND IsFalkorDB, a stage other than neo4j and {param} = falkordb")
 
     def walk(node: Any, guarded: bool, where: str) -> None:
         if isinstance(node, dict):
@@ -629,7 +658,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         failures: List[str] = []
         import cfn_env_resolver as _R
 
-        failures += check_template_shape(_R.load_template(Path(args.template)))
+        template = _R.load_template(Path(args.template))
+        failures += check_template_shape(template)
+        failures += check_production_switch(template, expected)
         failures += check_stage_declaration(Path(args.env_file), expected)
         reader_failures = check_reader_declaration(Path(args.reader_file), expected)
         failures += reader_failures
