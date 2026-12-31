@@ -8387,6 +8387,18 @@ Resources:
                 Condition:
                   StringEquals:
                     cloudwatch:namespace: EnceladusBackup
+              # ENC-TSK-V40-0H: the nightly graph-against-tracker check reads
+              # gamma's own two record tables (DOC-E27150396179). Gamma only.
+              - !If
+                - IsGamma
+                - Sid: GraphTrackerCheckRead
+                  Effect: Allow
+                  Action:
+                    - dynamodb:Scan
+                  Resource:
+                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/documents${EnvironmentSuffix}"
+                - !Ref AWS::NoValue
         - PolicyName: AppConfigAccess
           PolicyDocument:
             Version: '2012-10-17'
