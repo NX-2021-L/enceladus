@@ -4,8 +4,15 @@ existing production run, which stops at the prod Environment for io's approval i
 Fails if any of them contains an `environment` key, AWS credentials (configure-aws-credentials) or an `id-token`
 permission, or dispatches anything other than _deploy.yml with target prod (and pr-commit-gate.yml, which only
 reports a check). ci.yml holds other jobs with such keys, so only the step this task added is checked there.
+
+PrCommitGateScope (ENC-TSK-U28-0M) runs the step of pr-commit-gate.yml that asks the checkout service, with a
+stand-in for curl: which answers of the component scope check pass the gate and which fail it. No network.
 """
+import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -129,6 +136,109 @@ class SurgicalWorkflowGuard(unittest.TestCase):
         for s in steps:
             if s.get("name", "").startswith(("Extract commit-complete-id", "Validate commit-complete-id")):
                 self.assertNotIn("surgical", s["if"])
+
+
+class PrCommitGateScope(unittest.TestCase):
+    """The step's own shell, run as GitHub runs it (bash -e), on answers for a valid commit id."""
+
+    STEP = "Validate commit-complete-id with checkout service"
+    UNREADABLE = "has no scope result this check can read"
+    MISSING = object()
+
+    @classmethod
+    def setUpClass(cls):
+        steps = load("pr-commit-gate.yml")["jobs"]["commit-gate"]["steps"]
+        (step,) = [s for s in steps if s.get("name") == cls.STEP]
+        cls.run_block = step["run"]
+
+    def gate(self, scope=MISSING, *, code=200, body=None, broken_helper=False):
+        """(exit code, output, curl's arguments) for one answer of the checkout service."""
+        if body is None:
+            answer = {"valid": True, "token_id": "CCI-" + "0" * 32, "task_id": "PRJ-TSK-1"}
+            if scope is not self.MISSING:
+                answer["scope"] = scope
+            body = json.dumps(answer)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            tools = {
+                "curl": 'printf "%s\\n" "$@" > "$FAKE_ARGS"; printf "%s\\n%s" "$FAKE_BODY" "$FAKE_CODE"',
+                # `head -n -1` is GNU only; the runner has it, a Mac does not
+                "head": 'if [ "$*" = "-n -1" ]; then exec sed "\\$d"; fi; exec /usr/bin/head "$@"',
+            }
+            if broken_helper:
+                real = subprocess.run(["bash", "-c", "command -v python3"], capture_output=True, text=True).stdout.strip()
+                tools["python3"] = f'case "$*" in *would_refuse*) echo ok; exit 1 ;; esac; exec "{real}" "$@"'
+            for name, text in tools.items():
+                (tmp / "bin" / name).write_text(f"#!/bin/bash\n{text}\n")
+                (tmp / "bin" / name).chmod(0o755)
+            (tmp / "step.sh").write_text(self.run_block)
+            done = subprocess.run(
+                ["bash", "-e", str(tmp / "step.sh")], capture_output=True, text=True, timeout=60,
+                env={
+                    **os.environ, "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                    "FAKE_BODY": body, "FAKE_CODE": str(code), "FAKE_ARGS": str(tmp / "args"),
+                    "GITHUB_OUTPUT": str(tmp / "output"), "CCI_ID": "CCI-" + "0" * 32,
+                    "CHECKOUT_SERVICE_BASE": "https://checkout.invalid", "COORDINATION_INTERNAL_API_KEY": "made-up",
+                    "REPO": "example-org/example-repo", "HEAD_SHA": "a" * 40, "BASE_REF": "v4/main",
+                },
+            )
+            return done.returncode, done.stdout + done.stderr, (tmp / "args").read_text().splitlines()
+
+    def test_the_question_names_repo_head_and_base(self):
+        """Without repo and head the service answers without a scope key, which now fails the check."""
+        _, _, args = self.gate({"mode": "observe", "would_refuse": False})
+        for value in ("repo=example-org/example-repo", "head=" + "a" * 40, "base=v4/main"):
+            self.assertIn(value, args)
+
+    def test_a_readable_answer_is_judged_by_mode_and_verdict(self):
+        for mode in ("off", "observe", "enforce"):
+            for refuse in (False, True):
+                with self.subTest(mode=mode, would_refuse=refuse):
+                    code, out, _ = self.gate({"mode": mode, "would_refuse": refuse, "message": "b/two.py\n is 100% foreign"})
+                    failed = refuse and mode == "enforce"
+                    self.assertEqual(code, 1 if failed else 0, out)
+                    self.assertNotIn(self.UNREADABLE, out)
+                    self.assertEqual("::error::Component scope: b/two.py is 100%25 foreign" in out, failed)
+                    self.assertEqual("::notice::Component scope (observe, not refused): b/two.py" in out,
+                                     refuse and not failed)
+                    self.assertEqual("commit-complete-id is valid" in out, not failed)
+
+    def test_an_answer_without_a_readable_verdict_fails(self):
+        cases = {
+            "no scope key": self.MISSING, "null": None, "empty object": {}, "text": "pass", "list": [], "number": 0,
+            "true": True, "no mode": {"would_refuse": False}, "no verdict": {"mode": "observe"},
+            "unknown mode": {"mode": "Enforce", "would_refuse": False}, "null mode": {"mode": None, "would_refuse": False},
+            "list as mode": {"mode": ["observe"], "would_refuse": False},
+            "verdict as text": {"mode": "observe", "would_refuse": "false"},
+            "verdict as number": {"mode": "observe", "would_refuse": 0},
+            "null verdict": {"mode": "enforce", "would_refuse": None},
+        }
+        for name, scope in cases.items():
+            with self.subTest(name):
+                code, out, _ = self.gate(scope)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"::error::Component scope: the checkout service's answer {self.UNREADABLE}", out)
+                self.assertNotIn("commit-complete-id is valid", out)
+
+    def test_the_gate_knows_every_mode_the_service_has(self):
+        """A mode the service gains and this step does not know would fail every pull request."""
+        source = (REPO / "backend" / "lambda" / "checkout_service" / "scope_store.py").read_text()
+        (served,) = re.findall(r"^MODES = \((.*)\)$", source, re.M)
+        (known,) = re.findall(r"s\['mode'\] not in \((.*?)\)", self.run_block)
+        self.assertEqual(re.findall(r"\w+", known), re.findall(r"\w+", served))
+
+    def test_a_helper_that_fails_is_not_a_pass(self):
+        code, out, _ = self.gate({"mode": "observe", "would_refuse": False}, broken_helper=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.UNREADABLE, out)
+
+    def test_an_id_that_is_not_valid_fails_for_its_own_reason(self):
+        for code_in, body in ((200, '{"valid": false, "reason": "x"}'), (200, "not json"), (404, "{}"), (409, "{}"), (500, "")):
+            with self.subTest(code=code_in, body=body):
+                code, out, _ = self.gate(code=code_in, body=body)
+                self.assertEqual(code, 1, out)
+                self.assertNotIn("Component scope", out)
 
 
 if __name__ == "__main__":
