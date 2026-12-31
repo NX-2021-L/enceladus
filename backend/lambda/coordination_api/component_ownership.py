@@ -611,7 +611,8 @@ def _overlap_problems(writes: List[_Write], manifests: Any, table: Mapping[str, 
 
 
 def _existence_problems(
-    writes: List[_Write], table: Mapping[str, Tuple[str, str]], files_by_repo: Any
+    writes: List[_Write], table: Mapping[str, Tuple[str, str]], files_by_repo: Any,
+    planned: Mapping[str, Iterable[str]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     files = {str(k).lower(): v for k, v in (files_by_repo or {}).items()}
     problems: List[Dict[str, Any]] = []
@@ -667,7 +668,13 @@ def _existence_problems(
                 found = claim.path in parents
             else:
                 found = bool(paths) if not claim.path else claim.path in ancestors
-            if not found:
+            if not found and raw in (planned.get(write.cid) or ()):
+                warnings.append({
+                    "code": "CLAIM_PLANNED",
+                    "message": f"'{raw}' is planned: it matches no file of {spelling} yet and counts from approval",
+                    "field": "ownership_claims", "claim": raw, "component_id": write.cid,
+                })
+            elif not found:
                 problems.append(_problem(
                     "CLAIM_PATH_NOT_FOUND", f"'{raw}' matches no tracked file of {spelling}",
                     claim=raw, component_id=write.cid,
@@ -766,6 +773,7 @@ def validate_rows(
     documentation_rows: Iterable[Mapping[str, Any]],
     known_repos: Any,
     files_by_repo: Any,
+    planned: Optional[Mapping[str, Iterable[str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Every problem of a write, and its warnings. Writes nothing.
 
@@ -774,6 +782,10 @@ def validate_rows(
     refused only for a problem it creates: overlap, existence and documentation claims
     are judged on the claims the write adds. Raises ValueError when a manifest the
     overlap rule needs was not given.
+
+    ``planned`` is component_id -> claims that may match no file yet (ENC-TSK-U28-0T): code
+    that is still to be written needs its owner first. Such a claim is a warning, and every
+    other rule still judges it.
     """
     table = _repo_table(known_repos)
     writes, problems = _read_writes(after_rows, before_rows)
@@ -787,7 +799,7 @@ def validate_rows(
                 ))
 
     problems += _overlap_problems(writes, manifests, table)
-    existence, warnings = _existence_problems(writes, table, files_by_repo)
+    existence, warnings = _existence_problems(writes, table, files_by_repo, planned or {})
     problems += existence
     problems += _class_problems(writes, documentation_rows)
     warnings += _repo_dir_warnings(writes)
