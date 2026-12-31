@@ -665,3 +665,60 @@ def test_the_record_and_the_answers_can_be_stored_as_json():
     w = world()
     json.dumps([depart(w), w.status(), current(w)])
     assert len(json.dumps(current(w))) < 20_000 and PLAN in json.dumps(current(w))
+
+
+def test_a_task_that_cannot_be_taken_back_now_is_taken_back_by_the_same_call_later():
+    w = world(4)
+    ok(depart(w))
+    args = {"task_ids": ["YRD-TSK-002"], "reason": "not now"}
+    w.refuse_moves = {"YRD-TSK-002"}
+    assert drop(w, **args)[0] == 503 and w.tasks["YRD-TSK-002"]["status"] == "pr"
+    assert not w.lines("YRD-TSK-002", "[TRAIN-DROPPED]")
+    assert w.store.doc(dt.task_key("YRD-TSK-002"))["state"] == "riding"  # the tracker's proof that this train may move it
+    w.refuse_moves = set()
+    out = ok(drop(w, **args))
+    assert out["state"] == "open" and w.tasks["YRD-TSK-002"]["status"] == "committed" and ("YRD-TSK-002", "committed") in w.moves
+    assert "The task is at committed" in w.lines("YRD-TSK-002", "[TRAIN-DROPPED]")[0]
+
+
+@pytest.mark.parametrize("args", [{"task_ids": ["YRD-TSK-002"], "reason": "not now"}, {"abandon": True, "reason": "not now"}])
+def test_the_line_of_a_task_that_stays_at_pr_says_so_and_names_the_way_back(args):
+    w = world(4)
+    ok(depart(w))
+    w.refuse_moves = {"YRD-TSK-002"}
+    assert [drop(w, **args)[0] for _ in range(dt.MOVE_BACK_TRIES)] == [503, 503, 200]
+    (line,) = w.lines("YRD-TSK-002", "[TRAIN-DROPPED]")
+    assert "The task is still at pr" in line and "checkout.advance" in line and "revert_reason" in line
+    assert "at committed" not in line and "in the queue" not in line and "nothing to do" not in line
+    old = w.store.doc(dt.train_key("TRN-trainyard-main-1"))
+    assert next(x for x in old["lanes"] if x["task_id"] == "YRD-TSK-002")["task_status"] == "pr" == w.tasks["YRD-TSK-002"]["status"]
+    assert "002" not in queue(w) and dt.commit_refusal(w.deps, "YRD-TSK-002") is None  # its builder can move it
+
+
+def test_a_rebuild_that_stopped_while_it_took_its_lanes_can_be_ended():
+    """Every item it had not taken still names the train before, and the tracker moves a task only for the train its item names."""
+    n, seen = 0, 0
+    while True:
+        n += 1
+        w = world(4)
+        ok(depart(w))
+        red(w)
+        revive = killed_after(w, n)
+        try:
+            drop(w, task_ids=["YRD-TSK-002"], reason="its test fails")
+            break
+        except Dead:
+            pass
+        revive()
+        train = current(w)
+        named = {w.store.doc(dt.task_key(t)).get("train_id") for t in ("YRD-TSK-001", "YRD-TSK-003", "YRD-TSK-004")}
+        if train["previous_train_id"] and train["step"] == "take_lanes" and train["previous_train_id"] in named:
+            seen += 1
+        elif not train["previous_train_id"]:
+            continue  # the drop itself was cut off; the same call finishes it
+        ok(drop(w, abandon=True, reason="enough"))
+        assert {t["status"] for t in w.tasks.values()} == {"committed"}, n
+        waiting = {t for t in w.tasks if w.store.doc(dt.task_key(t))["state"] == "queued"}
+        assert waiting == {"YRD-TSK-001", "YRD-TSK-003", "YRD-TSK-004"} and w.store.doc(YARD)["current_train_id"] is None, n
+        assert all("still at pr" not in x for t in w.tasks for x in w.lines(t, "[TRAIN-DROPPED]")), n
+    assert seen >= 3

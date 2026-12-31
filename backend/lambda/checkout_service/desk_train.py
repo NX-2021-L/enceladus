@@ -74,6 +74,7 @@ CALL_SECONDS = 20.0
 WORKING_SECONDS = 35
 MAX_CLOSED_PULL_PAGES = 3
 MAX_BRANCH_TRIES = 20
+MOVE_BACK_TRIES = 3
 
 READ_PERMISSIONS: Mapping[str, str] = {"contents": "read", "pull_requests": "read"}
 WORKFLOW_DIR = ".github/workflows/"
@@ -1161,15 +1162,41 @@ class Ride:
         return why
 
 
+def _give_back(ride: Ride, lane: Dict[str, Any], reason: str) -> bool:
+    """Take a task at pr back to committed. True when it is off the train for good, so its item can be freed: the tracker takes
+    a task back only while the item names this train. A failure stops the call, and the same call tries again; after
+    MOVE_BACK_TRIES the train goes on without it and the builder moves the task."""
+    doc = ride.doc
+
+    def ours(item: Dict[str, Any]) -> None:  # a rebuild that stopped before it took this lane: the item names the train before
+        if item.get("state") == RIDING and item.get("train_id") == doc["previous_train_id"]:
+            item["train_id"] = doc["train_id"]
+
+    _update(ride.deps, task_key(lane["task_id"]), ours, lambda: {"state": NONE, "task_id": lane["task_id"]})
+    if not ride.move(lane, "committed", {"revert_reason": reason}):
+        return True
+    lane["back_tries"] = lane.get("back_tries", 0) + 1
+    ride.save()
+    if lane["back_tries"] < MOVE_BACK_TRIES:
+        raise _dw.DeskWriteError(503, "UPSTREAM_TRACKER", f"{lane['task_id']} could not be moved back to committed ({lane['not_moved']['why']}). Send the same call again", task_id=lane["task_id"], owner=CONDUCTOR)
+    return False
+
+
+def _by_hand(lane: Mapping[str, Any]) -> str:
+    return (
+        f"The task is still at pr: the server could not move it back ({lane['not_moved']['why']}). Next: its builder moves it to committed "
+        "with checkout.advance, with the same commit_sha and a revert_reason, and boards it again with the new commit-complete id.")
+
+
 def _off(ride: Ride, lane: Dict[str, Any], result: str, reason: str, advice: str) -> None:
     """Leave one lane off while the train is put together, and give the task back to its builder."""
+    # The lane stays "waiting" until its task is back: a call that stops here finds it again.
+    free = lane.get("task_status") != "pr" or _give_back(ride, lane, f"left off train {ride.doc['train_id']}: {reason}")  # at pr: from the train before
+    ride.note(lane, "TRAIN-LEFT-OFF", f"{lane['task_id']} was left off: {reason}. {advice if free else _by_hand(lane)}")
     lane["result"], lane["reason"] = result, reason
-    ride.save()  # the tracker takes a task back only while this record says it is off the train
-    if lane.get("task_status") == "pr":  # it comes from the train before this one
-        ride.move(lane, "committed", {"revert_reason": f"left off train {ride.doc['train_id']}: {reason}"})
-    ride.note(lane, "TRAIN-LEFT-OFF", f"{lane['task_id']} was left off: {reason}. {advice}")
     ride.save()
-    _free_item(ride, lane)
+    if free:
+        _free_item(ride, lane)
 
 
 def _free_item(ride: Ride, lane: Mapping[str, Any]) -> None:
@@ -1398,12 +1425,13 @@ def _step_return_lanes(ride: Ride) -> None:
         lane["reason"] = back["reason"]
         ride.save()  # the tracker takes the task back only while this record says the lane is dropped
         status, task = deps.desk.get_task(lane["project_id"], lane["task_id"])
-        if status == 200 and str(task.get("status") or "").lower() == "pr":
-            ride.move(lane, "committed", {"revert_reason": f"off train {doc['train_id']}: {back['reason']}"})
-        else:
-            lane["task_status"] = str((task or {}).get("status") or "") if status == 200 else lane["task_status"]
-        ride.note(lane, "TRAIN-DROPPED", back["line"])
-        if back["to"] == "queue":
+        if status == 200:
+            lane["task_status"] = str((task or {}).get("status") or "").lower()
+        free = lane["task_status"] != "pr" or _give_back(ride, lane, f"off train {doc['train_id']}: {back['reason']}")
+        ride.note(lane, "TRAIN-DROPPED", f"{back['line']} {back['next'] if free else _by_hand(lane)}")
+        if not free:
+            pass  # the item keeps naming a train that let the task go, so nothing holds the builder back
+        elif back["to"] == "queue":
             _requeue(ride, lane, back)
         else:
             _free_item(ride, lane)
@@ -1833,15 +1861,15 @@ def _plan_return(ride: Ride, choice: str, off: List[str], named: List[str], reas
             continue
         task_id = lane["task_id"]
         if choice == "task_ids" and task_id in named:
-            back = {"to": "builder", "reason": reason, "line": f"{task_id} was dropped from {where}: {reason}.{what_failed} The task is at committed and its commit-complete id is still good. Next: fix it and commit again, then board again."}
+            back = {"to": "builder", "reason": reason, "line": f"{task_id} was dropped from {where}: {reason}.{what_failed}", "next": "The task is at committed and its commit-complete id is still good. Next: fix it and commit again, then board again."}
         elif choice == "task_ids" and task_id in off:
-            back = {"to": "builder", "reason": f"it is built on {', '.join(named)}, which was dropped", "line": f"{task_id} left {where}: it is built on {', '.join(named)}, which was dropped ({reason}). Next: board it again together with that task, or rebuild it without."}
+            back = {"to": "builder", "reason": f"it is built on {', '.join(named)}, which was dropped", "line": f"{task_id} left {where}: it is built on {', '.join(named)}, which was dropped ({reason}).", "next": "Next: board it again together with that task, or rebuild it without."}
         elif choice == "bisect" and not last:
-            back = {"to": "queue", "suspect": group, "reason": "the checks failed and named no lane, so the train was halved", "line": f"{task_id} went back to the queue from {where}: the checks failed and named no lane, so the first half rides again.{what_failed} Next: nothing to do; it rides again by itself."}
+            back = {"to": "queue", "suspect": group, "reason": "the checks failed and named no lane, so the train was halved", "line": f"{task_id} was taken off {where}: the checks failed and named no lane, so the first half rides again.{what_failed}", "next": "It is back in the queue. Next: nothing to do; it rides again by itself."}
         elif last:
-            back = {"to": "queue", "alone": True, "suspect": False, "reason": f"the train was still red after {MAX_REBUILDS} rebuilds", "line": f"{task_id} went back to the queue from {where}: the train was still red after {MAX_REBUILDS} rebuilds.{what_failed} Next: it rides alone, or ship it with github.pr.open after github.train.leave."}
+            back = {"to": "queue", "alone": True, "suspect": False, "reason": f"the train was still red after {MAX_REBUILDS} rebuilds", "line": f"{task_id} was taken off {where}: the train was still red after {MAX_REBUILDS} rebuilds.{what_failed}", "next": "It is back in the queue. Next: it rides alone, or ship it with github.pr.open after github.train.leave."}
         else:
-            back = {"to": "queue", "reason": f"the train was ended: {reason}", "line": f"{task_id} went back to the queue from {where}: the conductor ended the train ({reason}). Next: nothing to do; it keeps its place."}
+            back = {"to": "queue", "reason": f"the train was ended: {reason}", "line": f"{task_id} was taken off {where}: the conductor ended the train ({reason}).", "next": "It is back in the queue. Next: nothing to do; it keeps its place."}
         lane["back"] = back
     if red:
         doc["state"] = "red"

@@ -265,6 +265,10 @@ class World:
         ok = {("committed", "pr"): stored["state"] == "open" and entry["result"] == "merged" and evidence.get("pr_id") == stored["pr_number"],
               ("pr", "committed"): entry["result"] != "merged" and bool(evidence.get("revert_reason")),
               ("pr", "merged-main"): bool((stored.get("merge") or {}).get("merge_sha"))}.get((now, target))
+        if target != "merged-main":  # the task's own item must name this very train
+            item = self.store.doc(dt.task_key(task_id)) or {}
+            if item.get("state") != "riding" or item.get("train_id") != train["train_id"]:
+                return 403, {"code": "TRAIN_ACTOR_REFUSED", "error": f"{task_id} does not ride train {train['train_id']} now"}
         assert ok, (task_id, now, target, stored["state"], entry)
         self.moves.append((task_id, target))
         self.tasks[task_id]["status"] = target
