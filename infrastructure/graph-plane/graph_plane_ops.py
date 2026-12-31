@@ -16,6 +16,9 @@ nothing here opens a connection to the engine, reads Secrets Manager or touches 
   read-compare    (ENC-TSK-T87-0H) run the listed read statements on both engines, read only, and compare by digest: the FalkorDB side through
                   this function, the Neo4j side read from S3 (the scheduled gamma backup function wrote it in its read_compare mode; digests, no row
                   contents anywhere; refuses a digest older than 30 hours)
+  delete-junk-nodes  (ENC-TSK-V41-0J) list (the default) or, with --apply, delete the one-character placeholder Task, Issue and
+                  Feature nodes (ENC-ISS-A55). A delete needs the graph key typed twice, the digest a dry run printed and the
+                  approved count per label; anything else refuses without deleting
   export-load     load the nightly bridge export (s3 neo4j-backups/<plane>/latest.json -> run prefix) into a named graph
                   and print the V1 evidence: per-label and per-type counts against the manifest, and every relationship
                   not loaded with its reason
@@ -52,7 +55,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # The commands whose evidence the graph function's op=evidence accepts (graph-function.yaml _COMMANDS) and the workflow offers; a test
 # compares the three lists, so they cannot drift apart: a command missing from the function's list would end RED AFTER it had written.
-EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
+EVIDENCE_COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare", "delete-junk-nodes")
 PLANE_RE = re.compile(r"^[a-z][a-z0-9-]{1,11}$")
 GRAPH_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -5722,6 +5725,58 @@ def empty_graph(fn: GraphFunction, run_id: str, apply: bool = False, batch: int 
 
 
 # ------------------------------------------------------------------------------------------------
+# delete-junk-nodes (ENC-TSK-V41-0J, ENC-ISS-A55): a related_*_ids value stored as a string was read character by character and
+# left one placeholder node per character.
+# ------------------------------------------------------------------------------------------------
+JUNK_APPROVED = {"Feature": 10, "Issue": 18, "Task": 10}  # the only set a delete may remove
+JUNK_MATCH = "(n:Task OR n:Issue OR n:Feature) AND n.is_placeholder = true AND size(n.record_id) = 1"
+JUNK_LIST = (f"MATCH (n) WHERE {JUNK_MATCH} RETURN id(n) AS nid, labels(n) AS labels, n.record_id AS record_id, "
+             "n.project_id AS project_id")
+JUNK_EDGES = f"MATCH (n)-[r]-() WHERE {JUNK_MATCH} RETURN count(DISTINCT id(r)) AS c"
+JUNK_DELETE = f"MATCH (n) WHERE id(n) IN $ids AND {JUNK_MATCH} DETACH DELETE n"
+DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def junk_listing(fn: GraphFunction) -> Dict[str, Any]:
+    """The selected nodes, their count per label, the relationships attached to them and the digest of the set."""
+    nodes = sorted(({"label": str((r["labels"] or [""])[0]), "record_id": r["record_id"], "project_id": r["project_id"],
+                     "nid": r["nid"]} for r in fn.query(JUNK_LIST)),
+                   key=lambda n: (n["label"], str(n["record_id"]), str(n["project_id"]), n["nid"]))
+    edges = fn.query(JUNK_EDGES)
+    text = json.dumps([[n["label"], n["record_id"], n["project_id"], n["nid"]] for n in nodes])
+    return {"nodes": nodes, "count": len(nodes), "by_label": dict(collections.Counter(n["label"] for n in nodes)),
+            "relationships": int(edges[0]["c"]) if edges else 0, "digest": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def delete_junk_nodes(fn: GraphFunction, run_id: str, apply: bool = False, digest: str = "") -> Dict[str, Any]:
+    """List; with ``apply`` delete exactly the listed set, only when its digest and its count per label are the expected ones."""
+    ev: Dict[str, Any] = {"command": "delete-junk-nodes", "run_id": run_id, "graph": fn.graph, "apply": apply}
+    before_n, before_r = _counts(fn)
+    listing = junk_listing(fn)
+    ev["graph_before"] = {"nodes": before_n, "relationships": before_r}
+    ev["selected"] = listing
+    ev["is_approved_set_size"] = listing["by_label"] == JUNK_APPROVED
+    if not apply:
+        ev["passed"] = None  # a dry run only lists
+        return ev
+    refused = []
+    if listing["digest"] != digest:
+        refused.append("the digest of the selected set is not the one given")
+    if listing["by_label"] != JUNK_APPROVED:
+        refused.append(f"the selected count per label is {listing['by_label']}, not {JUNK_APPROVED}")
+    if refused:
+        ev.update({"refused": refused, "passed": False})
+        return ev
+    fn.query(JUNK_DELETE, {"ids": [n["nid"] for n in listing["nodes"]]})
+    after_n, after_r = _counts(fn)
+    left = junk_listing(fn)["count"]
+    ev.update({"graph_after": {"nodes": after_n, "relationships": after_r}, "selected_after": left,
+               "nodes_deleted": before_n - after_n, "relationships_deleted": before_r - after_r})
+    ev["passed"] = left == 0
+    return ev
+
+
+# ------------------------------------------------------------------------------------------------
 # read-compare (ENC-TSK-T87-0H): the reader statements on both engines, compared by digest. The Neo4j side is the gamma backup function in
 # its read_compare mode, started by the second target of its existing gamma schedule (it holds the driver; no Neo4j credential reaches the
 # runner, and this job holds no right to invoke it): it writes the digest document and read-compare/latest.json to the plane's backup prefix,
@@ -6457,6 +6512,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     se.add_argument("--evidence-log-group", default="")
     se.add_argument("--evidence-stream", default="")
     se.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
+    sj = sub.add_parser("delete-junk-nodes")
+    sj.add_argument("--plane", required=True, choices=["gamma"], help="gamma only")
+    sj.add_argument("--graph", required=True, help="graph key")
+    sj.add_argument("--apply", action="store_true", help="delete; without it the command only lists (the default)")
+    sj.add_argument("--confirm-graph", default="", help="with --apply: the graph key typed a second time")
+    sj.add_argument("--digest", default="", help="with --apply: the digest a dry run printed (selected.digest)")
+    sj.add_argument("--evidence-log-group", default="")
+    sj.add_argument("--evidence-stream", default="")
+    sj.add_argument("--evidence-sink", default="stdout", choices=["stdout", "log-group", "function"])
     si = sub.add_parser("ensure-indexes", help="ordinary indexes. ORDER after a load: ensure-indexes FIRST, then ensure-vector-indexes: an ordinary "
                         "index on a label may set the whole label row (a vector index on it included) back to under construction, and a vector "
                         "search counts only after its row is OPERATIONAL again")
@@ -6541,8 +6605,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         except EmptyRefused as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 2
+    if a.cmd == "delete-junk-nodes" and a.apply and (a.confirm_graph != a.graph or not DIGEST_RE.fullmatch(a.digest)):
+        print("refused: a delete needs --confirm-graph equal to --graph and --digest from a dry run", file=sys.stderr)
+        return 2
     try:
-        if a.cmd == "empty-graph":
+        if a.cmd == "delete-junk-nodes":
+            fn.health()
+            evidence = delete_junk_nodes(fn, run_id, a.apply, a.digest)
+        elif a.cmd == "empty-graph":
             fn.health()
             evidence = empty_graph_trial(fn, run_id) if a.trial else empty_graph(fn, run_id, a.apply)
             evidence["guards"] = guards

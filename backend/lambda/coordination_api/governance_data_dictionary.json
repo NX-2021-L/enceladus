@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.14",
-  "updated_at": "2026-12-31T09:44:07Z",
-  "last_change_summary": "ENC-TSK-U28-0U (ENC-PLN-116): the fields of component_registry.propose_contract describe the routes, states, flag and notifications of a proposal as they work today; before, they described the first version, in which a proposal was already a component. No rule changes.",
+  "version": "2026-12-31.15",
+  "updated_at": "2026-12-31T09:57:45Z",
+  "last_change_summary": "ENC-TSK-V41-0J (ENC-ISS-A55): the graph plane ops gain delete-junk-nodes, a gamma-only command that lists or, with the graph key typed twice and the dry run's digest, deletes the approved set of one-character placeholder nodes. No record field or rule changes.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13865,6 +13865,11 @@
       "version": "2026-12-31.14",
       "date": "2026-12-31",
       "summary": "ENC-TSK-U28-0U (ENC-PLN-116): the fields of component_registry.propose_contract describe the routes, states, flag and notifications of a proposal as they work today; before, they described the first version, in which a proposal was already a component. No rule changes."
+    },
+    {
+      "version": "2026-12-31.15",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0J (ENC-ISS-A55): the graph plane ops gain delete-junk-nodes, a gamma-only command that lists or, with the graph key typed twice and the dry run's digest, deletes the approved set of one-character placeholder nodes. No record field or rule changes."
     }
   ]
 }
