@@ -85,9 +85,13 @@ class IdempotenceTests(unittest.TestCase):
             def execute_write(s, fn): return None
         driver = MagicMock(); driver.session.return_value = Session()
         def upsert(tx, record):
-            state["v"] = int(record["version_seq"]); state["upserts"].append(state["v"])
+            state["upserts"].append(int(record["version_seq"]))
+
+        def set_version(tx, record):
+            state["v"] = int(record["version_seq"])
         marks = []
         with patch.object(lf, "_upsert_node", side_effect=upsert), patch.object(lf, "_reconcile_edges"), \
+             patch.object(lf, "_set_node_version_seq", side_effect=set_version), \
              patch.object(lf, "_upsert_project_node"), patch.object(lf, "_project_mutated_edge"), \
              patch.object(lf, "_read_node_version_seq", side_effect=lambda tx, l, r: state["v"]), \
              patch.object(lf, "_mark_source_projected", side_effect=lambda img, v, ddb=None: marks.append(v)):

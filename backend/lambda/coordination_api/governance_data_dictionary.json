@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.01",
-  "updated_at": "2026-12-31T01:07:51Z",
-  "last_change_summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns.",
+  "version": "2026-12-31.02",
+  "updated_at": "2026-12-31T01:31:58Z",
+  "last_change_summary": "ENC-TSK-V41-0F (ENC-PLN-117 W3): graph_sync stores a node's version_seq after its edges, so a redelivered partly applied write is applied again instead of skipped; agent and relationship rows carry src_time and src_seq and an older delivery is skipped; tracker writes mirrored onto another record take their own version_seq.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13736,6 +13736,11 @@
       "version": "2026-12-31.01",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns."
+    },
+    {
+      "version": "2026-12-31.02",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0F (ENC-PLN-117 W3): graph_sync stores a node's version_seq after its edges, so a redelivered partly applied write is applied again instead of skipped; agent and relationship rows carry src_time and src_seq and an older delivery is skipped; tracker writes mirrored onto another record take their own version_seq."
     }
   ]
 }
