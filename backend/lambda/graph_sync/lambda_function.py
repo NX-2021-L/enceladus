@@ -461,6 +461,9 @@ def _verify_item_id_provenance(record: Dict[str, Any]) -> None:
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        if _graph_repo.function_engine_stage():  # ENC-TSK-V41-0E: FalkorDB through the function: no Neo4j secret, no neo4j package
+            _neo4j_driver = _graph_repo.open_repository({}).driver
+            return _neo4j_driver
         try:
             _graph_repo.require_driver()
         except ImportError:
