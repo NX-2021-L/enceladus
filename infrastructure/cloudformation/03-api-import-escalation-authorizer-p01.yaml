@@ -2160,6 +2160,64 @@ Resources:
       RouteKey: OPTIONS /api/v1/checkout/{project}/task/{taskId}/commit_create
       Target: !Sub integrations/${CheckoutApiIntegration}
 
+  # ENC-TSK-V52 (BRD DOC-90586B972525 6): trains on the pull request desk. No OPTIONS routes: no browser calls them, and an API
+  # holds 300 routes. Trains are off for every repository; each verb then answers TRAINS_NOT_ENABLED.
+  RoutePostCheckoutByProjectTaskByTaskIdTrainBoard:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/train_board
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectTaskByTaskIdTrainLeave:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/task/{taskId}/train_leave
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectPlanByPlanIdTrainSeat:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/plan/{planId}/train_seat
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectPlanByPlanIdTrainDepart:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/plan/{planId}/train_depart
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectPlanByPlanIdTrainDrop:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/plan/{planId}/train_drop
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RoutePostCheckoutByProjectPlanByPlanIdTrainMerge:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/v1/checkout/{project}/plan/{planId}/train_merge
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
+  RouteGetCheckoutTrainsStatus:
+    Type: AWS::ApiGatewayV2::Route
+    DeletionPolicy: Retain
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/v1/checkout/trains/status
+      Target: !Sub integrations/${CheckoutApiIntegration}
+
   RouteGetGithubRunJobs:
     Type: AWS::ApiGatewayV2::Route
     DeletionPolicy: Retain

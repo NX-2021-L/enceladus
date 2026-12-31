@@ -55,7 +55,7 @@ Load a skill: `mcp: documents.get(document_id="DOC-...")` — use `full_descript
 
 ## Git Lifecycle Quick Reference
 
-- Set `task.components` and `task.transition_type` before `checkout_task`.
+- Set `task.components` and `task.transition_type` before `checkout_task`. Components are the owners of the files you will change (`component.owner`); the server refuses files of other components (`governance://agents/component-proposal.md` 14.9). One task per repository.
 - Treat `task.transition_type` as immutable after creation when either the current or proposed value is `no_code` or `code_only`; agents must never change a task into or out of those sealed types post-creation (ENC-FTR-060, ENC-ISS-145).
 - `checkout_task` is required before code changes; never edit from the shared main checkout.
 - `coding-complete` returns `CAI-...`; `committed` requires `commit_sha` and returns `CCI-...`.
@@ -69,6 +69,16 @@ Load a skill: `mcp: documents.get(document_id="DOC-...")` — use `full_descript
 - Re-running PR workflows after only editing the PR body can use stale payloads; push or update the PR body before assuming the CCI gate saw the change.
 - Read `governance://agents/lifecycle-primer.md` for the full lifecycle arc, strictness rank table, and evidence schema.
 
+## Trains (several tasks on one pull request)
+
+**Trains: when a task shares a pull request.** Cost rule 2 (one PR per task) holds everywhere, except on a repository where io has turned trains on. There, a train is one pull request for several tasks: the server builds it from their validated commits, it is checked once and merged once on io's word, and each task keeps its own checkout, CCI, evidence and close. `github.train.status {repo}` says whether trains are on (`TRAINS_NOT_ENABLED` means they are not) and what is queued.
+
+- Board the task (`github.train.board`) when it is `committed`, its tests ran on that commit, and it has no pull request of its own.
+- Ship it alone (`github.pr.open`) when trains are off for the repository, when it changes a file under `.github/workflows`, when it goes into the production branch, or when a train refuses it. enceladus has no trains.
+- A fix that cannot wait boards with `urgent: true`: its train leaves at once.
+- While it rides, do not push to its branch or open a pull request for it; `github.train.leave` takes it out until departure begins. After the merge the server moves it to `merged-main`; its builder records the deploy and closes it.
+- One session leads a repository's trains (`github.train.seat`, held through a plan checkout). The seat gives no right to merge: io's word covers one pull request at one head.
+
 ## Pre-Code Protocol (every task pickup)
 
 Before modifying any files for a task:
@@ -78,7 +88,7 @@ Before modifying any files for a task:
    - For v4 (ENC-PLN-006) work: `agent-worktree-init.sh` creates branches with `v4/` prefix
      (e.g. `v4/agent/enc-tsk-xyz-slug`) instead of `agent/` prefix. The v4/main integration
      branch is the base for all v4 work.
-3. Query component registry: `mcp: get_code_map(project_id, domain?)` for file paths
+3. Query component registry: `mcp: get_code_map(project_id, domain?)` for file paths, and `component.owner` for the owner of each file you will change
 4. Check out task: `mcp: checkout_task(record_id, active_agent_session_id, governance_hash)`
 5. Work only inside the printed worktree path — never modify files in the main checkout.
 

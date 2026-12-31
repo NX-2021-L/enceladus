@@ -88,7 +88,7 @@ function Claims({ claims, planned, label = 'Claims' }: { claims: string[]; plann
   if (claims.length === 0) return <p className="ev2-queue__sug">No claims.</p>
   return (
     <ul className="ev2-own__paths" aria-label={label}>
-      {claims.map((c) => <li key={c}>{c}{planned.includes(c) && <strong className="ev2-own__planned"> Planned, no file yet</strong>}</li>)}
+      {claims.map((c) => <li key={c}>{c}{planned.includes(c) && <>{' '}<strong className="ev2-own__planned">Planned, no file yet</strong></>}</li>)}
     </ul>
   )
 }
