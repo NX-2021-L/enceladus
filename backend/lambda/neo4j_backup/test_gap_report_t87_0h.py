@@ -1,6 +1,7 @@
 """ENC-TSK-T87-0H criterion 4: the morning-after gap report."""
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import json
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
@@ -139,6 +141,24 @@ class GapReader:
         self.closed = True
 
 
+class FakeTables:
+    """The two tables as scan pages them; ``denied`` answers as IAM does before the grant."""
+
+    def __init__(self, rows=None, denied=False):
+        self.rows, self.denied, self.scanned = rows or {}, denied, []
+
+    def scan(self, **kw):
+        if self.denied:
+            raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Scan")
+        self.scanned.append(kw["TableName"])
+        rows = self.rows.get(kw["TableName"], [])
+        at = kw.get("ExclusiveStartKey", {}).get("n", 0)
+        page = {"Items": [{k: {"S": v} for k, v in row.items()} for row in rows[at:at + 2]]}
+        if at + 2 < len(rows):
+            page["LastEvaluatedKey"] = {"n": at + 2}
+        return page
+
+
 @pytest.fixture
 def wired(monkeypatch):
     monkeypatch.setenv("BACKUP_BUCKET", "bk")
@@ -156,6 +176,7 @@ def wired(monkeypatch):
     monkeypatch.setattr(lf, "_get_neo4j_credentials", lambda: CREDS)
     monkeypatch.setattr(lf, "_open_driver", lambda creds: FakeDriver(graph))
     monkeypatch.setattr(lf, "_get_s3", lambda: s3)
+    monkeypatch.setattr(lf, "_dynamodb", lambda: FakeTables())
     monkeypatch.setattr(lf, "_get_cloudwatch", lambda: FakeCloudWatch(s3))
 
     def use(reader):
@@ -173,7 +194,7 @@ def test_the_nightly_writes_the_report_and_one_log_line(wired, caplog):
     s3 = use(GapReader(graph, drop_node="ENC-TSK-0001", change_node="ENC-TSK-0002"))
     with caplog.at_level(logging.INFO):
         out = lf.lambda_handler({}, None)
-    assert out["ok"] and out["gap_report"]["status"] == "ok"
+    assert out["ok"] and out["gap_report"]["status"] == "differences"
     d = _doc(s3)
     assert d["key"].startswith("neo4j-backups/gamma/") and d["key"].endswith("/gap-report.json")
     assert d["ids"]["nodes_missing"] == ["Task:ENC-TSK-0001"]
@@ -304,3 +325,87 @@ def test_the_log_line_prints_the_counted_value_when_there_is_one_and_unknown_whe
     assert "changed_after_export=3 " in gr.log_line(doc)
     failed = {"status": "failed", "totals": {}, "key": "k"}
     assert "changed_after_export=unknown " in gr.log_line(failed) and "None" not in gr.log_line(failed).split("changed_after_export=")[1].split(" ")[0]
+
+
+# ---- ENC-TSK-V40-0C: ok only with nothing unexplained, and FalkorDB against the tracker ----
+
+def test_ok_only_when_nothing_is_left_unexplained():
+    assert run([N("A")], [N("A")], [R("A", "A")], [R("A", "A", flow_cycle="c1", flow_weight=0.4)])["status"] == "ok"
+    extra = run([N("A")], [N("A"), N("X")])
+    assert extra["status"] == "differences" and extra["unexplained"] == {"extra_on_falkordb": 1}
+    assert run([N("A", t=1)], [N("A", t=2)])["status"] == "differences"
+    keyless = run([{"labels": ["Task"], "key": None, "properties": {}}], [])
+    assert keyless["status"] == "differences"
+
+
+def _facts(nodes, rels=()):
+    f = gr.Collector(facts=True)
+    for n in nodes:
+        f.add_node(n)
+    for r in rels:
+        f.add_rel(r)
+    return f
+
+
+def test_the_tracker_check_lists_what_the_graph_does_not_hold_as_the_tables_say():
+    tracker = [{"record_id": "task#A", "record_type": "task", "title": "one", "status": "open"},
+               {"record_id": "task#B", "record_type": "task", "title": "two", "status": "open"},
+               {"record_id": "task#C", "record_type": "task", "title": "three", "status": "open"},
+               {"record_id": "task#P", "record_type": "task"},
+               {"record_id": "task#NEW", "record_type": "task", "updated_at": AFTER},
+               {"record_id": "counter#task", "record_type": "task"},
+               {"record_id": "rel#1", "record_type": "relationship", "relationship_type": "relates-to", "source_id": "A", "target_id": "B"},
+               {"record_id": "rel#2", "record_type": "relationship", "relationship_type": "blocks", "source_id": "A", "target_id": "B",
+                "status": "archived"}]
+    documents = [{"document_id": "DOC-1", "title": "d"}]
+    fk = _facts([N("A", title="one", status="open"), N("B", title="two", status="closed"), N("P", is_placeholder=True),
+                 N("DOC-1", labels=("Document",), title="d"), N("GONE"), N("G1", labels=("Generation",)), N("S", labels=("AgentSession",))],
+                [R("A", "GONE", source_id="A"), R("A", "B")])   # the second edge is field-derived: not compared
+    r = gr.tracker_compare(tracker, documents, fk, START)
+    assert r["status"] == "differences"
+    assert r["ids"] == {"node_missing": ["Task:C"], "node_placeholder": ["Task:P"], "node_different": ["Task:B (status)"],
+                        "node_extra": ["Task:GONE"], "relationship_missing": ["RELATED_TO|A|B"],
+                        "relationship_extra": ["RELATED_TO|A|GONE"]}
+    assert r["changed_after_export_started"] == 1 and "one" not in json.dumps(r)
+    assert gr.tracker_compare(tracker[:1], [], _facts([N("A", title="one", status="open")]), START)["status"] == "ok"
+
+
+def test_the_copied_maps_are_graph_syncs():
+    tree = ast.parse((_HERE.parent / "graph_sync" / "lambda_function.py").read_text())
+    maps = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+            if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("RECORD_TYPE_TO_LABEL", "RELATIONSHIP_TYPE_TO_EDGE_LABEL")}
+    assert gr.TRACKER_LABELS == maps["RECORD_TYPE_TO_LABEL"]
+    assert gr.EDGE_TYPES == maps["RELATIONSHIP_TYPE_TO_EDGE_LABEL"]
+
+
+def _check_doc(s3):
+    return json.loads(s3.objects[[k for k in s3.objects if k[1].endswith("tracker-check.json")][0]])
+
+
+def test_the_nightly_checks_the_gamma_tables_and_writes_its_own_document(wired, monkeypatch, caplog):
+    graph, use = wired
+    s3 = use(GapReader(graph))
+    tables = FakeTables({"devops-project-tracker-gamma": [{"record_id": "task#ENC-TSK-NOPE", "record_type": "task"}] * 3})
+    monkeypatch.setattr(lf, "_dynamodb", lambda: tables)
+    with caplog.at_level(logging.INFO):
+        out = lf.lambda_handler({}, None)
+    assert out["gap_report"]["tracker_check"]["status"] == "differences"
+    assert set(tables.scanned) == {"devops-project-tracker-gamma", "documents-gamma"}
+    assert _check_doc(s3)["ids"]["node_missing"] == ["Task:ENC-TSK-NOPE"]
+    assert len([r for r in caplog.records if r.getMessage().startswith("[TRACKER-CHECK]")]) == 1
+
+
+def test_without_the_grant_it_says_not_permitted_and_the_rest_is_unchanged(wired, monkeypatch):
+    graph, use = wired
+    s3 = use(GapReader(graph))
+    monkeypatch.setattr(lf, "_dynamodb", lambda: FakeTables(denied=True))
+    out = lf.lambda_handler({}, None)
+    assert out["ok"] and out["gap_report"]["status"] == "differences"   # the export itself is unaffected
+    assert out["gap_report"]["tracker_check"]["status"] == "not_permitted" and _check_doc(s3)["status"] == "not_permitted"
+
+
+def test_an_unread_graph_skips_the_tracker_check(wired):
+    graph, use = wired
+    s3 = use(GapReader(graph, boom=RuntimeError("graph function error: Timeout")))
+    out = lf.lambda_handler({}, None)
+    assert out["ok"] and out["gap_report"]["tracker_check"]["status"] == "skipped" and _check_doc(s3)["status"] == "skipped"
