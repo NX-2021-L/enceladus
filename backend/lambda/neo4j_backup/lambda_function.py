@@ -687,6 +687,7 @@ def _consistency(before, after, distinct_nodes, distinct_rels, rows_nodes, rows_
 
 GAP_REPORT_MIN_LEFT_S = 240.0   # the comparison reads the whole second graph once; with less time than this left it is skipped, said so
 GAP_REPORT_KEY = "gap-report.json"
+TRACKER_CHECK_KEY = "tracker-check.json"
 
 
 def _gap_report_wanted(fk, cfg):
@@ -715,6 +716,7 @@ def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
     key = run_prefix + GAP_REPORT_KEY
     doc = {"report_version": 1, "export_started_at": started.isoformat(), "export_prefix": run_prefix, "key": key, "status": "failed",
            "limits": {"ids_per_class": gap_report.MAX_IDS}}
+    seen, read_ok = None, False
     try:
         left = time_left_s() if time_left_s else None
         if collector.failed:
@@ -726,22 +728,59 @@ def _gap_report(collector, s3, bucket, run_prefix, started, time_left_s):
             if left is not None:
                 budget = max(30.0, min(budget, left - 90.0))
             reader = _open_gap_reader(budget)
-            seen = gap_report.Collector()   # streamed straight into digests: no full FalkorDB record is kept
+            seen = gap_report.Collector(facts=True)   # streamed straight into digests: no full FalkorDB record is kept
             try:
                 export_nodes(reader, seen.add_node, PAGE_SIZE, None)
                 export_relationships(reader, seen.add_rel, PAGE_SIZE, None)
             finally:
                 reader.close()
-            doc.update(gap_report.compare(collector, seen, started), status="ok")
+            read_ok = True
+            doc.update(gap_report.compare(collector, seen, started))
     except Exception as exc:  # noqa: BLE001 - the export is committed; this must never fail it
         doc.update(status="failed", error="%s: %s" % (type(exc).__name__, str(exc)[:300]))
     try:
         doc["bytes"] = _put_json(s3, bucket, key, doc)["bytes"]
     except Exception as exc:  # noqa: BLE001
-        if doc["status"] == "ok":
+        if doc["status"] in ("ok", "differences"):
             doc["status"] = "failed"
         doc["error"] = "document not written: %s" % str(exc)[:200]
     logger.info(gap_report.log_line(doc) + (" error=%s" % doc["error"] if doc.get("error") else "")
+                + (" reason=%s" % doc["reason"] if doc.get("reason") else ""))
+    check = _tracker_check(seen if read_ok else None, s3, bucket, run_prefix, started)
+    return {"status": doc["status"], "key": key, "totals": doc.get("totals"), "tracker_check": check}
+
+
+def _dynamodb():
+    return boto3.client("dynamodb", region_name=os.environ.get("AWS_REGION", "us-west-2"))
+
+
+def _tracker_check(seen, s3, bucket, run_prefix, started):
+    """ENC-TSK-V40-0C: the FalkorDB records just read against this environment's own tracker and documents tables; writes
+    <run prefix>tracker-check.json and one log line. NEVER raises. Until the function's role may scan the two tables the status
+    is not_permitted."""
+    key = run_prefix + TRACKER_CHECK_KEY
+    doc = {"report_version": 1, "export_started_at": started.isoformat(), "key": key, "status": "failed"}
+    try:
+        if seen is None:
+            doc.update(status="skipped", reason="the FalkorDB graph was not read")
+        else:
+            env = _config()["env"]
+            tables = (os.environ.get("TRACKER_TABLE") or "devops-project-tracker-%s" % env,
+                      os.environ.get("DOCUMENTS_TABLE") or "documents-%s" % env)
+            client = _dynamodb()
+            tracker_rows, document_rows = (gap_report.scan_rows(client, t) for t in tables)
+            doc.update(gap_report.tracker_compare(tracker_rows, document_rows, seen, started), tables=list(tables))
+    except Exception as exc:  # noqa: BLE001 - the export is committed; this must never fail it
+        code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
+        if code in ("AccessDeniedException", "AccessDenied"):
+            doc.update(status="not_permitted", reason="the function's role may not scan the table")
+        else:
+            doc.update(status="failed", error=type(exc).__name__)
+    try:
+        _put_json(s3, bucket, key, doc)
+    except Exception as exc:  # noqa: BLE001
+        doc.update(status="failed", error="document not written: %s" % type(exc).__name__)
+    logger.info(gap_report.tracker_log_line(doc) + (" error=%s" % doc["error"] if doc.get("error") else "")
                 + (" reason=%s" % doc["reason"] if doc.get("reason") else ""))
     return {"status": doc["status"], "key": key, "totals": doc.get("totals")}
 

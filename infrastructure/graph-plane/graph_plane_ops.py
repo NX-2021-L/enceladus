@@ -3033,6 +3033,7 @@ COMPARE_LEFT_OUT_PROPERTIES = {
     "flow_weight": "rewritten nightly by Neo4j's flow-weight refresh, not replayed (ENC-TSK-T85-0K)",
     "last_watermark_epoch_ms": "the refresh watermark of the flow_weight_refresh marker (GdsProjectionMeta), same cause",
     "last_refresh": "the refresh timestamp of the flow_weight_refresh marker (GdsProjectionMeta), same cause",
+    "flow_cycle": "the refresh-cycle stamp FalkorDB's own flow-weight refresh writes; Neo4j never has it (ENC-TSK-V40-0C)",
 }
 
 

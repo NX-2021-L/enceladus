@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-30.98",
-  "updated_at": "2026-12-31T00:04:50Z",
-  "last_change_summary": "ENC-TSK-V39-0B (ENC-PLN-117): the gamma connector's connection_health answer carries data_profile (plane, seed date, baseline version, declared record counts, the gamma brief and contract document ids). The production answer is unchanged.",
+  "version": "2026-12-30.99",
+  "updated_at": "2026-12-31T00:18:00Z",
+  "last_change_summary": "ENC-TSK-V40-0C (ENC-PLN-117): the gamma nightly gap report leaves out flow_cycle with the other flow-weight properties and answers status differences, not ok, when any record is missing, different, extra or ambiguous. The same FalkorDB read is checked against gamma's tracker and documents tables and written to tracker-check.json with status ok, differences, not_permitted (no scan right yet), skipped or failed. No record field is added, removed or renamed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5687,6 +5687,10 @@
         "health_metrics": {
           "type": "object",
           "definition": "CloudWatch namespace EnceladusBackup, dimension Environment: Neo4jSnapshotSucceeded (1 per committed run), SnapshotBytes, NodeCount, RelCount. Neo4jSnapshotFreshnessAlarm (prod) fires when Sum(Neo4jSnapshotSucceeded) < 1 over 26 h, missing data breaching, to SNS enceladus-deploy-alerts."
+        },
+        "gap_report_status": {
+          "type": "rule",
+          "definition": "gap-report.json status: ok (nothing unexplained), differences (totals or unexplained non-zero), skipped, failed. tracker-check.json (same prefix) status: ok, differences, not_permitted, skipped, failed; classes node_missing, node_placeholder, node_different, node_extra, relationship_missing, relationship_extra. Gamma only, stage dual-write."
         }
       }
     },
@@ -13718,6 +13722,11 @@
       "version": "2026-12-30.96",
       "date": "2026-12-30",
       "summary": "ENC-TSK-V41-0A (ENC-PLN-117 W3): graph search on the function-backed engine limits deep queries. neighbors and traversal of depth 3 or more, and the anchored sheaf walk, are marked heavy; the graph function runs one heavy query at a time, lets three more wait up to 4 s and refuses the rest, which graph_query_api answers as 503 GRAPH_BUSY retryable. neighbors without edge_types above depth 3 is refused with 400. Neo4j path unchanged."
+    },
+    {
+      "version": "2026-12-30.99",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-V40-0C (ENC-PLN-117): the gamma nightly gap report leaves out flow_cycle with the other flow-weight properties and answers status differences, not ok, when any record is missing, different, extra or ambiguous. The same FalkorDB read is checked against gamma's tracker and documents tables and written to tracker-check.json with status ok, differences, not_permitted (no scan right yet), skipped or failed. No record field is added, removed or renamed."
     }
   ]
 }
