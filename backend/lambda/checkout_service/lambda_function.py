@@ -1579,8 +1579,9 @@ def _store_token(
     token_type: str,
     task_id: str,
     project_id: str,
+    commit_sha: str = "",
 ) -> None:
-    """Store a token → task mapping in DynamoDB for lookup by GitHub Actions."""
+    """Store a token → task mapping in DynamoDB for lookup by GitHub Actions. A CCI also keeps its commit (ENC-TSK-V51)."""
     ttl = int(time.time()) + TOKEN_TTL_DAYS * 86400
     try:
         _ddb.put_item(
@@ -1592,6 +1593,7 @@ def _store_token(
                 "project_id": {"S": project_id},
                 "created_at": {"S": datetime.now(timezone.utc).isoformat()},
                 "ttl": {"N": str(ttl)},
+                **({"commit_sha": {"S": commit_sha.lower()}} if commit_sha else {}),
             },
         )
     except ClientError as exc:
@@ -1614,6 +1616,7 @@ def _lookup_token(token_id: str) -> Optional[dict]:
             "task_id": item.get("task_id", {}).get("S"),
             "project_id": item.get("project_id", {}).get("S"),
             "created_at": item.get("created_at", {}).get("S"),
+            "commit_sha": item.get("commit_sha", {}).get("S") or "",
             # ENC-TSK-T66-0P: a CCI a task moved back past is kept, marked superseded, so a pull request of the
             # earlier pass can still be shown to belong to the task; the commit gate refuses it (status != active)
             "status": item.get("status", {}).get("S") or "active",
@@ -4652,7 +4655,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         # Generate + store Commit Complete ID
         previous_cci = task.get("commit_complete_id", "")
         cci = _generate_token("CCI")
-        _store_token(cci, "CCI", task_id, project_id)
+        _store_token(cci, "CCI", task_id, project_id, commit_sha)
         if recommit:
             # ENC-TSK-T66-0P: committing again on an open pull request. The task keeps its earlier CCI until the tracker
             # has accepted the move; only then is the new one written to the task and the earlier one superseded (kept
@@ -4805,7 +4808,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         # ENC-TSK-U27: what the merged pull request changed against the pinned components, and no idle component
         scope_state = _scope_call(
             "judge_advance", "merged-main", project_id, task_id, task, provider, body.get("sci"), f"{owner}/{repo}",
-            pr_id=pr_id,
+            pr_id=pr_id, **_train_of(task_id, f"{owner}/{repo}", pr_number=pr_id),
         )
         if scope_state and scope_state.refusal:
             return _scope_error(scope_state.refusal)
@@ -5287,7 +5290,7 @@ def _handle_validate_cci(cci_id: str, query: Optional[dict] = None) -> dict:
     """GET /validate/commit-complete/{cci_id} — Validate a CCI token (GitHub Actions gate).
 
     ENC-TSK-U27: with the query fields repo and head (and base) of a pull request, the answer for a valid id also
-    has ``scope``, the scope verdict on that head. The status code and every other field stay as they are."""
+    has ``scope``, the scope verdict on that head, and (ENC-TSK-V51) ``commit_sha`` and ``in_head``. The status code and every other field stay as they are."""
     if not re.match(r'^CCI-[0-9a-f]{32}$', cci_id):
         return _error(
             400,
@@ -5316,7 +5319,10 @@ def _handle_validate_cci(cci_id: str, query: Optional[dict] = None) -> dict:
             "superseded_at": token_record.get("superseded_at"),
         })
 
-    scope = _scope_call("validate_commit_complete", token_record, query) if query else None
+    asked = {k: str((query or {}).get(k) or "").strip() for k in ("repo", "head")}
+    train = _train_of(str(token_record.get("task_id") or ""), asked["repo"], head=asked["head"]) if all(asked.values()) else {}
+    scope = _scope_call("validate_commit_complete", token_record, query, **train) if query else None
+    placed = _scope_call("commit_in_head", token_record, query) if query else None
     return _response(200, {
         "valid": True,
         "token_id": cci_id,
@@ -5324,6 +5330,7 @@ def _handle_validate_cci(cci_id: str, query: Optional[dict] = None) -> dict:
         "task_id": token_record.get("task_id"),
         "project_id": token_record.get("project_id"),
         "created_at": token_record.get("created_at"),
+        **(placed or {}),
         **({"scope": scope} if scope else {}),
     })
 
@@ -5873,6 +5880,7 @@ def _train_deps() -> "_desk_train.Deps":
     return _desk_train.Deps(
         desk=_desk_deps(), store=_desk_train.DynamoStore(_ddb, TOKEN_TTL_DAYS * 86400),
         get_plan=_get_plan, log_plan=_log_plan, session_ended=_train_session_ended, move=_train_move, note=_train_note,
+        scope_head=lambda view: _scope_call("train_head_refusal", view),
     )
 
 
@@ -5911,21 +5919,38 @@ def _train_merged_checks(train: Any, lane: Any, evidence: Any) -> Tuple[Optional
     refusal = _merge_commit_refusal(task, task_id, owner, repo, pr_id)
     if refusal is not None:
         return refusal, ""
-    refused, record = _required_checks_call(task, None, train["repo"], pr_id)
+    # ENC-TSK-V51: this task's own commit against its own components, and no idle component
+    scope_state = _scope_call(
+        "judge_advance", "merged-main", project_id, task_id, task, _desk_train.ACTOR, None, train["repo"], pr_id=pr_id,
+        train=_desk_train.scope_view(train), by_server=True,
+    )
+    if scope_state and scope_state.refusal:
+        return _scope_error(scope_state.refusal), ""
+    refused, record = _required_checks_call(task, scope_state, train["repo"], pr_id)
     if refused is not None:
         return _error(refused["status"], refused["message"], code=refused["code"], details=refused["details"]), ""
-    return None, _required_checks.note(record) if record else ""
+    said = [_required_checks.note(record)] if record else []
+    if scope_state and scope_state.result:
+        codes = ",".join(scope_state.result.get("codes") or []) or "-"
+        said.insert(0, f"[SCOPE] point=merged-main mode={scope_state.run.mode} result={scope_state.result.get('result')} codes={codes}")
+    return None, " ".join(said)
 
 
 def _train_note(train: Any, lane: Any, text: str) -> Tuple[int, Any]:
     return _tracker_request("POST", f"/{lane['project_id']}/task/{lane['task_id']}/log", _train_actor(train, description=text))
 
 
-def _train_call(hook: str, *args: Any) -> Any:
+def _train_of(task_id: str, repo: str, **at: Any) -> Dict[str, Any]:
+    """{"train": ...} when this head or pull request is a train that carries the task, else {} (ENC-TSK-V51)."""
+    train = _train_call("train_context", task_id, repo, **at)
+    return {"train": train} if train else {}
+
+
+def _train_call(hook: str, *args: Any, **kwargs: Any) -> Any:
     """What the single-task verbs ask of the train record (ENC-TSK-V47). A failure is one log line and None: trains must
     not stop work that has nothing to do with them, and a departure and a train merge check every task again."""
     try:
-        return getattr(_desk_train, hook)(_train_deps(), *args)
+        return getattr(_desk_train, hook)(_train_deps(), *args, **kwargs)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[TRAIN] error=%s at=%s", type(exc).__name__, hook)
         return None

@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.20",
-  "updated_at": "2026-12-31T11:02:53Z",
-  "last_change_summary": "ENC-TSK-V50 (ENC-FTR-159, BRD DOC-90586B972525 3.3): github.train.merge merges a train's pull request on io's word for one head and moves each task to merged-main. The single-task pull request verbs refuse a train's pull request (TRAIN_PR_USE_TRAIN_VERB), and system:train is refused from any caller (SYSTEM_ACTOR_RESERVED).",
+  "version": "2026-12-31.21",
+  "updated_at": "2026-12-31T11:32:39Z",
+  "last_change_summary": "ENC-TSK-V51 (ENC-FTR-159, BRD DOC-90586B972525 3.5): the component scope check judges each task of a train by its own commit, and validate-cci with repo and head also answers commit_sha and in_head.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11666,6 +11666,14 @@
         "merged_outside_the_desk": {
           "type": "behavior",
           "definition": "ENC-TSK-V50. A train's pull request that GitHub shows as merged at the head the desk built and into the train's base is finished with github.train.merge; the worklog lines then say that the desk read neither its checks nor its base before that merge. Merged at another head or into another branch it is not taken for the train's merge (TRAIN_BRANCH_CHANGED): the train can only be ended with abandon, and no task is called merged for it."
+        },
+        "scope_on_a_train": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V51. The component scope check judges each task of a train by its own validated commit against its own components, never by the train's head, which holds the other tasks too. The head is judged once as a whole: every file it changes must be one that a task on it was judged for."
+        },
+        "validate_cci": {
+          "type": "behavior",
+          "definition": "GET .../validate-cci with repo and head also answers commit_sha (the commit the CCI stands for) and in_head (true when that head contains it; null when it could not be read). Without both arguments the answer is unchanged. A commit gate can so prove that each task a pull request names is really in it."
         }
       }
     },
@@ -13965,6 +13973,11 @@
       "version": "2026-12-31.20",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V50 (ENC-FTR-159, BRD DOC-90586B972525 3.3): github.train.merge merges a train's pull request on io's word for one head and moves each task to merged-main. The single-task pull request verbs refuse a train's pull request (TRAIN_PR_USE_TRAIN_VERB), and system:train is refused from any caller (SYSTEM_ACTOR_RESERVED)."
+    },
+    {
+      "version": "2026-12-31.21",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V51 (ENC-FTR-159, BRD DOC-90586B972525 3.5): the component scope check judges each task of a train by its own commit, and validate-cci with repo and head also answers commit_sha and in_head."
     }
   ]
 }

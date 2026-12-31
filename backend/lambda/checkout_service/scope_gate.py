@@ -60,6 +60,7 @@ MERGED = "merged-main"
 CLOSED = "closed"
 DESK_COMMIT = "github.commit.create"
 PR_GATE = "pr-commit-gate"
+TRAIN_HEAD = "github.train.merge"
 
 #: The tracker's code for the same rule at create and set (contract section 10, I7). At close it is a 409.
 DOCUMENTATION_FOREIGN = "DOCUMENTATION_COMPONENT_FOREIGN"
@@ -610,8 +611,13 @@ class AdvanceState:
 
 
 def judge_advance(deps: Deps, point: str, project_id: str, task_id: str, task: Mapping[str, Any], provider: str,
-                  sci: Any, repo: str, *, commit_sha: str = "", pr_id: int = 0) -> AdvanceState:
-    """The verdict at ``committed`` (one commit) or ``merged-main`` (one merged pull request, with tightness)."""
+                  sci: Any, repo: str, *, commit_sha: str = "", pr_id: int = 0, train: Optional[Mapping[str, Any]] = None,
+                  by_server: bool = False) -> AdvanceState:
+    """The verdict at ``committed`` (one commit) or ``merged-main`` (one merged pull request, with tightness).
+
+    ``train`` (ENC-TSK-V51): the merged pull request is a train's, so this task answers for its own commit only, and the
+    head was judged against all tasks before the merge. ``by_server``: the server itself moves the task; there is no
+    holder whose claim could be checked, and a refusal leaves no latch."""
     run = _Run(deps, point, project_id, task_id, task)
     state = AdvanceState(run)
     pinned = _ids(task.get("checkout_components"))
@@ -621,13 +627,13 @@ def judge_advance(deps: Deps, point: str, project_id: str, task_id: str, task: M
         if run.mode == OFF:
             return None
         holder = str(task.get("active_agent_session_id") or "") if task.get("active_agent_session") else ""
-        if not (provider and provider == holder and run.check_claim(provider, sci)):
+        if not by_server and not (provider and provider == holder and run.check_claim(provider, sci)):
             state.result = run.without_verdict(sv.SCOPE_CLAIM_REQUIRED, pinned=pinned)
         elif not pinned:
             state.result = run.without_verdict(sv.SCOPE_NOT_PINNED)
         elif point == MERGED:
             state.result = run.judge(
-                pinned, lambda github: github.pull_points(pr_id), tightness=True,
+                pinned, _lane_points(train, task_id) if train else lambda github: github.pull_points(pr_id), tightness=True,
                 elsewhere=_owners_elsewhere(task, run.repo),
             )
         else:
@@ -635,12 +641,53 @@ def judge_advance(deps: Deps, point: str, project_id: str, task_id: str, task: M
         return run.decide(state.result)
 
     state.refusal = _fail_closed(run, check)
-    if state.refusal and state.result and state.result.get("result") == "fail":
+    if state.refusal and state.result and state.result.get("result") == "fail" and not by_server:
         # The refusal does not rest on the latch: without it the same change is judged, and refused, again.
         held = sv.latch(state.result, point=point, at=_stamp(deps))
         missing = run.write([("scope_latch", lambda: deps.set_field(project_id, task_id, "scope_latch", held, provider))])
         state.refusal["details"].update(_not_stored(run, missing))
     return state
+
+
+def _lane_points(train: Mapping[str, Any], task_id: str) -> Callable[["_Github"], Tuple[str, List[Optional[str]]]]:
+    """One task's own commit, against the commit the train was built on."""
+    def points(_: "_Github") -> Tuple[str, List[Optional[str]]]:
+        commits = [str(lane["commit_sha"]) for lane in train["lanes"] if lane["task_id"] == task_id]
+        if len(commits) != 1:
+            raise ScopeUnavailable("train:no_lane")
+        return commits[0], [str(train["base_sha"])]
+
+    return points
+
+
+def _judge_head_of(run: _Run, train: Mapping[str, Any]) -> Dict[str, Any]:
+    """A train's head against the components of all its tasks together. A task that was in work when the repository started
+    to refuse (R5.2) takes the whole train along: what it brought cannot be told from the rest."""
+    pinned: set = set()
+    for lane in train["lanes"]:
+        status, task = run.read(run.deps.get_task, lane["project_id"], lane["task_id"])
+        if status != 200 or not isinstance(task, Mapping):
+            raise ScopeUnavailable(f"task:{status}")
+        own = _ids(task.get("checkout_components"))
+        if not own:
+            return run.without_verdict(sv.SCOPE_NOT_PINNED, not_pinned=lane["task_id"])
+        pinned.update(own)
+        if run.mode == ENFORCE and not run.exempt_until:
+            row = scope_store.load_mode(run.deps.ddb, run.deps.components_table, run.repo, lane["task_id"], task.get("closed_at"), run.deps.now())
+            if row.get("exempt_until"):
+                run._take_mode(row)
+    return run.judge(sorted(pinned), lambda _: (str(train["head_sha"]), [str(train["base_sha"])]))
+
+
+def train_head_refusal(deps: Deps, train: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The refusal of a train's head before it merges, or None (ENC-TSK-V51)."""
+    run = _Run(deps, TRAIN_HEAD, "", str(train["train_id"]), {})
+
+    def check() -> Optional[Dict[str, Any]]:
+        run.open(str(train["repo"]), lambda: (None, None))
+        return None if run.mode == OFF else run.decide(_judge_head_of(run, train))
+
+    return _fail_closed(run, check)
 
 
 def _owners_elsewhere(task: Mapping[str, Any], repo: Optional[str]) -> List[str]:
@@ -743,9 +790,43 @@ def close_refusal(deps: Deps, project_id: str, task_id: str, task: Mapping[str, 
 # ---------------------------------------------------------------------------
 
 
-def validate_commit_complete(deps: Deps, token: Mapping[str, Any], query: Any) -> Optional[Dict[str, Any]]:
+def commit_in_head(deps: Deps, token: Mapping[str, Any], query: Any) -> Optional[Dict[str, Any]]:
+    """``commit_sha`` and ``in_head`` of the same answer (ENC-TSK-V51, BRD DOC-90586B972525 3.5.2): the commit the id stands
+    for, and whether the head contains it. ``in_head`` is None when that could not be read: only false is a no."""
+    query = query if isinstance(query, Mapping) else {}
+    repo, head = (str(query.get(k) or "").strip() for k in ("repo", "head"))
+    if not repo or not head:
+        return None
+    commit = str(token.get("commit_sha") or "")
+    if not commit:  # an id from before this field: the task's commit, while the id is still the task's
+        status, task = _bounded(GITHUB_SECONDS, deps.get_task, str(token.get("project_id") or ""), str(token.get("task_id") or ""))
+        if status == 200 and isinstance(task, Mapping) and task.get("commit_complete_id") == token.get("token_id"):
+            commit = str(task.get("commit_sha") or "").lower()
+    out: Dict[str, Any] = {"commit_sha": commit or None, "in_head": None}
+    if not _SHA_RE.match(commit) or not _SHA_RE.match(head.lower()):
+        return out
+    if commit == head.lower():
+        return {**out, "in_head": True}
+    try:
+        entry = _bounded(MODE_SECONDS, deps.repo_entry, repo)
+        if entry and entry.get("read_class") == "readable":
+            status, body = _bounded(GITHUB_SECONDS, deps.github, str(entry["repo"]), f"/repos/{entry['repo']}/compare/{commit}...{head.lower()}?per_page=1", GITHUB_SECONDS)
+            if status == 200 and isinstance(body, Mapping) and body.get("status"):
+                out["in_head"] = body["status"] in ("ahead", "identical")
+            elif status == 404:
+                out["in_head"] = False
+    except Exception as exc:  # noqa: BLE001 -- not read is not a no
+        logger.warning("[SCOPE] error=in_head_unread type=%s", type(exc).__name__)
+    return out
+
+
+def validate_commit_complete(deps: Deps, token: Mapping[str, Any], query: Any,
+                             train: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """The ``scope`` key of GET /validate/commit-complete/{cci}, when the query names ``repo`` and ``head``.
-    ``base`` is the pull request's base branch or base commit. Reads only."""
+    ``base`` is the pull request's base branch or base commit. Reads only.
+
+    ``train`` (ENC-TSK-V51): the head is a train's. The task's own commit is judged against its components, and when
+    that passes, the head against the components of all its tasks."""
     query = query if isinstance(query, Mapping) else {}
     repo, head, base = (str(query.get(k) or "").strip() for k in ("repo", "head", "base"))
     if not repo or not head:
@@ -764,6 +845,11 @@ def validate_commit_complete(deps: Deps, token: Mapping[str, Any], query: Any) -
             result = run.unavailable(ScopeUnavailable(f"task:{status}"))
         elif not _ids(task.get("checkout_components")):
             result = run.without_verdict(sv.SCOPE_NOT_PINNED)
+        elif train:
+            result = run.judge(_ids(task["checkout_components"]), _lane_points(train, task_id))
+            if not result.get("codes"):
+                result = _judge_head_of(run, train)
+            result["train_id"] = train["train_id"]
         else:
             result = run.judge(_ids(task["checkout_components"]), lambda _: (head.lower(), [base or None]))
     except Exception as exc:  # noqa: BLE001 -- said in the answer; the gate reads ``would_refuse``
