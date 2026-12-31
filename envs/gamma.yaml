@@ -48,9 +48,6 @@ graph_engine_stage: "dual-write"
 # ENC-TSK-T84-1G: FalkorDB graph key of the dual-write replay (the --graph of the export load). Empty is valid only at stage neo4j;
 # the compute workflow passes it as GraphDualWriteGraph, which renders only where the stage condition is true.
 graph_dual_write_graph: "enceladus"
-# ENC-TSK-V40-0B (ENC-PLN-117): lets graph-plane empty-graph empty the key above on this one UTC date, for the timed rebuild
-# from the gamma tracker. Expires by itself; remove the line after the rebuild. Gamma only.
-graph_empty_configured_key_on: "2026-12-31"
 codedeploy_app_name: "enceladus-lambda-gamma"
 
 # ENC-FTR-090 / ENC-TSK-F59 Phase 1 \u2014 artifact promotion fields.
