@@ -63,6 +63,9 @@ class TestDirectionLock(unittest.TestCase):
         with self.assertRaises(gtm.DirectionLockError):
             gtm.wipe_table(None, "devops-project-tracker")
 
+    def test_execute_is_retired(self):
+        self.assertEqual(gtm.main(["--execute"]), 2)
+
     def test_main_exits_2_when_dest_wiring_tampered(self):
         # the runtime-detectable tamper: a write target losing its -gamma suffix
         original = gtm.GAMMA_TABLE

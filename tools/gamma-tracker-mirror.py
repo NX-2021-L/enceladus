@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """ENC-TSK-M98 / ENC-ISS-538 — canonical → gamma tracker mirror (overwrite sync).
 
+RETIRED 2026-12-30 (ENC-TSK-V40-0A / ENC-PLN-117): gamma keeps its own declared baseline (tools/gamma_baseline.py), so this tool no longer
+writes: --execute is refused. The dry run still works. The description below is what it did.
+
 Gamma's tracker is a DISPOSABLE MIRROR of canonical (io direction 2026-07-12):
 every sync fully overwrites gamma; gamma-native records are destroyed. This tool
 is the sole codified sync path. Phases (execute mode):
@@ -281,6 +284,10 @@ def main(argv: List[str] | None = None) -> int:
     ap.add_argument("--throttle-ms", type=int, default=0,
                     help="Sleep between write batches (stream/CDC burst control, ENC-TSK-M99).")
     args = ap.parse_args(argv)
+
+    if args.execute:
+        print("[ERROR] retired (ENC-TSK-V40-0A): gamma follows a declared baseline, see tools/gamma_baseline.py. Nothing was read or written.")
+        return 2
 
     try:
         assert_direction_lock(
