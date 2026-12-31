@@ -579,13 +579,17 @@ def boarded_refusal(deps: Deps, task_id: str) -> Optional[Dict[str, Any]]:
 
 def train_context(deps: Deps, task_id: str, repo: str, *, head: str = "", pr_number: int = 0) -> Optional[Dict[str, Any]]:
     """The train that carries this task at this head or in this pull request, for the scope check: its base, its head and the
-    commit of each lane (ENC-TSK-V51, BRD 3.5.3). None for every other head and pull request."""
+    commit of each lane (ENC-TSK-V51, BRD 3.5.3). None for every other head and pull request. A pull request counts only once
+    the record holds its merge, which the desk writes for a merge at the head it built and for no other: what somebody pushed on
+    top and merged in the browser is judged as a whole, for every task."""
     _, item = _read(deps, task_key(task_id))
     train_id = (item or {}).get("train_id") or (item or {}).get("last_train_id")
     train = _read(deps, train_key(str(train_id)))[1] if train_id else None
     if not train or train["repo"].lower() != repo.lower() or not train.get("head_sha"):
         return None
     if (head and head.lower() != train["head_sha"]) or (pr_number and pr_number != train["pr_number"]) or not (head or pr_number):
+        return None
+    if pr_number and not (train.get("merge") or {}).get("merge_sha"):
         return None
     return scope_view(train) if any(lane["task_id"] == task_id for lane in in_train(train)) else None
 

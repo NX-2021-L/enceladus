@@ -137,9 +137,22 @@ def test_only_enforce_refuses(three, mode):
 
 def test_the_builder_of_a_refused_task_finishes_it_by_hand(three):  # BRD 3.3.3
     w = three()
-    w.merged()
+    w.train(state="merged", merge={"merge_sha": w.merged(), "merged_at": MERGED_AT, "head_sha": w.head})
     status, out = w.merged_main(9)
     assert status == 200 and out["scope"]["result"] == "pass" and list(out["scope"]["owners"]) == ["comp-a"]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "warn"])
+def test_what_was_pushed_on_top_and_merged_in_the_browser_is_judged_for_the_builder_too(three, mode):
+    """The desk records no merge for a head it did not build, so the builder answers for the whole pull request, as before trains."""
+    w = three(mode=mode)
+    w.head = w.hub.change(w.head, {"strict/evil.py": "x"})
+    w.merged()
+    status, out = w.merged_main(9)
+    if mode == "enforce":
+        assert status >= 400 and "strict/evil.py" in json.dumps(out) and w.task["status"] == "pr"
+    else:
+        assert status == 200 and out["scope"]["result"] == "fail"
 
 
 def test_the_commit_rule_and_the_required_checks_run_for_each_task(three, monkeypatch):  # V49 AC-3
