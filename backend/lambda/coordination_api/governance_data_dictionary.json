@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-31.18",
-  "updated_at": "2026-12-31T10:36:56Z",
+  "version": "2026-12-31.19",
+  "updated_at": "2026-12-31T10:56:29Z",
   "last_change_summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE).",
   "owners": [
     "enceladus-platform"
@@ -11116,7 +11116,7 @@
       }
     },
     "projects.code_repos": {
-      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table. ENC-TSK-U34: io's word can also arrive as an approved repo_add card. PUT with the body {escalation_id}, internal key only, adds the one entry that card names; the card must be approved by an allow-listed human, unchanged since, and being applied. Every other write stays io's own signed-in PUT.",
+      "description": "ENC-TSK-T64-0A / BRD DOC-DAA271DB76AF 5.2 (D-17, D-18, D-23, D-25, D-26, D-27, D-28): optional code_repos attribute on the projects table record, the repo registry. A list of entries, one per repo the project owns. The code read surface, the PR desk, the webhook's accepted set and deploy_decide derive their allow-lists from it (those lanes are W1-B onward; ALLOWED_REPOS is retired once the computed set is live). The single `repo` attribute stays exactly as the checkout service reads it (backend/lambda/checkout_service _resolve_github_repo, with its parent and child fallback); the registry never uses that fallback. One resolver, backend/lambda/shared_layer/python/enceladus_shared/code_repos.py: project_entries reads only the record it is given; a repo no project lists is unclassified and fails closed; a repo listed by two projects has no home and fails closed. Written by coordination_api: PUT /api/v1/coordination/projects/{id}/code-repos (io only: the component decider guard, human allowlisted Cognito principal) and the one-time POST /api/v1/coordination/code-repos/seed (D-27; refuses once any project record holds an entry, checks every row before any write, creates a list only where none exists). Read by GET /api/v1/coordination/code-repos (computed registry) and GET /api/v1/coordination/projects/{id}/code-repos (that record's entries only). Seed content is the BRD section 8 table. ENC-TSK-U34: io's word can also arrive as an approved repo_add card. PUT with the body {escalation_id}, internal key only, adds the one entry that card names; the card must be approved by an allow-listed human, unchanged since, and being applied. ENC-TSK-U28-0W: a card with grant_write true adds nothing; it turns on write of the one entry it names and leaves the rest of the entry as it is. Every other write stays io's own signed-in PUT.",
       "fields": {
         "code_repos": {
           "type": "list<object>",
@@ -11138,7 +11138,7 @@
         },
         "code_repos.write": {
           "type": "boolean",
-          "definition": "The desk's write flag. A read-excluded repo may carry it, so its tasks still use the desk; on such a repo the desk returns names, states and links and no log text or file content (D-28)."
+          "definition": "The desk's write flag. io sets it with his own signed-in PUT or by approving a repo_add card; one with grant_write true (ENC-TSK-U28-0W) turns it on for an entry that lacks it. A read-excluded repo may carry it, so its tasks still use the desk; on such a repo the desk returns names, states and links and no log text or file content (D-28)."
         },
         "code_repos.merge_mark": {
           "type": "enum",
@@ -13932,6 +13932,11 @@
     },
     {
       "version": "2026-12-31.18",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-U28-0X (ENC-PLN-116): projects.code_repos says that an approved repo_add card with grant_write true turns on the write flag of the entry it names. Text only; the refusal REPO_NOT_WRITABLE names that card in its hint."
+    },
+    {
+      "version": "2026-12-31.19",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE)."
     }
