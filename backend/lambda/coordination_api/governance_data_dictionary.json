@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.08",
-  "updated_at": "2026-12-31T08:55:00Z",
-  "last_change_summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it.",
+  "version": "2026-12-31.10",
+  "updated_at": "2026-12-31T09:15:00Z",
+  "last_change_summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11598,6 +11598,43 @@
         }
       }
     },
+    "checkout_service.desk_train": {
+      "description": "ENC-FTR-159 / ENC-TSK-V47 (BRD DOC-90586B972525 3.1, 3.2.1, 3.7; its section 9.1 governs): trains, several finished tasks of one repository on one server-built branch and one pull request. checkout_service/desk_train.py holds the queue, the conductor's seat and the train record. Off for every repository until its registry entry carries trains: true (projects.code_repos), never on for NX-2021-L/enceladus: TRAINS_NOT_ENABLED. With the mark off, only a leave, a seat and a status that wind down an existing queue or a train in flight still work.",
+      "fields": {
+        "routes": {
+          "type": "string",
+          "definition": "POST /api/v1/checkout/{project}/task/{taskId}/train_board and /train_leave (the session holding the task's checkout); POST /api/v1/checkout/{project}/plan/{planId}/train_seat (the session holding the plan's checkout, or its merge clerk); GET /api/v1/checkout/trains/status?repo=&train_id=."
+        },
+        "train_board": {
+          "type": "behavior",
+          "definition": "Body: provider, sci, governance_hash, test_statement, urgent?. The task is committed with a current CCI that stands for its commit (NOT_COMMITTED, CCI_INVALID); the commit is the tip of one pushed branch (HEAD_AMBIGUOUS); deploy_target gives the base (BASE_UNRESOLVED, PRODUCTION_IS_IOS); no open pull request of its own and on no train (ALREADY_BOARDED); nothing under .github/workflows (WORKFLOW_LANE_NOT_ALLOWED); at most 1000 commits and 300 KB of record (LANE_TOO_LARGE). The task stays committed; one worklog line. Priority P0 or urgent true is urgent."
+        },
+        "test_statement": {
+          "type": "object",
+          "definition": "The builder's local test run, stored as a claim: {command, exit_code: 0, ran_at, commit_sha equal to the validated commit}, or {cannot_run: reason}, and the lane then rides alone. Anything else is TEST_STATEMENT_REQUIRED. The train's checks are the proof."
+        },
+        "leaving": {
+          "type": "behavior",
+          "definition": "train_leave until departure begins; after that TASK_ON_TRAIN. checkout.advance refuses another commit or a move back with TASK_ON_TRAIN while the task rides. Another commit or a move back takes a waiting task out of the queue. The end of the builder's session does not. github.pr.open of a boarded task is ALREADY_BOARDED."
+        },
+        "seat": {
+          "type": "behavior",
+          "definition": "One per repository and base branch. Body of train_seat: repo, provider, sci, merge_clerk? (one live registered session, named on the plan's record with both ids before the seat is given), release?. The seat ends when its session ends, the plan is released, or after 60 minutes without a call by its holder; then another plan holder takes it. NOT_CONDUCTOR names the holder. It gives no right to merge."
+        },
+        "state": {
+          "type": "constraint",
+          "definition": "Items TRAIN_YARD#<repo>#<base>, TRAIN_TASK#<task id> and TRAIN#<train id> in the existing checkout tokens table: one JSON document and a revision, every write conditional on the revision read. No table, grant, schedule or alarm was added. Active items carry no ttl. TRAIN_STATE_UNAVAILABLE (503) when an item cannot be read or written."
+        },
+        "numbers": {
+          "type": "object",
+          "definition": "In one place in desk_train.py: 3 to 5 lanes, 20 minutes of waiting (starting values, ruling A-2; only gate G3 resets them), seat idle time 60 minutes."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "Every refusal carries owner (who acts next) and next_step."
+        }
+      }
+    },
     "checkout_service.nonforward_moves": {
       "description": "ENC-FTR-156 / ENC-TSK-T66-0P (BRD DOC-DAA271DB76AF, lane D G4): an agent with only the MCP can go back. checkout.advance accepts the re-entry deploy-success -> coding-updates and the backward moves of the tracker's revert table, each by the checkout holder, with the earlier pass's evidence unable to satisfy the later gates. Pure logic in checkout_service/mcp_lifecycle_gaps.py; the handler wiring is in _handle_advance.",
       "fields": {
@@ -13810,6 +13847,11 @@
       "version": "2026-12-31.08",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it."
+    },
+    {
+      "version": "2026-12-31.10",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded."
     }
   ]
 }
