@@ -46,6 +46,7 @@ Writes (`execute` tool). Each takes `record_id`, `provider`, `sci` and `governan
 - `github.pr.open` (optional `draft`): opens the task's pull request.
 - `github.pr.update_branch {pr_number}`: brings the base branch into the pull request as a merge commit.
 - `github.pr.merge {pr_number}`: merges when every newest run is green; a merge commit, and the branch is kept.
+- `github.train.*`: several finished tasks of one repo on one pull request, checked once and merged once on io's word. The builder calls `board` and `leave` (`record_id` is the task); the session holding the plan calls `seat`, `depart`, `drop` and `merge` (`record_id` is the plan, with `repo`); `github.train.status {repo}` (`search` tool) shows all of it. Off for every repo until io turns it on (`TRAINS_NOT_ENABLED`).
 
 What a write needs:
 

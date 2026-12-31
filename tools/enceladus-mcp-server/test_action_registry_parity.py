@@ -293,7 +293,7 @@ def test_declared_schemas_cover_exactly_the_tools_without_a_raw_definition(serve
     assert undeclared == set(ACTION_INPUT_SCHEMAS), (
         sorted(undeclared - set(ACTION_INPUT_SCHEMAS)), sorted(set(ACTION_INPUT_SCHEMAS) - undeclared),
     )
-    assert len(undeclared) == 97  # ENC-TSK-U25-0E: +3 ownership reads; ENC-TSK-U07: +2 (pr.ready, pr.label); T66-0P: +1 github.deploy.lambda; ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes; T66-0O: +1 commit
+    assert len(undeclared) == 104  # ENC-TSK-V53: +7 trains; ENC-TSK-U25-0E: +3 ownership reads; ENC-TSK-U07: +2 (pr.ready, pr.label); T66-0P: +1 github.deploy.lambda; ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes; T66-0O: +1 commit
 
 
 def test_declared_schemas_are_well_formed():
@@ -349,6 +349,8 @@ NETWORK_HELPERS = (
 def _placeholder(tool, key, prop):
     if key == "governance_hash":
         return "gh-test"
+    if key == "record_id" and tool in ("github_train_seat", "github_train_depart", "github_train_drop", "github_train_merge"):
+        return "DVP-PLN-001"  # ENC-TSK-V53: a conductor acts for a plan
     if key in {"record_id", "source_id", "target_id", "objective_task_id", "task_id", "source_record_id"}:
         if key == "record_id" and tool.startswith("plan_"):
             return "DVP-PLN-001"
@@ -357,6 +359,8 @@ def _placeholder(tool, key, prop):
         if key == "target_id":
             return "DVP-TSK-002"  # tracker.relate rejects source == target
         return "DVP-TSK-001"
+    if key == "head_sha" and tool == "github_train_merge":
+        return "a" * 40
     if key == "repo":
         return "NX-2021-L/enceladus"  # ENC-TSK-T65-0B: the desk reads check the shape owner/name before any call
     if key == "workflow":
@@ -462,7 +466,7 @@ def test_emitted_caps_validate_against_the_bundled_schema(server):
     assert caps["schemaVersion"] == "1.1.0" and caps["surface"] == "enceladus"
     emit_caps.validate_caps(caps)
     names = [a["name"] for a in caps["actions"]]
-    assert len(names) == len(set(names)) == 150  # ENC-TSK-U25-0E: +3 ownership reads; ENC-TSK-U07: +2 (pr.ready, pr.label); T66-0P: +checkout.recover, +github.deploy.lambda; T66-0S: +web.verify; ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes; T66-0O: +1 commit
+    assert len(names) == len(set(names)) == 157  # ENC-TSK-V53: +7 trains; ENC-TSK-U25-0E: +3 ownership reads; ENC-TSK-U07: +2 (pr.ready, pr.label); T66-0P: +checkout.recover, +github.deploy.lambda; T66-0S: +web.verify; ENC-TSK-T49: +4 ping; T64-0E: +4 code; T65-0B: +4 github desk reads; T66-0C: +3 desk writes; T66-0Q: +3 (update, close, reopen); T66-0R: +2 run reads, +3 run writes; T66-0O: +1 commit
     flagged = [a for a in caps["actions"] if "flag" in a]
     assert len(flagged) == 28
 

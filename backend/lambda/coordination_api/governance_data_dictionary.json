@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.18",
-  "updated_at": "2026-12-31T10:44:07Z",
-  "last_change_summary": "ENC-TSK-V51 (ENC-FTR-159, BRD DOC-90586B972525 3.5): the component scope check judges each task of a train by its own commit, and validate-cci with repo and head also answers commit_sha and in_head.",
+  "version": "2026-12-31.19",
+  "updated_at": "2026-12-31T10:44:09Z",
+  "last_change_summary": "ENC-TSK-V53 (ENC-PLN-118 lane I): the seven train actions on the MCP server",
   "owners": [
     "enceladus-platform"
   ],
@@ -12037,6 +12037,27 @@
           "definition": "In the backup function's result: status ok, unreplayed or could_not_run, with queued and dead counts."
         }
       }
+    },
+    "mcp_server.desk_train_actions": {
+      "description": "ENC-FTR-159 / ENC-TSK-V53 (BRD DOC-90586B972525): the MCP actions for trains, thin clients of checkout_service.desk_train (mcp_server/desk_train.py). Trains are off for every repository until io turns them on; no action does that.",
+      "fields": {
+        "actions": {
+          "type": "string",
+          "definition": "execute: github.train.board and github.train.leave (record_id is the task; its builder); github.train.seat, github.train.depart, github.train.drop, github.train.merge (record_id is the plan, with repo; the conductor). search: github.train.status {repo, train_id?}. Arguments and what each does come from actions.schemas. github.train.land does not exist (ruling A-4)."
+        },
+        "refusals": {
+          "type": "behavior",
+          "definition": "An unknown or wrongly shaped argument is refused before a call is spent. Every refusal carries rule, next_step_owner (caller, io or platform) and next_step; the route's own next step is shown when it sent one. A tool test takes every code from the route's source and checks it has its own words."
+        },
+        "sending_again": {
+          "type": "behavior",
+          "definition": "The connector never repeats a call. Every train call can be sent again as it is and goes on where the last one stopped: after WRITE_OUTCOME_UNKNOWN read github.train.status first."
+        },
+        "titles": {
+          "type": "behavior",
+          "definition": "A task's own title comes back as task_title. Titles and bodies of pull requests never do."
+        }
+      }
     }
   },
   "change_summary": "ENC-TSK-U19 (ENC-ISS-963 part 2): the cookie write guard also applies in tracker_mutation, document_api, project_service, github_integration, checkout_service, feed_query and user_preferences_api: a write authenticated from the session cookie that an HTML form could forge is refused (content_type_required, origin_not_allowed).",
@@ -13958,6 +13979,11 @@
       "version": "2026-12-31.18",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V51 (ENC-FTR-159, BRD DOC-90586B972525 3.5): the component scope check judges each task of a train by its own commit, and validate-cci with repo and head also answers commit_sha and in_head."
+    },
+    {
+      "version": "2026-12-31.19",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V53 (ENC-PLN-118 lane I): the seven train actions on the MCP server"
     }
   ]
 }

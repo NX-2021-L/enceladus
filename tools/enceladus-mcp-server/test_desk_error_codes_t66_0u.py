@@ -23,7 +23,7 @@ for p in (str(SERVER_DIR), str(LAMBDA / "shared_layer" / "python")):
     if p not in sys.path:
         sys.path.append(p)
 
-from mcp_server import code_read, desk_read, desk_runs, desk_write  # noqa: E402,F401
+from mcp_server import code_read, desk_read, desk_runs, desk_train, desk_write  # noqa: E402,F401
 
 CODE = r'"([A-Z][A-Z0-9_]{3,})"'
 
@@ -105,3 +105,28 @@ def test_a_write_refusal_keeps_its_code(module, code):
 def test_the_function_not_in_deploy_words_name_the_deploy_job():
     rule, owner, step = code_read._REFUSALS["FUNCTION_NOT_IN_DEPLOY"]
     assert 'starts with "Deploy"' in step and "github.run.jobs" in step
+
+
+# ENC-TSK-V53: desk_train.py answers through mcp_server.desk_train, whose table comes first and the shared one after it.
+TRAIN_MODULE = LAMBDA / "checkout_service" / "desk_train.py"
+
+
+def train_codes():
+    return sorted(raised_codes(TRAIN_MODULE, PATTERNS + [r"refuse\(\s*" + CODE, r"(?m)^    " + CODE + r": \(\d+,"]))
+
+
+def test_the_scan_finds_the_train_codes():
+    assert {"TRAIN_BASE_MOVED", "UNRECORDED_MERGE_ON_BASE", "NOT_CONDUCTOR", "DESK_INTERNAL", "GITHUB_UNAVAILABLE"} <= set(train_codes())
+    assert len(train_codes()) >= 45
+
+
+@pytest.mark.parametrize("code", train_codes())
+def test_every_train_code_has_its_own_rule_owner_and_step(code):
+    assert code in desk_train._TRAIN_REFUSALS or code in desk_write._REFUSALS, f"{code} would be worded as the generic DESK_WRITE_ERROR"
+    rule, owner, step = desk_train.rule_of(code)
+    assert rule and owner in ("caller", "io", "platform") and step
+
+
+def test_no_train_wording_is_left_for_a_code_no_route_raises():
+    own = set(desk_train._TRAIN_REFUSALS) - {"WRITE_OUTCOME_UNKNOWN", "NOT_FOUND"}
+    assert own <= set(train_codes()), own - set(train_codes())
