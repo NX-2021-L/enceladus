@@ -93,7 +93,8 @@ class ReleaseForAnEndedSession(unittest.TestCase):
         return answer["statusCode"], json.loads(answer["body"])
 
     def task_updates(self):
-        return [u for u in self.ddb.updates if u["TableName"] == tm.DYNAMODB_TABLE]
+        return [u for u in self.ddb.updates
+                if u["TableName"] == tm.DYNAMODB_TABLE and u["Key"]["record_id"]["S"] != "counter#version_seq"]
 
     def lines(self, update):
         return [tm._deser_val(entry)["description"] for entry in update["ExpressionAttributeValues"][":hentry"]["L"]]
