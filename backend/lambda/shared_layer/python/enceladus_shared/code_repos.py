@@ -18,6 +18,10 @@ Entry fields::
     default_ref           optional default read ref (a branch or tag name)
     tied_to_other_people  bool (optional, default false); io sets it
     scan_run_id           optional id of a clean scan of the repo (D-25)
+    trains                optional bool: True lets the desk build trains on the repo
+                          (ENC-TSK-V46, BRD DOC-90586B972525 section 3.6). Absent == off.
+                          io sets it with his own signed-in PUT; a seed and a repo_add
+                          card cannot. ``trains_enabled`` is the only reader.
     note                  optional short text (counts and states, never values)
 
 Rules enforced here:
@@ -31,6 +35,11 @@ Rules enforced here:
   the entry carries a ``scan_run_id`` (D-25). The refusal names io's rule and the
   evidence that would change it.
 * A repo has one home: the same repo on two projects is refused.
+* Trains are off unless the entry says ``trains: true``, and never on for a repo in
+  ``TRAINS_NEVER``, whatever its entry says (BRD DOC-90586B972525 3.6 rules 5 and 6).
+
+An older copy of this module drops an entry with a field it does not know, so ``trains``
+may be written only once every function that vendors the module carries this version.
 
 This module is pure: it imports nothing from AWS at module level, and the DynamoDB
 helpers take a low-level client. It is vendored to function roots through
@@ -60,6 +69,8 @@ __all__ = [
     "readable_repos",
     "writable_repos",
     "effective_merge_mark",
+    "TRAINS_NEVER",
+    "trains_enabled",
     "excluded_refusal",
     "unclassified_refusal",
     "load_project_entries",
@@ -77,8 +88,12 @@ ENTRY_FIELDS = (
     "default_ref",
     "tied_to_other_people",
     "scan_run_id",
+    "trains",
     "note",
 )
+#: Repos where a train is refused whatever the entry says. Lowered names. enceladus: its commit gate
+#: runs from its own base branch and does not know trains (BRD 3.6); leaving this set is a code change.
+TRAINS_NEVER = frozenset({"nx-2021-l/enceladus"})
 SCAN_REQUIRED_CODE = "SCAN_RUN_REQUIRED"
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -166,6 +181,10 @@ def validate_entry(raw: Any, index: int = 0) -> Tuple[Optional[Dict[str, Any]], 
     if scan_run_id is not None and not (isinstance(scan_run_id, str) and _SCAN_RE.match(scan_run_id)):
         problems.append(_problem(f"{base}/scan_run_id", "INVALID_INPUT", "scan_run_id must be a run id"))
 
+    trains = raw.get("trains")
+    if trains is not None and not isinstance(trains, bool):
+        problems.append(_problem(f"{base}/trains", "INVALID_INPUT", "trains must be a boolean or absent"))
+
     note = raw.get("note")
     if note is not None and not (isinstance(note, str) and 0 < len(note) <= _NOTE_MAX):
         problems.append(_problem(f"{base}/note", "INVALID_INPUT", f"note must be 1 to {_NOTE_MAX} characters"))
@@ -197,6 +216,8 @@ def validate_entry(raw: Any, index: int = 0) -> Tuple[Optional[Dict[str, Any]], 
         entry["default_ref"] = default_ref
     if scan_run_id is not None:
         entry["scan_run_id"] = scan_run_id
+    if trains is not None:
+        entry["trains"] = trains
     if note is not None:
         entry["note"] = note
     return entry, []
@@ -300,6 +321,14 @@ def effective_merge_mark(entry: Optional[Mapping[str, Any]]) -> str:
     return mark if mark in MERGE_MARKS else "io_word"
 
 
+def trains_enabled(entry: Optional[Mapping[str, Any]]) -> bool:
+    """True only for a valid, writable entry marked ``trains: true`` on a repo outside ``TRAINS_NEVER``."""
+    repo = normalize_repo((entry or {}).get("repo"))
+    if not repo or _key(repo) in TRAINS_NEVER:
+        return False
+    return entry.get("trains") is True and entry.get("write") is True
+
+
 def excluded_refusal(repo: str) -> str:
     """Text for a read of an excluded repo (A-15 r2): never "cannot read"."""
     return (
@@ -377,6 +406,10 @@ def plan_seed(
             continue
         if pid not in known:
             problems.append(_problem(f"/seed/{i}/project_id", "PROJECT_NOT_FOUND", f"project '{pid}' does not exist"))
+            continue
+        if isinstance(row.get("entry"), Mapping) and "trains" in row["entry"]:
+            # The seed runs on the internal key; only io turns trains on (BRD DOC-90586B972525 3.6 rule 6).
+            problems.append(_problem(f"/seed/{i}/entry/trains", "INVALID_INPUT", "a seed cannot carry trains; only io sets it"))
             continue
         grouped.setdefault(pid, []).append(row.get("entry"))
 
