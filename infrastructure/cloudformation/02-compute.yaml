@@ -6085,6 +6085,18 @@ Resources:
                   - dynamodb:BatchGetItem
                 Resource:
                   - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}"
+              # ENC-TSK-V52: the tracker reads the record of a train before it lets the server's train actor move a task
+              # (tracker_mutation/train_actor.py). ONE action on ONE base table: no write, no Query, no Scan. Gamma only:
+              # production gets it only on io's word for this grant; until then a train's move there answers 503.
+              - !If
+                - IsGamma
+                - Sid: TrainRecordRead
+                  Effect: Allow
+                  Action:
+                    - dynamodb:GetItem
+                  Resource:
+                    - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/enceladus-checkout-tokens${EnvironmentSuffix}"
+                - !Ref AWS::NoValue
               - Sid: RelationshipsTableAccess
                 Effect: Allow
                 Action:
