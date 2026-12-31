@@ -100,9 +100,10 @@ def test_manifest_reads_the_ownership_route():
 def test_propose_passes_claims_on():
     claims = [f"{REPO}:a/**", f"{REPO}:tools/*"]
     _, sent = _call(server._component_propose, {
-        "display_name": "A", "project_id": "enceladus", "ownership_claims": claims, "governance_hash": "h"})
+        "display_name": "A", "project_id": "enceladus", "ownership_claims": claims, "planned_claims": claims,
+        "governance_hash": "h"})
     payload = sent[0][2]
-    assert payload["ownership_claims"] == claims
+    assert payload["ownership_claims"] == payload["planned_claims"] == claims
     assert payload["source_paths"] == []
     assert "proposal_type" not in payload and "changes" not in payload
 
