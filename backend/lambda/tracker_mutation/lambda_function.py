@@ -2671,6 +2671,44 @@ def _scope_field_refusal(field: str) -> Dict:
     )
 
 
+# ENC-TSK-U28-0P: who holds a task. Only the checkout and release branch of _handle_update_field writes these.
+_TASK_HOLDER_FIELDS = frozenset({
+    "active_agent_session_id", "active_agent_session_parent", "checkout_state",
+    "checked_out_by", "checked_out_at", "checked_in_by", "checked_in_at",
+})
+
+
+def _task_holder_refusal(
+    record_id: str, field: str, event: Optional[Dict], claims: Optional[Dict]
+) -> Optional[Dict]:
+    """ENC-TSK-U28-0P: who may change the holder of a task, the same rule as for its status (ENC-TSK-U28-0I).
+
+    The checkout service asks for the holder's claim; the tracker cannot. So a checkout or a release comes from
+    that service or from a signed-in person, and the fields that record the holder come from no caller at all.
+    """
+    if field in _TASK_HOLDER_FIELDS:
+        return _error(
+            400,
+            f"Field '{field}' records who holds a task. It is written by checkout and release and is not "
+            "writable via tracker.set.",
+            code="RESERVED_FIELD",
+            field=field,
+            reason="server_side_only",
+            rule_citation="ENC-TSK-U28-0P",
+        )
+    if field != "active_agent_session" or _is_checkout_service_writer(event) or _is_person(claims):
+        return None
+    return _error(
+        403,
+        "A task is checked out and released with checkout.task and checkout.release (the checkout service), "
+        "or by a signed-in person. Nothing was changed.",
+        code="CHECKOUT_SERVICE_REQUIRED",
+        field=field,
+        record_id=record_id,
+        record_type="task",
+    )
+
+
 def _extract_token(event: Dict) -> Optional[str]:
     """Extract enceladus_id_token from Cookie header or API Gateway v2 cookies."""
     headers = event.get("headers") or {}
@@ -3392,6 +3430,19 @@ def _is_human_request(claims: Optional[Dict]) -> bool:
     """A human (Cognito) request, as opposed to an internal-key / agent request. ENC-TSK-H83:
     the auto_walk_opt_out latch fires only on human-initiated non-forward transitions."""
     return bool(claims) and claims.get("auth_mode") != "internal-key"
+
+
+def _is_person(claims: Optional[Dict]) -> bool:
+    """A signed-in person, and not the agents' own user (ENC-TSK-U28-0P, ENC-ISS-A52 (d)).
+
+    An agent can ask coordination_api for a session of the user made for agents. Its ID token is as real as a
+    person's, so what only a person may do to a task asks for this. The rule is that of coordination_api
+    _is_human_cognito_principal; signature, expiry and audience are checked by _verify_token. Fail-closed."""
+    if not claims or str(claims.get("token_use") or "").strip().lower() != "id":
+        return False
+    name, _, domain = str(claims.get("email") or "").strip().lower().rpartition("@")
+    machine = os.environ.get("ESCALATION_MACHINE_EMAIL_DOMAINS", "enceladus.internal").lower().split(",")
+    return bool(name) and domain not in {d.strip() for d in machine}
 
 
 def _human_actor(claims: Optional[Dict]) -> str:
@@ -6397,12 +6448,12 @@ def _apply_user_initiated_advance(
     applies the status change, then restores the prior agent checkout (or releases if
     the task was not previously checked out; always releases on close).
     """
-    # Auth check: Cognito only — internal API key is explicitly rejected
-    if not claims or claims.get("auth_mode") == "internal-key":
+    # Auth check: a person only — the internal API key and the agents' own Cognito user are rejected
+    if not _is_person(claims):
         return _error(
             403,
-            "user_initiated transitions require Cognito authentication. "
-            "This path is reserved for UI use and cannot be accessed via internal API keys.",
+            "user_initiated transitions require Cognito authentication of a person. This path is reserved for "
+            "UI use and cannot be accessed via internal API keys or with the sign-in made for agents.",
         )
 
     # Extract Cognito username for audit trail
@@ -6803,6 +6854,11 @@ def _handle_update_field(
 
     if field in component_scope.SCOPE_FIELDS and not _is_checkout_service_writer(event):
         return _scope_field_refusal(field)
+
+    if record_type == "task":
+        _holder_refused = _task_holder_refusal(record_id, field, event, claims)
+        if _holder_refused:
+            return _holder_refused
 
     # ENC-FTR-052: Lesson append-only mutation enforcement
     if record_type == "lesson":
@@ -7659,6 +7715,15 @@ def _handle_update_field(
                 "timestamp": _ser_s(now), "status": _ser_s("worklog"),
                 "description": _ser_s(release_note),
             }}
+            entries = [history_entry]
+            # ENC-TSK-U28-0Q: who lifted the checkout of an ended session, and why. Only the checkout service has
+            # checked that; from any other caller the text is ignored.
+            audit = body.get("release_audit")
+            if record_type == "task" and isinstance(audit, str) and audit.strip() and _is_checkout_service_writer(event):
+                entries.insert(0, {"M": {
+                    "timestamp": _ser_s(now), "status": _ser_s("worklog"),
+                    "description": _ser_s(audit.strip()[:1000]),
+                }})
             ddb.update_item(
                 TableName=DYNAMODB_TABLE, Key=key,
                 UpdateExpression=(
@@ -7675,7 +7740,7 @@ def _handle_update_field(
                     ":now": _ser_s(now), ":note": _ser_s(release_note),
                     ":wsrc": _build_write_source(body),
                     ":zero": {"N": "0"}, ":one": {"N": "1"},
-                    ":hentry": {"L": [history_entry]}, ":empty_l": {"L": []},
+                    ":hentry": {"L": entries}, ":empty_l": {"L": []},
                 },
             )
             return _response(200, {
@@ -7972,13 +8037,13 @@ def _handle_pwa_action(project_id: str, record_type: str, record_id: str, body: 
                        claims: Optional[Dict] = None) -> Dict:
     """Handle legacy PWA mutations: close, note, reopen.
 
-    ENC-TSK-U28-0I: close and reopen of a task are for a signed-in person only. This route runs
+    ENC-TSK-U28-0I, U28-0P: close and reopen of a task are for a signed-in person only (_is_person). This route runs
     no gate of the task lifecycle, so for the internal key it was a way around all of them.
     """
     if action not in ("close", "note", "reopen", "worklog"):
         return _error(400, "Field 'action' must be 'close', 'note', 'reopen', or 'worklog'.")
 
-    if record_type == "task" and action in ("close", "reopen") and not _is_human_request(claims):
+    if record_type == "task" and action in ("close", "reopen") and not _is_person(claims):
         return _error(
             403,
             f"Action '{action}' on a task needs a signed-in person. An agent moves a task with "
@@ -8499,13 +8564,14 @@ def _handle_checkout(
     record_id: str,
     body: Dict,
     event: Optional[Dict] = None,
+    claims: Optional[Dict] = None,
 ) -> Dict:
     """POST /{project}/{type}/{id}/checkout — session checkout."""
     body["field"] = "active_agent_session"
     body["value"] = True
     # ENC-TSK-J93: pass event through so the SCI gate can honor the
     # X-Checkout-Service-Key exemption on the ENC-FTR-037 checkout chain.
-    return _handle_update_field(project_id, record_type, record_id, body, event=event)
+    return _handle_update_field(project_id, record_type, record_id, body, event=event, claims=claims)
 
 
 def _handle_release(
@@ -8514,11 +8580,12 @@ def _handle_release(
     record_id: str,
     body: Dict,
     event: Optional[Dict] = None,
+    claims: Optional[Dict] = None,
 ) -> Dict:
     """DELETE /{project}/{type}/{id}/checkout — session release."""
     body["field"] = "active_agent_session"
     body["value"] = False
-    return _handle_update_field(project_id, record_type, record_id, body, event=event)
+    return _handle_update_field(project_id, record_type, record_id, body, event=event, claims=claims)
 
 
 def _handle_acceptance_evidence(project_id: str, record_type: str, record_id: str, body: Dict) -> Dict:
@@ -12200,7 +12267,8 @@ def _recipe_mcp_ctx_kwargs() -> Dict[str, Any]:
     return {"governance_hash": exe.governance_hash, "server_hash": True,
             "session_start": lambda project, run: exe.register_session(project, str(run.get("run_id") or ""), run.get("governance_hash_last")),
             "session_heartbeat": lambda project, run: exe.heartbeat(project, run.get("runner_session_id")),
-            "session_end": lambda project, run: exe.retire(project, run.get("runner_session_id"))}
+            "session_end": lambda project, run: exe.retire(
+                project, run.get("runner_session_id"), run.get("runner_sci"))}
 
 
 def _recipe_run_scheduled_sweep(event: Dict[str, Any]) -> Dict[str, Any]:
@@ -12539,9 +12607,9 @@ def _lambda_handler_inner(event: Dict, context: Any) -> Dict:
         elif sub == "extend" and method == "POST" and record_type == "lesson":
             return _handle_lesson_extend(project_id, record_id, body)
         elif sub == "checkout" and method == "POST":
-            return _handle_checkout(project_id, record_type, record_id, body, event=event)
+            return _handle_checkout(project_id, record_type, record_id, body, event=event, claims=claims)
         elif sub == "checkout" and method == "DELETE":
-            return _handle_release(project_id, record_type, record_id, body, event=event)
+            return _handle_release(project_id, record_type, record_id, body, event=event, claims=claims)
         elif sub == "acceptance-evidence" and method == "POST":
             return _handle_acceptance_evidence(project_id, record_type, record_id, body)
         elif sub == "lifecycle-backfill" and method == "POST":

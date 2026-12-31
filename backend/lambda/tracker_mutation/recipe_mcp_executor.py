@@ -223,9 +223,10 @@ class EnceladusMcpExecutor:
         if session_id:
             self._coord("escalation.watch", {"session_id": session_id, "project_id": project_id})
 
-    def retire(self, project_id: str, session_id: Optional[str]) -> None:
+    def retire(self, project_id: str, session_id: Optional[str], sci: Optional[str] = None) -> None:
         if session_id:
-            self._coord("agent.retire", {"session_id": session_id, "project_id": project_id})
+            claim = {"sci": sci} if sci else {}  # ENC-TSK-U28-0P: a session that holds tasks ends with its claim
+            self._coord("agent.retire", {"session_id": session_id, "project_id": project_id, **claim})
 
     # ------------------------------------------------------------------ the segment's execute call
     def execute_steps(self, calls: List[Dict[str, Any]], governance_hash: Optional[str], session: Optional[Dict[str, Any]],

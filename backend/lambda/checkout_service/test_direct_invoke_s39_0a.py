@@ -148,7 +148,11 @@ class DirectInvokeTests(unittest.TestCase):
                 with mock.patch.object(co, "_tracker_request_http", return_value=(403, refused)) as http:
                     status, body = co._set_task_field("enceladus", "T", "status", "pr", provider="ENC-SES-1")
                 self.assertEqual((status, http.call_count), (503, 1))
-                self.assertIn("was not changed. Try again", body["error"])
+                self.assertIn("a task status. Nothing was changed. Try again", body["error"])
+                with mock.patch.object(co, "_tracker_request_http", return_value=(403, refused)):  # ENC-TSK-U28-0P
+                    status, body = co._release_task("enceladus", "T", provider="ENC-SES-1")
+                self.assertEqual(status, 503)
+                self.assertIn("a checkout or release of a task. Nothing was changed. Try again", body["error"])
                 for answer in ((403, other), (403, {"error": "forbidden"}), (400, refused), (200, {"success": True})):
                     with mock.patch.object(co, "_tracker_request_http", return_value=answer):
                         self.assertEqual(co._tracker_request("PATCH", "/enceladus/task/T", {"x": 1}), answer)

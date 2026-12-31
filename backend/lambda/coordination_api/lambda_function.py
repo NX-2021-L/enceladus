@@ -9655,6 +9655,8 @@ def _handle_components_list(event: Dict[str, Any]) -> Dict[str, Any]:
     proposal_status_filter = (params.get("proposal_status") or "").strip().lower()
     if kind_filter == "ownership":  # ENC-TSK-U25-0F
         return _ownership_api.ownership_read(_HOST, params)
+    if kind_filter == "scope":  # ENC-TSK-U28-0G
+        return _ownership_api.scope_settings_read(_HOST)
     if kind_filter == "proposal":
         # status filters the component 'status' attribute; for proposals it is proposal_status.
         status_filter = ""
@@ -18725,12 +18727,26 @@ def _handle_agent_session_get(session_id: str) -> Dict[str, Any]:
 def _handle_agent_session_retire(
     session_id: str, event: Dict[str, Any], claims: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """POST /api/v1/coordination/agents/sessions/{id}/retire — graceful close."""
+    """POST /api/v1/coordination/agents/sessions/{id}/retire — graceful close.
+
+    ENC-TSK-U28-0P: ending a session releases the tasks it holds, so a session that holds any is ended with its own
+    claim ("sci" in the body) or by a signed-in person. One that holds nothing is ended as before."""
     if not session_id:
         return _error(400, "session_id is required", retryable=False)
     try:
         result = _agent_id_alloc.retire_session_with_checkout_release(
-            session_id, reason="explicit_retire"
+            session_id, reason="explicit_retire", claim=_json_body(event).get("sci"),
+            may_release=_is_human_cognito_principal(claims),
+        )
+    except _agent_id_alloc.SessionHoldsTasks as exc:
+        return _error(
+            403,
+            f"Session {session_id} holds {len(exc.task_ids)} checked-out task(s), and ending it would release them. "
+            "Pass the session's own Session Claim ID as sci, or release the tasks first. Nothing was changed.",
+            code="SCI_REQUIRED",
+            retryable=False,
+            session_id=session_id,
+            held_tasks=exc.task_ids[:20],
         )
     except ValueError as exc:
         return _error(400, str(exc), retryable=False)
