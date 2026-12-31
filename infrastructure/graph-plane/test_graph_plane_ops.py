@@ -3057,6 +3057,37 @@ class EmptyGraphTests(unittest.TestCase):
             with self.assertRaises(ops.EmptyRefused):
                 ops.empty_graph_guards("g", "g")
 
+    # ENC-TSK-V40-0B: the one dated exception for the configured key
+    def _allow(self, env_name="gamma", stage="dual-write", allow="2026-12-31", today="2026-12-31", graph="live"):
+        m, e = self._files(manifest_stage=stage, env_stage=stage, configured="live")
+        with open(e, "a") as fh:
+            fh.write(f"env_name: {env_name}\n")
+            if allow:
+                fh.write(f'graph_empty_configured_key_on: "{allow}"  # a comment\n')
+        return ops.empty_graph_guards(graph, graph, m, e, today=today)
+
+    def test_the_configured_key_is_allowed_on_the_dated_day(self):
+        self.assertEqual(self._allow(), {"manifest_stage": "dual-write", "env_stage": "dual-write",
+                                         "configured_key_allowed_on": "2026-12-31"})
+
+    def test_the_configured_key_stays_refused_otherwise(self):
+        for kw in ({"allow": ""}, {"today": "2026-12-30"}, {"today": "2027-01-01"}, {"stage": "neo4j"},
+                   {"stage": "falkordb"}, {"env_name": "prod"}, {"allow": "always"}):
+            with self.assertRaises(ops.EmptyRefused, msg=kw):
+                self._allow(**kw)
+
+    def test_the_allow_line_opens_no_other_key(self):
+        with self.assertRaises(ops.EmptyRefused):
+            self._allow(graph="other")
+
+    def test_production_is_still_refused(self):
+        with open(ops._repo_file("envs", "prod.yaml"), encoding="utf-8") as fh:
+            self.assertNotIn("graph_empty_configured_key_on", fh.read())
+        with self.assertRaises(ops.EmptyRefused):
+            ops.empty_graph_guards("enceladus", "enceladus", env_path=ops._repo_file("envs", "prod.yaml"), today="2026-12-31")
+        with self.assertRaises(SystemExit):
+            ops.main(["empty-graph", "--plane", "prod", "--graph", "enceladus", "--confirm-graph", "enceladus"])
+
     def test_both_stage_cases_on_copied_files(self):
         self.assertEqual(self._guard(), {"manifest_stage": "neo4j", "env_stage": "neo4j"})
         for kw in ({"manifest_stage": "dual-write", "env_stage": "dual-write"}, {"manifest_stage": "dual-write"}, {"env_stage": "dual-write"},
