@@ -66,9 +66,21 @@ COMMITS_PAGE = 100
 MAX_TEXT_CHARS = 500
 STATE_TRIES = 4
 
+#: A red train is rebuilt this often, then it is over and its lanes ride singly (BRD 3.4 rule 5).
+MAX_REBUILDS = 3
+#: A call stops starting steps after this long and says ``in_progress``; the same call goes on from there (30 s limit).
+CALL_SECONDS = 20.0
+#: How long a call that died without a word keeps the next one off the train.
+WORKING_SECONDS = 35
+MAX_CLOSED_PULL_PAGES = 3
+MAX_BRANCH_TRIES = 20
+MOVE_BACK_TRIES = 3
+
 READ_PERMISSIONS: Mapping[str, str] = {"contents": "read", "pull_requests": "read"}
 WORKFLOW_DIR = ".github/workflows/"
 BRANCH_PREFIX = "train/"
+CONTENTS_WRITE: Mapping[str, str] = {"contents": "write"}
+RECORD_RE = re.compile(r"\b[A-Z]{2,5}-TSK-[0-9A-Z]{3}(?:-[0-9A-Z]{2})?\b")
 
 QUEUED, RIDING, NONE = "queued", "riding", "none"
 #: A train in one of these states is over: it blocks nothing and its tasks are free.
@@ -94,6 +106,15 @@ REFUSALS: Dict[str, Tuple[int, str, str]] = {
     "LANE_TOO_LARGE": (422, BUILDER, "Ship this task by itself with github.pr.open."),
     "COMMIT_ALREADY_ON_BASE": (409, BUILDER, "Nothing is left to merge. Check which pull request carried the commit and advance the task with that one."),
     "TRAIN_STATE_UNAVAILABLE": (503, CONDUCTOR, "Nothing was changed on GitHub by this step. Send the same call again in a moment."),
+    "TRAIN_IN_FLIGHT": (409, CONDUCTOR, "Merge that train, or end it with github.train.drop (abandon), before another one departs."),
+    "TRAIN_NOT_READY": (409, CONDUCTOR, "Send the call again once a third lane is there or the oldest has waited 20 minutes; an urgent task leaves at once."),
+    "NO_TRAIN": (409, CONDUCTOR, "Read github.train.status; github.train.depart starts a train."),
+    "LANE_NOT_FOUND": (404, CONDUCTOR, "Read github.train.status and name lanes that are on the train or in the queue."),
+    "SAME_TRAIN_RETRY": (409, CONDUCTOR, "Drop a lane or bisect. If the failure came from outside the lanes, name it with outside_cause; that allows one re-run."),
+    "TRAIN_NOT_RED": (409, CONDUCTOR, "Wait for the checks to finish, or name the lanes to drop and why."),
+    "TRAIN_BRANCH_CHANGED": (409, CONDUCTOR, "Somebody pushed to the train's branch. End the train with github.train.drop (abandon) and depart again."),
+    "COMMIT_NOT_IN_HEAD": (409, CONDUCTOR, "Drop the named lane with github.train.drop; the train is then built again without it."),
+    "UNRECORDED_MERGE_ON_BASE": (409, IO, "Show io the named merges. When io says to go on, send the same call with accept_merges naming them and io_word true."),
     "TRAIN_NOT_FOUND": (404, CONDUCTOR, "Read github.train.status for the repository without train_id."),
 }
 
@@ -212,6 +233,11 @@ class Deps:
     log_plan: Callable[[str, str, str, str, Optional[str]], Tuple[int, Any]]
     #: session id -> why it has ended, "" while it is live. Raises when the session cannot be read.
     session_ended: Callable[[str], str]
+    #: The server's own actor on a task of a train (BRD 3.3.3, ruling A-4): (train, lane, target status, evidence) ->
+    #: (status, body). Only pr, merged-main, and committed again for a lane that is dropped.
+    move: Optional[Callable[[Mapping[str, Any], Mapping[str, Any], str, Mapping[str, Any]], Tuple[int, Any]]] = None
+    #: The same actor's worklog line: (train, lane, text) -> (status, body).
+    note: Optional[Callable[[Mapping[str, Any], Mapping[str, Any], str], Tuple[int, Any]]] = None
     now: Callable[[], float] = time.time
     clock: Callable[[], float] = time.monotonic
 
@@ -357,11 +383,15 @@ def cci_is_current(deps: Deps, project_id: str, task_id: str, task: Mapping[str,
 
 
 def _active_train(deps: Deps, item: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The train a task item says it rides on, while that train is not over."""
+    """The train a task item says it rides on, while that train is not over and has not let the task go. The item of a task the
+    server could not move back keeps naming the train; its builder moves the task, so it must not count as riding."""
     if not item or item.get("state") != RIDING:
         return None
     _, train = _read(deps, train_key(str(item.get("train_id"))))
-    return train if train and train.get("state") not in FINISHED_STATES else None
+    if not train or train.get("state") in FINISHED_STATES:
+        return None
+    mine = [lane for lane in train.get("lanes") or [] if lane["task_id"] == item.get("task_id")]
+    return None if mine and mine[0]["result"] not in ("waiting", "merged") else train
 
 
 def board(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -687,11 +717,15 @@ class Conductor:
     entry: Dict[str, Any]
     base: str
     yard_pk: str
+    project_id: str = ""
+    governance_hash: Optional[str] = None
 
 
-def conductor(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any], *, winding_down: bool = False) -> Conductor:
+def conductor(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any], *, winding_down: bool = False,
+              dry_run: bool = False) -> Conductor:
     """The caller checks of every conductor verb: a claimed session that holds the seat for this plan. Each call keeps the
-    seat. ``winding_down``: the verb also works with trains switched off, for a train that is in flight."""
+    seat, except a ``dry_run``, which writes nothing. ``winding_down``: the verb also works with trains switched off, for a
+    train that is in flight."""
     provider = _claimed_caller(deps, body)
     repo, entry, _ = _entry(deps, body.get("repo"))
     enabled = _code_repos.trains_enabled(entry)
@@ -701,6 +735,8 @@ def conductor(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]
     if not enabled and not (winding_down and (yard or {}).get("current_train_id")):
         raise _not_enabled(repo)
     _lease(deps, repo, provider)
+    writes = not dry_run
+    yard = yard or new_yard(repo, base)
 
     def keep(y: Dict[str, Any]) -> None:
         s = y["seat"]
@@ -709,8 +745,11 @@ def conductor(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]
             raise not_conductor(repo, s, free)
         s["last_call"], s["last_call_at"] = int(deps.now()), stamp(deps.now())
 
-    _update(deps, pk, keep, lambda: new_yard(repo, base))
-    return Conductor(provider, plan_id, repo, entry, base, pk)
+    if writes:
+        _update(deps, pk, keep, lambda: new_yard(repo, base))
+    else:
+        keep(yard)
+    return Conductor(provider, plan_id, repo, entry, base, pk, project_id, body.get("governance_hash"))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -751,8 +790,1141 @@ def status(deps: Deps, query: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
         "success": True, "verb": "train_status", "repo": repo, "base": base, "trains_enabled": enabled,
         "seat": {**_seat_view(yard["seat"]), "live": not free, **({"free_because": free} if free else {})} if yard["seat"] else None,
         "queue": queue, "current_train_id": yard["current_train_id"], "train": train,
+        "train_is": _say_state(train) if train else None,
         "rules": {"min_lanes": MIN_LANES, "max_lanes": MAX_LANES, "max_wait_seconds": MAX_WAIT_SECONDS, "seat_idle_seconds": SEAT_IDLE_SECONDS},
     }
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Departure: which lanes (BRD 3.2.2)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _waiting(deps: Deps, yard: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The lanes of the queue in riding order: urgent first, then boarding time."""
+    lanes = []
+    for place in yard["queue"]:
+        _, item = _read(deps, task_key(place["task_id"]))
+        if item and item.get("state") == QUEUED and item.get("cci") == place["cci"]:
+            lanes.append(item)
+    return sorted(lanes, key=lambda i: (not i["urgent"], i["boarded_at"], i["task_id"]))
+
+
+def _needs(lane: Mapping[str, Any], others: List[Dict[str, Any]]) -> List[str]:
+    """The other lanes whose validated commit this lane's own commit already contains."""
+    inside = set(lane["commits"])
+
+    def before(o: Mapping[str, Any]) -> bool:  # two tasks may name one commit; the one that boarded first counts as the older
+        return o["commit_sha"] != lane["commit_sha"] or (o["boarded_at"], o["task_id"]) < (lane["boarded_at"], lane["task_id"])
+
+    return [o["task_id"] for o in others if o["task_id"] != lane["task_id"] and o["commit_sha"] in inside and before(o)]
+
+
+def _linked(lane: Mapping[str, Any], needs: Mapping[str, List[str]], *, older_only: bool = False) -> List[str]:
+    """The lane and every lane tied to it by ancestry: in either direction, or only those it is built on."""
+    seen, todo = [], [lane["task_id"]]
+    while todo:
+        task_id = todo.pop()
+        if task_id not in seen:
+            seen.append(task_id)
+            todo.extend(needs[task_id])
+            if not older_only:
+                todo.extend(t for t, n in needs.items() if task_id in n)
+    return seen
+
+
+def _build(lead: Dict[str, Any], lanes: List[Dict[str, Any]], needs: Mapping[str, List[str]], together: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """(the train that ``lead`` leads, the others with a reason each, why it leaves at once). An empty train: it cannot lead."""
+    by_id = {lane["task_id"]: lane for lane in lanes}
+    group = lead.get("suspect") or None
+    room = MAX_LANES
+    if group:
+        room = (sum(1 for lane in lanes if lane.get("suspect") == group) + 1) // 2
+    chosen: List[Dict[str, Any]] = []
+
+    def why_not(ids: List[str]) -> str:
+        """Why these lanes, tied together by ancestry, cannot join the train as it stands; "" when they can."""
+        new = [by_id[i] for i in ids]
+        for one in new:
+            if one["deploy_target"] != lead["deploy_target"]:
+                return f"another deploy target ({one['deploy_target']})"
+            if (one.get("suspect") or None) != group:
+                return "it is under suspicion after a red train, and such lanes ride in halves" if one.get("suspect") else "this train tests lanes that are under suspicion"
+            if one["rides_alone"] and chosen:
+                return "its tests could not be run before boarding, so it rides alone"
+            for other in chosen:
+                same = set(one["paths"]) & set(other["paths"])
+                if same and not {one["task_id"], other["task_id"]} <= set(together.get("task_ids") or []):
+                    return f"it changes {len(same)} file(s) that {other['task_id']} changes too"
+        if len(chosen) + len(new) > room:
+            return "the train is full" if len(new) == 1 else f"{', '.join(ids)} are built on each other and ride together or not at all, and there is no room for all of them"
+        return ""
+
+    def add(ids: List[str]) -> None:
+        chosen.extend(sorted((by_id[i] for i in ids), key=lambda i: (len(needs[i["task_id"]]), i["boarded_at"], i["task_id"])))
+
+    ids = _linked(lead, needs)
+    if why_not(ids):  # not all that is tied to it can ride: then what it is built on, which it cannot leave without
+        ids = _linked(lead, needs, older_only=True)
+        if why_not(ids):
+            return [], [], ""
+    add(ids)
+    at_once = "an urgent task leaves alone" if lead["urgent"] else f"{lead['task_id']} rides alone" if any(c["rides_alone"] for c in chosen) else ""
+    left = []
+    for lane in lanes:
+        if any(c["task_id"] == lane["task_id"] for c in chosen):
+            continue
+        ids = _linked(lane, needs)
+        reason = at_once or ("it is tied by ancestry to a lane of this train that has no room for it" if any(c["task_id"] in ids for c in chosen) else why_not(ids))
+        if reason:
+            left.append({"task_id": lane["task_id"], "reason": reason})
+        else:
+            add(ids)
+    aboard = {c["task_id"] for c in chosen}
+    if group and not at_once:
+        at_once = "lanes under suspicion are tested as soon as the track is free"
+    return chosen, [entry for entry in left if entry["task_id"] not in aboard], at_once
+
+
+def select(lanes: List[Dict[str, Any]], now: float, together: Mapping[str, Any]) -> Dict[str, Any]:
+    """{chosen, left_behind, ready, why}: the lanes of the next train and a reason for every lane that stays. Pure."""
+    needs = {lane["task_id"]: _needs(lane, lanes) for lane in lanes}
+    chosen, left, at_once = [], [], ""
+    for lead in lanes:
+        chosen, left, at_once = _build(lead, lanes, needs, together)
+        if chosen:
+            break
+    if not chosen:
+        return {"chosen": [], "left_behind": [{"task_id": lane["task_id"], "reason": "it is tied to lanes it cannot ride with"} for lane in lanes], "ready": False, "why": "no waiting lane can ride" if lanes else "nobody waits"}
+    waited = int(now - min(_dw._epoch(lane["boarded_at"]) or now for lane in lanes))
+    if at_once:
+        ready, why = True, at_once
+    elif len(chosen) >= MIN_LANES:
+        ready, why = True, f"{len(chosen)} lanes are ready"
+    elif waited >= MAX_WAIT_SECONDS:
+        ready, why = True, f"the oldest lane has waited {waited // 60} minutes"
+    else:
+        ready, why = False, f"{len(chosen)} lane(s) can ride and the oldest has waited {waited // 60} of {MAX_WAIT_SECONDS // 60} minutes"
+    return {"chosen": chosen, "left_behind": left, "ready": ready, "why": why}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Merges made outside the desk (ruling A-7)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class OutOfTime(Exception):
+    """The call has used its time; what it did is saved."""
+
+
+def _read_gh(deps: Deps, path: str, what: str) -> Any:
+    return _dw._expect_ok(*deps.desk.gh("GET", path, dict(READ_PERMISSIONS), None), what)
+
+
+def branch_tip(deps: Deps, repo: str, branch: str) -> Optional[str]:
+    status, data = deps.desk.gh("GET", f"/repos/{repo}/git/ref/heads/{branch}", dict(READ_PERMISSIONS), None)
+    if status == 404:
+        return None
+    found = _dw._expect_ok(status, data, f"branch {branch}")
+    # GitHub answers a list of refs that begin with the name when none has it exactly
+    if not isinstance(found, Mapping) or found.get("ref") not in (None, f"refs/heads/{branch}"):
+        return None
+    return str((found.get("object") or {}).get("sha") or "").lower() or None
+
+
+def _base_tip(deps: Deps, c: "Conductor") -> str:
+    tip = branch_tip(deps, c.repo, c.base)
+    if not tip or not _dw.SHA_RE.match(tip):
+        raise _dw.DeskWriteError(409, "BASE_UNRESOLVED", f"{c.repo} has no branch {c.base}; nothing was done")
+    return tip
+
+
+def _first_parents(deps: Deps, repo: str, since: str, tip: str) -> Tuple[List[str], bool]:
+    """(the commits the base branch itself gained after ``since``, newest first; whether its history was rewritten)."""
+    parents: Dict[str, str] = {}
+    page = 1
+    while True:
+        body = _read_gh(deps, f"/repos/{repo}/compare/{since}...{tip}?per_page={COMMITS_PAGE}&page={page}", "what the base branch gained") or {}
+        batch = body.get("commits") or []
+        parents.update({str(k.get("sha")): str(((k.get("parents") or [{}])[0] or {}).get("sha") or "") for k in batch})
+        if len(parents) >= int(body.get("ahead_by") or 0) or not batch:
+            break
+        page += 1
+    line, at = [], tip
+    while at in parents:
+        line.append(at)
+        at = parents[at]
+    return line, bool(body.get("behind_by"))
+
+
+def _word_is_recorded(deps: Deps, c: "Conductor", owner_project: str, pull: Mapping[str, Any]) -> bool:
+    """Does a task of this pull request carry the desk's line of a merge on io's word for it?"""
+    phrase = f"{c.repo}#{pull.get('number')} on io's word".lower()
+    text = str(pull.get("body") or "")
+    where: List[Tuple[str, str]] = []
+    for cci in dict.fromkeys(_dw.CCI_RE.findall(text)):
+        record = deps.desk.lookup_cci(cci) if deps.desk.lookup_cci else None
+        if record:
+            where.append((str(record.get("project_id") or ""), str(record.get("task_id") or "")))
+    named = RECORD_RE.findall(" ".join([str(pull.get("title") or ""), str((pull.get("head") or {}).get("ref") or "").upper(), text]))
+    for task_id in dict.fromkeys(named):
+        where.extend((project, task_id) for project in dict.fromkeys([owner_project, c.project_id]) if project)
+    for project, task_id in list(dict.fromkeys(where))[:12]:
+        status, task = deps.desk.get_task(project, task_id)
+        if status == 200 and any(phrase in str(h.get("description") or "").lower() for h in (task or {}).get("history") or [] if isinstance(h, Mapping)):
+            return True
+        if status not in (200, 400, 404):
+            raise _dw.DeskWriteError(502, "UPSTREAM_TRACKER", f"the tracker answered {status} for task {task_id}; nothing was done")
+    return False
+
+
+def unrecorded_merges(deps: Deps, c: "Conductor", since: str, tip: str, known: Dict[str, bool], out_of_time: Callable[[], bool]) -> List[Dict[str, Any]]:
+    """Every merge the base branch got after ``since`` that no task records as made on io's word. ``known`` keeps what was
+    settled already, by commit, so an interrupted check goes on where it stopped."""
+    if since == tip:
+        return []
+    line, rewritten = _first_parents(deps, c.repo, since, tip)
+    found: List[Dict[str, Any]] = [{"commit_sha": tip, "what": f"the history of {c.base} was rewritten"}] if rewritten else []
+    todo = [sha for sha in line if not known.get(sha)]
+    if not todo:
+        return found
+    pulls: Dict[str, Mapping[str, Any]] = {}
+    for page in range(1, MAX_CLOSED_PULL_PAGES + 1):
+        batch = _read_gh(deps, f"/repos/{c.repo}/pulls?state=closed&base={c.base}&sort=updated&direction=desc&per_page=100&page={page}", "the merged pull requests") or []
+        pulls.update({str(p.get("merge_commit_sha")): p for p in batch if isinstance(p, Mapping) and p.get("merged_at")})
+        if len(batch) < 100 or all(sha in pulls for sha in todo):
+            break
+    owner_project = str((_code_repos.lookup(deps.desk.load_registry(), c.repo) or {}).get("project_id") or "")
+    for sha in todo:
+        if out_of_time():
+            raise OutOfTime()
+        pull = pulls.get(sha)
+        if pull is None:
+            of_commit = _read_gh(deps, f"/repos/{c.repo}/commits/{sha}/pulls", f"the pull request of {sha[:12]}") or []
+            pull = next((p for p in of_commit if p.get("merged_at") and str((p.get("base") or {}).get("ref") or "") == c.base), None)
+        if pull is None:
+            found.append({"commit_sha": sha, "what": "a push without a pull request"})
+        elif _word_is_recorded(deps, c, owner_project, pull):
+            known[sha] = True
+        else:
+            found.append({"commit_sha": sha, "pr_number": pull.get("number"), "what": f"pull request #{pull.get('number')} was merged without a recorded word"})
+    return found
+
+
+def _accepted(body: Mapping[str, Any]) -> List[str]:
+    """The merges io has seen and accepted: commit ids, sent together with io_word true."""
+    given = body.get("accept_merges")
+    if given is None:
+        return []
+    if body.get("io_word") is not True or not isinstance(given, list) or not all(isinstance(g, str) and _dw.SHA_RE.match(g.strip().lower()) for g in given):
+        raise _bad("accept_merges is a list of the 40-hex commits of the refusal, sent together with io_word true")
+    return [g.strip().lower() for g in given]
+
+
+def check_base(deps: Deps, c: "Conductor", since: Optional[str], tip: str, body: Mapping[str, Any], out_of_time: Callable[[], bool], *, dry_run: bool = False) -> None:
+    """Refuse with UNRECORDED_MERGE_ON_BASE, or return. What was settled is kept on the yard."""
+    if not since:
+        return  # the first train: from here on the base is watched
+    accepted = _accepted(body)
+    _, yard = _read(deps, c.yard_pk)
+    known: Dict[str, bool] = dict((yard or {}).get("settled_merges") or {})
+
+    def keep() -> None:
+        if not dry_run:
+            _update(deps, c.yard_pk, lambda y: y.__setitem__("settled_merges", known), lambda: new_yard(c.repo, c.base))
+
+    try:
+        found = unrecorded_merges(deps, c, since, tip, known, out_of_time)
+    except OutOfTime:
+        keep()
+        raise
+    open_ones = [f for f in found if f["commit_sha"] not in accepted]
+    if open_ones:
+        keep()
+        first = open_ones[0]
+        raise refuse(
+            "UNRECORDED_MERGE_ON_BASE", f"{c.base} of {c.repo} changed outside the desk since the last train: " + "; ".join(f"{f['what']} ({f['commit_sha'][:12]})" for f in open_ones[:10]) + ".",
+            pr_number=first.get("pr_number"), merges=open_ones[:20])
+    if found and not dry_run:
+        line = (
+            f"[INFO] [TRAIN-MERGES-ACCEPTED] session {c.provider} states io's word (not verified by the desk) for merges on {c.base} of {c.repo} that no task records: "
+            + "; ".join(f"{f['what']} ({f['commit_sha']})" for f in found) + ".")
+        _log_plan_or_refuse(deps, c, line, "the accepted merges")
+        known.update({f["commit_sha"]: True for f in found})
+        keep()
+
+
+def _log_plan_or_refuse(deps: Deps, c: "Conductor", line: str, what: str) -> None:
+    try:
+        status, _ = deps.log_plan(c.project_id, c.plan_id, line, c.provider, c.governance_hash)
+    except Exception:  # noqa: BLE001
+        status = 0
+    if status not in (200, 201):
+        raise _dw.DeskWriteError(503, "AUDIT_WRITE_FAILED", f"the line about {what} could not be written on {c.plan_id}; nothing was done")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A train in motion: one saved step after another (BRD 3.2.3, 3.2.4)
+# ---------------------------------------------------------------------------------------------------------------
+
+#: step -> what it says as the next step of a train
+STEP_TEXT = {
+    "take_lanes": "take the chosen lanes out of the queue",
+    "branch": "create the train's branch",
+    "merge_lanes": "merge the next lane into the train's branch",
+    "verify": "check that every lane's commit is in the train",
+    "open_pr": "open the train's pull request",
+    "move_tasks": "move the tasks to pr",
+    "close_pr": "close the train's pull request",
+    "return_lanes": "return the lanes that do not ride again",
+    "succeed": "build the train again with the lanes that stay",
+    "over": "end the train",
+}
+
+
+def in_train(train: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return [lane for lane in train["lanes"] if lane.get("result") == "merged"]
+
+
+class Ride:
+    """One call's work on one train record. Every ``save`` is a write on the revision this call read."""
+
+    def __init__(self, deps: Deps, c: Conductor, train_id: str, started: float, body: Mapping[str, Any]):
+        self.deps, self.c, self.started, self.body = deps, c, started, body
+        self.pk = train_key(train_id)
+        self.rev, doc = _read(deps, self.pk)
+        if not doc:
+            raise refuse("TRAIN_NOT_FOUND", f"The record of train {train_id} is missing.")
+        self.doc: Dict[str, Any] = doc
+        self.tip_checked = False
+
+    def out_of_time(self) -> bool:
+        return self.deps.clock() - self.started >= CALL_SECONDS
+
+    def save(self) -> None:
+        try:
+            self.rev = self.deps.store.put(self.pk, self.doc, self.rev, expires=self.doc["state"] in FINISHED_STATES)
+        except RevisionConflict:
+            raise refuse("TRAIN_IN_FLIGHT", f"Another call is working on train {self.doc['train_id']}.", train_id=self.doc["train_id"], next_step="Read github.train.status, then send the call again.")
+        except Exception as exc:  # noqa: BLE001
+            raise refuse("TRAIN_STATE_UNAVAILABLE", "The train record could not be written.", error_type=type(exc).__name__)
+
+    def claim(self) -> None:
+        now = self.deps.now()
+        if self.doc.get("working_until", 0) > now:
+            wait = int(self.doc["working_until"] - now) + 1
+            raise refuse("TRAIN_IN_FLIGHT", f"Another call is working on train {self.doc['train_id']}.", train_id=self.doc["train_id"], retry_after_seconds=wait, next_step=f"Send the call again in {wait} seconds.")
+        self.doc["working_until"] = int(now) + WORKING_SECONDS
+        self.doc["conductor_session"], self.doc["plan_id"] = self.c.provider, self.c.plan_id
+        self.save()
+
+    def release(self) -> None:
+        self.doc["working_until"] = 0
+        try:
+            self.save()
+        except _dw.DeskWriteError:
+            logger.warning("[TRAIN] %s: the end of a call was not saved; the next call waits up to %s s", self.doc["train_id"], WORKING_SECONDS)
+
+    def go(self, step: Optional[str]) -> None:
+        self.doc["step"] = step
+        self.save()
+
+    def gh(self, method: str, path: str, perms: Mapping[str, str], body: Optional[Dict[str, Any]] = None) -> Tuple[int, Any]:
+        return self.deps.desk.gh(method, f"/repos/{self.doc['repo']}{path}", dict(perms), body)
+
+    def note(self, lane: Dict[str, Any], tag: str, text: str) -> None:
+        """One worklog line by the server's own actor. A line that cannot be written is kept and tried again; it stops nothing."""
+        line = f"[INFO] [{tag}] {text} Train {self.doc['train_id']}, conductor {self.c.provider} for {self.c.plan_id}."
+        try:
+            ok = bool(self.deps.note) and self.deps.note(self.doc, lane, line)[0] in (200, 201)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[TRAIN] line %s not written on %s: %s", tag, lane["task_id"], type(exc).__name__)
+            ok = False
+        if not ok:
+            self.doc["unwritten_lines"] = (self.doc.get("unwritten_lines") or [])[-19:] + [{"task_id": lane["task_id"], "line": line}]
+
+    def move(self, lane: Dict[str, Any], target: str, evidence: Mapping[str, Any]) -> str:
+        """Move one task with the server's own actor; "" when it moved, else why not."""
+        try:
+            status, body = self.deps.move(self.doc, lane, target, evidence) if self.deps.move else (501, {"error": "the server's own actor is not live here"})
+        except _dw.DeskWriteError as exc:
+            status, body = exc.status, {"code": exc.code, "error": exc.message}
+        except Exception as exc:  # noqa: BLE001
+            status, body = 503, {"error": type(exc).__name__}
+        if status in (200, 201):
+            lane["task_status"] = target
+            lane.pop("not_moved", None)
+            return ""
+        body = body if isinstance(body, Mapping) else {}
+        envelope = body.get("error_envelope") if isinstance(body.get("error_envelope"), Mapping) else {}
+        why = f"{envelope.get('code') or body.get('code') or status}: {str(body.get('error') or body.get('message') or '')[:300]}"
+        lane["not_moved"] = {"target": target, "why": why}
+        return why
+
+
+def _give_back(ride: Ride, lane: Dict[str, Any], reason: str) -> bool:
+    """Take a task at pr back to committed. True when it is off the train for good, so its item can be freed: the tracker takes
+    a task back only while the item names this train. A failure stops the call, and the same call tries again; after
+    MOVE_BACK_TRIES the train goes on without it and the builder moves the task."""
+    doc = ride.doc
+
+    def ours(item: Dict[str, Any]) -> None:  # a rebuild that stopped before it took this lane: the item names the train before
+        if item.get("state") == RIDING and item.get("train_id") == doc["previous_train_id"]:
+            item["train_id"] = doc["train_id"]
+
+    _update(ride.deps, task_key(lane["task_id"]), ours, lambda: {"state": NONE, "task_id": lane["task_id"]})
+    if not ride.move(lane, "committed", {"revert_reason": reason}):
+        return True
+    lane["back_tries"] = lane.get("back_tries", 0) + 1
+    ride.save()
+    if lane["back_tries"] < MOVE_BACK_TRIES:
+        raise _dw.DeskWriteError(503, "UPSTREAM_TRACKER", f"{lane['task_id']} could not be moved back to committed ({lane['not_moved']['why']}). Send the same call again", task_id=lane["task_id"], owner=CONDUCTOR)
+    return False
+
+
+def _by_hand(lane: Mapping[str, Any]) -> str:
+    return (
+        f"The task is still at pr: the server could not move it back ({lane['not_moved']['why']}). Next: its builder moves it to committed "
+        "with checkout.advance, with the same commit_sha and a revert_reason, and boards it again with the new commit-complete id.")
+
+
+def _off(ride: Ride, lane: Dict[str, Any], result: str, reason: str, advice: str) -> None:
+    """Leave one lane off while the train is put together, and give the task back to its builder."""
+    # The lane stays "waiting" until its task is back: a call that stops here finds it again.
+    free = lane.get("task_status") != "pr" or _give_back(ride, lane, f"left off train {ride.doc['train_id']}: {reason}")  # at pr: from the train before
+    ride.note(lane, "TRAIN-LEFT-OFF", f"{lane['task_id']} was left off: {reason}. {advice if free else _by_hand(lane)}")
+    lane["result"], lane["reason"] = result, reason
+    ride.save()
+    if free:
+        _free_item(ride, lane)
+
+
+def _free_item(ride: Ride, lane: Mapping[str, Any]) -> None:
+    mine = (ride.doc["train_id"], ride.doc.get("previous_train_id"))
+
+    def clear(doc: Dict[str, Any]) -> None:
+        if doc.get("state") == RIDING and doc.get("train_id") in mine:
+            doc.clear()
+            doc.update({"state": NONE, "task_id": lane["task_id"], "last_train_id": ride.doc["train_id"]})
+
+    _update(ride.deps, task_key(lane["task_id"]), clear, lambda: {"state": NONE, "task_id": lane["task_id"]}, expires=lambda d: d.get("state") == NONE)
+
+
+def _step_take_lanes(ride: Ride) -> None:
+    doc = ride.doc
+    for lane in doc["lanes"]:
+        if lane["result"] != "waiting":
+            continue
+
+        def take(item: Dict[str, Any], lane: Dict[str, Any] = lane) -> bool:
+            queued = item.get("state") == QUEUED
+            riding = item.get("state") == RIDING and item.get("train_id") in (doc["train_id"], doc["previous_train_id"])
+            if item.get("cci") != lane["cci"] or not (queued or riding):
+                return False
+            item["state"], item["train_id"] = RIDING, doc["train_id"]
+            return True
+
+        _, taken = _update(ride.deps, task_key(lane["task_id"]), take, lambda t=lane["task_id"]: {"state": NONE, "task_id": t})
+        if not taken:
+            lane["result"], lane["reason"] = "left", "its builder took it out, or committed again, as the train was called"
+    if doc["previous_train_id"]:
+        def retire(old: Dict[str, Any]) -> None:
+            old["state"], old["step"], old["next_train_id"] = "abandoned", None, doc["train_id"]
+
+        _update(ride.deps, train_key(doc["previous_train_id"]), retire, dict, expires=lambda _: True)
+    ride.go("branch")
+
+
+def _check_tip(ride: Ride) -> None:
+    """The branch ends where this record says, or one merge further when a call died before it could save that merge."""
+    doc = ride.doc
+    tip = branch_tip(ride.deps, doc["repo"], doc["branch"])
+    if tip == doc["head_sha"]:
+        ride.tip_checked = True
+        return
+    waiting = next((lane for lane in doc["lanes"] if lane["result"] == "waiting"), None)
+    if tip and waiting:
+        if tip == waiting["commit_sha"]:
+            ours = True
+        else:
+            commit = _read_gh(ride.deps, f"/repos/{doc['repo']}/git/commits/{tip}", "the train branch's tip") or {}
+            ours = [str(p.get("sha")) for p in commit.get("parents") or []] == [doc["head_sha"], waiting["commit_sha"]]
+        if ours:
+            waiting["result"], doc["head_sha"] = "merged", tip
+            ride.save()
+            ride.tip_checked = True
+            return
+    raise refuse("TRAIN_BRANCH_CHANGED", f"Branch {doc['branch']} ends at {(tip or 'nothing')[:12]}, not at {doc['head_sha'][:12]}, which this train wrote.", train_id=doc["train_id"], head_sha=tip)
+
+
+def _step_branch(ride: Ride) -> None:
+    doc = ride.doc
+    if branch_tip(ride.deps, doc["repo"], doc["branch"]) is None:
+        status, data = ride.gh("POST", "/git/refs", CONTENTS_WRITE, {"ref": f"refs/heads/{doc['branch']}", "sha": doc["base_sha"]})
+        if status != 422:  # 422: it was made a moment ago; _check_tip looks where it ends
+            _dw._expect_ok(status, data, f"creating branch {doc['branch']}", (201,))
+    doc["head_sha"] = doc["base_sha"]
+    _check_tip(ride)
+    ride.go("merge_lanes")
+
+
+def _step_merge_lanes(ride: Ride) -> None:
+    doc, deps = ride.doc, ride.deps
+    if not ride.tip_checked:
+        _check_tip(ride)
+    lane = next((x for x in doc["lanes"] if x["result"] == "waiting"), None)
+    if lane is None:
+        ride.go("verify")
+        return
+    task_id = lane["task_id"]
+    gone = [n for n in lane["needs"] if not any(x["task_id"] == n and x["result"] == "merged" for x in doc["lanes"])]
+    if gone:
+        _off(ride, lane, "conflict", f"it is built on {', '.join(gone)}, which is not on this train", "Board it again once that task has shipped, or together with it.")
+        return
+    status, task = deps.desk.get_task(lane["project_id"], task_id)
+    if status != 200:
+        raise _dw.DeskWriteError(502, "UPSTREAM_TRACKER", f"the tracker answered {status} for task {task_id}; the train waits. Send the same call again")
+    lane["task_status"] = str(task.get("status") or "").lower()
+    if lane["task_status"] not in ("committed", "pr") or not cci_is_current(deps, lane["project_id"], task_id, task, lane["cci"], lane["commit_sha"]):
+        _off(ride, lane, "cci_invalid", f"CCI_INVALID: the task is at {lane['task_status']} and its commit-complete id is not a current one for {lane['commit_sha'][:12]}", "Advance the task to committed again and board it again.")
+        return
+    status, data = ride.gh("POST", "/merges", CONTENTS_WRITE, {
+        "base": doc["branch"], "head": lane["commit_sha"], "commit_message": f"Train {doc['train_id']}: {task_id}\n\nCommit-complete: {lane['cci']}"})
+    if status == 201:
+        parents = [str(p.get("sha")) for p in (data or {}).get("parents") or [] if isinstance(p, Mapping)]
+        if parents and parents[0] != doc["head_sha"] and str(data.get("sha")) != lane["commit_sha"]:
+            raise refuse("TRAIN_BRANCH_CHANGED", f"Branch {doc['branch']} changed while {task_id} was merged into it.", train_id=doc["train_id"])
+        lane["result"], doc["head_sha"] = "merged", str(data["sha"]).lower()
+        ride.save()
+    elif status == 204:  # the branch has it already: from the base, from a lane of the same commit, or from a call that was cut off
+        if commit_in(deps, doc["repo"], lane["commit_sha"], doc["base_sha"]):
+            _off(ride, lane, "refused", f"COMMIT_ALREADY_ON_BASE: {doc['base']} already contains {lane['commit_sha'][:12]}", "Check which pull request carried it and advance the task with that one.")
+            return
+        lane["result"] = "merged"
+        ride.tip_checked = False
+        ride.save()
+    elif status == 409:
+        with_whom = _conflicts_with(ride, lane)
+        _off(ride, lane, "conflict", f"LANE_CONFLICT: commit {lane['commit_sha'][:12]} does not merge with {with_whom}", f"Merge {doc['base']} into {lane['branch']} once this train is in, solve the conflict, commit, and board again.")
+    elif status in (403, 404, 422):
+        text = _dw._github_text(data)[:200]
+        _off(ride, lane, "refused", f"GitHub refused to merge commit {lane['commit_sha'][:12]} ({status}: {text})", f"Merge {doc['base']} into {lane['branch']}, commit, and board again; if it is refused again, ship it with github.pr.open.")
+    else:
+        raise _dw._map_github_error(status, data, f"merging {task_id} into {doc['branch']}")
+
+
+def _conflicts_with(ride: Ride, lane: Mapping[str, Any]) -> str:
+    _, item = _read(ride.deps, task_key(lane["task_id"]))
+    mine = set((item or {}).get("paths") or [])
+    found = []
+    for other in in_train(ride.doc):
+        _, theirs = _read(ride.deps, task_key(other["task_id"]))
+        if mine & set((theirs or {}).get("paths") or []):
+            found.append(other["task_id"])
+    return ", ".join(found) if found else f"the base branch {ride.doc['base']} at {ride.doc['base_sha'][:12]}"
+
+
+def commit_in(deps: Deps, repo: str, sha: str, head: str) -> bool:
+    if sha == head:
+        return True
+    status, body = deps.desk.gh("GET", f"/repos/{repo}/compare/{sha}...{head}?per_page=1", dict(READ_PERMISSIONS), None)
+    if status == 404:
+        return False
+    return str((_dw._expect_ok(status, body, "the train's commits") or {}).get("status")) in ("ahead", "identical")
+
+
+def _step_verify(ride: Ride) -> None:
+    doc = ride.doc
+    if not in_train(doc):
+        doc["ended_because"] = "no lane could be merged"
+        ride.go("over")
+        return
+    for lane in in_train(doc):
+        if not commit_in(ride.deps, doc["repo"], lane["commit_sha"], doc["head_sha"]):
+            raise refuse("COMMIT_NOT_IN_HEAD", f"Commit {lane['commit_sha'][:12]} of {lane['task_id']} is not in the train's head {doc['head_sha'][:12]}.", task_id=lane["task_id"], train_id=doc["train_id"])
+    ride.go("open_pr")
+
+
+def _plain_title(text: Any) -> str:
+    """A task's title as one harmless line of a pull request body: no commit-complete id, no credential, no markup of the block."""
+    line = _dw.CCI_RE.sub("", " ".join(str(text or "").split())).replace("<!--", "").replace("-->", "").replace("enceladus-desk:", "")
+    return line if _dw._desk_reads.scrub(line) == line else "(title left out)"
+
+
+def train_block(train: Mapping[str, Any]) -> str:
+    lines = [
+        _dw.BLOCK_BEGIN, f"## Train {train['train_id']}", "",
+        f"Repository {train['repo']}, base {train['base']} at {train['base_sha']}. {len(in_train(train))} task(s), one deploy.", "",
+    ]
+    for lane in in_train(train):
+        lines += [f"- {lane['task_id']}: {_plain_title(lane['title'])}", f"  Commit-complete: {lane['cci']}"]
+    lines += ["", f"Deploy target: {train['deploy_target']}", "", f"Written through the Enceladus desk by conductor session {train['block_by']} for {train['plan_id_at_departure']}.", _dw.BLOCK_END, ""]
+    return "\n".join(lines)
+
+
+def _step_open_pr(ride: Ride) -> None:
+    doc = ride.doc
+    _check_tip(ride)
+    owner = doc["repo"].split("/", 1)[0]
+    found = _read_gh(ride.deps, f"/repos/{doc['repo']}/pulls?head={owner}:{doc['branch']}&state=open&per_page=10", "the train's pull request") or []
+    if found:
+        pull = found[0]
+    else:
+        ids = [lane["task_id"] for lane in in_train(doc)]
+        status, pull = ride.gh("POST", "/pulls", _dw.WRITE_PERMISSIONS, {
+            "title": f"Train {doc['number']} into {doc['base']}: {', '.join(ids)}", "head": doc["branch"], "base": doc["base"], "body": train_block(doc)})
+        _dw._expect_ok(status, pull, "opening the train's pull request", (201,))
+    doc["pr_number"], doc["pr_url"] = pull.get("number"), pull.get("html_url")
+    doc["state"], doc["departed_at"] = "open", stamp(ride.deps.now())
+    ride.go("move_tasks")
+
+
+def _step_move_tasks(ride: Ride) -> None:
+    doc = ride.doc
+    for lane in in_train(doc):
+        if lane.get("told"):
+            continue
+        if ride.out_of_time():
+            raise OutOfTime()
+        if lane["task_status"] != "pr":
+            status, task = ride.deps.desk.get_task(lane["project_id"], lane["task_id"])
+            if status == 200 and str(task.get("status") or "").lower() == "pr":
+                lane["task_status"] = "pr"  # an earlier call moved it and could not save that
+            elif ride.move(lane, "pr", {"pr_url": doc["pr_url"], "pr_id": doc["pr_number"]}):
+                ride.save()
+                continue
+        ride.note(lane, "TRAIN-DEPARTED", f"{lane['task_id']} left with pull request {doc['repo']}#{doc['pr_number']} ({doc['pr_url']}), head {doc['head_sha']}, base {doc['base']}. Its commit {lane['commit_sha'][:12]} is fixed until the train is over.")
+        lane["told"] = True
+        ride.save()
+    ride.go(None)
+
+
+# --- the way back: a train that is dropped from, halved, built again or ended -------------------------------------
+
+
+def _step_close_pr(ride: Ride) -> None:
+    doc = ride.doc
+    if doc.get("pr_number"):
+        pull = _read_gh(ride.deps, f"/repos/{doc['repo']}/pulls/{doc['pr_number']}", f"pull request #{doc['pr_number']}")
+        if pull.get("merged"):
+            raise refuse("TRAIN_IN_FLIGHT", f"Pull request #{doc['pr_number']} is merged, so the train can only be finished.", train_id=doc["train_id"], next_step="Finish it with github.train.merge.")
+        if pull.get("state") != "closed":
+            _dw._expect_ok(*ride.gh("PATCH", f"/pulls/{doc['pr_number']}", _dw.WRITE_PERMISSIONS, {"state": "closed"}), f"closing pull request #{doc['pr_number']}")
+    ride.go("return_lanes")
+
+
+def _step_return_lanes(ride: Ride) -> None:
+    doc, deps = ride.doc, ride.deps
+    for lane in doc["lanes"]:
+        back = lane.get("back")
+        if not back or lane.get("returned"):
+            continue
+        if ride.out_of_time():
+            raise OutOfTime()
+        lane["result"] = "dropped"
+        lane["reason"] = back["reason"]
+        ride.save()  # the tracker takes the task back only while this record says the lane is dropped
+        status, task = deps.desk.get_task(lane["project_id"], lane["task_id"])
+        if status == 200:
+            lane["task_status"] = str((task or {}).get("status") or "").lower()
+        free = lane["task_status"] != "pr" or _give_back(ride, lane, f"off train {doc['train_id']}: {back['reason']}")
+        ride.note(lane, "TRAIN-DROPPED", f"{back['line']} {back['next'] if free else _by_hand(lane)}")
+        if not free:
+            pass  # the item keeps naming a train that let the task go, so nothing holds the builder back
+        elif back["to"] == "queue":
+            _requeue(ride, lane, back)
+        else:
+            _free_item(ride, lane)
+        lane["returned"] = True
+        ride.save()
+    if doc.get("clears_suspicion"):
+        _unsuspect(ride, doc["clears_suspicion"])
+    ride.go("succeed" if doc["then"] == "rebuild" else "over")
+
+
+def _requeue(ride: Ride, lane: Mapping[str, Any], back: Mapping[str, Any]) -> None:
+    doc = ride.doc
+
+    def queue_again(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if item.get("cci") != lane["cci"] or item.get("state") not in (RIDING, QUEUED):
+            return None
+        item.update(state=QUEUED, suspect=back.get("suspect", item["suspect"]) or False, rides_alone=item["rides_alone"] or bool(back.get("alone")), last_train_id=doc["train_id"])
+        item.pop("train_id", None)
+        return {k: item[k] for k in ("task_id", "cci", "urgent", "boarded_at")}
+
+    _, place = _update(ride.deps, task_key(lane["task_id"]), queue_again, lambda: {"state": NONE, "task_id": lane["task_id"]})
+    if place:
+        _update(
+            ride.deps, ride.c.yard_pk, lambda y: y.__setitem__("queue", [q for q in y["queue"] if q["task_id"] != lane["task_id"]] + [place]),
+            lambda: new_yard(doc["repo"], doc["base"]))
+
+
+def _unsuspect(ride: Ride, group: str) -> None:
+    """The failure was in the other half: the lanes that waited under this suspicion are ordinary lanes again."""
+    _, yard = _read(ride.deps, ride.c.yard_pk)
+    for place in (yard or {}).get("queue") or []:
+        def clear(item: Dict[str, Any]) -> None:
+            if item.get("suspect") == group:
+                item["suspect"] = False
+
+        _update(ride.deps, task_key(place["task_id"]), clear, lambda t=place["task_id"]: {"state": NONE, "task_id": t})
+
+
+def _step_succeed(ride: Ride) -> None:
+    doc = ride.doc
+    stay = [lane for lane in in_train(doc) if not lane.get("back")]
+    tip = _base_tip(ride.deps, ride.c)
+    _, yard = _read(ride.deps, ride.c.yard_pk)
+    if yard and yard["current_train_id"] == doc["train_id"]:
+        check_base(ride.deps, ride.c, yard.get("watermark"), tip, ride.body, ride.out_of_time)
+        new = _new_train(ride.deps, ride.c, yard, stay, tip, previous=doc)
+        _claim_track(ride.deps, ride.c, new, taken_from=doc["train_id"])
+        doc["next_train_id"] = new["train_id"]
+    elif yard and yard["current_train_id"]:
+        doc["next_train_id"] = yard["current_train_id"]
+    ride.go(None)
+
+
+def _step_over(ride: Ride) -> None:
+    """Nothing rides any more: the record is closed first, then the track is free."""
+    doc = ride.doc
+    for lane in in_train(doc):  # none in practice; a lane is never left locked
+        _free_item(ride, lane)
+    doc["state"], doc["ended_at"] = "abandoned", stamp(ride.deps.now())
+    ride.go(None)
+    _free_track(ride.deps, ride.c.yard_pk, doc)
+
+
+def _free_track(deps: Deps, yard_pk: str, train: Mapping[str, Any], watermark: Optional[str] = None) -> None:
+    def free(y: Dict[str, Any]) -> None:
+        if y["current_train_id"] == train["train_id"]:
+            y["current_train_id"], y["last_train_id"] = None, train["train_id"]
+            if watermark:
+                y["watermark"], y["settled_merges"] = watermark, {}
+
+    _update(deps, yard_pk, free, lambda: new_yard(train["repo"], train["base"]))
+
+
+STEPS: Dict[str, Callable[[Ride], None]] = {
+    "take_lanes": _step_take_lanes, "branch": _step_branch, "merge_lanes": _step_merge_lanes, "verify": _step_verify,
+    "open_pr": _step_open_pr, "move_tasks": _step_move_tasks, "close_pr": _step_close_pr, "return_lanes": _step_return_lanes,
+    "succeed": _step_succeed, "over": _step_over,
+}
+
+
+def _run_train(deps: Deps, c: Conductor, train_id: str, started: float, body: Mapping[str, Any], prepare: Callable[[Ride], None] = lambda _: None) -> Tuple[Ride, bool]:
+    """Carry the train on until it has no step left or the call has no time left: (the train it ended on, finished)."""
+    while True:
+        ride = Ride(deps, c, train_id, started, body)
+        ride.claim()
+        try:
+            prepare(ride)
+            prepare = lambda _: None  # noqa: E731 - only the train the call names
+            while ride.doc["step"]:
+                if ride.out_of_time():
+                    return ride, False
+                STEPS[ride.doc["step"]](ride)
+        except OutOfTime:
+            return ride, False
+        finally:
+            ride.release()
+        following = ride.doc.get("next_train_id")
+        if not following:
+            return ride, True
+        train_id = following
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# github.train.depart
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _new_train(deps: Deps, c: Conductor, yard: Mapping[str, Any], lanes: List[Dict[str, Any]], base_sha: str, *, previous: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The next number whose branch name is free, and the record under it."""
+    number = int(yard["last_number"])
+    for _ in range(MAX_BRANCH_TRIES):
+        number += 1
+        branch = f"{BRANCH_PREFIX}{c.base}-{number}"
+        if branch_tip(deps, c.repo, branch) is None:
+            break
+    else:
+        raise _dw.DeskWriteError(409, "TRAIN_BRANCH_CHANGED", f"{MAX_BRANCH_TRIES} branches after {BRANCH_PREFIX}{c.base}-{yard['last_number']} exist already; nothing was done")
+    ids = {lane["task_id"] for lane in lanes}
+    train = {
+        "train_id": f"TRN-{c.repo.split('/', 1)[1]}-{c.base.replace('/', '-')}-{number}", "number": number, "repo": c.repo, "base": c.base,
+        "deploy_target": lanes[0]["deploy_target"] if previous is None else previous["deploy_target"], "state": "assembling", "step": "take_lanes",
+        "base_sha": base_sha, "branch": branch, "head_sha": base_sha, "pr_number": None, "pr_url": None,
+        "rebuild_count": int(previous["rebuild_count"]) + (1 if previous.get("counts") else 0) if previous else 0,
+        "previous_train_id": previous["train_id"] if previous else None,
+        "suspects_of": (previous.get("suspects_of") if previous else lanes[0].get("suspect")) or None,
+        "conductor_session": c.provider, "plan_id": c.plan_id, "block_by": c.provider, "plan_id_at_departure": c.plan_id,
+        "lanes": [
+            {
+                "task_id": lane["task_id"], "project_id": lane["project_id"], "title": lane["title"], "branch": lane["branch"], "cci": lane["cci"],
+                "commit_sha": lane["commit_sha"], "components": lane.get("components") or [], "order": n, "result": "waiting", "reason": None,
+                "task_status": lane.get("task_status") or "committed",
+                "needs": [i for i in (lane["needs"] if previous else _needs(lane, lanes)) if i in ids],
+            } for n, lane in enumerate(lanes, 1)],
+        "merge": None, "working_until": 0, "created_at": stamp(deps.now()),
+    }
+    rev, there = _read(deps, train_key(train["train_id"]))
+    if there and there["state"] in FINISHED_STATES:
+        raise refuse("TRAIN_STATE_UNAVAILABLE", f"Train {train['train_id']} exists already.")
+    try:
+        deps.store.put(train_key(train["train_id"]), train, rev)
+    except RevisionConflict:
+        raise refuse("TRAIN_IN_FLIGHT", "Another call is starting a train at this moment.", next_step="Read github.train.status.")
+    except Exception as exc:  # noqa: BLE001
+        raise refuse("TRAIN_STATE_UNAVAILABLE", "The train record could not be written.", error_type=type(exc).__name__)
+    return train
+
+
+def _claim_track(deps: Deps, c: Conductor, train: Mapping[str, Any], taken_from: Optional[str] = None) -> None:
+    """The write that makes a train the one in flight. Before it, the record of the train means nothing."""
+    ccis = {lane["task_id"]: lane["cci"] for lane in train["lanes"]}
+
+    def claim(y: Dict[str, Any]) -> None:
+        if y["current_train_id"] != taken_from:
+            raise refuse("TRAIN_IN_FLIGHT", f"Train {y['current_train_id']} is in flight on {c.base} of {c.repo}.", train_id=y["current_train_id"])
+        if y["last_number"] >= train["number"]:
+            raise refuse("TRAIN_IN_FLIGHT", "Another call started a train at this moment.", next_step="Read github.train.status.")
+        if not taken_from:
+            queued = {q["task_id"]: q["cci"] for q in y["queue"]}
+            changed = [t for t, cci in ccis.items() if queued.get(t) != cci]
+            if changed:
+                raise refuse("TRAIN_NOT_READY", f"{', '.join(changed)} left the queue at this moment.", next_step="Send the call again.")
+            y["queue"] = [q for q in y["queue"] if q["task_id"] not in ccis]
+        y.update(current_train_id=train["train_id"], last_number=train["number"], watermark=train["base_sha"], settled_merges={})
+
+    _update(deps, c.yard_pk, claim, lambda: new_yard(c.repo, c.base))
+
+
+def _together(body: Mapping[str, Any]) -> Dict[str, Any]:
+    """The conductor's permission for named lanes that change the same file to ride together."""
+    given = body.get("ride_together")
+    if given is None:
+        return {}
+    ids = given.get("task_ids") if isinstance(given, Mapping) else None
+    if not isinstance(ids, list) or len(ids) < 2 or not all(isinstance(i, str) for i in ids):
+        raise _bad("ride_together is {task_ids: [two or more], reason}")
+    return {"task_ids": ids, "reason": _text(given.get("reason"), "ride_together.reason")}
+
+
+def _dry(body: Mapping[str, Any]) -> bool:
+    dry = body.get("dry_run", False)
+    if not isinstance(dry, bool):
+        raise _bad("dry_run must be true or false")
+    return dry
+
+
+def depart(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """Start the next train, or carry on with one that was interrupted."""
+    started = deps.clock()
+    dry = _dry(body)
+    c = conductor(deps, project_id, plan_id, body, dry_run=dry)
+    together = _together(body)
+    _, yard = _read(deps, c.yard_pk)
+    current = yard["current_train_id"]
+    if current:
+        _, train = _read(deps, train_key(current))
+        if train and train["state"] in FINISHED_STATES:  # its last write was cut off
+            if not dry:
+                _free_track(deps, c.yard_pk, train, (train.get("merge") or {}).get("merge_sha"))
+            _, yard = _read(deps, c.yard_pk)
+        elif dry or not train or not (train["step"] or _unmoved(train)):
+            raise refuse("TRAIN_IN_FLIGHT", f"Train {current} is in flight on {c.base} of {c.repo}, {_say_state(train)}.", train_id=current, pr_number=(train or {}).get("pr_number"))
+        else:
+            return _answer("train_depart", *_run_train(deps, c, current, started, body, _tell_the_rest))
+
+    picked = select(_waiting(deps, yard), deps.now(), together)
+    view = {
+        "lanes": [{"order": n, "task_id": lane["task_id"], "title": lane["title"], "commit_sha": lane["commit_sha"], "urgent": lane["urgent"]} for n, lane in enumerate(picked["chosen"], 1)],
+        "left_behind": picked["left_behind"], "why": picked["why"],
+    }
+    refusal: Optional[_dw.DeskWriteError] = None
+    tip = ""
+    if not picked["ready"]:
+        refusal = refuse("TRAIN_NOT_READY", f"No train leaves {c.repo} yet: {picked['why']}.", **view)
+    else:
+        tip = _base_tip(deps, c)
+        try:
+            check_base(deps, c, yard.get("watermark"), tip, body, lambda: deps.clock() - started >= CALL_SECONDS, dry_run=dry)
+        except OutOfTime:
+            return 200, _progress("train_depart", c, None, "go on checking the merges on the base branch")
+        except _dw.DeskWriteError as exc:
+            if exc.code != "UNRECORDED_MERGE_ON_BASE":
+                raise
+            refusal = exc
+    if dry:
+        return 200, {
+            "success": True, "verb": "train_depart", "dry_run": True, "repo": c.repo, "base": c.base, **view, "would_depart": refusal is None,
+            **({"would_refuse": {"code": refusal.code, "message": refusal.message}} if refusal else {})}
+    if refusal:
+        raise refusal
+    if together and any(lane["task_id"] in together["task_ids"] for lane in picked["chosen"]):
+        _log_plan_or_refuse(deps, c, f"[INFO] [TRAIN-RIDE-TOGETHER] session {c.provider} lets {', '.join(together['task_ids'])} ride together though they may change the same file: {together['reason']}.", "lanes that ride together")
+    train = _new_train(deps, c, yard, picked["chosen"], tip)
+    _claim_track(deps, c, train)
+    logger.info("[TRAIN] depart train=%s lanes=%s base=%s session=%s", train["train_id"], len(train["lanes"]), tip[:12], c.provider)
+    status, out = _answer("train_depart", *_run_train(deps, c, train["train_id"], started, body))
+    return status, {**out, "left_behind": picked["left_behind"], "why": picked["why"]}
+
+
+def _unmoved(train: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    return [lane for lane in in_train(train) if train["state"] == "open" and not lane.get("told")]
+
+
+def _tell_the_rest(ride: Ride) -> None:
+    if not ride.doc["step"] and _unmoved(ride.doc):
+        ride.doc["step"] = "move_tasks"
+
+
+def _say_state(train: Optional[Mapping[str, Any]]) -> str:
+    if not train:
+        return "and its record cannot be found"
+    if train.get("step"):
+        return f"with its next step to {STEP_TEXT[train['step']]}"
+    return f"{train['state']}, pull request #{train.get('pr_number')}"
+
+
+def _progress(verb: str, c: Conductor, train: Optional[Mapping[str, Any]], step: str) -> Dict[str, Any]:
+    return {
+        "success": True, "verb": verb, "repo": c.repo, "base": c.base, "in_progress": True, "train_id": (train or {}).get("train_id"),
+        "next_step": f"Send the same call again: next is to {step}."}
+
+
+def _answer(verb: str, ride: Ride, finished: bool) -> Tuple[int, Dict[str, Any]]:
+    doc, c = ride.doc, ride.c
+    if not finished:
+        return 200, _progress(verb, c, doc, STEP_TEXT.get(doc["step"] or "", "finish"))
+    out: Dict[str, Any] = {
+        "success": True, "verb": verb, "repo": c.repo, "base": c.base, "in_progress": False, "train_id": doc["train_id"], "state": doc["state"],
+        "pr_number": doc["pr_number"], "pr_url": doc["pr_url"], "head_sha": doc["head_sha"], "base_sha": doc["base_sha"], "rebuild_count": doc["rebuild_count"],
+        "previous_train_id": doc["previous_train_id"],
+        "lanes": [{k: lane.get(k) for k in ("order", "task_id", "result", "reason", "task_status", "not_moved") if lane.get(k) is not None} for lane in doc["lanes"]],
+    }
+    if doc.get("unwritten_lines"):
+        out["unwritten_lines"] = len(doc["unwritten_lines"])
+    refused = [lane["task_id"] for lane in in_train(doc) if lane.get("not_moved")]
+    if doc["state"] == "abandoned":
+        out["ended_because"] = doc.get("ended_because")
+        out["next_step"] = "The track is free. github.train.depart starts the next train."
+    elif refused:
+        out["tasks_not_moved"] = refused
+        out["next_step"] = f"{', '.join(refused)} did not move to pr; send github.train.depart again to try only those."
+    else:
+        out["next_step"] = f"Wait for the checks of pull request #{doc['pr_number']}, show io the tasks, and merge with github.train.merge on io's word."
+    return 200, out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# github.train.drop: red trains (BRD 3.4)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _failure(deps: Deps, c: Conductor, train: Mapping[str, Any]) -> Dict[str, Any]:
+    """{red, reason, jobs}: the failed jobs and steps of the newest runs on the train's head."""
+    caller = _RepoOnly(c.repo)
+    runs, total = _dw._runs(deps.desk, caller, train["head_sha"])  # type: ignore[arg-type]
+    _, lines, reason = _dw.verdict_for_runs(runs, total)
+    failed = [x for x in lines if x["status"] == "completed" and x["conclusion"] not in _dw.GREEN_CONCLUSIONS]
+    jobs: List[Dict[str, Any]] = []
+    for run in failed[:5]:
+        status, data = deps.desk.gh("GET", f"/repos/{c.repo}/actions/runs/{run['run_id']}/jobs?filter=latest&per_page=100", dict(_dw.READ_PERMISSIONS), None)
+        listed = [j for j in ((data or {}).get("jobs") or []) if j.get("conclusion") not in (None, "success", "skipped", "neutral")] if status == 200 and isinstance(data, Mapping) else []
+        for job in listed[:5]:
+            step = next((s.get("name") for s in job.get("steps") or [] if s.get("conclusion") == "failure"), None)
+            jobs.append({"workflow": run["workflow"], "run_id": run["run_id"], "job_id": job.get("id"), "job": job.get("name"), "step": step, "url": job.get("html_url") or run["url"]})
+        if not listed:
+            jobs.append({"workflow": run["workflow"], "run_id": run["run_id"], "job_id": None, "job": None, "step": None, "url": run["url"]})
+    return {"red": bool(failed), "reason": reason, "jobs": jobs, "run_ids": [x["run_id"] for x in failed]}
+
+
+@dataclass
+class _RepoOnly:
+    """What the desk's run reader needs of a caller."""
+
+    repo: str
+
+
+def _name_lane(deps: Deps, train: Mapping[str, Any], failing_path: str) -> Optional[str]:
+    """The one lane whose changed paths alone hold the failing test or path, if there is exactly one."""
+    owners = []
+    for lane in in_train(train):
+        _, item = _read(deps, task_key(lane["task_id"]))
+        if failing_path in ((item or {}).get("paths") or []):
+            owners.append(lane["task_id"])
+    return owners[0] if len(owners) == 1 else None
+
+
+def drop(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """One choice about a train that should not merge as it is: ``task_ids`` (drop these lanes), ``bisect``, ``rebuild`` (the
+    base moved), ``outside_cause`` (one re-run) or ``abandon``. With no choice, or a dry run: the failure and the lane it names.
+    ``task_ids`` that wait in the queue are taken out of it."""
+    started = deps.clock()
+    dry = _dry(body)
+    c = conductor(deps, project_id, plan_id, body, winding_down=True, dry_run=dry)
+    choices = [k for k in ("task_ids", "bisect", "rebuild", "outside_cause", "abandon") if body.get(k) not in (None, False)]
+    if len(choices) > 1:
+        raise _bad(f"send one of task_ids, bisect, rebuild, outside_cause and abandon, not {' and '.join(choices)}")
+    choice = choices[0] if choices else ""
+    ids = body.get("task_ids") or []
+    if choice == "task_ids" and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        raise _bad("task_ids must be a list of task ids")
+    if choice in ("bisect", "rebuild", "abandon") and body.get(choice) is not True:
+        raise _bad(f"{choice} must be true")
+    reason = _text(body.get("reason"), "reason") if choice in ("task_ids", "abandon") and not dry else ""
+    path = body.get("failing_path")
+    if path is not None and not isinstance(path, str):
+        raise _bad("failing_path must be the path of the failing test or file")
+
+    _, yard = _read(deps, c.yard_pk)
+    if choice == "task_ids":
+        queued = [q["task_id"] for q in yard["queue"]]
+        if all(i in queued for i in ids):
+            return _drop_from_queue(deps, c, ids, reason, dry)
+    if not yard["current_train_id"]:
+        raise refuse("NO_TRAIN", f"No train of {c.repo} into {c.base} is in flight.")
+    _, train = _read(deps, train_key(yard["current_train_id"]))
+    if not train or train["state"] in FINISHED_STATES:
+        raise refuse("NO_TRAIN", f"No train of {c.repo} into {c.base} is in flight.")
+    if train["state"] == "merging":
+        raise refuse("TRAIN_IN_FLIGHT", f"Train {train['train_id']} is being merged.", train_id=train["train_id"], next_step="Finish it with github.train.merge.")
+    if train["step"] and not dry:
+        if train["step"] in ("close_pr", "return_lanes", "succeed", "over"):
+            return _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body))  # an earlier drop goes on
+        if choice != "abandon":
+            if train["previous_train_id"] and choice:
+                return _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body))  # so does its rebuild
+            raise refuse("TRAIN_IN_FLIGHT", f"Train {train['train_id']} is still being put together.", train_id=train["train_id"], next_step="Finish it with github.train.depart, or end it with abandon.")
+
+    failure = _failure(deps, c, train) if train["pr_number"] else {"red": False, "reason": "it has no pull request yet", "jobs": [], "run_ids": []}
+    proposed = _name_lane(deps, train, path) if path else None
+    report = {"train_id": train["train_id"], "pr_number": train["pr_number"], "red": failure["red"], "checks": failure["reason"], "failed_jobs": failure["jobs"], "proposed_lane": proposed}
+    if dry or not choice:
+        step = f"Drop {proposed} with task_ids and a reason." if proposed else "Read the failure (github.ci.failure), then send failing_path to have a lane named, or drop named lanes, or bisect."
+        return 200, {"success": True, "verb": "train_drop", "repo": c.repo, "base": c.base, **({"dry_run": True} if dry else {}), **report, "next_step": step if failure["red"] else "Nothing has failed."}
+
+    aboard = in_train(train)
+    names = [lane["task_id"] for lane in aboard]
+    if choice == "outside_cause":
+        return _rerun(deps, c, train, _text(body["outside_cause"], "outside_cause"), failure, started, body)
+    if choice == "task_ids":
+        missing = [i for i in ids if i not in names]
+        if missing:
+            raise refuse("LANE_NOT_FOUND", f"{', '.join(missing)} is not on train {train['train_id']}.")
+        off = _with_dependents(aboard, ids)
+    elif choice == "bisect":
+        if not failure["red"]:
+            raise refuse("TRAIN_NOT_RED", f"Train {train['train_id']} has no failed check: {failure['reason']}.")
+        if len(aboard) < 2:
+            raise refuse("SAME_TRAIN_RETRY", f"Train {train['train_id']} has one lane, {names[0]}, so that lane is the bad one.", next_step=f"Drop {names[0]} with task_ids and a reason.")
+        off = names[(len(names) + 1) // 2:]
+    elif choice == "rebuild":
+        if _base_tip(deps, c) == train["base_sha"]:
+            raise refuse("SAME_TRAIN_RETRY", f"Train {train['train_id']} would be built again with the same lanes on the same base {train['base_sha'][:12]}.")
+        off = []
+    else:
+        off = names if aboard else []
+
+    def plan(ride: Ride) -> None:
+        if (ride.doc["step"] and choice != "abandon") or ride.doc["state"] in FINISHED_STATES | {"merging"}:
+            raise refuse("TRAIN_IN_FLIGHT", f"Train {ride.doc['train_id']} changed at this moment.", train_id=ride.doc["train_id"], next_step="Read github.train.status.")
+        _plan_return(ride, choice, off, ids, reason, failure)
+
+    logger.info("[TRAIN] drop train=%s choice=%s off=%s session=%s", train["train_id"], choice, ",".join(off), c.provider)
+    status, out = _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body, plan))
+    return status, {**out, "dropped_from": train["train_id"], "off": off, "failed_jobs": failure["jobs"]}
+
+
+def _with_dependents(aboard: List[Dict[str, Any]], ids: List[str]) -> List[str]:
+    """The named lanes and every lane built on one of them."""
+    off = list(ids)
+    for lane in aboard:  # in ancestry order
+        if lane["task_id"] not in off and any(n in off for n in lane["needs"]):
+            off.append(lane["task_id"])
+    return off
+
+
+def _plan_return(ride: Ride, choice: str, off: List[str], named: List[str], reason: str, failure: Mapping[str, Any]) -> None:
+    """Write down what becomes of every lane, before anything is touched."""
+    doc = ride.doc
+    where = f"pull request {doc['repo']}#{doc['pr_number']}" if doc["pr_number"] else "before it had a pull request"
+    job = failure["jobs"][0] if failure["jobs"] else None
+    what_failed = f" Failed: job {job['job'] or job['workflow']}, step {job['step'] or 'unknown'}, {job['url']}." if job else ""
+    stay = [lane for lane in in_train(doc) if lane["task_id"] not in off]
+    red = failure["red"] and choice in ("task_ids", "bisect")
+    last = red and doc["rebuild_count"] >= MAX_REBUILDS and bool(stay)
+    group = doc["train_id"] if choice == "bisect" and not last else None
+    for lane in doc["lanes"]:
+        if lane["result"] not in ("merged", "waiting") or not (lane["task_id"] in off or last or choice == "abandon"):
+            continue
+        task_id = lane["task_id"]
+        if choice == "task_ids" and task_id in named:
+            back = {"to": "builder", "reason": reason, "line": f"{task_id} was dropped from {where}: {reason}.{what_failed}", "next": "The task is at committed and its commit-complete id is still good. Next: fix it and commit again, then board again."}
+        elif choice == "task_ids" and task_id in off:
+            back = {"to": "builder", "reason": f"it is built on {', '.join(named)}, which was dropped", "line": f"{task_id} left {where}: it is built on {', '.join(named)}, which was dropped ({reason}).", "next": "Next: board it again together with that task, or rebuild it without."}
+        elif choice == "bisect" and not last:
+            back = {"to": "queue", "suspect": group, "reason": "the checks failed and named no lane, so the train was halved", "line": f"{task_id} was taken off {where}: the checks failed and named no lane, so the first half rides again.{what_failed}", "next": "It is back in the queue. Next: nothing to do; it rides again by itself."}
+        elif last:
+            back = {"to": "queue", "alone": True, "suspect": False, "reason": f"the train was still red after {MAX_REBUILDS} rebuilds", "line": f"{task_id} was taken off {where}: the train was still red after {MAX_REBUILDS} rebuilds.{what_failed}", "next": "It is back in the queue. Next: it rides alone, or ship it with github.pr.open after github.train.leave."}
+        else:
+            back = {"to": "queue", "reason": f"the train was ended: {reason}", "line": f"{task_id} was taken off {where}: the conductor ended the train ({reason}).", "next": "It is back in the queue. Next: nothing to do; it keeps its place."}
+        lane["back"] = back
+    if red:
+        doc["state"] = "red"
+        doc["failure"] = {"reason": failure["reason"][:500], "jobs": failure["jobs"][:10]}
+        doc["clears_suspicion"] = doc["suspects_of"]
+    if red or choice == "rebuild":
+        doc["counts"] = red
+    rebuild = choice != "abandon" and not last and any(not lane.get("back") for lane in in_train(doc))
+    doc["then"] = "rebuild" if rebuild else "over"
+    if group:
+        doc["suspects_of"] = group  # the train built next is the first half: when it is red, the lanes that wait are cleared
+    if not rebuild:
+        doc["ended_because"] = f"still red after {MAX_REBUILDS} rebuilds" if last else reason or "no lane was left"
+    ride.go("close_pr")
+
+
+def _rerun(deps: Deps, c: Conductor, train: Mapping[str, Any], cause: str, failure: Mapping[str, Any], started: float, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    """A failure from outside the lanes drops nobody and buys one re-run of the failed jobs."""
+    if not failure["red"]:
+        raise refuse("TRAIN_NOT_RED", f"Train {train['train_id']} has no failed check: {failure['reason']}.")
+    if train.get("outside_cause"):
+        raise refuse("SAME_TRAIN_RETRY", f"Train {train['train_id']} had its one re-run already ({train['outside_cause']}).", next_step="Drop a lane, bisect, or end the train with abandon.")
+
+    def record(ride: Ride) -> None:
+        if ride.doc["step"] or ride.doc["state"] in FINISHED_STATES | {"merging"} or ride.doc.get("outside_cause"):
+            raise refuse("SAME_TRAIN_RETRY", "The one re-run was asked for already.", next_step="Read github.train.status.")
+        ride.doc["outside_cause"] = cause
+        ride.save()
+        for run_id in failure["run_ids"]:
+            _dw._expect_ok(*ride.gh("POST", f"/actions/runs/{run_id}/rerun-failed-jobs", {"actions": "write"}), f"re-running run {run_id}", (201,))
+        for lane in in_train(ride.doc):
+            ride.note(lane, "TRAIN-RERUN", f"The failed jobs of pull request {ride.doc['repo']}#{ride.doc['pr_number']} run once more: the failure came from outside the tasks ({cause}).")
+
+    status, out = _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body, record))
+    return status, {**out, "rerun_requested": failure["run_ids"], "outside_cause": cause}
+
+
+def _drop_from_queue(deps: Deps, c: Conductor, ids: List[str], reason: str, dry: bool) -> Tuple[int, Dict[str, Any]]:
+    """The conductor takes waiting lanes out, with a reason that is on the task before the lane goes."""
+    out = {"success": True, "verb": "train_drop", "repo": c.repo, "base": c.base, "off": ids}
+    if dry:
+        return 200, {**out, "dry_run": True}
+    for task_id in ids:
+        _, item = _read(deps, task_key(task_id))
+        if not item or item.get("state") != QUEUED:
+            continue
+        line = f"[INFO] [TRAIN-UNQUEUED] {task_id} was taken out of the queue of {c.repo} into {c.base} by conductor {c.provider} for {c.plan_id}: {reason}. The task stays at committed. Board it again, or ship it with github.pr.open."
+        try:
+            status = deps.note({"train_id": "", "repo": c.repo, "conductor_session": c.provider}, item, line)[0] if deps.note else 0
+        except Exception:  # noqa: BLE001
+            status = 0
+        if status not in (200, 201):
+            raise _dw.DeskWriteError(503, "AUDIT_WRITE_FAILED", f"the reason could not be written on {task_id}; it is still in the queue")
+        unqueue(deps, item)
+    return 200, {**out, "left_queue": True}
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -761,7 +1933,7 @@ def status(deps: Deps, query: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
 
 #: On the task route, by the task's builder; on the plan route, by the conductor.
 TASK_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_board": board, "train_leave": leave}
-PLAN_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_seat": seat}
+PLAN_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_seat": seat, "train_depart": depart, "train_drop": drop}
 
 
 def _guard(verb: str, deps: Deps, call: Callable[[], Tuple[int, Dict[str, Any]]]) -> Tuple[int, Dict[str, Any]]:

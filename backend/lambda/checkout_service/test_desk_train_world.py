@@ -221,6 +221,7 @@ class World:
         self.github, self.store = GitHub(repo), FakeStore()
         self.tasks, self.ccis, self.logs, self.plan_logs, self.advances = {}, {}, [], [], []
         self.plans = {(PROJECT, PLAN): {"active_agent_session": True, "active_agent_session_id": LEAD, "status": "started"}}
+        self.moves, self.refuse_moves = [], set()
         self.ended = {}  # session -> why
         self.log_status, self.plan_log_status = 201, 201
         self.lease_repos, self.lease_body = lease_repos, {"allowed": True}
@@ -232,7 +233,7 @@ class World:
                 lease_api_base="https://coord.test", log=self.log, lookup_cci=self.ccis.get,
             ),
             store=self.store, get_plan=lambda p, i: (200, self.plans[(p, i)]) if (p, i) in self.plans else (404, {}),
-            log_plan=self.log_plan, session_ended=lambda s: self.ended.get(s, ""), now=lambda: self.time, clock=lambda: self.time,
+            log_plan=self.log_plan, move=self.move, note=self.note, session_ended=lambda s: self.ended.get(s, ""), now=lambda: self.time, clock=lambda: self.time,
         )
 
     def get_task(self, project, task_id):
@@ -252,6 +253,29 @@ class World:
         if status == 201:
             self.logs.append((task_id, text))
         return status, {}
+
+    def move(self, train, lane, target, evidence):
+        """The tracker's rule for the server's own actor, as ENC-TSK-V49 states it."""
+        task_id = lane["task_id"]
+        if task_id in self.refuse_moves:
+            return 409, {"code": "NOPE", "error": "refused"}
+        stored = self.store.doc(dt.train_key(train["train_id"]))
+        entry = next(x for x in stored["lanes"] if x["task_id"] == task_id)
+        now = self.tasks[task_id]["status"]
+        ok = {("committed", "pr"): stored["state"] == "open" and entry["result"] == "merged" and evidence.get("pr_id") == stored["pr_number"],
+              ("pr", "committed"): entry["result"] != "merged" and bool(evidence.get("revert_reason")),
+              ("pr", "merged-main"): bool((stored.get("merge") or {}).get("merge_sha"))}.get((now, target))
+        if target != "merged-main":  # the task's own item must name this very train
+            item = self.store.doc(dt.task_key(task_id)) or {}
+            if item.get("state") != "riding" or item.get("train_id") != train["train_id"]:
+                return 403, {"code": "TRAIN_ACTOR_REFUSED", "error": f"{task_id} does not ride train {train['train_id']} now"}
+        assert ok, (task_id, now, target, stored["state"], entry)
+        self.moves.append((task_id, target))
+        self.tasks[task_id]["status"] = target
+        return 200, {}
+
+    def note(self, train, lane, text):
+        return self.log(lane["project_id"], lane["task_id"], text, dt.ACTOR, None)
 
     def log_plan(self, project, plan_id, text, provider, governance_hash):
         if self.plan_log_status == 201:

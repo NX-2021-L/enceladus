@@ -5871,8 +5871,26 @@ def _train_session_ended(session_id: str) -> str:
 def _train_deps() -> "_desk_train.Deps":
     return _desk_train.Deps(
         desk=_desk_deps(), store=_desk_train.DynamoStore(_ddb, TOKEN_TTL_DAYS * 86400),
-        get_plan=_get_plan, log_plan=_log_plan, session_ended=_train_session_ended,
+        get_plan=_get_plan, log_plan=_log_plan, session_ended=_train_session_ended, move=_train_move, note=_train_note,
     )
+
+
+def _train_actor(train: Any, **payload: Any) -> dict:
+    """A write by the server's own actor names the train and its conductor; tracker_mutation checks both against the train
+    record before it accepts it (ENC-TSK-V49, BRD DOC-90586B972525 3.3.3)."""
+    return {**payload, "provider": _desk_train.ACTOR, "train_id": train["train_id"], "conductor_session": train["conductor_session"]}
+
+
+def _train_move(train: Any, lane: Any, target_status: str, evidence: Any) -> Tuple[int, Any]:
+    """Move one task of a train to pr, or back to committed when it leaves the train (ENC-TSK-V48)."""
+    if target_status not in ("pr", "committed"):
+        return 400, {"error": f"the train actor does not move a task to {target_status}"}
+    return _tracker_request("PATCH", f"/{lane['project_id']}/task/{lane['task_id']}", _train_actor(
+        train, field="status", value=target_status, transition_evidence=dict(evidence)))
+
+
+def _train_note(train: Any, lane: Any, text: str) -> Tuple[int, Any]:
+    return _tracker_request("POST", f"/{lane['project_id']}/task/{lane['task_id']}/log", _train_actor(train, description=text))
 
 
 def _train_call(hook: str, *args: Any) -> Any:
