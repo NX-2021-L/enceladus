@@ -9,6 +9,11 @@ What a card can never do: name another owner than the App's organization, give t
 io's word (the entry carries no merge mark, which means io's word), delete a repository, or change the
 visibility or settings of one that exists.
 
+ENC-TSK-U28-0W: with ``grant_write`` the same card asks for one thing only, the write mark of a repository
+that is already registered on the card's project. Nothing is called on GitHub and nothing else in the entry
+changes. An entry that carries its own merge or train permission is refused, because the write mark would
+switch that on too.
+
 This module is pure: no AWS and no network. ``ensure`` takes the GitHub call as an argument. It is
 vendored to function roots through ``.build_extras`` from this one source.
 """
@@ -20,6 +25,7 @@ from typing import Any, Callable, Dict, Mapping, Tuple
 
 MUTATION_TYPE = "repo_add"
 PAYLOAD_FIELDS = ("repo", "private", "description", "tied_to_other_people")
+GRANT_FIELD = "grant_write"
 DESCRIPTION_MAX = 200
 _REPO_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -44,10 +50,21 @@ def split_repo(value: Any) -> Tuple[str, str]:
     return m.group(1), m.group(2)
 
 
+def grants_write(payload: Mapping[str, Any]) -> bool:
+    """True for the card that only turns on the write mark of a registered repository."""
+    return payload.get(GRANT_FIELD) is True
+
+
 def validate_payload(payload: Any) -> str:
     """'' when the card's payload is well formed, else what is wrong with it."""
     if not isinstance(payload, Mapping):
         return "payload must be an object"
+    if GRANT_FIELD in payload:
+        if not grants_write(payload):
+            return f"payload.{GRANT_FIELD} must be true; leave it out to add a repository"
+        if set(payload) != {"repo", GRANT_FIELD}:
+            return f"a repo_add card with {GRANT_FIELD} accepts only ['repo', '{GRANT_FIELD}']"
+        return "" if split_repo(payload.get("repo"))[1] else "payload.repo must be 'owner/name', a legal GitHub repository name"
     unknown = sorted(set(payload) - set(PAYLOAD_FIELDS))
     if unknown:
         return f"repo_add accepts only {list(PAYLOAD_FIELDS)}; not {unknown}"
@@ -63,12 +80,31 @@ def validate_payload(payload: Any) -> str:
     return ""
 
 
-def placement_problem(payload: Mapping[str, Any], organization: str, registry: Mapping[str, Mapping[str, Any]]) -> str:
-    """'' when the repository belongs to the App's organization and no project lists it yet."""
+def grant_problem(repo: str, entry: Any) -> str:
+    """'' when turning on the write mark of this entry gives exactly that and nothing more."""
+    if not isinstance(entry, Mapping):
+        return f"{repo} has no readable registry entry"
+    if entry.get("write") is True:
+        return f"agents may already write to {repo}"
+    if entry.get("merge_mark") not in (None, "io_word") or entry.get("trains") not in (None, False):
+        return f"the entry of {repo} carries its own merge or train permission, which the write mark would switch on; io changes that entry himself"
+    return ""
+
+
+def placement_problem(payload: Mapping[str, Any], organization: str, registry: Mapping[str, Mapping[str, Any]],
+                      project_id: str = "") -> str:
+    """'' when the repository belongs to the App's organization and no project lists it yet. With grant_write:
+    when the card's own project lists it and the write mark is the only thing missing."""
     owner, name = split_repo(payload.get("repo"))
     if not organization or owner.lower() != organization.lower():
         return f"a repository can only be added in the organization {organization or '(not configured)'}"
     row = registry.get(f"{owner}/{name}".lower())
+    if grants_write(payload):
+        if not row:
+            return f"{owner}/{name} is not registered on any project; ask for it without {GRANT_FIELD}"
+        if not project_id or row.get("project_id") != project_id:
+            return f"{owner}/{name} is registered on project '{row.get('project_id')}'; file the card against a task of that project"
+        return grant_problem(f"{owner}/{name}", row.get("entry"))
     if row:
         return f"{owner}/{name} is already registered on project '{row.get('project_id')}'"
     return ""
@@ -93,6 +129,15 @@ def registry_entry(payload: Mapping[str, Any], full_name: str) -> Dict[str, Any]
 
 def card_text(payload: Mapping[str, Any], project_id: str) -> Dict[str, Any]:
     """What io reads on the card."""
+    if grants_write(payload):
+        return {
+            "repo": payload.get("repo"),
+            "project": project_id,
+            "what_happens": "Turns on writing for a repository that is already registered on this project. Nothing changes "
+                            "on GitHub, and nothing else in its entry changes.",
+            "agents_may": "commit to their own branches there, and open and update pull requests",
+            "merges": "Only on your word.",
+        }
     tied = payload.get("tied_to_other_people") is True
     out = {
         "repo": payload.get("repo"),
@@ -113,6 +158,8 @@ def card_text(payload: Mapping[str, Any], project_id: str) -> Dict[str, Any]:
 
 def card_title(payload: Mapping[str, Any]) -> str:
     """The queue row's title. The server writes it, so it cannot say less than the card does."""
+    if grants_write(payload):
+        return f"Let agents open pull requests in {payload.get('repo')}"
     return f"Add {'private' if wants_private(payload) else 'PUBLIC'} repository {payload.get('repo')}"
 
 

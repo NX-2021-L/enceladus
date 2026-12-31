@@ -176,6 +176,11 @@ describe('board E6: an escalation', () => {
       'The request says it is tied to other people: agents may open and update pull requests there, but not read its code.',
       'Merges there happen only on your word.', 'A new repository starts without branch rules or a deploy gate.', 'A new one is described as: Tide tables',
     ])
+    expect(does('repo_add', { repo: 'a/b', grant_write: true })).toEqual([
+      'Agents may open and update pull requests in a/b. It is already registered on this project.',
+      'Nothing changes on GitHub, and nothing else about the repository changes here.',
+      'Merges there happen only on your word.',
+    ])
   })
 
   it('says what the hub reads now, when it knows it', () => {
@@ -197,6 +202,7 @@ describe('board E6: an escalation', () => {
     ['deploy_arc_change', { new_deploy_arc_type: 'no_code', current_deploy_arc_type: 'code_only' }, { new_deploy_arc_type: 'web_deploy', current_deploy_arc_type: 'lambda_deploy' }],
     ['delivery_lease', { repo: 'a/b', session_id: 'ENC-SES-1AB', ttl_days: 3, merge_when_green: false }, { repo: 'a/c', session_id: 'ENC-SES-2AB', ttl_days: 4, merge_when_green: true }],
     ['repo_add', { repo: 'a/b', private: true, tied_to_other_people: false, description: 'x1' }, { repo: 'a/c', private: false, tied_to_other_people: true, description: 'x2' }],
+    ['repo_add', { repo: 'a/b', grant_write: true }, { repo: 'a/c', grant_write: false }],
   ] as [string, Record<string, unknown>, Record<string, unknown>][])('%s: every field counted as said is in a sentence', (mutation_type, payload, other) => {
     const said = (p: Record<string, unknown>) => requestLines(card({ mutation_type, payload: p }))
     const { lines, known } = said(payload)

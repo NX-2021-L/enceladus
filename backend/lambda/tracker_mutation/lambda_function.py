@@ -1163,8 +1163,9 @@ def _validate_repo_add_payload(payload: Dict, target_record_type: str) -> str:
 
 
 def _validate_repo_add_request(project_id: str, payload: Dict, session_id: str) -> str:
-    """Refuse at filing a card that could only fail at apply: wrong organization, or already registered."""
-    return _repo_add.placement_problem(payload, _repo_add_organization(), _repo_add_registry())
+    """Refuse at filing a card that could only fail at apply: wrong organization, already registered, or (grant_write)
+    not registered on this project or already writable."""
+    return _repo_add.placement_problem(payload, _repo_add_organization(), _repo_add_registry(), project_id)
 
 
 def _repo_add_gate_fields(payload: Dict, gate_fields: Dict) -> str:
@@ -1172,8 +1173,9 @@ def _repo_add_gate_fields(payload: Dict, gate_fields: Dict) -> str:
     if gate_fields.get("candidates") is not None:
         return "repo_add takes no 'candidates'; file one card per repository."
     gate_fields["title"] = _repo_add.card_title(payload)
-    # A created repository cannot be removed from here. The mark also keeps the card out of a bulk approval.
-    gate_fields["blastRadius"] = {"records": 1, "stacks": [], "irreversible": True}
+    # A created repository cannot be removed from here; that also keeps the card out of a bulk approval. The write
+    # mark (grant_write) can be taken back, and the queue keeps that card single by its own rule.
+    gate_fields["blastRadius"] = {"records": 1, "stacks": [], "irreversible": not _repo_add.grants_write(payload)}
     return ""
 
 

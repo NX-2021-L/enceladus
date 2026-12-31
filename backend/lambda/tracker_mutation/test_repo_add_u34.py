@@ -47,6 +47,18 @@ class FilingTests(unittest.TestCase):
         self.assertIs(fields["blastRadius"]["irreversible"], True)
         self.assertIn("candidates", H["gate_fields"]({"repo": REPO}, {"candidates": [{"id": "a", "label": "b"}]}))
 
+    def test_the_write_mark_is_asked_for_a_registered_repository_of_the_same_project(self):
+        """ENC-TSK-U28-0W."""
+        entry = {"repo": f"{ORG}/old", "read_class": "readable", "write": False}
+        with mock.patch.object(lf, "_repo_add_registry", return_value={f"{ORG}/old".lower(): {"project_id": "alpha", "entry": entry}}):
+            check = lambda project, repo: H["validate_request"](project, {"repo": repo, "grant_write": True}, "ENC-SES-1AA")  # noqa: E731
+            self.assertEqual(check("alpha", f"{ORG}/old"), "")
+            self.assertIn("'alpha'", check("beta", f"{ORG}/old"))
+            self.assertIn("not registered", check("alpha", REPO))
+        fields = {"candidates": None, "title": "x", "blastRadius": None}
+        self.assertEqual(H["gate_fields"]({"repo": f"{ORG}/old", "grant_write": True}, fields), "")
+        self.assertEqual((fields["title"], fields["blastRadius"]["irreversible"]), (f"Let agents open pull requests in {ORG}/old", False))
+
     def test_two_socket_waits_fit_in_the_function(self):
         self.assertLess(2 * lf._REPO_ADD_TIMEOUT_SECONDS, 29)
 

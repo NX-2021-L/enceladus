@@ -143,6 +143,55 @@ class RepoAddTests(unittest.TestCase):
         self.assertEqual((status, body["added"]["already_registered"]), (200, True))
         self.assertNothingDone()
 
+    # ENC-TSK-U28-0W: the card that only turns on the write mark
+    GRANT = {"repo": f"{ORG}/shut", "grant_write": True}
+    SHUT = {**OLD, "repo": f"{ORG}/shut", "write": False, "read_class": "excluded", "note": "kept"}
+
+    def test_an_approved_grant_turns_on_one_mark_and_nothing_else(self):
+        self.projects["alpha"]["code_repos"] = [dict(OLD), dict(self.SHUT)]
+        status, body = self.put(_card(self.GRANT))
+        self.assertEqual((status, body["added"]["repo"], body["added"]["write"]), (200, f"{ORG}/shut", True), body)
+        self.assertEqual((self.scopes, self.calls), ([], []))  # no token, no GitHub call
+        values = self.ddb.writes[0]["ExpressionAttributeValues"]
+        self.assertEqual(_D.deserialize(values[":v"]), [OLD, {**self.SHUT, "write": True}])
+        self.assertEqual(_D.deserialize(values[":b"]), [OLD, self.SHUT])
+        self.assertIn("code_repos = :b", self.ddb.writes[0]["ConditionExpression"])
+        self.assertEqual(_D.deserialize(values[":a"]), IO)
+
+    def test_a_second_grant_changes_nothing(self):
+        self.projects["alpha"]["code_repos"].append({**self.SHUT, "write": True})
+        self.assertEqual(self.put(_card(self.GRANT))[0], 200)
+        self.assertNothingDone()
+
+    def test_a_grant_needs_an_approved_unchanged_card(self):
+        self.projects["alpha"]["code_repos"].append(dict(self.SHUT))
+        swapped = _card()  # io approved an add; the payload became a grant afterwards
+        swapped["payload"] = json.dumps(self.GRANT)
+        for card in (_card(self.GRANT, status="requested"), _card(self.GRANT, verdict="deny"), _card(self.GRANT, actor_type="agent"),
+                     _card(self.GRANT, approver="x@example.test"), swapped):
+            self.assertEqual(self.put(card)[0], 403)
+            self.assertNothingDone()
+
+    def test_a_grant_that_would_give_more_or_has_no_single_entry_is_refused(self):
+        for rows in ([], [self.SHUT, {**self.SHUT, "repo": f"{ORG}/SHUT"}], [{**self.SHUT, "merge_mark": "when_green"}], [{**self.SHUT, "trains": True}]):
+            self.projects["alpha"]["code_repos"] = [dict(r) for r in rows]
+            status, body = self.put(_card(self.GRANT))
+            self.assertEqual(status, 409, rows)
+            self.assertTrue(body["error"].startswith("Nothing was changed"), body)
+            self.assertNothingDone()
+        self.projects["alpha"] = {"project_id": "alpha"}
+        self.assertEqual(self.put(_card(self.GRANT))[0], 409)
+        self.projects["alpha"] = {"project_id": "alpha", "code_repos": [{**self.SHUT, "repo": "someone-else/shut"}]}
+        self.assertEqual(self.put(_card({**self.GRANT, "repo": "someone-else/shut"}))[0], 409)
+        self.assertNothingDone()
+
+    def test_a_list_that_changed_meanwhile_is_not_overwritten(self):
+        self.projects["alpha"]["code_repos"].append(dict(self.SHUT))
+        with mock.patch.object(FakeDdb, "update_item", side_effect=RuntimeError("ConditionalCheckFailed")):
+            status, body = self.put(_card(self.GRANT))
+        self.assertEqual(status, 409)
+        self.assertIn("retry the apply", body["error"])
+
     def test_a_repository_listed_twice_is_not_added_a_third_time(self):
         self.projects["alpha"]["code_repos"].append({**OLD, "repo": REPO.upper()})
         self.projects["beta"]["code_repos"] = [{**OLD, "repo": REPO}]
