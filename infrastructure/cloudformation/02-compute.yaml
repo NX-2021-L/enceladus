@@ -2517,6 +2517,8 @@ Resources:
           FALKORDB_FUNCTION_NAME: !If [FalkorDBStageOn, !If [IsGamma, !Sub "enceladus-graph${EnvironmentSuffix}-fn", "enceladus-graph-prod-fn"], !Ref "AWS::NoValue"]
           GRAPH_DUAL_WRITE_GRAPH: !If [FalkorDBStageOn, !Ref GraphDualWriteGraph, !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref AWS::Region
+          # ENC-TSK-V41-0G: where a write the second engine did not take is queued. Absent without the engine (production while closed).
+          GRAPH_REPLAY_QUEUE_URL: !If [FalkorDBStageOn, !Ref GraphReplayQueue, !Ref "AWS::NoValue"]
           # ENC-TSK-L06 / B63 Phase 2 AC-6 AC-2: read-only access to the ID Service's HMAC
           # secret so graph_sync can recompute + verify item_id_provenance before MERGE
           # (warning-only on mismatch/absence — never blocks the sync pipeline).
@@ -2857,6 +2859,9 @@ Resources:
           BACKUP_BUCKET: !Ref Neo4jBackupBucket
           BACKUP_PREFIX: neo4j-backups/
           BACKUP_ENV: !If [IsGamma, gamma, prod]
+          # ENC-TSK-V41-0G: the nightly run counts the writes still waiting for replay, and those given up on.
+          GRAPH_REPLAY_QUEUE_URL: !If [FalkorDBStageOn, !Ref GraphReplayQueue, !Ref "AWS::NoValue"]
+          GRAPH_REPLAY_DLQ_URL: !If [FalkorDBStageOn, !Ref GraphReplayDeadLetterQueue, !Ref "AWS::NoValue"]
           SECRETS_REGION: !Ref "AWS::Region"
           AWS_APPCONFIG_EXTENSION_POLL_INTERVAL_SECONDS: "300"  # ENC-TSK-R36 (ruling A5): was 45
           APPCONFIG_APPLICATION: !If [HasAppConfigLayer, !Ref AppConfigApplicationId, !Ref "AWS::NoValue"]
@@ -4545,6 +4550,103 @@ Resources:
   # (a latent gap in the original Pipes' filter design, independent of the
   # account-wide outage).
   # ---------------------------------------------------------------------------
+
+  # ENC-TSK-V41-0G: a write the second engine did not take is replayed, never lost. SQS and the rule are billed per request; no
+  # event source mapping polls the queue, so an idle plane costs the 8,640 scheduled runs a month and as many ReceiveMessage calls.
+  GraphReplayDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: FalkorDBStageOn
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub "devops-graph-sync-replay-dlq${EnvironmentSuffix}"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: Project
+          Value: enceladus
+
+  GraphReplayQueue:
+    Type: AWS::SQS::Queue
+    Condition: FalkorDBStageOn
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub "devops-graph-sync-replay${EnvironmentSuffix}"
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 120
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt GraphReplayDeadLetterQueue.Arn
+        maxReceiveCount: 5
+      Tags:
+        - Key: Project
+          Value: enceladus
+
+  GraphReplaySchedule:
+    Type: AWS::Events::Rule
+    Condition: FalkorDBStageOn
+    Properties:
+      Name: !Sub "enceladus-graph-replay${EnvironmentSuffix}"
+      ScheduleExpression: "rate(5 minutes)"
+      State: ENABLED
+      Targets:
+        - Arn: !GetAtt GraphSyncFunction.Arn
+          Id: graph-replay
+          Input: '{"graph_replay": true}'
+
+  GraphReplayPermission:
+    Type: AWS::Lambda::Permission
+    Condition: FalkorDBStageOn
+    Properties:
+      FunctionName: !Ref GraphSyncFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GraphReplaySchedule.Arn
+
+  GraphReplayWriterAccess:
+    Type: AWS::IAM::Policy
+    Condition: FalkorDBStageOn
+    Properties:
+      PolicyName: GraphReplayWriterAccess
+      Roles:
+        - !Ref GraphSyncRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: GraphReplayQueue
+            Effect: Allow
+            Action:
+              - sqs:SendMessage
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+            Resource: !GetAtt GraphReplayQueue.Arn
+          - Sid: GraphReplayReadCurrentItem
+            Effect: Allow
+            Action: dynamodb:GetItem
+            Resource:
+              - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/devops-project-tracker${EnvironmentSuffix}"
+              - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/documents${EnvironmentSuffix}"
+              - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-sessions${EnvironmentSuffix}"
+              - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-types${EnvironmentSuffix}"
+              - !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/agent-credentials${EnvironmentSuffix}"
+
+  GraphReplayDepthRead:
+    Type: AWS::IAM::Policy
+    Condition: FalkorDBStageOn
+    Properties:
+      PolicyName: GraphReplayDepthRead
+      Roles:
+        - !Ref Neo4jBackupRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: GraphReplayQueueDepth
+            Effect: Allow
+            Action: sqs:GetQueueAttributes
+            Resource:
+              - !GetAtt GraphReplayQueue.Arn
+              - !GetAtt GraphReplayDeadLetterQueue.Arn
 
   # ENC-TSK-S28-0E: on-failure destination for GraphSyncTrackerStreamTrigger (14-day retention).
   GraphSyncTrackerOnFailureQueue:

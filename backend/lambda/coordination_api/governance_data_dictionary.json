@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.03",
-  "updated_at": "2026-12-31T03:00:00Z",
-  "last_change_summary": "ENC-TSK-V41-0E (ENC-PLN-117 W3): graph_sync at stage falkordb with the graph function named starts without reading the Neo4j secret; the backup opens Neo4j by name, so a run that asks for Neo4j after the flip cannot export FalkorDB; a titan embedding backfill function suffixed -gamma refuses to run while its tables or Neo4j secret name lack that suffix.",
+  "version": "2026-12-31.04",
+  "updated_at": "2026-12-31T06:00:00Z",
+  "last_change_summary": "ENC-TSK-V41-0G (ENC-PLN-117 W3): a write the second graph engine did not take is queued and replayed from the current source item, on the FalkorDB side only and under its version guard; the nightly backup reports what is still unreplayed.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11878,6 +11878,31 @@
         "record": {
           "type": "string",
           "definition": "The advance answer carries required_checks (mode, head commit, each workflow's result and run URL) and a [REQUIRED-CHECKS] worklog line keeps it on the task."
+        }
+      }
+    },
+    "graph_sync.secondary_replay": {
+      "description": "ENC-TSK-V41-0G (ENC-PLN-117 W3): a write the second graph engine did not take is queued and replayed from the current source item, on the FalkorDB side only and under its version guard; the nightly backup reports what is still unreplayed.",
+      "fields": {
+        "GRAPH_REPLAY_QUEUE_URL": {
+          "type": "string",
+          "nullable": true,
+          "definition": "Env var of graph-sync and the backup function: the queue of failed second-engine writes. Set only where the FalkorDB stage is on; unset means nothing is queued."
+        },
+        "GRAPH_REPLAY_DLQ_URL": {
+          "type": "string",
+          "nullable": true,
+          "definition": "Env var of the backup function: the dead-letter queue, a write that failed replay five times."
+        },
+        "replay_message": {
+          "type": "object",
+          "nullable": false,
+          "definition": "One queued write: the source table, its keys, the failed delivery's time and sequence number, and the reason. Never the item."
+        },
+        "replay_check": {
+          "type": "object",
+          "nullable": true,
+          "definition": "In the backup function's result: status ok, unreplayed or could_not_run, with queued and dead counts."
         }
       }
     }
