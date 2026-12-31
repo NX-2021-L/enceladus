@@ -163,8 +163,8 @@ class BatchedGraphTxTests(unittest.TestCase):
         store = _Store()
         _, lines, _ = self._run([_rec("1", _img(1, vseq=7)), _rec("2", _img(1, vseq=8)), _rec("3", _img(1, vseq=8))], store)
         self.assertEqual(store.writes, 1)
-        upserts = [kw for q, kw in store.queries if "SET n += __row.props" in q]
-        self.assertEqual([[r["props"]["version_seq"] for r in kw["__rows"]] for kw in upserts], [[7], [8]])
+        versions = [kw for q, kw in store.queries if "SET n.version_seq" in q]
+        self.assertEqual([[r["version_seq"] for r in kw["__rows"]] for kw in versions], [[7], [8]])
         self.assertEqual(len(lines), 3)  # the stale third delivery still emits its line
 
     def test_kill_switch_restores_per_record_path(self):
