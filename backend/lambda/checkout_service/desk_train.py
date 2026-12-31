@@ -72,6 +72,8 @@ MAX_REBUILDS = 3
 CALL_SECONDS = 20.0
 #: How long a call that died without a word keeps the next one off the train.
 WORKING_SECONDS = 35
+#: The checks of one task at merged-main can take 15 s, so after this long a call starts no further task.
+ADVANCE_SECONDS = 12.0
 MAX_CLOSED_PULL_PAGES = 3
 MAX_BRANCH_TRIES = 20
 MOVE_BACK_TRIES = 3
@@ -115,6 +117,9 @@ REFUSALS: Dict[str, Tuple[int, str, str]] = {
     "TRAIN_BRANCH_CHANGED": (409, CONDUCTOR, "Somebody pushed to the train's branch. End the train with github.train.drop (abandon) and depart again."),
     "COMMIT_NOT_IN_HEAD": (409, CONDUCTOR, "Drop the named lane with github.train.drop; the train is then built again without it."),
     "UNRECORDED_MERGE_ON_BASE": (409, IO, "Show io the named merges. When io says to go on, send the same call with accept_merges naming them and io_word true."),
+    "TRAIN_BASE_MOVED": (409, CONDUCTOR, "Build the train again on the new base with github.train.drop (rebuild), wait for the checks, and ask io again with the new head."),
+    "TRAIN_BODY_MISMATCH": (409, CONDUCTOR, "Somebody edited the train's pull request. Build it again with github.train.drop: name a lane, or abandon and depart again."),
+    "IO_WORD_REQUIRED": (403, IO, "Show io the tasks and the check result. When io says to merge this pull request, send io_word true with pr_number and the head_sha you showed."),
     "TRAIN_NOT_FOUND": (404, CONDUCTOR, "Read github.train.status for the repository without train_id."),
 }
 
@@ -570,6 +575,13 @@ def boarded_refusal(deps: Deps, task_id: str) -> Optional[Dict[str, Any]]:
     return {"status": err.status, "code": err.code, "message": err.message, "details": err.details}
 
 
+def owns_branch(deps: Deps, repo: str, branch: str) -> bool:
+    """Whether a branch named like a train's is one: the desk gave out its number for that repository and base."""
+    base, _, number = branch[len(BRANCH_PREFIX):].rpartition("-")
+    _, yard = _read(deps, yard_key(repo, base))
+    return bool(yard) and int(number) <= int(yard["last_number"])
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The seat
 # ---------------------------------------------------------------------------------------------------------------
@@ -722,17 +734,17 @@ class Conductor:
 
 
 def conductor(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any], *, winding_down: bool = False,
-              dry_run: bool = False) -> Conductor:
+              finishing: bool = False, dry_run: bool = False) -> Conductor:
     """The caller checks of every conductor verb: a claimed session that holds the seat for this plan. Each call keeps the
     seat, except a ``dry_run``, which writes nothing. ``winding_down``: the verb also works with trains switched off, for a
-    train that is in flight."""
+    train that is in flight. ``finishing``: also for the last one, whose merge may have left a task behind."""
     provider = _claimed_caller(deps, body)
     repo, entry, _ = _entry(deps, body.get("repo"))
     enabled = _code_repos.trains_enabled(entry)
     base = base_of(deps, repo, entry)
     pk = yard_key(repo, base)
     _, yard = _read(deps, pk)
-    if not enabled and not (winding_down and (yard or {}).get("current_train_id")):
+    if not enabled and not (winding_down and ((yard or {}).get("current_train_id") or (finishing and (yard or {}).get("last_train_id")))):
         raise _not_enabled(repo)
     _lease(deps, repo, provider)
     writes = not dry_run
@@ -1077,6 +1089,7 @@ STEP_TEXT = {
     "move_tasks": "move the tasks to pr",
     "close_pr": "close the train's pull request",
     "return_lanes": "return the lanes that do not ride again",
+    "advance_tasks": "move the tasks to merged-main",
     "succeed": "build the train again with the lanes that stay",
     "over": "end the train",
 }
@@ -1154,6 +1167,7 @@ class Ride:
         if status in (200, 201):
             lane["task_status"] = target
             lane.pop("not_moved", None)
+            lane["checked"] = str((body or {}).get("checked") or "")[:1500] if isinstance(body, Mapping) else ""
             return ""
         body = body if isinstance(body, Mapping) else {}
         envelope = body.get("error_envelope") if isinstance(body.get("error_envelope"), Mapping) else {}
@@ -1406,11 +1420,54 @@ def _step_close_pr(ride: Ride) -> None:
     doc = ride.doc
     if doc.get("pr_number"):
         pull = _read_gh(ride.deps, f"/repos/{doc['repo']}/pulls/{doc['pr_number']}", f"pull request #{doc['pr_number']}")
-        if pull.get("merged"):
-            raise refuse("TRAIN_IN_FLIGHT", f"Pull request #{doc['pr_number']} is merged, so the train can only be finished.", train_id=doc["train_id"], next_step="Finish it with github.train.merge.")
-        if pull.get("state") != "closed":
+        if pull.get("merged"):  # outside the desk, or at this moment: the plan was made for a train that was not merged
+            if _merged_as_built(doc, pull) or doc.get("choice") != "abandon":
+                _take_plan_back(ride)
+                raise _is_merged(doc, pull)
+            _let_go_of_a_foreign_merge(doc, pull)
+        elif pull.get("state") != "closed":
             _dw._expect_ok(*ride.gh("PATCH", f"/pulls/{doc['pr_number']}", _dw.WRITE_PERMISSIONS, {"state": "closed"}), f"closing pull request #{doc['pr_number']}")
     ride.go("return_lanes")
+
+
+def _merged_as_built(doc: Mapping[str, Any], pull: Mapping[str, Any]) -> bool:
+    """The pull request was merged at the head the desk built and into the train's base."""
+    return bool(pull.get("merged")) and str((pull.get("head") or {}).get("sha") or "").lower() == doc["head_sha"] and str((pull.get("base") or {}).get("ref") or "") == doc["base"]
+
+
+def _say_foreign(doc: Mapping[str, Any], pull: Mapping[str, Any]) -> str:
+    return (f"pull request #{doc['pr_number']} was merged outside the desk, at head {str((pull.get('head') or {}).get('sha') or 'unknown')[:12]} into "
+            f"{(pull.get('base') or {}).get('ref') or 'an unknown branch'}, and the train is head {doc['head_sha'][:12]} into {doc['base']}")
+
+
+def _is_merged(doc: Mapping[str, Any], pull: Mapping[str, Any]) -> "_dw.DeskWriteError":
+    if _merged_as_built(doc, pull):
+        return refuse("TRAIN_IN_FLIGHT", f"Pull request #{doc['pr_number']} is merged, so the train can only be finished.", train_id=doc["train_id"], next_step="Finish it with github.train.merge.")
+    return refuse("TRAIN_BRANCH_CHANGED", f"The desk cannot finish this train: {_say_foreign(doc, pull)}.", train_id=doc["train_id"], next_step="End the train with github.train.drop (abandon); each builder then says where its commit went.")
+
+
+#: What a drop's plan writes over, kept so that the plan can be taken back.
+PLANNED = ("step", "state", "failure", "clears_suspicion", "suspects_of", "counts", "then", "ended_because", "choice")
+
+
+def _take_plan_back(ride: Ride) -> None:
+    doc = ride.doc
+    before = doc.pop("before_plan")
+    for key in PLANNED:
+        doc.pop(key, None)
+    doc.update(before)
+    for lane in doc["lanes"]:
+        lane.pop("back", None)
+    ride.save()
+
+
+def _let_go_of_a_foreign_merge(doc: Mapping[str, Any], pull: Mapping[str, Any]) -> None:
+    """Something else than this train was merged under its number. No task is called merged for it; each goes to its builder."""
+    for lane in in_train(doc):
+        lane["back"] = {
+            "to": "builder", "reason": _say_foreign(doc, pull),
+            "line": f"{lane['task_id']} left the train: {_say_foreign(doc, pull)}. The desk did not check that merge and moved no task for it.",
+            "next": f"Next: look whether commit {lane['commit_sha'][:12]} is on {doc['base']}; if not, board again."}
 
 
 def _step_return_lanes(ride: Ride) -> None:
@@ -1495,12 +1552,16 @@ def _step_over(ride: Ride) -> None:
     _free_track(ride.deps, ride.c.yard_pk, doc)
 
 
-def _free_track(deps: Deps, yard_pk: str, train: Mapping[str, Any], watermark: Optional[str] = None) -> None:
+def _free_track(deps: Deps, yard_pk: str, train: Mapping[str, Any]) -> None:
+    merged = (train.get("merge") or {}).get("merge_sha")
+
     def free(y: Dict[str, Any]) -> None:
         if y["current_train_id"] == train["train_id"]:
             y["current_train_id"], y["last_train_id"] = None, train["train_id"]
-            if watermark:
-                y["watermark"], y["settled_merges"] = watermark, {}
+            if merged:
+                # Watched from the train's own base on, with its merge settled: a merge that slipped in between the last
+                # look at the base and the train's merge is still seen by the next departure.
+                y["watermark"], y["settled_merges"] = train["base_sha"], {**(y.get("settled_merges") or {}), merged: True}
 
     _update(deps, yard_pk, free, lambda: new_yard(train["repo"], train["base"]))
 
@@ -1508,7 +1569,7 @@ def _free_track(deps: Deps, yard_pk: str, train: Mapping[str, Any], watermark: O
 STEPS: Dict[str, Callable[[Ride], None]] = {
     "take_lanes": _step_take_lanes, "branch": _step_branch, "merge_lanes": _step_merge_lanes, "verify": _step_verify,
     "open_pr": _step_open_pr, "move_tasks": _step_move_tasks, "close_pr": _step_close_pr, "return_lanes": _step_return_lanes,
-    "succeed": _step_succeed, "over": _step_over,
+    "succeed": _step_succeed, "over": _step_over, "advance_tasks": lambda ride: _step_advance_tasks(ride),
 }
 
 
@@ -1629,7 +1690,7 @@ def depart(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -
         _, train = _read(deps, train_key(current))
         if train and train["state"] in FINISHED_STATES:  # its last write was cut off
             if not dry:
-                _free_track(deps, c.yard_pk, train, (train.get("merge") or {}).get("merge_sha"))
+                _free_track(deps, c.yard_pk, train)
             _, yard = _read(deps, c.yard_pk)
         elif dry or not train or not (train["step"] or _unmoved(train)):
             raise refuse("TRAIN_IN_FLIGHT", f"Train {current} is in flight on {c.base} of {c.repo}, {_say_state(train)}.", train_id=current, pr_number=(train or {}).get("pr_number"))
@@ -1706,7 +1767,14 @@ def _answer(verb: str, ride: Ride, finished: bool) -> Tuple[int, Dict[str, Any]]
     if doc.get("unwritten_lines"):
         out["unwritten_lines"] = len(doc["unwritten_lines"])
     refused = [lane["task_id"] for lane in in_train(doc) if lane.get("not_moved")]
-    if doc["state"] == "abandoned":
+    if (doc.get("merge") or {}).get("merge_sha"):
+        out.update(merged=True, merge_sha=doc["merge"]["merge_sha"], merged_at=doc["merge"]["merged_at"], branch_kept=True)
+        if refused:
+            out["tasks_not_moved"] = [{"task_id": lane["task_id"], "why": lane["not_moved"]["why"]} for lane in in_train(doc) if lane.get("not_moved")]
+            out["next_step"] = f"The merge is done. {', '.join(refused)} did not move to merged-main: clear what is named, then send the same github.train.merge again; it tries only those. The track is free."
+        else:
+            out["next_step"] = "Every task is at merged-main. Each builder records the deploy from the one deploy run of this merge, does its last checks and closes. The track is free."
+    elif doc["state"] == "abandoned":
         out["ended_because"] = doc.get("ended_because")
         out["next_step"] = "The track is free. github.train.depart starts the next train."
     elif refused:
@@ -1715,6 +1783,200 @@ def _answer(verb: str, ride: Ride, finished: bool) -> Tuple[int, Dict[str, Any]]
     else:
         out["next_step"] = f"Wait for the checks of pull request #{doc['pr_number']}, show io the tasks, and merge with github.train.merge on io's word."
     return 200, out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# github.train.merge: one merge on io's word, then each task by itself (BRD 3.3)
+# ---------------------------------------------------------------------------------------------------------------
+
+#: A task in one of these states is past the merge, moved by an earlier call or by its own builder.
+PAST_MERGE = frozenset({"merged-main", "deploy-init", "deploy-success", "coding-updates", "closed"})
+
+
+def merge(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    started = deps.clock()
+    number, word = _dw._pr_number(body), body.get("io_word")
+    if word is not None and not isinstance(word, bool):
+        raise _bad("io_word must be true or false")
+    if word is not True:
+        raise refuse("IO_WORD_REQUIRED", f"A train merges only on io's word for its pull request; #{number} was not merged.", pr_number=number)
+    _, asked_head = _dw._io_word_args(body)
+    c = conductor(deps, project_id, plan_id, body, winding_down=True, finishing=True)
+    _, yard = _read(deps, c.yard_pk)
+    train_id = str(body.get("train_id") or "").strip()
+    for candidate in ([train_id] if train_id else [yard["current_train_id"], yard.get("last_train_id")]):
+        _, train = _read(deps, train_key(candidate)) if candidate else (0, None)
+        if train and train["pr_number"] == number and train["repo"] == c.repo and train["base"] == c.base:
+            break
+    else:
+        raise refuse("NO_TRAIN", f"Pull request #{number} of {c.repo} is not a train's that is in flight or was the last one on {c.base}.", current_train_id=yard["current_train_id"])
+    if train["state"] == "abandoned":
+        raise refuse("NO_TRAIN", f"Train {train['train_id']} of pull request #{number} is over: {train.get('ended_because') or 'it was built again'}.", next_train_id=train.get("next_train_id"))
+    return _answer("train_merge", *_run_train(deps, c, train["train_id"], started, body, lambda ride: _merge_once(ride, number, asked_head)))
+
+
+def _merge_once(ride: Ride, number: int, asked_head: str) -> None:
+    """The merge, unless the record says it is done; then only the tasks that have not moved are tried again."""
+    doc, deps = ride.doc, ride.deps
+    if doc["head_sha"] != asked_head:
+        raise _dw.DeskWriteError(409, "HEAD_MOVED", f"the head of train {doc['train_id']} is {doc['head_sha'][:12]}, not the head_sha you gave ({asked_head[:12]}); nothing was merged. io's word covers one head: show io this one and ask again", head_sha=doc["head_sha"])
+    if (doc.get("merge") or {}).get("merge_sha"):
+        if any(lane["task_status"] not in PAST_MERGE for lane in in_train(doc)):
+            doc["step"] = "advance_tasks"
+        elif not doc["step"]:
+            _free_track(deps, ride.c.yard_pk, doc)  # in case the call that moved the last task was cut off right there
+        return
+    if doc["step"] or doc["state"] not in ("open", "merging"):
+        raise refuse("TRAIN_IN_FLIGHT", f"Train {doc['train_id']} is {_say_state(doc)}.", train_id=doc["train_id"], next_step="Finish that step first: send github.train.depart or github.train.drop again.")
+    pull = _read_gh(deps, f"/repos/{doc['repo']}/pulls/{number}", f"pull request #{number}") or {}
+    head = str((pull.get("head") or {}).get("sha") or "").lower()
+    outside = doc["state"] != "merging"  # merged, if it is, by someone else than this desk
+    if not _merged_as_built(doc, pull) and doc["state"] == "merging":
+        doc["state"] = "open"  # an earlier call was cut off before GitHub merged: whatever is wrong now, the train can be dropped
+        ride.save()
+    if pull.get("merged") and not _merged_as_built(doc, pull):
+        raise _is_merged(doc, pull)
+    if head != asked_head:
+        raise refuse("TRAIN_BRANCH_CHANGED", f"The head of pull request #{number} is {head[:12] or 'unknown'}, not the {asked_head[:12]} the desk built; nothing was merged.", head_sha=head or None)
+    if not pull.get("merged"):
+        _check_before_merge(ride, pull)
+    _write_word_on_every_task(ride, already=bool(pull.get("merged")), outside=outside)
+    if not pull.get("merged"):
+        _check_base_is_still(ride)  # the checks and the lines above took seconds, and GitHub holds only the head
+        doc["state"] = "merging"
+        ride.save()
+        status, data = ride.gh("PUT", f"/pulls/{number}/merge", _dw.WRITE_PERMISSIONS, {"merge_method": "merge", "sha": asked_head})
+        if status != 200:
+            _merge_refused(ride, number, status, data)
+        pull = {"merged_at": None, "merge_commit_sha": (data or {}).get("sha")}
+        again, fresh = ride.gh("GET", f"/pulls/{number}", READ_PERMISSIONS)
+        if again == 200 and isinstance(fresh, Mapping) and fresh.get("merged_at"):
+            pull["merged_at"] = fresh["merged_at"]
+    doc["merge"] = {"merge_sha": str(pull.get("merge_commit_sha") or ""), "merged_at": pull.get("merged_at"), "head_sha": asked_head, "io_word_by": ride.c.provider}
+    if not _dw.SHA_RE.match(doc["merge"]["merge_sha"]):
+        doc["merge"] = None  # the state stays "merging": the next call reads the pull request again
+        raise _dw.DeskWriteError(502, "UPSTREAM_GITHUB", f"GitHub merged pull request #{number} but did not name the merge commit. Send the same call again")
+    logger.info("[TRAIN] merged train=%s pr=%s merge=%s session=%s", doc["train_id"], number, doc["merge"]["merge_sha"][:12], ride.c.provider)
+    ride.go("advance_tasks")
+
+
+def _merge_refused(ride: Ride, number: int, status: int, data: Any) -> None:
+    """GitHub did not merge. The train is open again, unless GitHub gave no clear answer."""
+    text = _dw._github_text(data)[:300]
+    if status < 500:
+        ride.doc["state"] = "open"
+        ride.save()
+    if status == 409:
+        raise refuse("TRAIN_BRANCH_CHANGED", f"The head of pull request #{number} moved at this moment; nothing was merged.", upstream_message=text)
+    if status == 405:
+        raise _dw.DeskWriteError(409, "NOT_MERGEABLE", f"GitHub will not merge the train: {text}", upstream_status=status)
+    raise _dw._map_github_error(status, data, "merging the train's pull request")
+
+
+def _check_base_is_still(ride: Ride) -> None:
+    doc, deps = ride.doc, ride.deps
+    tip = _base_tip(deps, ride.c)
+    if tip != doc["base_sha"]:
+        _, yard = _read(deps, ride.c.yard_pk)
+        try:
+            check_base(deps, ride.c, (yard or {}).get("watermark") or doc["base_sha"], tip, ride.body, ride.out_of_time)
+        except OutOfTime:
+            pass  # not all of it was read; either way the train is built again, and the departure finishes the look
+        raise refuse("TRAIN_BASE_MOVED", f"{doc['base']} is at {tip[:12]}; the train was built and checked on {doc['base_sha'][:12]}. Nothing was merged.", base_sha=doc["base_sha"], base_now=tip)
+
+
+def _check_before_merge(ride: Ride, pull: Mapping[str, Any]) -> None:
+    """The preconditions of BRD 3.3.1, read at this moment. Each refusal leaves everything as it was."""
+    doc, deps = ride.doc, ride.deps
+    number = doc["pr_number"]
+    if str(pull.get("state")) != "open" or pull.get("draft"):
+        raise _dw.DeskWriteError(409, "NOT_MERGEABLE", f"pull request #{number} is {'a draft' if pull.get('draft') else 'closed'}; end the train with github.train.drop (abandon)")
+    if str((pull.get("base") or {}).get("ref") or "") != doc["base"]:
+        raise refuse("TRAIN_BODY_MISMATCH", f"Pull request #{number} now goes into {(pull.get('base') or {}).get('ref')}, not {doc['base']}.")
+    _check_body(doc, pull)
+    _check_base_is_still(ride)
+    runs, total = _dw._runs(deps.desk, _RepoOnly(doc["repo"]), doc["head_sha"])
+    green, lines, reason = _dw.verdict_for_runs(runs, total)
+    if not green and not runs and total == 0:
+        green, why = _dw._no_runs_accepted(pull)
+        reason = f"{reason}; on io's word that is accepted only when {why}"
+    if not green:
+        raise _dw.DeskWriteError(409, "CHECKS_NOT_GREEN", f"the merge is refused: {reason}. io's word stays good for this head; send the call again when the checks are green", head_sha=doc["head_sha"], runs=lines)
+    workflows = _dw._workflow_files(deps.desk, _RepoOnly(doc["repo"]), number)
+    if workflows:
+        raise refuse("WORKFLOW_LANE_NOT_ALLOWED", f"The train changes {', '.join(workflows[:5])}; a workflow file never merges with a train.", workflow_files=workflows[:20], next_step="Drop the lane that changes it with github.train.drop.")
+    for lane in in_train(doc):
+        status, task = deps.desk.get_task(lane["project_id"], lane["task_id"])
+        if status != 200:
+            raise _dw.DeskWriteError(502, "UPSTREAM_TRACKER", f"the tracker answered {status} for task {lane['task_id']}; nothing was merged")
+        if str(task.get("status") or "").lower() != "pr":
+            raise refuse("TRAIN_NOT_READY", f"{lane['task_id']} is at '{task.get('status')}', not at pr; nothing was merged.", task_id=lane["task_id"], next_step="Send github.train.depart again, which moves it to pr, or drop the lane.")
+        if not cci_is_current(deps, lane["project_id"], lane["task_id"], task, lane["cci"], lane["commit_sha"]):
+            raise refuse("CCI_INVALID", f"The commit-complete id or the commit of {lane['task_id']} is not the one on the train; nothing was merged.", task_id=lane["task_id"], next_step="Drop the lane with github.train.drop; its builder boards the new commit.")
+        if not commit_in(deps, doc["repo"], lane["commit_sha"], doc["head_sha"]):
+            raise refuse("COMMIT_NOT_IN_HEAD", f"Commit {lane['commit_sha'][:12]} of {lane['task_id']} is not in the train's head {doc['head_sha'][:12]}; nothing was merged.", task_id=lane["task_id"])
+
+
+def _check_body(doc: Mapping[str, Any], pull: Mapping[str, Any]) -> None:
+    text = str(pull.get("body") or "").replace("\r\n", "\n")
+    pairs = re.findall(r"^- (\S+): .*\n\s*Commit-complete: (CCI-[0-9a-f]{32})\s*$", text, re.M)
+    want = [(lane["task_id"], lane["cci"]) for lane in in_train(doc)]
+    if sorted(pairs) != sorted(want) or sorted(_dw.CCI_RE.findall(text)) != sorted(cci for _, cci in want):
+        raise refuse("TRAIN_BODY_MISMATCH", f"The body of pull request #{doc['pr_number']} does not list exactly the {len(want)} task(s) of train {doc['train_id']}; nothing was merged.", expected=[t for t, _ in want], found=[t for t, _ in pairs][:20])
+
+
+def _write_word_on_every_task(ride: Ride, *, already: bool, outside: bool) -> None:
+    """io's word on every task, before the merge. One line that cannot be written stops it."""
+    doc, c = ride.doc, ride.c
+    word_for = f"{doc['head_sha']} {c.provider} {c.plan_id}"  # another session's word is a line of its own
+    merged = "" if not already else " GitHub shows it merged already" + (", outside the desk: the desk read neither its checks nor its base before that merge." if outside else ".")
+    for lane in in_train(doc):
+        if lane.get("word_for") == word_for:
+            continue
+        line = (
+            f"[INFO] [TRAIN-IO-WORD] session {c.provider} asked to merge {doc['repo']}#{doc['pr_number']} on io's word (io_word true, as stated by the session, not verified by the desk): "
+            f"head {doc['head_sha']}, base {doc['base']}, at {stamp(ride.deps.now())}.{merged}"
+            f" Train {doc['train_id']}, conductor {c.provider} for {c.plan_id}.")
+        try:
+            status = ride.deps.note(doc, lane, line)[0] if ride.deps.note else 0
+        except Exception:  # noqa: BLE001 - any failure of the write refuses the merge
+            status = 0
+        if status not in (200, 201):
+            raise _dw.DeskWriteError(503, "AUDIT_WRITE_FAILED", f"the line about io's word could not be written on {lane['task_id']}; {'no task was moved' if already else 'nothing was merged'}. Send the same call again", task_id=lane["task_id"])
+        lane["word_for"] = word_for
+        ride.save()
+
+
+def _step_advance_tasks(ride: Ride) -> None:
+    """Each task by itself: one that is refused stops no other, and the same call tries only what has not moved."""
+    doc, deps = ride.doc, ride.deps
+    if not doc["merge"].get("merged_at"):
+        doc["merge"]["merged_at"] = (_read_gh(deps, f"/repos/{doc['repo']}/pulls/{doc['pr_number']}", f"pull request #{doc['pr_number']}") or {}).get("merged_at")
+        if not doc["merge"]["merged_at"]:
+            raise _dw.DeskWriteError(502, "UPSTREAM_GITHUB", "GitHub did not say when it merged the train. The merge is done; send the same call again to move the tasks")
+        ride.save()
+    tried = ride.__dict__.setdefault("tried", set())
+    for lane in in_train(doc):
+        if lane.get("merge_told") or lane["task_id"] in tried:
+            continue
+        if deps.clock() - ride.started >= ADVANCE_SECONDS and tried:
+            raise OutOfTime()
+        tried.add(lane["task_id"])
+        status, task = deps.desk.get_task(lane["project_id"], lane["task_id"])
+        now = str((task or {}).get("status") or "").lower() if status == 200 else ""
+        if now in PAST_MERGE:
+            lane["task_status"] = now
+            lane.pop("not_moved", None)
+        else:
+            ride.move(lane, "merged-main", {"pr_id": doc["pr_number"], "merged_at": doc["merge"]["merged_at"], "merge_sha": doc["merge"]["merge_sha"]})
+        if lane["task_status"] in PAST_MERGE:  # also when an earlier call moved it and was cut off before this line
+            ride.note(lane, "TRAIN-MERGED", f"{lane['task_id']} is on {doc['base']} of {doc['repo']} with pull request #{doc['pr_number']}, merge {doc['merge']['merge_sha']}. Next, by its builder: record the deploy from the deploy run of this merge, which all tasks of the train share, then the last checks and the close.{' ' + lane['checked'] if lane.get('checked') else ''}")
+            lane["merge_told"] = True
+        _free_item(ride, lane)
+        ride.save()
+    doc["state"], doc["ended_at"] = "merged", doc.get("ended_at") or stamp(deps.now())
+    ride.go(None)
+    _free_track(deps, ride.c.yard_pk, doc)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1788,8 +2050,8 @@ def drop(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> 
     _, train = _read(deps, train_key(yard["current_train_id"]))
     if not train or train["state"] in FINISHED_STATES:
         raise refuse("NO_TRAIN", f"No train of {c.repo} into {c.base} is in flight.")
-    if train["state"] == "merging":
-        raise refuse("TRAIN_IN_FLIGHT", f"Train {train['train_id']} is being merged.", train_id=train["train_id"], next_step="Finish it with github.train.merge.")
+    if (train.get("merge") or {}).get("merge_sha"):
+        raise refuse("TRAIN_IN_FLIGHT", f"Train {train['train_id']} is merged.", train_id=train["train_id"], next_step="Finish it with github.train.merge.")
     if train["step"] and not dry:
         if train["step"] in ("close_pr", "return_lanes", "succeed", "over"):
             return _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body))  # an earlier drop goes on
@@ -1828,6 +2090,7 @@ def drop(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> 
         off = names if aboard else []
 
     def plan(ride: Ride) -> None:
+        _settle_a_cut_off_merge(ride)
         if (ride.doc["step"] and choice != "abandon") or ride.doc["state"] in FINISHED_STATES | {"merging"}:
             raise refuse("TRAIN_IN_FLIGHT", f"Train {ride.doc['train_id']} changed at this moment.", train_id=ride.doc["train_id"], next_step="Read github.train.status.")
         _plan_return(ride, choice, off, ids, reason, failure)
@@ -1835,6 +2098,18 @@ def drop(deps: Deps, project_id: str, plan_id: str, body: Mapping[str, Any]) -> 
     logger.info("[TRAIN] drop train=%s choice=%s off=%s session=%s", train["train_id"], choice, ",".join(off), c.provider)
     status, out = _answer("train_drop", *_run_train(deps, c, train["train_id"], started, body, plan))
     return status, {**out, "dropped_from": train["train_id"], "off": off, "failed_jobs": failure["jobs"]}
+
+
+def _settle_a_cut_off_merge(ride: Ride) -> None:
+    """A merge call that got no answer leaves "merging". When GitHub did not merge, the conductor is free to choose again."""
+    doc = ride.doc
+    if doc["state"] != "merging" or doc["step"]:
+        return
+    pull = _read_gh(ride.deps, f"/repos/{doc['repo']}/pulls/{doc['pr_number']}", f"pull request #{doc['pr_number']}") or {}
+    if _merged_as_built(doc, pull):
+        raise _is_merged(doc, pull)
+    doc["state"] = "open"
+    ride.save()
 
 
 def _with_dependents(aboard: List[Dict[str, Any]], ids: List[str]) -> List[str]:
@@ -1849,6 +2124,8 @@ def _with_dependents(aboard: List[Dict[str, Any]], ids: List[str]) -> List[str]:
 def _plan_return(ride: Ride, choice: str, off: List[str], named: List[str], reason: str, failure: Mapping[str, Any]) -> None:
     """Write down what becomes of every lane, before anything is touched."""
     doc = ride.doc
+    doc["before_plan"] = {k: doc[k] for k in PLANNED if k in doc}
+    doc["choice"] = choice
     where = f"pull request {doc['repo']}#{doc['pr_number']}" if doc["pr_number"] else "before it had a pull request"
     job = failure["jobs"][0] if failure["jobs"] else None
     what_failed = f" Failed: job {job['job'] or job['workflow']}, step {job['step'] or 'unknown'}, {job['url']}." if job else ""
@@ -1894,6 +2171,7 @@ def _rerun(deps: Deps, c: Conductor, train: Mapping[str, Any], cause: str, failu
         raise refuse("SAME_TRAIN_RETRY", f"Train {train['train_id']} had its one re-run already ({train['outside_cause']}).", next_step="Drop a lane, bisect, or end the train with abandon.")
 
     def record(ride: Ride) -> None:
+        _settle_a_cut_off_merge(ride)
         if ride.doc["step"] or ride.doc["state"] in FINISHED_STATES | {"merging"} or ride.doc.get("outside_cause"):
             raise refuse("SAME_TRAIN_RETRY", "The one re-run was asked for already.", next_step="Read github.train.status.")
         ride.doc["outside_cause"] = cause
@@ -1933,7 +2211,7 @@ def _drop_from_queue(deps: Deps, c: Conductor, ids: List[str], reason: str, dry:
 
 #: On the task route, by the task's builder; on the plan route, by the conductor.
 TASK_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_board": board, "train_leave": leave}
-PLAN_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_seat": seat, "train_depart": depart, "train_drop": drop}
+PLAN_VERBS: Dict[str, Callable[..., Tuple[int, Dict[str, Any]]]] = {"train_seat": seat, "train_depart": depart, "train_drop": drop, "train_merge": merge}
 
 
 def _guard(verb: str, deps: Deps, call: Callable[[], Tuple[int, Dict[str, Any]]]) -> Tuple[int, Dict[str, Any]]:

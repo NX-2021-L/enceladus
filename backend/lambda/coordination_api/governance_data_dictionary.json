@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.17",
+  "version": "2026-12-31.18",
   "updated_at": "2026-12-31T10:21:00Z",
-  "last_change_summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE).",
+  "last_change_summary": "ENC-TSK-V50 (ENC-FTR-159, BRD DOC-90586B972525 3.3): github.train.merge merges a train's pull request on io's word for one head and moves each task to merged-main. The single-task pull request verbs refuse a train's pull request (TRAIN_PR_USE_TRAIN_VERB), and system:train is refused from any caller (SYSTEM_ACTOR_RESERVED).",
   "owners": [
     "enceladus-platform"
   ],
@@ -11650,6 +11650,22 @@
         "unrecorded_merge": {
           "type": "behavior",
           "definition": "ENC-TSK-V48. A departure first looks at what was merged on the base since the last one. A merge without io's recorded word stops it with UNRECORDED_MERGE_ON_BASE (next step io's), which names the merges; it goes on when io says so, with accept_merges and io_word true."
+        },
+        "train_merge": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V50 (BRD 3.3, 9.1 A-4). POST .../plan/{planId}/train_merge. Body: repo, provider, sci, governance_hash, pr_number, io_word true, head_sha, train_id?, accept_merges?. Without io_word: IO_WORD_REQUIRED (next step io's). head_sha is the head io was shown; another is HEAD_MOVED. Before the merge: the pull request is open, its base and body are the ones the server wrote (TRAIN_BODY_MISMATCH), the base tip is the one the train was built on (TRAIN_BASE_MOVED), every newest check is green (CHECKS_NOT_GREEN), no workflow file (WORKFLOW_LANE_NOT_ALLOWED), every task is at pr with the CCI and commit it boarded with and its commit is in the head (COMMIT_NOT_IN_HEAD). Then one line [TRAIN-IO-WORD] on every task; if one cannot be written nothing is merged (AUDIT_WRITE_FAILED). One merge commit, the branch is kept. Never asks GitHub for the workflows permission."
+        },
+        "after_the_merge": {
+          "type": "behavior",
+          "definition": "Each task moves to merged-main by itself, with the train's pull request, merge commit and time, after its own commit rule, scope check and required checks. One that cannot move stays, with the reason in the train record, and the same call tries it again; the pull request is never merged twice. The server writes no deploy state: each builder records the deploy and closes."
+        },
+        "single_task_verbs": {
+          "type": "behavior",
+          "definition": "github.pr.merge, update, close, reopen, ready, label and update_branch refuse a train's pull request (head branch train/<base>-<n>) with TRAIN_PR_USE_TRAIN_VERB, for every caller. Provider or session id system:train is the server's own and is refused from any caller: SYSTEM_ACTOR_RESERVED (403)."
+        },
+        "merged_outside_the_desk": {
+          "type": "behavior",
+          "definition": "ENC-TSK-V50. A train's pull request that GitHub shows as merged at the head the desk built and into the train's base is finished with github.train.merge; the worklog lines then say that the desk read neither its checks nor its base before that merge. Merged at another head or into another branch it is not taken for the train's merge (TRAIN_BRANCH_CHANGED): the train can only be ended with abandon, and no task is called merged for it."
         }
       }
     },
@@ -13929,6 +13945,11 @@
       "version": "2026-12-31.17",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE)."
+    },
+    {
+      "version": "2026-12-31.18",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V50 (ENC-FTR-159, BRD DOC-90586B972525 3.3): github.train.merge merges a train's pull request on io's word for one head and moves each task to merged-main. The single-task pull request verbs refuse a train's pull request (TRAIN_PR_USE_TRAIN_VERB), and system:train is refused from any caller (SYSTEM_ACTOR_RESERVED)."
     }
   ]
 }
