@@ -405,6 +405,11 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "TRACKER_UNAVAILABLE": (_R9, "platform", "The task could not be read, so nothing was done. Call again once; if it repeats, report it."),
     # ENC-TSK-V50: the pull request of a train.
     "TRAIN_PR_USE_TRAIN_VERB": (_TRAIN, "caller", "Read github.train.status: it names the conductor, who uses github.train.merge or github.train.drop."),
+    # ENC-TSK-V53: a task that is in a train's queue or on a train.
+    "TASK_ON_TRAIN": (_TRAIN, "caller", "Wait until the train merges, or ask its conductor (github.train.status names the session) to drop this lane."),
+    "ALREADY_BOARDED": (_TRAIN, "caller", "Read github.train.status. To ship the task another way, take it out first with github.train.leave."),
+    "TRAIN_STATE_UNAVAILABLE": (_R9, "platform", "The train record could not be read or written. Send the same call again in a moment; if it fails again, report it."),
+    "SYSTEM_ACTOR_RESERVED": (_R4, "caller", "Send your own ENC-SES id as provider."),
 }
 _DEFAULT_REFUSAL = _REFUSALS["DESK_WRITE_ERROR"]
 

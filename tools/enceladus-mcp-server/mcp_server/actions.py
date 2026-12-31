@@ -254,6 +254,13 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
         # ENC-TSK-U07 (DOC-0084FDA399CA G1, G2): out of draft, and the two cost labels.
         "github.pr.ready": _entry("github_pr_ready", "Take a draft pull request out of draft", TRANSITION, gov=True),
         "github.pr.label": _entry("github_pr_label", "Add or remove a cost label on a pull request", TRANSITION, gov=True),
+        # ENC-TSK-V53 (ENC-PLN-118, BRD DOC-90586B972525): trains. Off for every repository until io turns them on.
+        "github.train.board": _entry("github_train_board", "Queue a committed task for a train", TRANSITION, gov=True),
+        "github.train.leave": _entry("github_train_leave", "Take a task out of the train queue", TRANSITION, gov=True),
+        "github.train.seat": _entry("github_train_seat", "Take or give the train conductor's seat", TRANSITION, gov=True),
+        "github.train.depart": _entry("github_train_depart", "Build the next train and open its pull request", TRANSITION, gov=True),
+        "github.train.drop": _entry("github_train_drop", "Drop lanes from a train, or rebuild or end it", TRANSITION, gov=True),
+        "github.train.merge": _entry("github_train_merge", "Merge a train on io's word", TRANSITION, gov=True),
         "github.create_issue": _entry("github_create_issue", "Create GitHub issue", CREATE),
         "github.projects_sync": _entry("github_projects_sync", "Sync issue to GitHub project", ADDITIVE_ONCE),
     }
@@ -401,6 +408,8 @@ def build_action_registries(flags: ActionFeatureFlags) -> Tuple[
     # ENC-TSK-T66-0R: the Actions run reads. Jobs carry exactly the fields deploy-success validates, no log text.
     search_actions["github.run.jobs"] = _entry("github_run_jobs", "Jobs of an Actions run", READ)
     search_actions["github.run.list"] = _entry("github_run_list", "Actions runs of a ref or commit", READ)
+    # ENC-TSK-V53: the seat, the queue and the train of one repository, read from the checkout service.
+    search_actions["github.train.status"] = _entry("github_train_status", "Train queue, seat and current train", READ)
     # ENC-TSK-T66-0P (lane D, G1): the Lambda deploy evidence from a Gen2 deploy job's log (no AWS call, no grant).
     search_actions["github.deploy.lambda"] = _entry("github_deploy_lambda", "Lambda deploy evidence of a deploy job", READ)
 

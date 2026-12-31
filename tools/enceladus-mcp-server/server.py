@@ -1649,6 +1649,8 @@ WRITE_AUDIT_TOOLS = frozenset({
     "github_run_rerun", "github_run_start", "github_run_dispatch",  # ENC-TSK-T66-0R
     "github_pr_update", "github_pr_close", "github_pr_reopen",  # ENC-TSK-T66-0Q
     "github_pr_ready", "github_pr_label",  # ENC-TSK-U07
+    "github_train_board", "github_train_leave", "github_train_seat",  # ENC-TSK-V53
+    "github_train_depart", "github_train_drop", "github_train_merge",
 })
 _RECORD_ID_ARGS = ("record_id", "task_id", "issue_id", "feature_id", "plan_id", "document_id", "id")
 
@@ -11766,14 +11768,16 @@ async def _code_search(args: dict) -> list[TextContent]:
 # with the internal key the server already holds. That function mints the one narrowed token; none comes back.
 # ============================================================================
 
-def _desk_read_request(path: str, query: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
-    """GET /api/v1/github<path>?<query>. Raises SnapshotTimeout when it does not answer in time."""
+def _desk_read_request(path: str, query: Dict[str, str], timeout: float, *, base: str = "", key: str = "") -> Tuple[int, Dict[str, Any]]:
+    """GET /api/v1/github<path>?<query>, or the same on another service (``base`` and its ``key``). Raises SnapshotTimeout
+    when it does not answer in time."""
     from mcp_server.code_read import SnapshotTimeout
 
-    url = f"{GITHUB_API_BASE.rstrip('/')}{path}?{urllib.parse.urlencode(query)}"
+    url = f"{(base or GITHUB_API_BASE).rstrip('/')}{path}?{urllib.parse.urlencode(query)}"
     headers = {"Accept": "application/json", "User-Agent": HTTP_USER_AGENT}
-    if GITHUB_API_INTERNAL_API_KEY:
-        headers["X-Coordination-Internal-Key"] = GITHUB_API_INTERNAL_API_KEY
+    key = key if base else GITHUB_API_INTERNAL_API_KEY
+    if key:
+        headers["X-Coordination-Internal-Key"] = key
     req = urllib.request.Request(url=url, method="GET", headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_SSL_CTX) as resp:
@@ -11940,6 +11944,61 @@ async def _github_run_list(args: dict) -> list[TextContent]:
     """github.run.list: the Actions runs of a branch or a bare commit, optionally one workflow file."""
     passed = dict(args)
     return _result_text(await asyncio.to_thread(lambda: _desk_read_client().read("github.run.list", passed)))
+
+
+# ENC-TSK-V53 (ENC-PLN-118): trains, several tasks on one pull request. The logic is in mcp_server/desk_train.py; the writes use
+# the pull request verbs' transport, the read is one GET on the checkout-service API.
+async def _github_train_status(args: dict) -> list[TextContent]:
+    """github.train.status: the seat, the queue and the train of one repository."""
+    from mcp_server.desk_train import TrainReadClient
+
+    def fetch(path: str, query: Dict[str, str], timeout: float) -> Tuple[int, Dict[str, Any]]:
+        key = next((k for k in (TRACKER_API_INTERNAL_API_KEY, *TRACKER_API_INTERNAL_API_KEYS, *COMMON_INTERNAL_API_KEYS) if k), "")
+        return _desk_read_request(path, query, timeout, base=CHECKOUT_SERVICE_API_BASE, key=key)
+
+    passed = dict(args)
+    return _result_text(await asyncio.to_thread(lambda: TrainReadClient(fetch=fetch).read(passed)))
+
+
+async def _train_write(action: str, args: dict) -> list[TextContent]:
+    from mcp_server.desk_train import TrainWriteClient
+
+    passed = dict(args)  # the whole dict: the client refuses every name the action does not accept (ENC-ISS-940)
+    governance_error = _require_governance_hash_envelope(passed)
+    if governance_error:
+        return _result_text(governance_error)
+    client = TrainWriteClient(post=_desk_write_request, parse_record_id=_parse_record_id)
+    return _result_text(await asyncio.to_thread(lambda: client.write(action, passed)))
+
+
+async def _github_train_board(args: dict) -> list[TextContent]:
+    """github.train.board: put a committed task in the queue of its repository."""
+    return await _train_write("github.train.board", args)
+
+
+async def _github_train_leave(args: dict) -> list[TextContent]:
+    """github.train.leave: take a task out of the queue again."""
+    return await _train_write("github.train.leave", args)
+
+
+async def _github_train_seat(args: dict) -> list[TextContent]:
+    """github.train.seat: take, give or give up the conductor's seat."""
+    return await _train_write("github.train.seat", args)
+
+
+async def _github_train_depart(args: dict) -> list[TextContent]:
+    """github.train.depart: build the next train and open its pull request."""
+    return await _train_write("github.train.depart", args)
+
+
+async def _github_train_drop(args: dict) -> list[TextContent]:
+    """github.train.drop: drop lanes from a train, bisect, rebuild, re-run once or abandon it."""
+    return await _train_write("github.train.drop", args)
+
+
+async def _github_train_merge(args: dict) -> list[TextContent]:
+    """github.train.merge: merge the train's pull request on io's word and move each of its tasks."""
+    return await _train_write("github.train.merge", args)
 
 
 # ENC-TSK-T66-0R: the Actions run desk writes (github.run.rerun, github.run.start, github.run.dispatch). The logic is in
@@ -12457,6 +12516,13 @@ _TOOL_HANDLERS = {
     "github_pr_reopen": _github_pr_reopen,
     "github_pr_ready": _github_pr_ready,
     "github_pr_label": _github_pr_label,
+    "github_train_status": _github_train_status,
+    "github_train_board": _github_train_board,
+    "github_train_leave": _github_train_leave,
+    "github_train_seat": _github_train_seat,
+    "github_train_depart": _github_train_depart,
+    "github_train_drop": _github_train_drop,
+    "github_train_merge": _github_train_merge,
     "component_get": _component_get,
     "component_list": _component_list,
     "component_owner": _component_owner,
