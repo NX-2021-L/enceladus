@@ -45,6 +45,9 @@ ASSET_RE = re.compile(r"^[A-Za-z0-9._-]+\.tar\.gz$")
 RELEASE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+HOST_IMAGE_PIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host-image-pin.json")
+
+
 def die(msg: str, code: int = 1) -> None:
     print(f"graph-plane-deploy: {msg}", file=sys.stderr)
     sys.exit(code)
@@ -165,6 +168,17 @@ def sha256(a: argparse.Namespace) -> int:
     return 0
 
 
+def host_ami(plane: str, given: str) -> str:
+    """ENC-TSK-V41-0D: the host's machine image is the plane's pin. Another id is refused, and a plane without a pin must be given one."""
+    with open(HOST_IMAGE_PIN, encoding="utf-8") as fh:
+        pinned = (json.load(fh)["planes"].get(plane) or {}).get("ami_id", "")
+    if pinned and given and given != pinned:
+        die(f"ami_id {given} is not the pinned image {pinned} of plane {plane}: change host-image-pin.json in a pull request to replace the host")
+    if not (pinned or given):
+        die(f"plane {plane} has no pinned host image: give ami_id")
+    return pinned or given
+
+
 def params(a: argparse.Namespace) -> int:
     out = [f"Plane={a.plane}"]
     if a.part == "host":
@@ -174,8 +188,7 @@ def params(a: argparse.Namespace) -> int:
             f"ImageTarballSha256={a.image_sha256}",
             f"ExpectedImageId={a.expected_image_id}",
         ]
-        if a.ami_id:
-            out.append(f"AmiId={a.ami_id}")
+        out.append(f"AmiId={host_ami(a.plane, a.ami_id)}")
         if a.alarm_topic_arn:
             out.append(f"AlarmTopicArn={a.alarm_topic_arn}")
     elif a.part == "function":
