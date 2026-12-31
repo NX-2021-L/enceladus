@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.02",
-  "updated_at": "2026-12-31T01:31:58Z",
-  "last_change_summary": "ENC-TSK-V41-0F (ENC-PLN-117 W3): graph_sync stores a node's version_seq after its edges, so a redelivered partly applied write is applied again instead of skipped; agent and relationship rows carry src_time and src_seq and an older delivery is skipped; tracker writes mirrored onto another record take their own version_seq.",
+  "version": "2026-12-31.03",
+  "updated_at": "2026-12-31T03:00:00Z",
+  "last_change_summary": "ENC-TSK-V41-0E (ENC-PLN-117 W3): graph_sync at stage falkordb with the graph function named starts without reading the Neo4j secret; the backup opens Neo4j by name, so a run that asks for Neo4j after the flip cannot export FalkorDB; a titan embedding backfill function suffixed -gamma refuses to run while its tables or Neo4j secret name lack that suffix.",
   "owners": [
     "enceladus-platform"
   ],
@@ -13741,6 +13741,11 @@
       "version": "2026-12-31.02",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0F (ENC-PLN-117 W3): graph_sync stores a node's version_seq after its edges, so a redelivered partly applied write is applied again instead of skipped; agent and relationship rows carry src_time and src_seq and an older delivery is skipped; tracker writes mirrored onto another record take their own version_seq."
+    },
+    {
+      "version": "2026-12-31.03",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0E (ENC-PLN-117 W3): graph_sync at stage falkordb with the graph function named starts without reading the Neo4j secret; the backup opens Neo4j by name, so a run that asks for Neo4j after the flip cannot export FalkorDB; a titan embedding backfill function suffixed -gamma refuses to run while its tables or Neo4j secret name lack that suffix."
     }
   ]
 }

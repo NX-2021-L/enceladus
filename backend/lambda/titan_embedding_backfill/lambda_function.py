@@ -191,6 +191,22 @@ def _get_neo4j_credentials() -> Dict[str, str]:
     return json.loads(resp["SecretString"])
 
 
+def _refuse_foreign_resources() -> None:
+    """ENC-TSK-V41-0E (ENC-ISS-957): a suffixed (-gamma) function reads and writes only resources of its own suffix. No template
+    declares this function, so its settings are not kept by a deploy; refuse rather than embed production records or open the
+    production graph. The Neo4j secret is not checked where the engine is the function (it is never read there)."""
+    if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "").endswith("-gamma"):
+        return
+    import graph_repo
+
+    named = {"TRACKER_TABLE": TRACKER_TABLE, "DOCUMENTS_TABLE": DOCUMENTS_TABLE}
+    if not graph_repo.function_engine_stage():
+        named["NEO4J_SECRET_NAME"] = NEO4J_SECRET_NAME
+    foreign = sorted(key for key, value in named.items() if not value.endswith("-gamma"))
+    if foreign:
+        raise RuntimeError("Refusing to run: this -gamma function names resources without the -gamma suffix: %s" % ", ".join(foreign))
+
+
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
@@ -552,6 +568,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 def _run_backfill(event: Dict[str, Any], tenant_mode: bool) -> Dict[str, Any]:
     """Core scan/embed/write loop shared by the one-shot and tenant-mode
     invocation paths. See module docstring for event / response schema."""
+    _refuse_foreign_resources()
     started_at = time.time()
     event = event or {}
     raw_limit = event.get("limit")

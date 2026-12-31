@@ -219,7 +219,9 @@ def _open_driver(creds):
     """Open a neo4j 5.x driver. Imported lazily so tests need no driver package."""
     import graph_repo
 
-    return graph_repo.open_repository(creds)
+    # ENC-TSK-V41-0E: named, never taken from GRAPH_ENGINE. After the flip the stage is falkordb, and a run that asked for Neo4j
+    # (the second nightly, the way back) would otherwise export FalkorDB under the name of Neo4j.
+    return graph_repo.open_repository(creds, engine="neo4j")
 
 
 def _config():
