@@ -125,6 +125,7 @@ import required_checks as _required_checks  # ENC-TSK-U76: components' required 
 import merge_commit_rule as _merge_rule  # ENC-TSK-T66-0W: merged-main only on the task's own commit (lane D)
 import desk_commit as _desk_commit  # ENC-TSK-T66-0O: github.commit.create (BRD 3.2, io's ask)
 import desk_runs as _desk_runs  # ENC-TSK-T66-0R: the Actions run desk writes (rerun, start, dispatch)
+import desk_train as _desk_train  # ENC-TSK-V47: trains (BRD DOC-90586B972525)
 
 try:  # ENC-TSK-U27: the component scope verdict. The service must work without it.
     import scope_gate as _scope_gate
@@ -4257,6 +4258,12 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 f"new commit {str(transition_evidence.get('commit_sha') or '').strip()[:12]} on the open pull request"
             )
 
+    # ENC-TSK-V47: while a task rides on a train its commit is fixed: no other commit, and no move back by its builder.
+    if target_status == "committed" or nonforward is not None:
+        riding = _train_call("commit_refusal", task_id)
+        if riding:
+            return _error(riding["status"], riding["message"], code=riding["code"], details=riding["details"])
+
     if target_status != "in-progress":
         # in-progress is handled by checkout below; all other statuses are arc-gated
         allowed = ALLOWED_TRANSITIONS_BY_TYPE.get(transition_type, [])
@@ -5195,6 +5202,11 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
         response_extras["non_forward"]["cleared"] = cleared
         response_extras["non_forward"]["issued"] = issued
 
+    # --- ENC-TSK-V47: a queue entry holds one commit; another one, or a move back, takes the task out of the queue ---
+    if target_status == "committed" or (nonforward is not None and nonforward.clear_tokens):
+        if _train_call("commit_replaced", task_id, str(response_extras.get("commit_complete_id") or "")):
+            response_extras["left_train_queue"] = True
+
     # --- Release checkout on close ---
     if target_status == "closed":
         _release_task(project_id, task_id)
@@ -5847,7 +5859,42 @@ def _desk_deps() -> "_desk_writes.Deps":
         main_repo=_desk_main_repo,
         scope_latch=lambda *a: _scope_call("latch_refusal", *a),
         scope_commit=lambda *a: _scope_call("commit_refusal", *a),
+        boarded=lambda task_id: _train_call("boarded_refusal", task_id),
     )
+
+
+def _train_session_ended(session_id: str) -> str:
+    ended, reason = _session_terminal_state(_get_agent_session(session_id, unreadable_raises=True))
+    return reason if ended else ""
+
+
+def _train_deps() -> "_desk_train.Deps":
+    return _desk_train.Deps(
+        desk=_desk_deps(), store=_desk_train.DynamoStore(_ddb, TOKEN_TTL_DAYS * 86400),
+        get_plan=_get_plan, log_plan=_log_plan, session_ended=_train_session_ended,
+    )
+
+
+def _train_call(hook: str, *args: Any) -> Any:
+    """What the single-task verbs ask of the train record (ENC-TSK-V47). A failure is one log line and None: trains must
+    not stop work that has nothing to do with them, and a departure and a train merge check every task again."""
+    try:
+        return getattr(_desk_train, hook)(_train_deps(), *args)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[TRAIN] error=%s at=%s", type(exc).__name__, hook)
+        return None
+
+
+def _handle_desk_train(verb: str, project_id: str, record_id: str, body: dict) -> dict:
+    """POST .../task/{id}/train_board | train_leave and .../plan/{id}/train_seat (ENC-TSK-V47)."""
+    return _train_answer(*_desk_train.run(verb, _train_deps(), project_id, record_id, body))
+
+
+def _train_answer(status: int, out: Dict[str, Any]) -> dict:
+    if out.get("success"):
+        return _response(status, out)
+    details = {k: v for k, v in out.items() if k not in ("success", "message")}
+    return _error(status, str(out.get("message") or "refused"), code=str(out.get("code") or "REFUSED"), details=details)
 
 
 def _web_verify_strict_claim(session_id: str, sci: Any) -> None:
@@ -5953,6 +6000,9 @@ def _parse_path(raw_path: str) -> dict:
     if m:
         return {"route": "validate_cci", "cci_id": m.group(1)}
 
+    if path == "/api/v1/checkout/trains/status":  # ENC-TSK-V47
+        return {"route": "train_status"}
+
     # /api/v1/checkout/{project}/task/{task_id}/{action}
     m = re.match(r'^/api/v1/checkout/([^/]+)/task/([^/]+)/([^/]+)$', path)
     if m:
@@ -6009,6 +6059,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
     if route == "validate_cci":
         return _handle_validate_cci(parsed["cci_id"], event.get("queryStringParameters"))
 
+    if route == "train_status":
+        if method == "GET":
+            return _train_answer(*_desk_train.run_status(_train_deps(), event.get("queryStringParameters")))
+        return _error(405, f"Method {method} not allowed for train status")
+
     if route == "task_action":
         project_id = parsed["project_id"]
         task_id = parsed["task_id"]
@@ -6055,6 +6110,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
                 return _handle_desk_run(action, project_id, task_id, body)
             return _error(405, f"Method {method} not allowed for {action}")
 
+        if action in _desk_train.TASK_VERBS:  # ENC-TSK-V47
+            if method == "POST":
+                return _handle_desk_train(action, project_id, task_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
+
         if action == "status":
             if method == "GET":
                 return _handle_status(project_id, task_id)
@@ -6083,6 +6143,11 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             if method == "POST":
                 return _handle_plan_log(project_id, plan_id, body)
             return _error(405, f"Method {method} not allowed for plan log")
+
+        if action in _desk_train.PLAN_VERBS:  # ENC-TSK-V47
+            if method == "POST":
+                return _handle_desk_train(action, project_id, plan_id, body)
+            return _error(405, f"Method {method} not allowed for {action}")
 
         if action == "status":
             if method == "GET":

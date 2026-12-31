@@ -194,6 +194,9 @@ class Deps:
     # scope_commit(project_id, task_id, task, registry entry, base_sha, () -> {path: None | (mode, blob sha)}): desk_commit's check.
     scope_latch: Optional[Callable[..., Optional[Dict[str, Any]]]] = None
     scope_commit: Optional[Callable[..., Optional[Dict[str, Any]]]] = None
+    # ENC-TSK-V47, trains (desk_train.py): task_id -> a refusal of the same shape while the task waits for a train or rides on
+    # one, so that it does not get a pull request of its own as well. Never raises.
+    boarded: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -716,6 +719,10 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
             f"{task_id} is '{status_now}' and has no validated commit and commit-complete id on record; advance it to "
             "committed with the commit sha first, then open the pull request",
         )
+
+    boarded = deps.boarded(task_id) if deps.boarded else None
+    if boarded:
+        raise _fail(boarded["status"], boarded["code"], boarded["message"], **boarded["details"])
 
     if on_io_word:
         _check_validated_head(task_id, sha, asked_head)
