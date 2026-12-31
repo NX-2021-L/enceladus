@@ -41,7 +41,7 @@ Run these in order before work:
 - Every mutating `execute` step requires the current `governance_hash`.
 - Create a task before changing files when no task exists.
 - Set `task.components` and `task.transition_type` before `checkout.task`.
-- For prompt, governance, and documentation-only work, default to `components=["comp-governance-docs"]` and `transition_type="no_code"` unless the actual changed component is stricter.
+- Components are the owners of the files changed (`component.owner`); never a default. Docstore-only work uses the project's documentation component with `transition_type="no_code"`, which cannot commit or merge code.
 - `checkout.task` is required before edits.
 - Task status changes MUST use `checkout.advance`, never `tracker.set(field="status")`.
 - Checked-out task worklogs MUST use `checkout.append_worklog`, never `tracker.log`.
