@@ -5870,7 +5870,7 @@ def _train_session_ended(session_id: str) -> str:
 
 def _train_deps() -> "_desk_train.Deps":
     return _desk_train.Deps(
-        desk=_desk_deps(), store=_desk_train.DynamoStore(_ddb, CHECKOUT_TOKENS_TABLE, TOKEN_TTL_DAYS * 86400),
+        desk=_desk_deps(), store=_desk_train.DynamoStore(_ddb, TOKEN_TTL_DAYS * 86400),
         get_plan=_get_plan, log_plan=_log_plan, session_ended=_train_session_ended,
     )
 

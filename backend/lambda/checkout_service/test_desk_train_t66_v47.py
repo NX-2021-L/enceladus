@@ -420,7 +420,7 @@ class Table:
 
 def test_the_store_writes_on_a_revision_and_only_finished_items_expire():
     table = Table()
-    store = dt.DynamoStore(table, "enceladus-checkout-tokens", 90 * 86400)
+    store = dt.DynamoStore(table, 90 * 86400)
     assert store.get("TRAIN#1") == (0, None)
     store.put("TRAIN#1", {"state": "open"}, 0)
     assert store.get("TRAIN#1") == (1, {"state": "open"}) and "ttl" not in table.items["TRAIN#1"]

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -44,6 +45,9 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)  # production's root logger drops INFO
 
 _code_repos = _dw._code_repos
+
+#: The same table as in lambda_function.py. Named here so that the write guards can see which table this module writes.
+CHECKOUT_TOKENS_TABLE = os.environ.get("CHECKOUT_TOKENS_TABLE", "enceladus-checkout-tokens")
 
 # ---------------------------------------------------------------------------------------------------------------
 # The numbers of the design, in this one place (rulings A-2 and A-3). Gate G3 resets the first three from measurement.
@@ -69,6 +73,9 @@ BRANCH_PREFIX = "train/"
 QUEUED, RIDING, NONE = "queued", "riding", "none"
 #: A train in one of these states is over: it blocks nothing and its tasks are free.
 FINISHED_STATES = frozenset({"merged", "abandoned"})
+
+#: The one name under which the server itself writes on a task of a train.
+ACTOR = "system:train"
 
 BUILDER, CONDUCTOR, IO = "the task's builder", "the conductor", "io"
 
@@ -114,12 +121,12 @@ class RevisionConflict(Exception):
 class DynamoStore:
     """The train items of the checkout tokens table: one JSON document and one revision number each."""
 
-    def __init__(self, ddb: Any, table: str, finished_ttl_seconds: int):
-        self.ddb, self.table, self.finished_ttl_seconds = ddb, table, finished_ttl_seconds
+    def __init__(self, ddb: Any, finished_ttl_seconds: int):
+        self.ddb, self.finished_ttl_seconds = ddb, finished_ttl_seconds
 
     def get(self, pk: str) -> Tuple[int, Optional[Dict[str, Any]]]:
         """(revision, document); (0, None) when there is no item. Any failure raises."""
-        item = self.ddb.get_item(TableName=self.table, Key={"pk": {"S": pk}}, ConsistentRead=True).get("Item")
+        item = self.ddb.get_item(TableName=CHECKOUT_TOKENS_TABLE, Key={"pk": {"S": pk}}, ConsistentRead=True).get("Item")
         if not item:
             return 0, None
         return int(item["rev"]["N"]), json.loads(item["doc"]["S"])
@@ -139,7 +146,7 @@ class DynamoStore:
                 "ExpressionAttributeValues": {":r": {"N": str(expected)}},
             }
         try:
-            self.ddb.put_item(TableName=self.table, Item=item, **condition)
+            self.ddb.put_item(TableName=CHECKOUT_TOKENS_TABLE, Item=item, **condition)
         except Exception as exc:  # noqa: BLE001 - botocore's class is not imported here
             code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
             if code == "ConditionalCheckFailedException":
