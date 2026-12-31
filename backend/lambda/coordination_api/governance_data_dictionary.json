@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.07",
-  "updated_at": "2026-12-31T08:25:00Z",
-  "last_change_summary": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it.",
+  "version": "2026-12-31.10",
+  "updated_at": "2026-12-31T09:23:23Z",
+  "last_change_summary": "ENC-TSK-V49 (ENC-FTR-159): new entity tracker_mutation.train_actor, the reserved actor system:train. It moves a task of a train to pr, to merged-main after the train's one merge, and back to committed when the task is off the train; it writes no deploy state and no close.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5795,6 +5795,10 @@
           "type": "array",
           "definition": "Claims a proposal of type component asks for. Judged when proposed; an overlap with a standing component is stored in review.conflicts and refuses at approval."
         },
+        "planned_claims": {
+          "type": "array",
+          "definition": "ENC-TSK-U28-0T. Those of the ownership_claims that may match no file yet, for code still to be written; in a manifest proposal a field of each change. A claim that is not one of the ownership_claims is refused (CLAIM_SYNTAX). It counts from approval and is kept on the proposal only."
+        },
         "repo": {
           "type": "string",
           "definition": "owner/repo of a manifest proposal."
@@ -5805,7 +5809,7 @@
         },
         "review": {
           "type": "object",
-          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
+          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, planned_claims ([{component_id, claim}]: claims that matched no file when proposed, each also a CLAIM_PLANNED warning), existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
         },
         "base_claims": {
           "type": "object",
@@ -11116,7 +11120,7 @@
           "type": "list<object>",
           "default": [],
           "definition": "The project's repo registry entries. Absent or empty means the project reads no repo through the registry, whatever its parent, its children or its single repo field hold.",
-          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, default_ref, tied_to_other_people, scan_run_id, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
+          "usage_guidance": "Entry fields: repo, read_class, write, merge_mark, default_ref, tied_to_other_people, scan_run_id, trains, note. Unknown fields are refused. A stored entry that no longer validates is dropped on read, so a damaged record fails closed."
         },
         "code_repos.repo": {
           "type": "string",
@@ -11155,6 +11159,11 @@
         "code_repos.scan_run_id": {
           "type": "string",
           "definition": "The run id of a clean scan of the repo: the repo's own secrets scan plus a check for names, addresses, phone numbers and e-mail addresses in tracked files. The report holds counts and paths, never values. Refused combination: read_class readable, tied_to_other_people true, no scan_run_id (400 SCAN_RUN_REQUIRED on PUT, 422 on seed)."
+        },
+        "code_repos.trains": {
+          "type": "boolean",
+          "default": false,
+          "definition": "ENC-TSK-V46 (BRD DOC-90586B972525 3.6 rules 5 and 6): true lets the desk build trains (several finished tasks in one pull request) on the repo. Absent or false is off. Refused for NX-2021-L/enceladus whatever the entry says (TRAINS_NEVER in code_repos.py), and off when write is false. Only io sets it, with his own signed-in PUT: a seed carrying it is refused and a repo_add card has no such field. A function with an older copy of the resolver drops an entry that holds a field it does not know, so io sets it on a plane only after every function of that plane carries this version."
         },
         "code_repos.note": {
           "type": "string",
@@ -11787,6 +11796,35 @@
         "COMPONENTS_TABLE": {
           "type": "string",
           "definition": "Environment variable of the tracker function: the component registry table. Its role may GetItem and BatchGetItem there, nothing else."
+        }
+      }
+    },
+    "tracker_mutation.train_actor": {
+      "description": "ENC-TSK-V49 (ENC-FTR-159, BRD DOC-90586B972525 section 3.3.3 and ruling A-4): the server's own actor on a task of a train, in tracker_mutation/train_actor.py. A train is several finished tasks on one server-built branch with one pull request. The rule reads the train record in CHECKOUT_TOKENS_TABLE itself and never takes the caller's word for what the train did.",
+      "fields": {
+        "actor": {
+          "type": "string",
+          "enum": [
+            "system:train"
+          ],
+          "definition": "Reserved write_source name. Accepted from the checkout service's direct invoke only (tracker_mutation.component_scope internal_caller), for the status and the worklog of a task; every other caller and every other write is refused. The write names train_id and conductor_session, and both end its history line. It replaces the holder's claim and needs no active checkout; every other gate stays, and the write holds only for the task revision that was judged. The checkout service holds the train's own claim meanwhile and has checked the conductor's seat."
+        },
+        "allowed_move": {
+          "type": "enum",
+          "enum": [
+            "committed>pr",
+            "pr>merged-main",
+            "pr>committed"
+          ],
+          "definition": "committed>pr: the train is open, carries the commit recorded on the task, and the evidence names its pull request. pr>merged-main: as before, and the train's one merge is recorded and named by evidence.merge_sha. pr>committed: the task rides this train and no later one, the train is not merged, the task is off it or the train is abandoned, and revert_reason is given. Evidence other than the keys of the move (pr_id, pr_url; pr_id, merged_at, merge_sha; revert_reason) is refused, and the stored merge_evidence comes from the train record. No deploy state, no close, no walk by the arc walker after it."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "TRAIN_ACTOR_REFUSED",
+            "TRAIN_READ_FAILED"
+          ],
+          "definition": "403 TRAIN_ACTOR_REFUSED: the message says which rule failed; nothing was written. 503 TRAIN_READ_FAILED: the train record could not be read; nothing was written, try again."
         }
       }
     },
@@ -13800,6 +13838,21 @@
       "version": "2026-12-31.07",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it."
+    },
+    {
+      "version": "2026-12-31.08",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it."
+    },
+    {
+      "version": "2026-12-31.09",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval."
+    },
+    {
+      "version": "2026-12-31.10",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V49 (ENC-FTR-159): new entity tracker_mutation.train_actor, the reserved actor system:train. It moves a task of a train to pr, to merged-main after the train's one merge, and back to committed when the task is off the train; it writes no deploy state and no close."
     }
   ]
 }

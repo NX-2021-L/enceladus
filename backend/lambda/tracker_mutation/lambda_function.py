@@ -119,6 +119,7 @@ except ImportError:  # repo checkout: the one source lives beside coordination_a
     import cookie_write_guard
 
 import component_scope  # ENC-TSK-U27-0B: components, the scope fields and the latch
+import train_actor  # ENC-TSK-V49: the server's own actor on a task of a train
 
 from transition_type_matrix import (
     MATRIX_VERSION,
@@ -2680,6 +2681,25 @@ def _is_checkout_service_writer(event: Optional[Dict]) -> bool:
     if (event or {}).get(component_scope.INTERNAL_CALLER_KEY) == component_scope.CHECKOUT_SERVICE_CALLER:
         return True
     return bool(CHECKOUT_SERVICE_KEY) and _is_checkout_service_request(event)
+
+
+def _train_actor_error(refused: Optional[Tuple[int, str, str]], record_id: str) -> Optional[Dict]:
+    if not refused:
+        return None
+    logger.warning("[TRAIN] refused record=%s: %s", record_id, refused[2])
+    return _error(refused[0], refused[2], code=refused[1], record_id=record_id, rule_citation="ENC-TSK-V49 / DOC-90586B972525 section 3.3.3")
+
+
+def _train_actor_name_refusal(body: Any, event: Optional[Dict], record_id: str, *, allowed: bool = False) -> Optional[Dict]:
+    """ENC-TSK-V49: the reserved train name is refused to every caller but the checkout service, and to that one on every
+    write but the two that ``allowed`` marks: a task's status and a task's worklog. train_actor.py decides those."""
+    if not train_actor.claims_to_be(body) or (allowed and (event or {}).get(component_scope.INTERNAL_CALLER_KEY) == component_scope.CHECKOUT_SERVICE_CALLER):
+        return None
+    return _train_actor_error((403, "TRAIN_ACTOR_REFUSED", f"'{train_actor.ACTOR}' is a reserved name. The checkout service alone uses it, and only for the status and the worklog of a task on a train."), record_id)
+
+
+def _train_read_error() -> Dict:
+    return _error(503, "The train record could not be read, so nothing was written. Try again.", code="TRAIN_READ_FAILED", retryable=True)
 
 
 def _scope_field_refusal(field: str) -> Dict:
@@ -6852,6 +6872,11 @@ def _handle_update_field(
     """
     # Detect PWA action vs MCP field update
     action = body.get("action")
+    _train_refused = _train_actor_name_refusal(
+        body, event, record_id, allowed=record_type == "task" and not action and body.get("field") == "status")
+    if _train_refused:
+        return _train_refused
+    by_train = train_actor.claims_to_be(body)
     if action:
         return _handle_pwa_action(project_id, record_type, record_id, body, action, claims)
 
@@ -7146,10 +7171,22 @@ def _handle_update_field(
             current=item_data,
         )
 
+    # --- ENC-TSK-V49: a task of a train, moved by the server. The rule reads the train record, and it stands in for the
+    # holder's claim below; every other gate stays. The write then holds only for the revision that was judged.
+    if by_train:
+        try:
+            _train_refused, body["transition_evidence"] = train_actor.judge_status(
+                ddb, CHECKOUT_TOKENS_TABLE, body, item_data, project_id, record_id)
+        except train_actor.TrainReadFailed:
+            return _train_read_error()
+        if _train_refused:
+            return _train_actor_error(_train_refused, record_id)
+        _if_match = str(_current_rev)
+
     # --- ENC-ISS-092: user-initiated transitions (Cognito-only, bypass checkout gate) ---
     # Must be checked BEFORE session-ownership enforcement and the ENC-FTR-037 gate so
     # human operators can transition tasks that are checked out by another agent.
-    if field == "status" and record_type == "task":
+    if field == "status" and record_type == "task" and not by_train:
         te_pre = body.get("transition_evidence") or {}
         if te_pre.get("user_initiated"):
             return _apply_user_initiated_advance(
@@ -7171,7 +7208,7 @@ def _handle_update_field(
             )
 
     # --- Session ownership enforcement ---
-    if field != "active_agent_session":
+    if field != "active_agent_session" and not by_train:
         ws = _normalize_write_source(body)
         current_session = item_data.get("active_agent_session", False)
         current_session_id = str(item_data.get("active_agent_session_id", "")).strip()
@@ -7311,7 +7348,7 @@ def _handle_update_field(
         if not isinstance(transition_evidence, dict):
             transition_evidence = {}
 
-        if record_type == "task" and current_status != new_lower:
+        if record_type == "task" and current_status != new_lower and not by_train:
             ws = _normalize_write_source(body)
             provider = str(ws.get("provider", "")).strip()
             current_session = bool(item_data.get("active_agent_session"))
@@ -7849,6 +7886,8 @@ def _handle_update_field(
     # --- Generic field update ---
     note_val = value if len(str(value)) <= 100 else str(value)[:100] + "..."
     note_text = f"Field '{field}' set to '{note_val}'{note_suffix}"
+    if by_train:
+        note_text += train_actor.suffix(body)
 
     # Enrich worklog with evidence details (ENC-FTR-022)
     transition_evidence = body.get("transition_evidence", {})
@@ -8093,7 +8132,8 @@ def _handle_update_field(
     # the Universal Arc-Walker to walk forward across the mechanical gates in the same invocation
     # (DOC-078C57FC1BE6 §6.1). Behind its own independent flag; wrapped so a walk failure NEVER
     # affects the agent's already-committed advance (the walk is a pure optimization on top of it).
-    if (record_type == "task" and field == "status" and not is_revert
+    # ENC-TSK-V49: not after a move by the train actor, which reaches no deploy state (ruling A-4).
+    if (record_type == "task" and field == "status" and not is_revert and not by_train
             and _arc_walker_enabled()):
         try:
             arc_walk = _arc_walk_after_advance(project_id, record_id, item_data, new_lower)
@@ -8404,6 +8444,10 @@ def _handle_log(
     description = body.get("description", "").strip()
     if not description:
         return _error(400, "Field 'description' is required.")
+    _train_refused = _train_actor_name_refusal(body, event, record_id, allowed=record_type == "task")
+    if _train_refused:
+        return _train_refused
+    by_train = train_actor.claims_to_be(body)
     _normalize_write_source(body)
 
     # ENC-ISS-441 / ENC-TSK-J93: SCI enforcement gate — agent-origin worklog
@@ -8434,7 +8478,15 @@ def _handle_log(
     current_session = item_data.get("active_agent_session", False)
     current_session_id = str(item_data.get("active_agent_session_id", "")).strip()
     provider = str(ws.get("provider", "")).strip()
-    if record_type == "task":
+    if by_train:  # ENC-TSK-V49: a line on a task of a train, also when no session holds the task any more
+        try:
+            _train_refused = train_actor.log_refusal(ddb, CHECKOUT_TOKENS_TABLE, body, project_id, record_id)
+        except train_actor.TrainReadFailed:
+            return _train_read_error()
+        if _train_refused:
+            return _train_actor_error(_train_refused, record_id)
+        description += train_actor.suffix(body)
+    elif record_type == "task":
         if not current_session or not current_session_id:
             return _error(
                 409,
@@ -12469,6 +12521,21 @@ def _lambda_handler_inner(event: Dict, context: Any) -> Dict:
         if _RE_ESCALATION.match(path):
             preflight = _hub_cors_override(event, preflight)
         return preflight
+
+    # --- ENC-TSK-V49: the reserved train name, on every route that writes. The two writes that may carry it (a task's status
+    # and worklog) are judged again in their handlers. ---
+    _raw = str(event.get("body") or "")
+    if method not in ("GET", "HEAD") and (train_actor.ACTOR in _raw.lower() or "\\" in _raw):  # a backslash: JSON can spell it in escapes
+        try:
+            _named = json.loads(_raw or "{}")
+        except (ValueError, TypeError):
+            _named = {}
+        _m_task, _m_sub = _RE_RECORD.match(path), _RE_RECORD_SUB.match(path)
+        _train_refused = _train_actor_name_refusal(_named if isinstance(_named, dict) else {}, event, path.rsplit("/", 1)[-1], allowed=bool(
+            (method == "PATCH" and _m_task and _m_task.group("type") == "task")
+            or (method == "POST" and _m_sub and _m_sub.group("type") == "task" and _m_sub.group("sub") == "log")))
+        if _train_refused:
+            return _train_refused
 
     # --- Route: GET /pending-updates ---
     if method == "GET" and _RE_PENDING_UPDATES.match(path):

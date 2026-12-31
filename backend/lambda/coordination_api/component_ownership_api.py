@@ -309,6 +309,7 @@ def judge(
     before_rows: List[Dict[str, Any]],
     *,
     registry: Optional[Mapping[str, Any]] = None,
+    planned: Optional[Mapping[str, List[str]]] = None,
 ) -> Judgement:
     """Run the validator on rows as a write would leave them.
 
@@ -344,6 +345,7 @@ def judge(
     problems, warnings = rules.validate_rows(
         live_after, live_before, manifests, documentation, registry,
         {repo: listing["files"] for repo, listing in files.items()},
+        planned,
     )
     return Judgement(problems, warnings, registry, manifests, changed, files)
 
@@ -736,6 +738,8 @@ def _build_review(
         "conflicts": [],
         "pending_conflicts": _pending_overlaps(proposal, standing),
         "warnings": judged.warnings,
+        "planned_claims": [{"component_id": w["component_id"], "claim": w["claim"]}
+                           for w in judged.warnings if w["code"] == "CLAIM_PLANNED"],
         "existence": "not_checked" if not_checked else "checked",
     }
     if not_checked:
@@ -772,21 +776,34 @@ def _named_for_caller(problems: Iterable[Mapping[str, Any]], ref: str, name: str
     return out
 
 
+def _planned(raw: Any, claims: List[str], registry: Mapping[str, Any], field_name: str) -> List[str]:
+    """The claims of a proposal that may match no file yet (ENC-TSK-U28-0T, ruled by io
+    2026-12-24). Each is also one of its ownership_claims."""
+    planned = canonical(read_claims(raw, field_name), registry)
+    unknown = [c for c in planned if c not in claims]
+    if unknown:
+        raise refuse("CLAIM_SYNTAX", f"'{unknown[0]}' is planned but is not one of the ownership_claims", field_name)
+    return planned
+
+
 def review_single(host: Any, item: Dict[str, Any], body: Mapping[str, Any]) -> Dict[str, Any]:
     """Judge a single proposal when it is made. Returns the attributes to add to it."""
     raw = read_claims(body.get("ownership_claims"))
     registry = known_repos(host) if raw else {}
     claims = canonical(raw, registry)
+    planned = _planned(body.get("planned_claims"), claims, registry, "planned_claims")
     ref = item["component_id"]
     candidate = {k: v for k, v in item.items() if k not in ("record_kind", "lifecycle_status")}
     candidate["ownership_claims"] = claims
-    judged = judge(host, [candidate], [], registry=registry or None)
+    judged = judge(host, [candidate], [], registry=registry or None, planned={ref: planned})
     refusing, pending = rules.split_proposal_problems(judged.problems, [ref])
     name = _text(item.get("suggested_component_id")) or _text(item.get("component_name")) or ref
     if refusing:
         raise refuse_problems(_named_for_caller(refusing, ref, name))
     judged.warnings = _named_for_caller(judged.warnings, ref, name)
     added: Dict[str, Any] = {"proposal_type": "component", "ownership_claims": claims}
+    if planned:
+        added["planned_claims"] = planned
     proposal = {**item, **added}
     review, base = _build_review(host, proposal, judged, host._scan_component_registry_claims() if claims else [])
     review["conflicts"] = _conflicts_from(pending, _display_ids(proposal))
@@ -815,15 +832,19 @@ def _manifest_change(host: Any, raw: Any, index: int, project_id: str) -> Dict[s
         raise Refused(400, f"{where}.component_id is required and must match ^comp-[a-z0-9][a-z0-9-]*$",
                       field=f"{where}.component_id")
     claims = read_claims(raw.get("ownership_claims"), f"{where}.ownership_claims")
+    planned = read_claims(raw.get("planned_claims"), f"{where}.planned_claims")
     if action == "set_claims":
         if "ownership_claims" not in raw:
             raise Refused(400, f"{where}.ownership_claims is required", field=f"{where}.ownership_claims")
         if raw.get("required_checks") is not None:  # ENC-TSK-U84: refused, never dropped
             raise Refused(400, f"{where}.required_checks is not accepted on set_claims, which changes claims only",
                           field=f"{where}.required_checks")
-        return {"action": action, "component_id": cid, "ownership_claims": claims}
+        return {"action": action, "component_id": cid, "ownership_claims": claims,
+                **({"planned_claims": planned} if planned else {})}
 
     change: Dict[str, Any] = {"action": action, "component_id": cid, "ownership_claims": claims}
+    if planned:
+        change["planned_claims"] = planned
     change["display_name"] = _text(raw.get("display_name") or raw.get("component_name"))
     change["project_id"] = _text(raw.get("project_id")) or project_id
     requested = _text(raw.get("requested_minimum_transition_type")
@@ -883,10 +904,13 @@ def _manifest_rows(
     after_rows: List[Dict[str, Any]] = []
     before_rows: List[Dict[str, Any]] = []
     creates: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    for change in changes:
+    for index, change in enumerate(changes):
         cid = change["component_id"]
         claims = canonical(change["ownership_claims"], registry)
         change["ownership_claims"] = claims
+        if change.get("planned_claims"):
+            change["planned_claims"] = _planned(
+                change["planned_claims"], claims, registry, f"changes[{index}].planned_claims")
         current = by_id.get(cid)
         if change["action"] == "set_claims":
             if current is None or _is_proposal(current) or not _holds(current):
@@ -939,6 +963,10 @@ def _manifest_rows(
     return after_rows, before_rows, standing
 
 
+def _planned_by_id(changes: Iterable[Mapping[str, Any]]) -> Dict[str, List[str]]:
+    return {c["component_id"]: c.get("planned_claims") or [] for c in changes}
+
+
 def build_manifest_proposal(
     host: Any, body: Mapping[str, Any], proposal_ref: str, proposing_session: str, now: str
 ) -> Dict[str, Any]:
@@ -956,7 +984,7 @@ def build_manifest_proposal(
     repo = entry.get("repo") or repo
     changes = _manifest_changes(host, repo, body.get("changes"), project_id)
     after_rows, before_rows, standing = _manifest_rows(host, repo, changes, registry)
-    judged = judge(host, after_rows, before_rows, registry=registry)
+    judged = judge(host, after_rows, before_rows, registry=registry, planned=_planned_by_id(changes))
     refusing, pending = rules.split_proposal_problems(judged.problems, [c["component_id"] for c in changes])
     if refusing:
         raise refuse_problems(refusing)
@@ -1000,7 +1028,7 @@ def approve_manifest(
         registry = known_repos(host)
         changes = _manifest_changes(host, repo, proposal.get("changes"), _text(proposal.get("project_id")))
         after_rows, before_rows, _standing = _manifest_rows(host, repo, changes, registry)
-        judged = judge(host, after_rows, before_rows, registry=registry).check()
+        judged = judge(host, after_rows, before_rows, registry=registry, planned=_planned_by_id(changes)).check()
         before_by_id = {r["component_id"]: r for r in before_rows}
         items: List[Dict[str, Any]] = []
         tags: List[str] = []
@@ -1111,7 +1139,8 @@ def approve_single(
         if raw:
             row["ownership_claims"] = canonical(raw, registry)
             row.update(_claim_stamps(actor, now))
-        judged = judge(host, [row], [], registry=registry or None).check()
+        judged = judge(host, [row], [], registry=registry or None,
+                       planned={cid: proposal.get("planned_claims") or []}).check()
         conflict = host._validate_component_registry_claims(
             component_id=cid,
             component_address=_text(row.get("component_address")),
@@ -1146,6 +1175,8 @@ def proposal_fields(item: Mapping[str, Any]) -> Dict[str, Any]:
         out["changes"] = item.get("changes") or []
     else:
         out["ownership_claims"] = item.get("ownership_claims") or []
+        if item.get("planned_claims"):
+            out["planned_claims"] = item["planned_claims"]
     return out
 
 
