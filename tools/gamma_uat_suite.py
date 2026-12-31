@@ -18,6 +18,10 @@ Usage:
   python3 tools/gamma_uat_suite.py --environment production --full-stack \
     --pre-deploy-snapshot /tmp/pre-deploy-snapshot-20260411T093000Z.json
 
+On gamma, checks listed in gamma_expected_differences.json are reported as
+"expected_difference" or "not_applicable" and do not count as failures
+(ENC-TSK-V39-0D).
+
 Exit codes:
   0 = all checks passed
   1 = one or more checks failed
@@ -36,6 +40,9 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gamma_expectations  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = REPO_ROOT / "infrastructure" / "lambda_workflow_manifest.json"
@@ -62,9 +69,10 @@ REGION = "us-west-2"
 @dataclass
 class CheckResult:
     name: str
-    status: str  # "pass", "fail", "skip"
+    status: str  # "pass", "fail", "skip", "expected_difference", "not_applicable"
     duration_ms: int = 0
     details: str = ""
+    check_id: str = ""  # key in gamma_expected_differences.json
 
 
 @dataclass
@@ -364,6 +372,31 @@ def check_snapshot_comparison(functions: List[str], snapshot_path: str) -> Check
     return CheckResult("Snapshot comparison", "pass", elapsed, "No unexpected changes from snapshot")
 
 
+def check_changelog_entries(env: str) -> CheckResult:
+    """Gamma only: does the deployment table behind the changelog hold anything?"""
+    start = time.monotonic()
+    table = f"devops-deployment-manager{ENV_CONFIG[env]['suffix']}"
+    result = _aws_cli(["dynamodb", "scan", "--table-name", table, "--select", "COUNT"])
+    elapsed = int((time.monotonic() - start) * 1000)
+
+    if "_error" in result:
+        return CheckResult("Changelog entries", "skip", elapsed,
+                           f"cannot read {table}: {result['_error']}", "changelog-entries")
+    count = result.get("Count", 0)
+    status = "pass" if count else "fail"
+    return CheckResult("Changelog entries", status, elapsed, f"{count} items in {table}", "changelog-entries")
+
+
+def apply_gamma_expectations(result: CheckResult, env: str, listed: dict) -> CheckResult:
+    status = gamma_expectations.classify(result.check_id, env, result.status, listed)
+    if status != result.status:
+        entry = gamma_expectations.entry_for(result.check_id, listed)
+        result.status = status
+        result.details = (f"{result.details}; contract {listed['contract_document_id']} "
+                          f"item {entry['contract_item']}: {entry['reason']}")
+    return result
+
+
 # --- Main orchestrator ---
 
 def run_suite(env: str, manifest: dict, function_name: Optional[str] = None,
@@ -398,6 +431,16 @@ def run_suite(env: str, manifest: dict, function_name: Optional[str] = None,
             ("Graph index health", lambda: check_graph_health(env)),
         ])
 
+    listed = gamma_expectations.load() if env == "gamma" else None
+    if listed and (full_stack or not function_name):
+        checks.append(("Changelog entries", lambda: check_changelog_entries(env)))
+        for entry in listed["checks"]:
+            if entry["result"] != "not_applicable":
+                continue
+            checks.append((entry["title"], lambda e=entry: CheckResult(
+                e["title"], "not_applicable", 0,
+                f"contract item {e['contract_item']}: {e['reason']}", e["id"])))
+
     # Snapshot comparison
     if snapshot_path:
         checks.append(("Snapshot comparison", lambda: check_snapshot_comparison(functions, snapshot_path)))
@@ -405,9 +448,13 @@ def run_suite(env: str, manifest: dict, function_name: Optional[str] = None,
     for name, check_fn in checks:
         print(f"[CHECK] {name}...", end=" ", flush=True)
         result = check_fn()
+        if listed:
+            result = apply_gamma_expectations(result, env, listed)
         report.checks.append(result)
 
-        icon = {"pass": "PASS", "fail": "FAIL", "skip": "SKIP"}[result.status]
+        icon = {"pass": "PASS", "fail": "FAIL", "skip": "SKIP",
+                "expected_difference": "EXPECTED DIFFERENCE",
+                "not_applicable": "NOT APPLICABLE"}[result.status]
         print(f"[{icon}] {result.details} ({result.duration_ms}ms)")
 
     # Summary
@@ -417,9 +464,15 @@ def run_suite(env: str, manifest: dict, function_name: Optional[str] = None,
     skipped = sum(1 for c in report.checks if c.status == "skip")
 
     report.summary = {"total": total, "passed": passed, "failed": failed, "skipped": skipped}
+    gamma_note = ""
+    if listed:
+        for key in ("expected_difference", "not_applicable"):
+            report.summary[key] = sum(1 for c in report.checks if c.status == key)
+        gamma_note = (f", {report.summary['expected_difference']} expected differences, "
+                      f"{report.summary['not_applicable']} not applicable")
 
     print(f"\n{'='*60}")
-    print(f"  RESULT: {passed}/{total} passed, {failed} failed, {skipped} skipped")
+    print(f"  RESULT: {passed}/{total} passed, {failed} failed, {skipped} skipped{gamma_note}")
     if failed > 0:
         print(f"  STATUS: FAILED")
     else:

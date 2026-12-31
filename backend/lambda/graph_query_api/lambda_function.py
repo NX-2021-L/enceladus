@@ -77,6 +77,11 @@ COORDINATION_INTERNAL_API_KEY_PREVIOUS = os.environ.get("COORDINATION_INTERNAL_A
 
 MAX_DEPTH = 5
 MAX_RESULTS = 100
+# ENC-TSK-V41-0A, function-backed engine only. A walk of this depth or more is marked heavy (the graph function bounds how many run at
+# once), and a neighbors walk with no edge_types filter is refused above UNFILTERED_MAX_DEPTH: it expands most of the graph and ends
+# at the engine's time limit after holding a query thread for 10 s.
+HEAVY_DEPTH = 3
+UNFILTERED_MAX_DEPTH = 3
 QUERY_TIMEOUT_SECONDS = 10
 
 VALID_SEARCH_TYPES = {"adjacency", "dedup_convergence", "hybrid", "keyword", "laplacian", "neighbors", "path", "sheaf_cohomology", "traversal"}
@@ -1009,7 +1014,8 @@ def _query_traversal(driver, project_id: str, params: Dict) -> Dict:
         _trav_params: Dict[str, Any] = {"record_id": record_id, "project_id": project_id}
         if _trav_limit is not None:
             _trav_params["limit"] = _trav_limit
-        ids = [r["nid"] for r in _trav_fe.query(cypher, _trav_params, read_only=True)]
+        with _trav_fe.heavy(depth >= HEAVY_DEPTH):
+            ids = [r["nid"] for r in _trav_fe.query(cypher, _trav_params, read_only=True)]
         nodes, truncated_by = _nodes_within_budget(ids, _LazyNodes(_trav_fe, ids))
         if _trav_limit is not None and len(ids) >= _trav_limit:
             truncated_by = truncated_by or "limit"
@@ -1127,7 +1133,10 @@ def _query_neighbors(driver, project_id: str, params: Dict) -> Dict:
     seen_ids: set = set()
     seen_edges: set = set()
     _nb_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+    if _nb_fe is not None and not edge_types_param and depth > UNFILTERED_MAX_DEPTH:
+        return {"error": f"depth above {UNFILTERED_MAX_DEPTH} needs an edge_types filter for neighbors search"}
     with (_nb_fe.omitting(*_NODE_READ_OMIT) if _nb_fe is not None else contextlib.nullcontext()), \
+            (_nb_fe.heavy(depth >= HEAVY_DEPTH) if _nb_fe is not None else contextlib.nullcontext()), \
             _graph_repo.as_repository(driver).session() as session:
         # ENC-TSK-T87-1Z: one row past the cap is read (the statement text is unchanged, only the parameter) so a cut is known, not guessed
         _rows = list(session.run(cypher, record_id=record_id, project_id=project_id, limit=MAX_RESULTS + 1))
@@ -4307,7 +4316,9 @@ def _query_sheaf_cohomology(driver, project_id: str, params: Dict) -> Dict:
     embedding_dims: List[int] = []
     _sheaf_edges_cut = False
     with _graph_repo.as_repository(driver).session() as session:
-        _node_rows = list(session.run(node_cypher, **node_params))
+        _sheaf_fe = _graph_repo.function_engine_of(_graph_repo.as_repository(driver))
+        with (_sheaf_fe.heavy() if _sheaf_fe is not None and vertex_set_query else contextlib.nullcontext()):
+            _node_rows = list(session.run(node_cypher, **node_params))     # ENC-TSK-V41-0A: the anchored walk is *1..3
         _sheaf_nodes_cut = len(_node_rows) > MAX_RESULTS
         for rec in _node_rows[:MAX_RESULTS]:
             rid = rec.get("record_id")
@@ -4651,6 +4662,11 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
                            "the same request will fail again.")
+    except _graph_repo.GraphHeavyBusy as exc:
+        # ENC-TSK-V41-0A: the deep-query limit, not a fault. Nothing ran.
+        logger.warning("[WARNING] Heavy graph query refused: search_type=%s project_id=%s", search_type, project_id)
+        return _error(503, "Too many deep graph queries are running. Repeat the request, or use a smaller depth.",
+                      code="GRAPH_BUSY", retryable=True, search_type=search_type, cause=type(exc).__name__)
     except _graph_repo.GraphEngineBusy as exc:
         # ENC-TSK-T87-1S: the engine's queue of pending queries is full. Never a short 200: the request can be repeated.
         logger.warning("[WARNING] Graph engine busy: search_type=%s project_id=%s: %s", search_type, project_id, str(exc)[:200])

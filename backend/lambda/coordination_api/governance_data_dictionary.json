@@ -4227,7 +4227,7 @@
         },
         "depth": {
           "type": "integer",
-          "definition": "Maximum traversal depth for traversal, neighbors, and path search types.",
+          "definition": "Maximum traversal depth for traversal, neighbors, and path search types. On the function-backed engine, neighbors without edge_types accepts at most 3 (400 above), and depth 3 or more is bounded in concurrency (ENC-TSK-V41-0A).",
           "constraints": {
             "min": 1,
             "max": 5,
@@ -4240,7 +4240,7 @@
         },
         "error_envelope": {
           "type": "object",
-          "definition": "Error response: {error: string, error_code: string}. HTTP 400 for invalid params (depth > 5), 401 for auth failure, 503 when AuraDB unavailable."
+          "definition": "Error response: {error: string, error_code: string}. HTTP 400 for invalid params (depth > 5), 401 for auth failure, 503 when AuraDB unavailable. 503 code GRAPH_BUSY retryable when the engine's queue is full or too many deep queries are running."
         },
         "from_record_id": {
           "type": "string",
@@ -13713,6 +13713,11 @@
       "version": "2026-12-30.98",
       "date": "2026-12-30",
       "summary": "ENC-TSK-V39-0B (ENC-PLN-117): the gamma connector's connection_health answer carries data_profile (plane, seed date, baseline version, declared record counts, the gamma brief and contract document ids). The production answer is unchanged."
+    },
+    {
+      "version": "2026-12-30.96",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-V41-0A (ENC-PLN-117 W3): graph search on the function-backed engine limits deep queries. neighbors and traversal of depth 3 or more, and the anchored sheaf walk, are marked heavy; the graph function runs one heavy query at a time, lets three more wait up to 4 s and refuses the rest, which graph_query_api answers as 503 GRAPH_BUSY retryable. neighbors without edge_types above depth 3 is refused with 400. Neo4j path unchanged."
     }
   ]
 }

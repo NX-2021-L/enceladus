@@ -141,6 +141,8 @@ Resources:
       #                  isolation, NO rollback: a failed statement does not undo or stop the others. Reply {"results": [{header, rows, counters}
       #                  | {"error": text}, ...], "failed_index": <first failed index or null>}; the function does not raise for a failed statement.
       #   evidence, memory as before.
+      # query with "heavy": true (ENC-TSK-V41-0A): at most one heavy query runs at a time, a few more wait up to 4 s, the rest get
+      # {"error": "heavy_query_busy"} without reaching the engine. A query without the field is never held back.
       # A query the engine refuses at admission ("Max pending queries exceeded") has not run and is sent again for up to 5 s; a transaction
       # list is never sent twice. [GRAPH-OP] "retries" counts the repeats; "engine_ms" is the time inside query and transaction calls to the
       # engine (send, wait, the wire reply read), so ms minus it is the function's own work on the reply plus any retry waits (ENC-TSK-T87-1R).
@@ -174,6 +176,7 @@ Resources:
           _COMMANDS = ("probe", "statement-run", "export-load", "ensure-vector-indexes", "empty-graph", "ensure-indexes", "compare-graphs", "repair-from-export", "read-compare")
           _COUNTERS = ("nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted", "properties_set")
           _QUEUE_FULL = "Max pending queries exceeded"  # the engine's refusal at admission, exact text
+          _HEAVY_SLOTS, _HEAVY_WAITERS, _HEAVY_WAIT_S, _HEAVY_TTL_MS = 1, 3, 4.0, 20000  # ENC-TSK-V41-0A
 
 
           def _db():
@@ -290,6 +293,44 @@ Resources:
               return out
 
 
+          def _claim(conn, name, count, ttl_ms, token):
+              for i in range(count):
+                  key = "%s:%d" % (name, i)
+                  if conn.set(key, token, nx=True, px=ttl_ms):
+                      return key
+              return None
+
+
+          def _release(conn, key, token):
+              held = conn.get(key)
+              if held in (token, token.encode()):  # never another holder's key (ours may have expired)
+                  conn.delete(key)
+
+
+          def _heavy(conn, run):
+              # ENC-TSK-V41-0A. One heavy query at a time, so one of the engine's two threads stays free for cheap reads. A few callers
+              # may wait; the rest are refused at once, so waiting does not pile up invocations. Keys expire if a holder dies.
+              token = "%032x" % random.getrandbits(128)
+              slot = _claim(conn, "graph-gate:heavy", _HEAVY_SLOTS, _HEAVY_TTL_MS, token)
+              if slot is None:
+                  place = _claim(conn, "graph-gate:wait", _HEAVY_WAITERS, _HEAVY_TTL_MS, token)
+                  if place is None:
+                      return None
+                  try:
+                      until = time.time() + _HEAVY_WAIT_S
+                      while slot is None and time.time() < until:
+                          time.sleep(0.1)
+                          slot = _claim(conn, "graph-gate:heavy", _HEAVY_SLOTS, _HEAVY_TTL_MS, token)
+                  finally:
+                      _release(conn, place, token)
+                  if slot is None:
+                      return None
+              try:
+                  return run()
+              finally:
+                  _release(conn, slot, token)
+
+
           def _transaction(db, graph_name, statements, t0, retries):
               # One MULTI/EXEC with the engine's own order and isolation. The engine does not roll a failed list back: statements before and after a
               # failed one are kept. Every statement runs; each answer is its rows and counters, or its error text; failed_index names the first failure.
@@ -364,7 +405,12 @@ Resources:
                       omit = _omit(event)
                       g = _retrying(db.select_graph(event["graph"]), t0, retries)
                       run = g.ro_query if event.get("read_only") else g.query
-                      out = _result(run(event["cypher"], event.get("params") or {}), omit)
+                      def one():
+                          return _result(run(event["cypher"], event.get("params") or {}), omit)
+
+                      out = _heavy(db.connection, one) if event.get("heavy") else one()
+                      if out is None:
+                          out = {"error": "heavy_query_busy"}
                   elif op == "transaction":
                       out = _transaction(db, event["graph"], _statements(event.get("statements")), t0, retries)
                   else:
