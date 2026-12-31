@@ -264,7 +264,8 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "REPO_NOT_WRITABLE": (
         _R8,
         "io",
-        "The registry entry for this repo does not carry the desk's write flag. Report it; only io sets the flag.",
+        "The registry entry for this repo does not carry the desk's write flag. Only io turns it on. Report it; when he wants "
+        "it, file escalation.request with mutation_type repo_add and payload {repo, grant_write: true} against your task.",
     ),
     "REPO_NOT_REGISTERED": (
         "Repo registry (BRD 5.2): a repo no project lists is unclassified and fails closed.",
@@ -402,8 +403,9 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "CLAIM_CHECK_UNAVAILABLE": (_R9, "platform", "The session claim could not be checked, so nothing was done. Call again once; if it repeats, report it."),
     "REGISTRY_UNAVAILABLE": (_R9, "platform", "A registry the verb needs could not be read, so nothing was done. Call again once; if it repeats, report it and say which registry."),
     "TRACKER_UNAVAILABLE": (_R9, "platform", "The task could not be read, so nothing was done. Call again once; if it repeats, report it."),
-    # ENC-TSK-V53: a task that is in a train's queue or on a train, and the pull request of a train.
+    # ENC-TSK-V50: the pull request of a train.
     "TRAIN_PR_USE_TRAIN_VERB": (_TRAIN, "caller", "Read github.train.status: it names the conductor, who uses github.train.merge or github.train.drop."),
+    # ENC-TSK-V53: a task that is in a train's queue or on a train.
     "TASK_ON_TRAIN": (_TRAIN, "caller", "Wait until the train merges, or ask its conductor (github.train.status names the session) to drop this lane."),
     "ALREADY_BOARDED": (_TRAIN, "caller", "Read github.train.status. To ship the task another way, take it out first with github.train.leave."),
     "TRAIN_STATE_UNAVAILABLE": (_R9, "platform", "The train record could not be read or written. Send the same call again in a moment; if it fails again, report it."),
