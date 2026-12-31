@@ -403,6 +403,8 @@ def without_scope(answers):
     out = []
     for status, body in json.loads(json.dumps(answers)):
         body.pop("scope", None)
+        if "valid" in body:  # ENC-TSK-V51 adds two fields to the gate's answer; older gates do not read them
+            body.pop("commit_sha", None), body.pop("in_head", None)
         for stamp in ("checked_out_at", "created_at"):  # the moment of the call, different in every run
             body.pop(stamp, None)
         if isinstance(body.get("task"), dict):
@@ -544,7 +546,7 @@ def test_a_slow_request_leaves_the_handler_its_time(world, monkeypatch):
             assert not [c for c in w.calls[calls:] if "/compare/" in c["path"]]
 
 
-HOOKS = ["checkout_before", "checkout_after", "latch_refusal", "judge_advance", "settle_advance", "close_refusal",
+HOOKS = ["commit_in_head", "checkout_before", "checkout_after", "latch_refusal", "judge_advance", "settle_advance", "close_refusal",
          "validate_commit_complete", "commit_refusal"]
 
 
@@ -571,7 +573,7 @@ def test_a_crash_inside_any_hook_is_one_log_line(world, monkeypatch, caplog, hoo
 def test_every_hook_is_called_through_the_one_wrapper():
     source = open(os.path.join(HERE, "lambda_function.py")).read()
     called = re.findall(r'_scope_call\(\s*"([a-z_]+)"', source)
-    assert sorted(set(called)) == sorted(HOOKS)
+    assert sorted(set(called)) == sorted([*HOOKS, "train_head_refusal"])  # that one: test_desk_train_t66_v51.py, no single task's journey has it
     outside = [ln for ln in source.splitlines() if "_scope_gate." in ln]
     assert all("Deps" in ln or "ScopeUnavailable" in ln for ln in outside), outside
     for name in ("desk_commit.py", "desk_writes.py", "desk_runs.py"):

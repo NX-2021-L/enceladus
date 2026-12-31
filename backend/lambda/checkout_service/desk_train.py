@@ -243,6 +243,8 @@ class Deps:
     move: Optional[Callable[[Mapping[str, Any], Mapping[str, Any], str, Mapping[str, Any]], Tuple[int, Any]]] = None
     #: The same actor's worklog line: (train, lane, text) -> (status, body).
     note: Optional[Callable[[Mapping[str, Any], Mapping[str, Any], str], Tuple[int, Any]]] = None
+    #: scope_gate.train_head_refusal: the scope check's refusal of a whole train before it merges, or None (ENC-TSK-V51).
+    scope_head: Optional[Callable[[Mapping[str, Any]], Optional[Dict[str, Any]]]] = None
     now: Callable[[], float] = time.time
     clock: Callable[[], float] = time.monotonic
 
@@ -575,11 +577,31 @@ def boarded_refusal(deps: Deps, task_id: str) -> Optional[Dict[str, Any]]:
     return {"status": err.status, "code": err.code, "message": err.message, "details": err.details}
 
 
+def train_context(deps: Deps, task_id: str, repo: str, *, head: str = "", pr_number: int = 0) -> Optional[Dict[str, Any]]:
+    """The train that carries this task at this head or in this pull request, for the scope check: its base, its head and the
+    commit of each lane (ENC-TSK-V51, BRD 3.5.3). None for every other head and pull request."""
+    _, item = _read(deps, task_key(task_id))
+    train_id = (item or {}).get("train_id") or (item or {}).get("last_train_id")
+    train = _read(deps, train_key(str(train_id)))[1] if train_id else None
+    if not train or train["repo"].lower() != repo.lower() or not train.get("head_sha"):
+        return None
+    if (head and head.lower() != train["head_sha"]) or (pr_number and pr_number != train["pr_number"]) or not (head or pr_number):
+        return None
+    return scope_view(train) if any(lane["task_id"] == task_id for lane in in_train(train)) else None
+
+
 def owns_branch(deps: Deps, repo: str, branch: str) -> bool:
     """Whether a branch named like a train's is one: the desk gave out its number for that repository and base."""
     base, _, number = branch[len(BRANCH_PREFIX):].rpartition("-")
     _, yard = _read(deps, yard_key(repo, base))
     return bool(yard) and int(number) <= int(yard["last_number"])
+
+
+def scope_view(train: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "train_id": train["train_id"], "repo": train["repo"], "base_sha": train["base_sha"], "head_sha": train["head_sha"],
+        "lanes": [{k: lane[k] for k in ("task_id", "project_id", "commit_sha")} for lane in in_train(train)],
+    }
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1905,6 +1927,9 @@ def _check_before_merge(ride: Ride, pull: Mapping[str, Any]) -> None:
     workflows = _dw._workflow_files(deps.desk, _RepoOnly(doc["repo"]), number)
     if workflows:
         raise refuse("WORKFLOW_LANE_NOT_ALLOWED", f"The train changes {', '.join(workflows[:5])}; a workflow file never merges with a train.", workflow_files=workflows[:20], next_step="Drop the lane that changes it with github.train.drop.")
+    refused = deps.scope_head(scope_view(doc)) if deps.scope_head else None
+    if refused:
+        raise _dw.DeskWriteError(refused["status"], refused["code"], f"{refused['message']} Nothing was merged. Drop the lane that brings the path with github.train.drop", **{**refused["details"], "owner": CONDUCTOR})
     for lane in in_train(doc):
         status, task = deps.desk.get_task(lane["project_id"], lane["task_id"])
         if status != 200:
