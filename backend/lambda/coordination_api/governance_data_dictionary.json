@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.08",
-  "updated_at": "2026-12-31T08:55:00Z",
-  "last_change_summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it.",
+  "version": "2026-12-31.09",
+  "updated_at": "2026-12-31T09:09:00Z",
+  "last_change_summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval.",
   "owners": [
     "enceladus-platform"
   ],
@@ -5795,6 +5795,10 @@
           "type": "array",
           "definition": "Claims a proposal of type component asks for. Judged when proposed; an overlap with a standing component is stored in review.conflicts and refuses at approval."
         },
+        "planned_claims": {
+          "type": "array",
+          "definition": "ENC-TSK-U28-0T. Those of the ownership_claims that may match no file yet, for code still to be written; in a manifest proposal a field of each change. A claim that is not one of the ownership_claims is refused (CLAIM_SYNTAX). It counts from approval and is kept on the proposal only."
+        },
         "repo": {
           "type": "string",
           "definition": "owner/repo of a manifest proposal."
@@ -5805,7 +5809,7 @@
         },
         "review": {
           "type": "object",
-          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
+          "definition": "Computed by the server when proposed: commit, commits, manifest_hash, repos, files_total, newly_owned_count, newly_owned [{component_id, count, sample}], released_count, unowned_after, claims_before (manifest proposals: the claims each changed component holds now), conflicts, pending_conflicts (overlaps with other pending proposals), warnings, planned_claims ([{component_id, claim}]: claims that matched no file when proposed, each also a CLAIM_PLANNED warning), existence (checked | not_checked) and existence_reason. conflicts, pending_conflicts and claims_before are read again while the proposal is pending. null on a proposal made before S1."
         },
         "base_claims": {
           "type": "object",
@@ -13810,6 +13814,11 @@
       "version": "2026-12-31.08",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V46 (ENC-FTR-159, BRD DOC-90586B972525 3.6): a repo registry entry may carry trains (boolean, absent means off), the switch for several tasks in one pull request. Only io's own signed-in PUT sets it; the seed refuses it, a repo_add card has no such field, and NX-2021-L/enceladus refuses trains whatever its entry says. No entry carries it."
+    },
+    {
+      "version": "2026-12-31.09",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval."
     }
   ]
 }

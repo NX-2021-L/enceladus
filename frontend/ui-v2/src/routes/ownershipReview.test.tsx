@@ -71,6 +71,38 @@ describe('review screen', () => {
     expect(buttons('Reject')[0]!.disabled).toBe(false)
   })
 
+  it('marks a planned claim before the decision, folded and open, and only that one (ENC-TSK-U28-0T)', async () => {
+    const [create, set] = MANIFEST.changes
+    const planned = `${REPO}:new/**`
+    const proposal = {
+      ...MANIFEST,
+      changes: [{ ...create, ownership_claims: [`${REPO}:tools/*`, planned], planned_claims: [planned] }, set],
+      review: { ...MANIFEST.review, planned_claims: [{ component_id: 'comp-new', claim: planned }],
+        warnings: [{ code: 'CLAIM_PLANNED', message: `'${planned}' is planned: it matches no file yet` }] },
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal })))
+    await review()
+    expect(host!.textContent).toContain('is planned: it matches no file yet')
+    const [first, second] = [...host!.querySelectorAll('details')]
+    expect(first!.textContent).toContain('2 claims · 1 planned')
+    expect(second!.textContent).not.toContain('planned')
+    await act(async () => { first!.open = true; first!.dispatchEvent(new Event('toggle')) })
+    await settle()
+    expect([...first!.querySelectorAll('li')].map((l) => l.textContent)).toEqual([`${REPO}:tools/*`, `${planned} Planned, no file yet`])
+  })
+
+  it('marks a planned claim of a single proposal on the review page and in the list (ENC-TSK-U28-0T)', async () => {
+    const planned = `${REPO}:a/**`
+    const single = { ...CONFLICTED, planned_claims: [planned], review: { newly_owned_count: 0, conflicts: [], existence: 'checked',
+      planned_claims: [{ component_id: 'comp-widget', claim: planned }] } }
+    vi.stubGlobal('fetch', vi.fn(async () => json({ success: true, proposal: single, proposals: [single] })))
+    await review()
+    expect(host!.textContent).toContain(`${planned} Planned, no file yet`)
+    await act(async () => root?.unmount()); host?.remove()
+    await mount(() => <RequiresIoQueue />, '/', '/')
+    expect(host!.textContent).toContain('1 planned claim, no file yet')
+  })
+
   it('shows a repository manifest as one decision, folded, with files on demand and paged', async () => {
     const f = vi.fn(async (url: string) => {
       if (!url.includes('kind=ownership')) return json({ success: true, proposal: MANIFEST })

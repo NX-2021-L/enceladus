@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import { Alert, Button } from '../design-system'
 import { listProposalFiles, type ClaimConflict, type ComponentProposal, type ProposalChange, type ProposalFilesPage } from '../api/components'
-import { claimDiff, conflictsOf, filesRead, isManifest, newlyOwnedFor, plural, uncheckedReason, warningTexts } from './ownershipRules'
+import { claimDiff, conflictsOf, filesRead, isManifest, newlyOwnedFor, plannedOf, plural, uncheckedReason, warningTexts } from './ownershipRules'
 import { RecordId } from '../components/RecordId'
 import { TextWithIds } from '../components/TextWithIds'
 
@@ -84,9 +84,13 @@ function FileList({ proposalRef, componentId, count }: { proposalRef: string; co
   )
 }
 
-function Claims({ claims, label = 'Claims' }: { claims: string[]; label?: string }) {
+function Claims({ claims, planned, label = 'Claims' }: { claims: string[]; planned: string[]; label?: string }) {
   if (claims.length === 0) return <p className="ev2-queue__sug">No claims.</p>
-  return <ul className="ev2-own__paths" aria-label={label}>{claims.map((c) => <li key={c}>{c}</li>)}</ul>
+  return (
+    <ul className="ev2-own__paths" aria-label={label}>
+      {claims.map((c) => <li key={c}>{c}{planned.includes(c) && <strong className="ev2-own__planned"> Planned, no file yet</strong>}</li>)}
+    </ul>
+  )
 }
 
 /** The list is shown, not edited: approval stores what the proposal holds (ENC-TSK-U84). */
@@ -96,14 +100,14 @@ function RequiredChecks({ checks }: { checks: string[] }) {
 }
 
 /** Lost first, then gained, then kept, each named in words. */
-function ClaimChanges({ diff }: { diff: ReturnType<typeof claimDiff> }) {
+function ClaimChanges({ diff, planned }: { diff: ReturnType<typeof claimDiff>; planned: string[] }) {
   const groups = [['Loses', diff.lost], ['Gains', diff.gained], ['Keeps', diff.kept]] as const
   return (
     <>
       {groups.filter(([, list]) => list.length > 0).map(([word, list]) => (
         <div key={word} className={word === 'Loses' ? 'ev2-own__lost' : undefined}>
           <h3 className="ev2-own__h3">{word} {plural(list.length, 'claim')}</h3>
-          <Claims claims={list} label={`${word} claims`} />
+          <Claims claims={list} planned={planned} label={`${word} claims`} />
         </div>
       ))}
     </>
@@ -137,6 +141,7 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
   const replaces = change.action !== 'create'
   const before = replaces ? p.review?.claims_before?.[change.component_id] : undefined
   const diff = before ? claimDiff(before, claims) : undefined
+  const planned = plannedOf(p.review, change.component_id)
   const [opened, setOpened] = useState(false)
   return (
     <details className="ev2-own__change" onToggle={(e) => { if (e.currentTarget.open) setOpened(true) }}>
@@ -144,6 +149,7 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
         <RecordId id={change.component_id} className="ev2-reg__id" nested />
         <span className="ev2-queue__sug">
           {diff ? `${plural(diff.lost.length, 'claim')} lost · ${diff.gained.length} gained` : plural(claims.length, 'claim')}
+          {planned.length === 0 ? '' : ` · ${planned.length} planned`}
           {files === undefined ? '' : ` · ${plural(files, 'newly owned file')}`}
         </span>
         {replaces && claims.length === 0 && <strong className="ev2-own__none">Left with no claims</strong>}
@@ -152,7 +158,7 @@ function ChangeItem({ p, change }: { p: ComponentProposal; change: ProposalChang
         <div className="ev2-own__changebody">
           {change.display_name && <p>{change.display_name}</p>}
           {replaces && !before && <p className="ev2-queue__sug">The current claims were not sent, so what is lost cannot be shown.</p>}
-          {diff ? <ClaimChanges diff={diff} /> : <Claims claims={claims} />}
+          {diff ? <ClaimChanges diff={diff} planned={planned} /> : <Claims claims={claims} planned={planned} />}
           {change.required_checks?.length ? <><h3 className="ev2-own__h3">Required checks</h3><RequiredChecks checks={change.required_checks} /></> : null}
           {files !== undefined && <FileList proposalRef={p.component_id} componentId={change.component_id} count={files} />}
         </div>
@@ -169,7 +175,7 @@ export function OwnershipSummary({ p }: { p: ComponentProposal }) {
     return (
       <section className="ev2-reg__section" aria-label="Ownership">
         <h2 className="ev2-reg__h2">Claims</h2>
-        <Claims claims={p.ownership_claims ?? []} />
+        <Claims claims={p.ownership_claims ?? []} planned={plannedOf(r)} />
         <FilesReadNote read={read} />
         {counted && <Counts items={[['Newly owned files', counted.newly_owned_count], ['Released files', counted.released_count]]} />}
         {counted && <FileList proposalRef={p.component_id} count={counted.newly_owned_count ?? 0} />}

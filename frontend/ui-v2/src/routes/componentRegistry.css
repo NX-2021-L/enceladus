@@ -87,6 +87,7 @@
 .ev2-own__review{display:inline-flex;align-items:center;min-height:44px;color:var(--accent)}
 .ev2-own__h3{margin:8px 0 4px;font-size:var(--text-row)}
 .ev2-own__lost{border-left:3px solid var(--danger);padding-left:8px}
+.ev2-own__planned{color:var(--warning-text);font-family:var(--font-body);font-weight:600}
 .ev2-own__none{color:var(--danger);font-size:var(--text-row)}
 
 /* ENC-TSK-U28-0G: scope check card */
