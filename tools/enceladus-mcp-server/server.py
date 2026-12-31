@@ -6309,7 +6309,9 @@ def _raw_tool_definitions() -> list[Tool]:
             description=(
                 "Release the checkout on a tracker task. "
                 "Call when the session is ending or work is complete. "
-                "For completed work, prefer advance_task_status to closed instead."
+                "For completed work, prefer advance_task_status to closed instead. "
+                "Pass your own Session Claim ID as sci: it releases a task you hold, or one whose holder's session "
+                "has ended. A task another live session holds is refused."
             ),
             inputSchema={
                 "type": "object",
@@ -6321,6 +6323,10 @@ def _raw_tool_definitions() -> list[Tool]:
                     "provider": {
                         "type": "string",
                         "description": "Provider releasing the task.",
+                    },
+                    "sci": {
+                        "type": "string",
+                        "description": "Your Session Claim ID returned by agent.claim. Required to release a task.",
                     },
                     "governance_hash": {
                         "type": "string",
@@ -10581,7 +10587,8 @@ async def _agent_list(args: dict) -> list[TextContent]:
 async def _agent_retire(args: dict) -> list[TextContent]:
     """Retire an ENC-SES-NNN session (append-only, agent.retire)."""
     session_id = urllib.parse.quote(str(args["session_id"]), safe="")
-    result = _coordination_api_request("POST", f"/agents/sessions/{session_id}/retire")
+    payload = {"sci": args["sci"]} if args.get("sci") else None  # ENC-TSK-U28-0P
+    result = _coordination_api_request("POST", f"/agents/sessions/{session_id}/retire", payload=payload)
     return _result_text(result)
 
 
@@ -10764,6 +10771,8 @@ async def _release_task(args: dict) -> list[TextContent]:
     payload: Dict[str, Any] = {"governance_hash": args.get("governance_hash", "")}
     if args.get("provider"):
         payload["provider"] = args["provider"]
+    if args.get("sci"):
+        payload["sci"] = args["sci"]  # ENC-TSK-U28-0P: a task is released with the claim of the releasing session
     if args.get("checkin_summary"):
         payload["checkin_summary"] = args["checkin_summary"]
 

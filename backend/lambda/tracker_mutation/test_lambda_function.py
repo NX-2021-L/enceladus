@@ -59,6 +59,10 @@ def _make_event(
     }
 
 
+#: The claims of a person's ID token, as _verify_token returns them.
+SIGNED_IN = {"sub": "user1", "token_use": "id", "email": "user1@example.com"}
+
+
 def _make_subresource_event(
     project_id="devops",
     record_type="task",
@@ -90,7 +94,7 @@ class OptionsTests(unittest.TestCase):
 
 class MethodValidationTests(unittest.TestCase):
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     def test_get_rejected(self, _mock_verify, _mock_proj):
         event = _make_event(method="PUT")
         resp = tracker_mutation.lambda_handler(event, None)
@@ -167,7 +171,7 @@ class InternalKeyScopeTests(unittest.TestCase):
 class ProjectValidationTests(unittest.TestCase):
     @patch.object(tracker_mutation, "_validate_project_exists",
                   return_value="Project 'bogus' is not registered.")
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     def test_unregistered_project_returns_404(self, _mock_verify, _mock_proj):
         event = _make_event(project_id="bogus")
         resp = tracker_mutation.lambda_handler(event, None)
@@ -185,7 +189,7 @@ class ProjectValidationTests(unittest.TestCase):
 
 class ActionValidationTests(unittest.TestCase):
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     def test_invalid_action_rejected(self, _mock_verify, _mock_proj):
         event = _make_event(action="delete")
         resp = tracker_mutation.lambda_handler(event, None)
@@ -194,7 +198,7 @@ class ActionValidationTests(unittest.TestCase):
         self.assertIn("action", body["error"])
 
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     def test_note_action_requires_text(self, _mock_verify, _mock_proj):
         event = _make_event(action="note", note="")
         resp = tracker_mutation.lambda_handler(event, None)
@@ -206,7 +210,7 @@ class ActionValidationTests(unittest.TestCase):
 class CloseActionTests(unittest.TestCase):
     @patch.object(tracker_mutation, "_get_events", return_value=MagicMock())
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     @patch.object(tracker_mutation, "_get_ddb")
     def test_close_task_success(self, mock_ddb, _mock_verify, _mock_proj, _mock_events):
         fake_ddb = MagicMock()
@@ -231,7 +235,7 @@ class CloseActionTests(unittest.TestCase):
         self.assertTrue(body.get("success"))
 
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     @patch.object(tracker_mutation, "_get_ddb")
     def test_close_nonexistent_record_returns_404(self, mock_ddb, _mock_verify, _mock_proj):
         fake_ddb = MagicMock()
@@ -244,7 +248,7 @@ class CloseActionTests(unittest.TestCase):
 
 class NoteActionTests(unittest.TestCase):
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     @patch.object(tracker_mutation, "_get_ddb")
     def test_note_action_success(self, mock_ddb, _mock_verify, _mock_proj):
         fake_ddb = MagicMock()
@@ -265,7 +269,7 @@ class NoteActionTests(unittest.TestCase):
         self.assertEqual(resp["statusCode"], 200)
 
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     def test_note_too_long_rejected(self, _mock_verify, _mock_proj):
         event = _make_event(action="note", note="x" * 2001)
         resp = tracker_mutation.lambda_handler(event, None)
@@ -311,7 +315,7 @@ class LegacyPathTests(unittest.TestCase):
     """Test both legacy /{project}/{type}/{id} and v1 /api/v1/tracker/... paths."""
 
     @patch.object(tracker_mutation, "_validate_project_exists", return_value=None)
-    @patch.object(tracker_mutation, "_verify_token", return_value={"sub": "user1"})
+    @patch.object(tracker_mutation, "_verify_token", return_value=SIGNED_IN)
     @patch.object(tracker_mutation, "_get_ddb")
     def test_legacy_path_works(self, mock_ddb, _mock_verify, _mock_proj):
         fake_ddb = MagicMock()
@@ -354,6 +358,7 @@ class CheckoutRouteTests(unittest.TestCase):
             subresource="checkout",
             method="POST",
         )
+        event["enceladus_internal_caller"] = "checkout_service"  # ENC-TSK-U28-0P: a checkout comes from that service
         with patch.object(tracker_mutation, "COORDINATION_INTERNAL_API_KEY", "valid-key"), patch.object(
             tracker_mutation,
             "COORDINATION_INTERNAL_API_KEYS",
@@ -389,6 +394,7 @@ class CheckoutRouteTests(unittest.TestCase):
             method="POST",
             internal_key="legacy-key",
         )
+        event["enceladus_internal_caller"] = "checkout_service"  # ENC-TSK-U28-0P: a checkout comes from that service
         with patch.object(tracker_mutation, "COORDINATION_INTERNAL_API_KEY", "active-key"), patch.object(
             tracker_mutation,
             "COORDINATION_INTERNAL_API_KEYS",

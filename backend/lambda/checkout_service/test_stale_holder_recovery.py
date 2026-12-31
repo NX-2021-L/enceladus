@@ -6,8 +6,9 @@ checkout only when the current holder's agent session is server-verified
 TERMINAL: absent, already 'retired', or past the SCI TTL by idle-reference
 timestamp even though no sweep has run yet. A LIVE holder must still reject
 third-party recovery — this is a narrow recovery path, not a blanket
-force-release. Every successful third-party recovery writes an audit worklog
-naming the prior holder BEFORE the checkout clears.
+force-release. Every successful third-party recovery hands an audit line
+naming the prior holder to the tracker with the release (ENC-TSK-U28-0Q);
+tracker_mutation/test_release_audit_u28_0q.py shows that the line is stored.
 
 Covers:
   * _session_terminal_state: absent / retired / sci_ttl_elapsed / live.
@@ -194,13 +195,12 @@ class HandleReleaseRecoverTests(RecoveryBase):
         self.assertTrue(body["recovered"])
         self.assertEqual(body["prior_holder"], HOLDER)
         self.assertEqual(body["reason"], "retired")
-        # Audit worklog written naming the prior holder, BEFORE release.
-        log_task.assert_called_once()
-        audit_args, audit_kwargs = log_task.call_args
-        self.assertIn(HOLDER, audit_args[2])
-        self.assertIn("RECOVERY", audit_args[2])
-        self.assertEqual(audit_kwargs.get("provider"), CALLER)
-        release_task.assert_called_once_with("enceladus", "ENC-TSK-999", provider=CALLER)
+        # The audit line goes with the release: a log call of its own is refused while the ended session holds the task.
+        log_task.assert_not_called()
+        release_task.assert_called_once_with("enceladus", "ENC-TSK-999", provider=CALLER, audit=mock.ANY)
+        audit = release_task.call_args.kwargs["audit"]
+        for part in ("[RECOVERY] checkout.recover", HOLDER, "reason=retired", CALLER):
+            self.assertIn(part, audit)
 
     def test_absent_holder_session_recovery_succeeds(self):
         self._valid_caller()
@@ -314,6 +314,163 @@ class HandleReleaseRecoverTests(RecoveryBase):
             )
         self.assertEqual(resp["statusCode"], 400)
         release_task.assert_not_called()
+
+
+class HandleReleaseTests(RecoveryBase):
+    """ENC-TSK-U28-0P: DELETE .../checkout. Who may lift a checkout, through the real lambda_handler."""
+
+    HOLDER_SCI = "SCI-" + "d" * 32
+
+    def setUp(self):
+        super().setUp()
+        self.now = _iso(datetime.now(timezone.utc))
+        self.put_session(CALLER, created_at=self.now, last_activity_at=self.now)
+        self.put_sci()
+        self.task = self.checked_out_task()
+        self.calls = []
+
+        def tracker(method, path, payload=None):
+            self.calls.append((method, path.rsplit("/", 1)[-1], dict(payload or {})))
+            return 200, ({"success": True, "record": dict(self.task)} if method == "GET" else {"success": True})
+
+        for target, value in (("_tracker_request", tracker), ("_INTERNAL_API_KEYS", ("k",))):
+            patcher = mock.patch.object(checkout_lambda, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def release(self, body=None, key="k", **_):
+        event = {
+            "requestContext": {"http": {"method": "DELETE", "path":
+                                         "/api/v1/checkout/enceladus/task/ENC-TSK-999/checkout"}},
+            "headers": {"x-coordination-internal-key": key} if key else {"cookie": "enceladus_id_token=t"},
+            "body": json.dumps(body if body is not None else {"provider": CALLER, "sci": VALID_SCI}),
+        }
+        answer = checkout_lambda.lambda_handler(event, None)
+        return answer["statusCode"], json.loads(answer["body"])
+
+    def writes(self):
+        return [call for call in self.calls if call[0] != "GET"]
+
+    def test_the_holder_releases_with_its_own_claim(self):
+        self.task = self.checked_out_task(holder=CALLER)
+        status, body = self.release()
+        self.assertEqual((status, body["released"]), (200, True), body)
+        self.assertNotIn("recovered", body)
+        self.assertEqual(self.writes(), [("DELETE", "checkout", {"provider": CALLER})])
+
+    def test_without_a_valid_claim_nothing_is_released(self):
+        for holder in (CALLER, HOLDER):
+            self.task = self.checked_out_task(holder=holder)
+            for sci, mode in ((None, "missing_sci"), ("", "missing_sci"), ("SCI-short", "unknown_sci"),
+                              ("SCI-" + "e" * 32, "unknown_sci"), (["x"], "unknown_sci")):
+                status, body = self.release({"provider": holder, "sci": sci})
+                self.assertEqual((status, body.get("sci_failure_mode")), (403, mode), (holder, sci, body))
+        self.assertEqual(self.writes(), [])
+
+    def test_a_claim_that_no_longer_counts_releases_nothing(self):
+        self.task = self.checked_out_task(holder=CALLER)
+        for over in ({"revoked": True}, {"ttl": 1000}):
+            self.put_sci(**over)
+            self.assertEqual(self.release()[0], 403, over)
+        self.put_sci()
+        self.put_session(CALLER, status="retired", created_at=self.now)
+        self.assertEqual(self.release()[0], 403)
+        self.assertEqual(self.writes(), [])
+
+    def test_the_name_in_provider_opens_nothing(self):
+        """A live holder's id in ``provider`` is only a name: the claim says who asks."""
+        self.put_session(HOLDER, created_at=self.now, last_activity_at=self.now)
+        for provider in (HOLDER, CALLER, "io", ""):
+            status, body = self.release({"provider": provider, "sci": VALID_SCI})
+            self.assertEqual((status, body["holder"], body["holder_state"]), (409, HOLDER, "live"), body)
+            self.assertIn("Nothing was changed", body["error"])
+        self.assertEqual(self.writes(), [])
+
+    def test_an_ended_holders_task_is_released_with_the_audit_line(self):
+        old = _iso(datetime.now(timezone.utc) - timedelta(days=2))
+        for reason in ("absent", "retired", "sci_ttl_elapsed"):
+            if reason == "retired":
+                self.put_session(HOLDER, status="retired", created_at=self.now)
+            elif reason == "sci_ttl_elapsed":
+                self.put_session(HOLDER, created_at=old, last_activity_at=old)
+            for provider in (CALLER, HOLDER):  # HOLDER: how sessions have cleaned up after one that ended
+                self.calls.clear()
+                status, body = self.release({"provider": provider, "sci": VALID_SCI})
+                self.assertEqual((status, body["released"], body["recovered"], body["prior_holder"], body["reason"]),
+                                 (200, True, True, HOLDER, reason), body)
+                (release,) = self.writes()
+                self.assertEqual((release[:2], sorted(release[2]), release[2]["provider"]),
+                                 (("DELETE", "checkout"), ["provider", "release_audit"], CALLER))
+                self.assertIn(f"checkout.release (ENC-TSK-O37/ENC-ISS-597): prior holder '{HOLDER}'",
+                              release[2]["release_audit"])
+
+    def test_a_holder_that_cannot_be_read_has_not_ended(self):
+        """A throttled read is no proof: neither route lifts the checkout, and the caller may try again."""
+        from botocore.exceptions import ClientError
+
+        real = self.ddb.get_item
+
+        def get_item(**kwargs):
+            if (kwargs["Key"].get("session_id") or {}).get("S") == HOLDER:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "x"}}, "GetItem")
+            return real(**kwargs)
+
+        with mock.patch.object(self.ddb, "get_item", side_effect=get_item):
+            status, body = self.release()
+            recover = checkout_lambda._handle_release_recover(
+                "enceladus", "ENC-TSK-999", {"provider": CALLER, "sci": VALID_SCI})
+        for status, body in ((status, body), (recover["statusCode"], json.loads(recover["body"]))):
+            self.assertEqual((status, body["error_envelope"]["retryable"]), (503, True), body)
+            self.assertIn("could not be read. Nothing was changed", body["error"])
+        self.assertEqual(self.writes(), [])
+
+    def test_a_task_a_person_or_another_provider_holds_stays_held(self):
+        for holder in ("io", "github", ""):
+            self.task = self.checked_out_task(holder=holder)
+            status, body = self.release()
+            self.assertEqual((status, body["holder_state"]), (409, "not_a_session"), body)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_task_nobody_holds_is_answered_without_a_write(self):
+        self.task = self.checked_out_task(holder="", active_agent_session=False)
+        status, body = self.release()
+        self.assertEqual((status, body["success"], body["released"]), (200, True, False), body)
+        self.assertEqual(self.writes(), [])
+
+    def on_the_cookie(self, claims, body=None):
+        with mock.patch.object(checkout_lambda, "_validate_jwt", return_value=(True, claims)), \
+                mock.patch.object(checkout_lambda, "_extract_jwt_cookie", return_value="t"), \
+                mock.patch.object(checkout_lambda, "_cookie_write_refusal", return_value=None, create=True):
+            return self.release(body if body is not None else {}, key=None)
+
+    def test_a_signed_in_person_releases_any_task(self):
+        self.put_session(HOLDER, created_at=self.now, last_activity_at=self.now)
+        for holder in (HOLDER, "github"):
+            self.calls.clear()
+            self.task = self.checked_out_task(holder=holder)
+            status, body = self.on_the_cookie({"token_use": "id", "email": "person@example.com"})
+            self.assertEqual((status, body.get("released")), (200, True), body)
+            self.assertEqual(self.writes(), [("DELETE", "checkout", {})])
+
+    def test_the_sign_in_made_for_agents_is_no_person(self):
+        """coordination_api hands it to a caller with the shared key, so it opens no more than that key does."""
+        self.put_session(HOLDER, created_at=self.now, last_activity_at=self.now)
+        for claims in ({"token_use": "id", "email": "Terminal-Agent@Enceladus.Internal"}, {"token_use": "id"},
+                       {"token_use": "id", "email": "@example.com"}, {"token_use": "id", "email": "no-address"},
+                       {"token_use": "access", "email": "person@example.com"}, {}, None):
+            status, body = self.on_the_cookie(claims)
+            self.assertEqual((status, body.get("sci_failure_mode")), (403, "missing_sci"), (claims, body))
+        self.assertEqual(self.writes(), [])
+        self.task = self.checked_out_task(holder=CALLER)  # with a claim it releases what that session holds
+        status, body = self.on_the_cookie({"token_use": "id", "email": "a@enceladus.internal"},
+                                          {"sci": VALID_SCI})
+        self.assertEqual((status, body.get("released")), (200, True), body)
+
+    def test_the_trackers_refusal_is_passed_on(self):
+        self.task = self.checked_out_task(holder=CALLER)
+        with mock.patch.object(checkout_lambda, "_release_task", return_value=(409, {"error": "conflict"})):
+            status, body = self.release()
+        self.assertEqual((status, body["error"]), (409, "conflict"))
 
 
 class RoutingWiringTests(RecoveryBase):

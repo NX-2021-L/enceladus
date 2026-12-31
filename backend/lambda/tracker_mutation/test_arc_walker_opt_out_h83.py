@@ -142,7 +142,7 @@ def test_human_clear_allowed_and_coerced_to_bool():
 # ---------------------------------------------------------------------------
 def test_human_non_forward_latches_and_emits_artifact_genesis():
     ddb, events = _install()
-    claims = {"auth_mode": "user", "cognito:username": "io"}
+    claims = {"token_use": "id", "cognito:username": "io", "email": "io@example.com"}
     item_data = {"status": "deploy-success", "active_agent_session": False, "active_agent_session_id": ""}
     body = {"value": "coding-updates",
             "transition_evidence": {"user_note": "reopen for a follow-up fix"}}
@@ -164,7 +164,7 @@ def test_human_non_forward_latches_and_emits_artifact_genesis():
 
 def test_human_forward_does_not_latch():
     ddb, events = _install()
-    claims = {"auth_mode": "user", "cognito:username": "io"}
+    claims = {"token_use": "id", "cognito:username": "io", "email": "io@example.com"}
     item_data = {"status": "in-progress", "active_agent_session": False, "active_agent_session_id": ""}
     body = {"value": "coding-complete",
             "transition_evidence": {"user_note": "advancing normally"}}
