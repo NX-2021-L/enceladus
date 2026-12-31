@@ -13986,11 +13986,6 @@
       "summary": "ENC-TSK-V48 (ENC-FTR-159, BRD DOC-90586B972525 3.2 and 3.4): github.train.depart assembles a train on a server-built branch with one pull request, github.train.drop takes lanes off, halves or rebuilds a red train. A merge without io's recorded word on the base stops the next departure (UNRECORDED_MERGE_ON_BASE)."
     },
     {
-      "version": "2026-12-31.18",
-      "date": "2026-12-31",
-      "summary": "ENC-TSK-V51 (ENC-FTR-159, BRD DOC-90586B972525 3.5): the component scope check judges each task of a train by its own commit, and validate-cci with repo and head also answers commit_sha and in_head."
-    },
-    {
       "version": "2026-12-31.20",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V50 (ENC-FTR-159, BRD DOC-90586B972525 3.3): github.train.merge merges a train's pull request on io's word for one head and moves each task to merged-main. The single-task pull request verbs refuse a train's pull request (TRAIN_PR_USE_TRAIN_VERB), and system:train is refused from any caller (SYSTEM_ACTOR_RESERVED)."
