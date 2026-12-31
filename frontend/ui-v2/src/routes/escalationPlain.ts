@@ -24,6 +24,7 @@ export function askedOf(card: GateCard): string {
     return `Change how ${target} is closed${scalar(p.current_deploy_arc_type) ? ` from ${p.current_deploy_arc_type}` : ''} to ${p.new_deploy_arc_type}.`
   }
   if (type === 'delivery_lease' && scalar(p.repo)) return `Let ${scalar(p.session_id) ? p.session_id : 'the session'} deliver to ${p.repo} for ${target}.`
+  if (type === 'repo_add' && scalar(p.repo) && p.grant_write === true) return `Let agents open pull requests in ${p.repo}.`
   if (type === 'repo_add' && scalar(p.repo)) return `Add the ${p.private === false ? 'public' : 'private'} repository ${p.repo}.`
   const calls = card.proposedCalls ?? []
   if (calls.length > 0) return `Run ${calls.map((c) => c.capability).join(', then ')}${isLink(target) ? '' : ` on ${target}`}.`
@@ -83,6 +84,16 @@ export function requestLines(card: Fields, now: number = Date.now()): { lines: s
           : 'It may not merge without asking you.',
       ],
       known: ['repo', 'session_id', 'ttl_days', 'merge_when_green'],
+    }
+  }
+  if (type === 'repo_add' && scalar(p.repo) && p.grant_write === true) {
+    return {
+      lines: [
+        `Agents may open and update pull requests in ${p.repo}. It is already registered on this project.`,
+        'Nothing changes on GitHub, and nothing else about the repository changes here.',
+        'Merges there happen only on your word.',
+      ],
+      known: ['repo', 'grant_write'],
     }
   }
   if (type === 'repo_add' && scalar(p.repo)) {
