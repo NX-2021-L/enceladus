@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "version": "1.0",
+  "date": "2026-12-30",
+  "brief_document_id": "DOC-02E97CA634C6",
+  "contract_document_id": "DOC-B5453EF7F96F",
+  "checks": [
+    {
+      "id": "post-seed-production-lookup",
+      "title": "Lookup of production records made after the seed",
+      "result": "expected_difference",
+      "contract_item": "3.1",
+      "reason": "Gamma holds the production snapshot of 2026-06-23 plus gamma-made records, so later production records, documents and plans are absent from its graph, search, lists and plan views."
+    },
+    {
+      "id": "production-size-counts-latency",
+      "title": "Production sizes, counts and latency",
+      "result": "not_applicable",
+      "contract_item": "3.2",
+      "reason": "Gamma is far smaller than production; size questions are answered on a scratch load of a production export."
+    },
+    {
+      "id": "same-id-for-gamma-made-records",
+      "title": "Same id as production for records made on gamma",
+      "result": "not_applicable",
+      "contract_item": "3.3",
+      "reason": "Gamma mints its own ids."
+    },
+    {
+      "id": "gds-algorithms",
+      "title": "Graph Data Science algorithms",
+      "result": "not_applicable",
+      "contract_item": "3.4",
+      "reason": "The free Aura has none, and gamma reads are on FalkorDB."
+    },
+    {
+      "id": "changelog-entries",
+      "title": "Changelog entries",
+      "result": "expected_difference",
+      "contract_item": "3.5",
+      "reason": "The gamma deployment-manager table is empty (that the changelog page reads it is inferred)."
+    },
+    {
+      "id": "production-traffic-shape",
+      "title": "Production traffic shape",
+      "result": "not_applicable",
+      "contract_item": "3.6",
+      "reason": "Gamma traffic is tests and scheduled jobs (inferred)."
+    }
+  ]
+}
