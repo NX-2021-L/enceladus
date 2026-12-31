@@ -52,6 +52,7 @@ STAMP_HELPERS = {
     "_version_seq_update_parts",            # tracker_mutation: ", ... write_kind = :wa_wkind" (also without the layer)
     "_document_version_seq_update_parts",   # document_api: "write_kind = :wa_wkind"
     "_stamp_version_seq_on_create_item",    # tracker_mutation: item["write_kind"] = governed
+    "_mirror_version_seq_parts",            # tracker_mutation (ENC-TSK-V41-0F): write_kind = governed in both branches
     "_stamp_governed_transact_updates",     # tracker_mutation: stamps shared-layer built Update entries
     # ENC-TSK-S94 (ENC-ISS-908): the sequencing rule's appendable SET fragment always
     # assigns write_kind, in every fallback branch, so a site that splices it must NOT

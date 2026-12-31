@@ -25,6 +25,13 @@ class MirrorWrites(unittest.TestCase):
                 start = source.index(marker)
                 self.assertNotIn(":wk", source[start - 200:start + 120])
 
+    def test_the_mirror_clause_stamps_write_kind_when_the_number_cannot_be_allocated(self):
+        with mock.patch.object(tm, "_get_ddb"), mock.patch.object(tm, "_VERSION_SEQ_AVAILABLE", True), \
+                mock.patch.object(tm, "allocate_version_seq", side_effect=RuntimeError("counter")):
+            expr, vals = tm._mirror_version_seq_parts()
+        self.assertIn("write_kind", expr)
+        self.assertEqual(list(vals.values()), [{"S": "governed"}])
+
 
 if __name__ == "__main__":
     unittest.main()
