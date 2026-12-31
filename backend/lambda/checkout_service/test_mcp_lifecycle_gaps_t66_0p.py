@@ -192,6 +192,7 @@ _COMPONENT_PATCHES = (
     patch.object(checkout_service, "_get_component_required_transition_types", return_value=set()),
     patch.object(checkout_service, "_get_required_transition_type", return_value=None),
     patch.object(checkout_service, "_validate_subtask_gate", return_value=None),
+    patch.object(checkout_service, "_train_call", return_value=None),  # ENC-TSK-V47: the task is on no train
 )
 
 
