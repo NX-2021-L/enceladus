@@ -906,6 +906,14 @@ class GraphEngineBusy(GraphFunctionError):
     graph function does, for this refusal only)."""
 
 
+class GraphHeavyBusy(GraphEngineBusy):
+    """ENC-TSK-V41-0A: the graph function refused a heavy query because its one heavy slot, and the places to wait for it, are taken.
+    A GraphEngineBusy: nothing ran, the request can be repeated, and no caller turns it into a short answer."""
+
+
+HEAVY_BUSY_ERROR = "heavy_query_busy"  # the function's own reply text (graph-function.yaml)
+
+
 def engine_busy(text: Any) -> bool:
     return ENGINE_BUSY_TEXT in str(text).lower()
 
@@ -1085,6 +1093,7 @@ class FunctionEngine:
         self._vector_indexes: Optional[Tuple[float, frozenset]] = None      # (monotonic read time, {(label, property)}) of CALL db.indexes()
         self._vector_indexes_lock = threading.Lock()
         self._omit_local = threading.local()
+        self._heavy_local = threading.local()
         self.last_response_bytes = 0
 
     # -- transport --
@@ -1119,6 +1128,8 @@ class FunctionEngine:
         if isinstance(body, dict) and body.get("error"):
             if body.get("error") == "reply_too_large":
                 raise GraphReplyTooLarge(f"graph function reply too large ({body.get('bytes')} bytes); use a smaller page")
+            if body.get("error") == HEAVY_BUSY_ERROR:
+                raise GraphHeavyBusy("too many heavy graph queries are running; the statement was not run")
             if engine_busy(body.get("error")):
                 raise GraphEngineBusy(f"the engine refused the statement, its queue is full: {str(body.get('error'))[:200]}")
             if engine_time_limit(body.get("error")):
@@ -1140,6 +1151,8 @@ class FunctionEngine:
         names = list(omit_properties) if omit_properties else list(getattr(self._omit_local, "names", ()) or ())
         if names:
             fields["omit_properties"] = names
+        if getattr(self._heavy_local, "on", False):
+            fields["heavy"] = True      # ENC-TSK-V41-0A; a function that does not know the field ignores it
         body = self._invoke("query", graph=self.graph, cypher=to_secondary_dialect(q), params=params or {}, read_only=bool(read_only), **fields)
         return _ExecuteResult(_decode_rows(body), body.get("counters"), _header_names(body.get("header")) or None)
 
@@ -1157,6 +1170,17 @@ class FunctionEngine:
             yield self
         finally:
             self._omit_local.names = before
+
+    @contextlib.contextmanager
+    def heavy(self, on: bool = True):
+        """Queries of THIS thread inside the block are marked heavy (ENC-TSK-V41-0A): the function runs a bounded number of them at
+        once and refuses the rest with GraphHeavyBusy. ``on`` False marks nothing."""
+        before = getattr(self._heavy_local, "on", False)
+        self._heavy_local.on = bool(on) or before
+        try:
+            yield self
+        finally:
+            self._heavy_local.on = before
 
     def check_cap(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """``rows`` unchanged, or GraphResultCapReached when the count reaches the engine's RESULTSET_SIZE (the result may be cut).
