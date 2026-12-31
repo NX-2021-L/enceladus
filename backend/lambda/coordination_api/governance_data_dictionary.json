@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.06",
-  "updated_at": "2026-12-31T08:20:00Z",
-  "last_change_summary": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character.",
+  "version": "2026-12-31.07",
+  "updated_at": "2026-12-31T08:25:00Z",
+  "last_change_summary": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11882,6 +11882,15 @@
         }
       }
     },
+    "tracker_mutation.version_seq_writers": {
+      "description": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it.",
+      "fields": {
+        "version_seq": {
+          "type": "integer",
+          "definition": "Monotonic cursor on a tracker record. Every write that changes a record takes a new one; marker writes (write_kind=marker) do not. No consumer may derive a count from it."
+        }
+      }
+    },
     "graph_sync.related_id_fields": {
       "description": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character.",
       "fields": {
@@ -13786,6 +13795,11 @@
       "version": "2026-12-31.06",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character."
+    },
+    {
+      "version": "2026-12-31.07",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0I (ENC-PLN-117 W3): every tracker_mutation write that changes a task, issue, feature, plan or lesson takes a new version_seq (supersede, unsupersede, lesson extend, checkout, release, deploy-arc change, the writes around a person's advance), so graph_sync no longer drops it."
     }
   ]
 }

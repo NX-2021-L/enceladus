@@ -361,6 +361,7 @@ class TestCounterAccumulation(unittest.TestCase):
         add_counts = [
             "ADD checkout_count :one" in call.kwargs.get("UpdateExpression", "")
             for call in mock_ddb.update_item.call_args_list
+            if call.kwargs["Key"]["record_id"]["S"] != "counter#version_seq"  # ENC-TSK-V41-0I: a checkout is sequenced
         ]
         self.assertEqual(add_counts, [True, True, True])
 
