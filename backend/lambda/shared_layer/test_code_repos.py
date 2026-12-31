@@ -154,5 +154,51 @@ class ModuleShapeTests(unittest.TestCase):
         self.assertNotIn("from boto3", src)
 
 
+class TrainsMarkTests(unittest.TestCase):
+    """ENC-TSK-V46: off everywhere until io marks the entry; never on for enceladus."""
+
+    def _on(self, **kw):
+        entry, errs = cr.validate_entry(_entry(**kw))
+        self.assertEqual(errs, [])
+        return cr.trains_enabled(entry)
+
+    def test_off_when_absent_false_or_unknown(self):
+        self.assertFalse(self._on())
+        self.assertFalse(self._on(trains=False))
+        self.assertFalse(cr.trains_enabled(None))
+        self.assertFalse(cr.trains_enabled({}))
+        self.assertFalse(cr.trains_enabled({"repo": "acme/alpha", "write": True, "trains": "true"}))
+
+    def test_on_only_with_the_mark_and_the_write_flag(self):
+        self.assertTrue(self._on(trains=True))
+        self.assertFalse(self._on(trains=True, write=False))
+
+    def test_enceladus_refuses_whatever_the_mark_says(self):
+        for name in ("NX-2021-L/enceladus", "nx-2021-l/ENCELADUS", "https://github.com/NX-2021-L/enceladus.git"):
+            self.assertFalse(self._on(repo=name, trains=True), name)
+
+    def test_a_mark_that_is_not_a_boolean_is_refused(self):
+        for bad in ("true", 1, "on", []):
+            entry, errs = cr.validate_entry(_entry(trains=bad))
+            self.assertIsNone(entry)
+            self.assertEqual(errs[0]["pointer"], "/entries/0/trains")
+
+    def test_the_mark_survives_the_stored_record(self):
+        reg = cr.build_registry([{"project_id": "p", "code_repos": [_entry(trains=True), _entry("acme/beta")]}])
+        self.assertTrue(cr.trains_enabled(cr.lookup(reg, "ACME/alpha")["entry"]))
+        self.assertFalse(cr.trains_enabled(cr.lookup(reg, "acme/beta")["entry"]))
+        self.assertNotIn("trains", cr.lookup(reg, "acme/beta")["entry"])  # an unmarked entry is stored as before
+
+    def test_no_agent_path_sets_the_mark(self):
+        from enceladus_shared import repo_add
+        self.assertNotIn("trains", repo_add.PAYLOAD_FIELDS)
+        self.assertNotEqual(repo_add.validate_payload({"repo": "acme/alpha", "trains": True}), "")
+        self.assertNotIn("trains", repo_add.registry_entry({"repo": "acme/alpha", "trains": True}, "acme/alpha"))
+        for value in (True, False):
+            plan, problems = cr.plan_seed([{"project_id": "p", "entry": _entry(trains=value)}], ["p"], {})
+            self.assertEqual(plan, {})
+            self.assertEqual(problems[0]["pointer"], "/seed/0/entry/trains")
+
+
 if __name__ == "__main__":
     unittest.main()
