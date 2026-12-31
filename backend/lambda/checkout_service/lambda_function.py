@@ -1268,6 +1268,31 @@ def _validate_commit(owner: str, repo: str, commit_sha: str) -> Tuple[bool, str]
     return False, f"GitHub API returned {status}: {body.get('message', 'unknown error')}"
 
 
+# ENC-TSK-U28-0S: the ways a caller writes a pull request. owner/repo is optional and only checked, never followed.
+_PR_REFERENCE_RE = re.compile(
+    r"(?:(?:https?://github\.com/)?(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9._-]+)(?:/pull/|/|#))?#?"
+    r"(?P<number>[0-9]{1,10})/?"
+)
+_PR_REFERENCE_FORMS = "123, #123, owner/repo#123, owner/repo/123 or https://github.com/owner/repo/pull/123"
+
+
+def _parse_pr_reference(value: Any) -> Tuple[Optional[int], Optional[str]]:
+    """(number, 'owner/repo' or None) of a pull request reference; (None, None) when it holds no readable number.
+
+    ENC-TSK-U28-0S: int(pr_id) on 'owner/repo/123' raised ValueError and the caller got a 500 without a reason.
+    """
+    if isinstance(value, bool):
+        return None, None
+    if isinstance(value, (int, float, Decimal)):
+        return (int(value), None) if value > 0 and value == int(value) else (None, None)
+    match = _PR_REFERENCE_RE.fullmatch(str(value or "").strip())
+    number = int(match.group("number")) if match else 0
+    if number <= 0:
+        return None, None
+    named = f"{match.group('owner')}/{match.group('repo')}" if match.group("owner") else None
+    return number, named
+
+
 def _validate_pr_merged(
     owner: str, repo: str, pr_id: int, merged_at: str
 ) -> Tuple[bool, str]:
@@ -2530,7 +2555,10 @@ _MERGED_MAIN_EVIDENCE_SCHEMA: Dict[str, Any] = {
     "required_fields": {
         "pr_id": {
             "type": "integer",
-            "description": "GitHub pull request number already merged to main.",
+            "description": (
+                "GitHub pull request number already merged to main. Also read from #123, owner/repo#123, "
+                "owner/repo/123 and the pull request's URL (ENC-TSK-U28-0S)."
+            ),
         },
         "merged_at": {
             "type": "string",
@@ -4562,6 +4590,21 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 provider=provider or session_id,
                 required_fields=["pr_id", "merged_at"],
             )
+        # ENC-TSK-U28-0S: from here on pr_id is the number, whatever form it came in
+        pr_reference = pr_id
+        pr_id, pr_named_repo = _parse_pr_reference(pr_reference)
+        if pr_id is None:
+            return _validation_error(
+                400,
+                f"pr_id {str(pr_reference)[:200]!r} holds no pull request number. Give it as {_PR_REFERENCE_FORMS}.",
+                task_id=task_id,
+                current_status=current_status,
+                target_status=target_status,
+                transition_type=transition_type,
+                provider=provider or session_id,
+                required_fields=["pr_id"],
+                extra_details={"accepted_pr_id_forms": _PR_REFERENCE_FORMS},
+            )
         # ENC-TSK-T66-0P (lane D, G4): after the task went back to rework its commit, the pull request of the
         # earlier pass is stale evidence. Nothing changes for a task that never went back.
         stale_reason = _gaps.stale_merge_reason(
@@ -4595,7 +4638,23 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
                 provider=provider or session_id,
                 required_fields=["transition_evidence.owner", "transition_evidence.repo"],
             )
-        valid, reason = _validate_pr_merged(owner, repo, int(pr_id), str(merged_at))
+        if pr_named_repo and pr_named_repo.lower() != f"{owner}/{repo}".lower():
+            return _validation_error(
+                400,
+                (
+                    f"pr_id names {pr_named_repo}, but this task's code is judged in {owner}/{repo}. Give the pull "
+                    f"request of {owner}/{repo}, or set the task's github_repo (or owner and repo in "
+                    "transition_evidence) if its code is in the other repository."
+                ),
+                task_id=task_id,
+                current_status=current_status,
+                target_status=target_status,
+                transition_type=transition_type,
+                provider=provider or session_id,
+                required_fields=["pr_id"],
+                extra_details={"github_owner": owner, "github_repo": repo, "pr_id_repo": pr_named_repo},
+            )
+        valid, reason = _validate_pr_merged(owner, repo, pr_id, str(merged_at))
         if not valid:
             return _validation_error(
                 400,
@@ -4609,7 +4668,7 @@ def _handle_advance(project_id: str, task_id: str, body: dict) -> dict:
             )
         # ENC-TSK-T66-0W: the pull request must carry this task's own commit. merged_at alone let a task at `pr` be
         # advanced with another task's merged pull request (found on gamma, ZNC-TSK-0IM with pr 2080).
-        merge_refusal = _merge_commit_refusal(task, task_id, owner, repo, int(pr_id))
+        merge_refusal = _merge_commit_refusal(task, task_id, owner, repo, pr_id)
         if merge_refusal is not None:
             return merge_refusal
         # ENC-TSK-U27: what the merged pull request changed against the pinned components, and no idle component

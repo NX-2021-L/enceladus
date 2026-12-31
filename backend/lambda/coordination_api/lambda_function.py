@@ -10500,7 +10500,7 @@ def _resolve_decider_identity(claims: Dict[str, Any]) -> str:
 _PROPOSAL_ONLY_FIELDS = (
     "record_kind", "proposal_status", "suggested_component_id", "version",
     "decided_by", "decided_at", "approved_component_id", "rejection_reason",
-    "proposal_type", "repo", "changes", "review", "base_claims",
+    "proposal_type", "repo", "changes", "review", "base_claims", "planned_claims",
 )
 
 

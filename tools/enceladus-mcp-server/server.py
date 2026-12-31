@@ -12033,6 +12033,8 @@ async def _component_propose(args: dict) -> list[TextContent]:
     # Passed on whenever the caller supplies them, empty values included: the server owns every rule.
     if args.get("ownership_claims") is not None:
         payload["ownership_claims"] = args["ownership_claims"]
+    if args.get("planned_claims") is not None:  # ENC-TSK-U28-0T
+        payload["planned_claims"] = args["planned_claims"]
     if args.get("proposal_type") is not None:
         payload["proposal_type"] = args["proposal_type"]
     if args.get("repo") is not None:
