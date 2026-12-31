@@ -113,6 +113,7 @@ function requestTitle(card: GateCard): string | undefined {
   }
   if (type === 'direct_state_override' && typeof p.target_status === 'string') return `Set ${target} to ${words(p.target_status)}, skipping the usual steps`
   if (type === 'deploy_arc_change') return `Change how ${target} is closed${typeof p.new_deploy_arc_type === 'string' ? ` to ${p.new_deploy_arc_type}` : ''}`
+  if (type === 'repo_add' && typeof p.repo === 'string' && p.grant_write === true) return `Let agents open pull requests in ${p.repo}`
   if (type === 'repo_add' && typeof p.repo === 'string') return `Add the ${p.private === false ? 'public' : 'private'} repository ${p.repo}`
   const name = words(type)
   return `${name.charAt(0).toUpperCase()}${name.slice(1)} for ${target}`

@@ -65,3 +65,5 @@ A repository that does not exist yet, or is not registered, is asked for the sam
 `mutation_type` `repo_add` and payload `{repo, private, description, tied_to_other_people}` against the task that
 needs it. io's approval creates it (private unless the card says public) and registers it on the project. It
 starts with a README on its default branch, so code arrives by pull request. Nothing here deletes a repository or changes its visibility or settings.
+A repository that is registered but answers `REPO_NOT_WRITABLE` needs only its write mark: the same card with payload
+`{repo, grant_write: true}`. io's approval turns the mark on and changes nothing else.
