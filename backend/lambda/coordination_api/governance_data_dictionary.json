@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.04",
-  "updated_at": "2026-12-31T06:00:00Z",
-  "last_change_summary": "ENC-TSK-V41-0G (ENC-PLN-117 W3): a write the second graph engine did not take is queued and replayed from the current source item, on the FalkorDB side only and under its version guard; the nightly backup reports what is still unreplayed.",
+  "version": "2026-12-31.05",
+  "updated_at": "2026-12-31T07:56:00Z",
+  "last_change_summary": "ENC-TSK-U28-0S (ENC-PLN-116): checkout.advance to merged-main reads the pull request number from 123, #123, owner/repo#123, owner/repo/123 or the pull request URL; a value without a number, or of another repository, is refused with 400.",
   "owners": [
     "enceladus-platform"
   ],
@@ -3211,6 +3211,7 @@
                 "repo",
                 "merge_evidence"
               ],
+              "pr_id_forms": "ENC-TSK-U28-0S: the pull request number, read from 123, #123, owner/repo#123, owner/repo/123 or https://github.com/owner/repo/pull/123. A value without a readable number, or one that names another repository than the one the task is judged against, is refused with 400 before GitHub is read. The number is what is judged and recorded.",
               "repo_resolution": "Auto-resolved via _resolve_task_github_repo(): task.github_repo override (plain 'owner/repo' or full URL, ENC-FTR-119) checked first, then the projects table (DVP-ISS-082), if owner/repo not provided in transition_evidence. ENC-TSK-O34: normalized so neither form doubles the owner.",
               "compat_note": "ENC-ISS-095: tracker_mutation has a legacy gate requiring a free-text merge_evidence string for merged-main. This gate is bypassed for checkout-service-authenticated requests (X-Checkout-Service-Key) since the checkout service validates pr_id+merged_at via GitHub API. For non-checkout-service PATCH requests, merge_evidence remains required for backward compat. When calling advance_task_status via MCP (which routes through the checkout service), only pr_id and merged_at are needed."
             },
