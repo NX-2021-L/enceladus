@@ -69,6 +69,16 @@ Load a skill: `mcp: documents.get(document_id="DOC-...")` — use `full_descript
 - Re-running PR workflows after only editing the PR body can use stale payloads; push or update the PR body before assuming the CCI gate saw the change.
 - Read `governance://agents/lifecycle-primer.md` for the full lifecycle arc, strictness rank table, and evidence schema.
 
+## Trains (several tasks on one pull request)
+
+**Trains: when a task shares a pull request.** Cost rule 2 (one PR per task) holds everywhere, except on a repository where io has turned trains on. There, a train is one pull request for several tasks: the server builds it from their validated commits, it is checked once and merged once on io's word, and each task keeps its own checkout, CCI, evidence and close. `github.train.status {repo}` says whether trains are on (`TRAINS_NOT_ENABLED` means they are not) and what is queued.
+
+- Board the task (`github.train.board`) when it is `committed`, its tests ran on that commit, and it has no pull request of its own.
+- Ship it alone (`github.pr.open`) when trains are off for the repository, when it changes a file under `.github/workflows`, when it goes into the production branch, or when a train refuses it. enceladus has no trains.
+- A fix that cannot wait boards with `urgent: true`: its train leaves at once.
+- While it rides, do not push to its branch or open a pull request for it; `github.train.leave` takes it out until departure begins. After the merge the server moves it to `merged-main`; its builder records the deploy and closes it.
+- One session leads a repository's trains (`github.train.seat`, held through a plan checkout). The seat gives no right to merge: io's word covers one pull request at one head.
+
 ## Pre-Code Protocol (every task pickup)
 
 Before modifying any files for a task:
