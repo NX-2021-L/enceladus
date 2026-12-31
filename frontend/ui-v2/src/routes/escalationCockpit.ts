@@ -161,7 +161,7 @@ export function hubVerdict(verdict: BulkVerdict, note: string): Verdict {
 /**
  * Why a row cannot join a bulk decision, or null when it can. The line is drawn on destructiveness, not on risk
  * (D-01, D-02): a proposed call with destructiveHint or method DELETE, an irreversible blast radius or a step_up
- * requirement keeps a card on the single-card flow, as do candidates and acknowledge-only cards (D-12) and cards the hub
+ * requirement keeps a card on the single-card flow, as do repository cards (repo_add), candidates and acknowledge-only cards (D-12) and cards the hub
  * derives at read time (paused approvals, stale locks), which have no stored record to decide.
  * With no verdict, a row qualifies when either Approve or Deny could take it.
  */
@@ -181,6 +181,8 @@ export function bulkBlockReason(row: EscalationRow, canDecide: boolean, verdict?
   if (calls.some((c) => c.method === 'DELETE')) return 'DELETE call'
   if (card.blastRadius?.irreversible === true) return 'irreversible'
   if (card.requiredAuth === 'step_up') return 'step-up'
+  // What agents may do in a repository is read on its own card, also when the approval could be taken back.
+  if ((card as GateCard & { mutation_type?: unknown }).mutation_type === 'repo_add') return 'repository card'
   return null
 }
 

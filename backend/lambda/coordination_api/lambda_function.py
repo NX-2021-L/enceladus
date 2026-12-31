@@ -18088,6 +18088,47 @@ def _repo_add_github_call(token: str) -> Callable[[str, str, Any], Tuple[int, An
     return call
 
 
+def _grant_write_from_approved_card(ddb: Any, project_id: str, escalation_id: str, card: Dict[str, Any],
+                                    payload: Dict[str, Any], raw: Dict[str, Any], stored: Any) -> Dict[str, Any]:
+    """ENC-TSK-U28-0W: turn on the write mark of the one entry an approved card names. No GitHub call, no token.
+
+    ``raw`` and ``stored`` are the caller's one consistent read of this project record; the write is refused when
+    the list changed since."""
+    name = str(payload["repo"])
+    if name.split("/")[0].lower() != GITHUB_QUEUE_REPO.split("/")[0].lower():
+        return _error(409, "Nothing was changed: the repository is in another organization.", code="REPO_ADD_REFUSED")
+    rows = list(stored or [])
+    at = [i for i, row in enumerate(rows) if isinstance(row, dict) and str(row.get("repo") or "").lower() == name.lower()]
+    if len(at) != 1:
+        return _error(409, f"Nothing was changed: {name} is listed {len(at)} times on this project, not once.", code="REPO_ADD_REFUSED")
+    row = rows[at[0]]
+    done = {"repo": row["repo"], "created": False, "already_registered": True, "write": True}
+    if row.get("write") is True:  # an earlier run of this card got this far
+        return _response(200, {"project_id": project_id, "added": done})
+    problem = _repo_add.grant_problem(name, row)
+    if problem:
+        return _error(409, f"Nothing was changed: {problem}.", code="REPO_ADD_REFUSED")
+    rows[at[0]] = {**row, "write": True}
+    try:
+        ddb.update_item(
+            TableName=PROJECTS_TABLE,
+            Key={"project_id": _serialize(project_id)},
+            UpdateExpression="SET code_repos = :v, code_repos_updated_at = :t, code_repos_updated_by = :a",
+            ExpressionAttributeValues={
+                ":v": _serialize(rows), ":t": _serialize(_now_z()),
+                ":a": _serialize(_code_repos_actor(card.get("approved_by") or {})), ":b": raw["code_repos"],
+            },
+            # nothing io changed on the list since it was read may be lost
+            ConditionExpression="attribute_exists(project_id) AND code_repos = :b",
+        )
+    except Exception as exc:
+        logger.exception("repo_add grant_write failed card=%s project=%s", escalation_id, project_id)
+        return _error(409, f"The write mark of {name} was not confirmed ({type(exc).__name__}); retry the apply, it is safe.",
+                      code="REPO_ADD_NOT_REGISTERED")
+    logger.info("[SUCCESS] repo_add grant_write card=%s project=%s repo=%s", escalation_id, project_id, row["repo"])
+    return _response(200, {"project_id": project_id, "added": done})
+
+
 def _add_repo_from_approved_card(project_id: str, escalation_id: str) -> Dict[str, Any]:
     """Create or adopt the repository an approved card names, then add its entry to this project record."""
     ddb = _get_ddb()
@@ -18108,6 +18149,8 @@ def _add_repo_from_approved_card(project_id: str, escalation_id: str) -> Dict[st
         stored = project.get("code_repos")
         if not isinstance(stored, (list, type(None))):
             return _error(409, "No repository was added: this project's repository list is not a list.", code="REPO_ADD_REFUSED")
+        if _repo_add.grants_write(payload):  # ENC-TSK-U28-0W
+            return _grant_write_from_approved_card(ddb, project_id, escalation_id, card, payload, raw, stored)
         # The raw list of this one consistent read, not the computed registry: that is a scan, and it drops
         # entries that are invalid or listed twice.
         for row in stored or []:
