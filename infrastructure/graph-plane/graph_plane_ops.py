@@ -5584,11 +5584,13 @@ REHEARSAL_KEY_RE = re.compile(r"rehearsal-[0-9]{8}")  # fullmatch only: the scra
 
 
 def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[str] = None,
-                       env_path: Optional[str] = None) -> Dict[str, Any]:
+                       env_path: Optional[str] = None, today: Optional[str] = None) -> Dict[str, Any]:
     """Every refusal, before any statement. The key is typed twice and equal. Gamma's engine stage is read in BOTH places that
     state it (the manifest's expected_graph_engine.gamma and envs/gamma.yaml graph_engine_stage) and they must agree. Then
     (ENC-TSK-T86-0E):
-      the configured graph key (envs/gamma.yaml graph_dual_write_graph)  refused at every stage
+      the configured graph key (envs/gamma.yaml graph_dual_write_graph)  refused, with one dated exception (ENC-TSK-V40-0B): the
+                        env file is gamma's (env_name gamma), the stage is dual-write and graph_empty_configured_key_on names
+                        today's UTC date. The line expires by itself at the end of that day.
       stage neo4j       any other key (the graph is only a trial copy)
       stage dual-write  only rehearsal-<8 digits>, and only while the configured key is stated
       stage falkordb, anything else, or the two places differing          refused
@@ -5617,7 +5619,18 @@ def empty_graph_guards(graph: str, confirm_graph: str, manifest_path: Optional[s
     k = re.search(r"^graph_dual_write_graph:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", env_text, re.M)
     configured = k.group(1) if k else ""
     if configured and graph == configured:
-        raise EmptyRefused(f"{graph!r} is the configured graph key (envs/gamma.yaml graph_dual_write_graph): never emptied")
+        name = re.search(r"^env_name:\s*[\"']?([A-Za-z0-9_-]*)[\"']?\s*(?:#.*)?$", env_text, re.M)
+        allow = re.search(r"^graph_empty_configured_key_on:\s*[\"']?([0-9]{4}-[0-9]{2}-[0-9]{2})[\"']?\s*(?:#.*)?$", env_text, re.M)
+        allowed_on = allow.group(1) if allow else None
+        if today is None:
+            import datetime as _dt
+
+            today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        if not (name and name.group(1) == "gamma" and stage == "dual-write" and allowed_on == today):
+            raise EmptyRefused(f"{graph!r} is the configured graph key (envs/gamma.yaml graph_dual_write_graph): emptied only on "
+                               "gamma at stage dual-write, on the UTC date in graph_empty_configured_key_on "
+                               f"(it says {allowed_on or 'nothing'}, today is {today})")
+        return {"manifest_stage": stage, "env_stage": env_stage, "configured_key_allowed_on": allowed_on}
     if stage == "dual-write":
         if not configured:
             raise EmptyRefused("stage dual-write, but envs/gamma.yaml states no graph_dual_write_graph: the live key is unknown")
