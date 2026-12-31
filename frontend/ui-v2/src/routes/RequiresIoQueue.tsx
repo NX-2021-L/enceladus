@@ -15,7 +15,7 @@ import {
   type ComponentFloor, type ComponentProposal, type ProposalPayload,
 } from '../api/components'
 import { floorClass } from './componentRegistry'
-import { claimLines, conflictsOf, isManifest, needsClaims, plural } from './ownershipRules'
+import { claimLines, conflictsOf, isManifest, needsClaims, plannedOf, plural } from './ownershipRules'
 import { TextWithIds } from '../components/TextWithIds'
 
 const FLOORS: ComponentFloor[] = ['code', 'external_deploy', 'documentation']
@@ -84,6 +84,7 @@ export function RequiresIoQueue() {
           : <span className="ev2-queue__sug">Suggested ID: <code><TextWithIds text={p.suggested_component_id ?? 'none'} /></code> (suggestion, not yet minted)</span>}
         <br /><Link to="/component-registry/proposals/$ref" params={{ ref: p.component_id }} className="ev2-own__review">Review files and conflicts</Link>
         {conflictsOf(p).length > 0 && <div className="ev2-queue__err">{plural(conflictsOf(p).length, 'conflict')}</div>}
+        {plannedOf(p.review).length > 0 && <div className="ev2-queue__sug">{plural(plannedOf(p.review).length, 'planned claim')}, no file yet</div>}
       </span>
     ) },
     { id: 'project', header: 'Project', cell: (p: ComponentProposal) => <Tag code>{p.project_id}</Tag> },

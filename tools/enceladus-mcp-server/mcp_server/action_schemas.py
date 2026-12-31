@@ -1000,6 +1000,7 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "required_lambda_env_vars": _arr("Lambda environment variables the component requires."),
             "deploy_targets": _arr("Deploy targets of the component."),
             "ownership_claims": _arr("Repository-qualified path claims. A code component needs claims. Three forms: owner/repo:dir/** (every file under the directory), owner/repo:dir/* (only the files directly in it), owner/repo:path/to/file (one file). At a repository root: owner/repo:** or owner/repo:*. No other wildcard."),
+            "planned_claims": _arr("Those of the ownership_claims that match no file yet, for code still to be written. Without this list such a claim is refused. The review screen marks each one, and it counts from io's approval."),
             "proposal_type": _str(
                 "component (default) proposes one component. manifest proposes a whole repository's ownership "
                 "as one decision: give repo and changes.",
@@ -1008,7 +1009,8 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "repo": _str("Repository as owner/name, for a manifest proposal."),
             "changes": _arr(
                 "Changes of a manifest proposal. action create: every field a single proposal has, component_id "
-                "required. action set_claims: component_id and ownership_claims (replaces its claims in this repository).",
+                "required. action set_claims: component_id and ownership_claims (replaces its claims in this repository). "
+                "Both take planned_claims: those of the change's ownership_claims that match no file yet.",
                 {"type": "object"},
             ),
         },
