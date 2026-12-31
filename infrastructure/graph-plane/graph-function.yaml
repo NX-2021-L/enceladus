@@ -18,6 +18,11 @@ Metadata:
         Parameters: [CallerRoleName1, CallerRoleName2, CallerRoleName3, CallerRoleName4, CallerRoleName5, CallerRoleName6]
 
 Parameters:
+  EngineMaxMemoryBytes:
+    Type: String
+    Default: "1073741824"
+    AllowedPattern: '^[0-9]+$'
+    Description: Engine maxmemory in bytes, set by the function with eviction off, so writes are refused at the limit and reads go on. 0 sets none. 1 GiB of the host's 2 GiB.
   Plane:
     Type: String
     AllowedPattern: '^[a-z][a-z0-9-]{1,11}$'
@@ -130,6 +135,7 @@ Resources:
           GRAPH_PORT: "6379"
           AUTH_BUCKET: !Sub "enceladus-graph-${Plane}-backup-${AWS::AccountId}"
           AUTH_KEY: auth/engine
+          ENGINE_MAXMEMORY_BYTES: !Ref EngineMaxMemoryBytes
       # Ops (ENC-TSK-T87-0E). Inline code limit: AWS allows up to 4 MB of inline zip text; the template as text is limited to 51200 bytes.
       #   health      -> {"ok": true, "module_version": <int, e.g. 60003, or null>, "config": {"RESULTSET_SIZE": int|null, "TIMEOUT_DEFAULT": int|null}}
       #   query       -> {"header", "rows", "counters": {nodes_created, nodes_deleted, relationships_created, relationships_deleted, properties_set}}
@@ -194,6 +200,24 @@ Resources:
                   print("[GRAPH-COLD] " + json.dumps({"import_ms": _IMPORT_MS, "s3_client_ms": _S3_MS, "secret_ms": int((t2 - t1) * 1000), "connect_ms": int((time.time() - t2) * 1000)}))
                   _state["db"] = db
               return _state["db"]
+
+
+          def _limit(conn):
+              # ENC-TSK-V41-0D. The limit is set from here, not at host boot: it reaches the running host, and it is set again within a
+              # minute after an engine restart. A failure is logged and never fails the call.
+              want = os.environ.get("ENGINE_MAXMEMORY_BYTES", "")
+              if not want.isdigit() or int(want) == 0 or time.time() - _state.get("limit_at", 0) < 60:
+                  return
+              _state["limit_at"] = time.time()
+              try:
+                  got = conn.execute_command("CONFIG", "GET", "maxmemory")
+                  have = int(list(got.values())[0] if isinstance(got, dict) else got[1])
+                  if have != int(want):
+                      conn.execute_command("CONFIG", "SET", "maxmemory-policy", "noeviction")
+                      conn.execute_command("CONFIG", "SET", "maxmemory", want)
+                      print("[GRAPH-MEMORY] " + json.dumps({"maxmemory": int(want), "was": have}))
+              except Exception as exc:
+                  print("[GRAPH-MEMORY] " + json.dumps({"err": type(exc).__name__}))
 
 
           def _retrying(graph, t0, retries):
@@ -380,6 +404,7 @@ Resources:
               retries = {"n": 0, "waited": 0.0, "engine": 0.0}
               try:
                   db = _db()
+                  _limit(db.connection)
                   if op == "health":
                       db.connection.ping()
                       out = _state.get("info")

@@ -157,7 +157,7 @@ class ParamsTests(unittest.TestCase):
         self.assertIn("Plane=gamma", out)
         self.assertIn("EngineImageTag=v6.0.3", out)
         self.assertIn("ImageTarballKey=image/falkordb-engine-6.0.3-" + SHA[:12] + "-e.tar.gz", out)
-        self.assertNotIn("AmiId", out)
+        self.assertIn("AmiId=ami-", out)
 
     def test_function_params_number_the_roles(self):
         _, out = run(gpd.params, ns(part="function", layer_arn=LAYER, caller_roles="x, y", host_endpoint="h.internal"))
