@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-30.98",
-  "updated_at": "2026-12-31T00:04:50Z",
-  "last_change_summary": "ENC-TSK-V39-0B (ENC-PLN-117): the gamma connector's connection_health answer carries data_profile (plane, seed date, baseline version, declared record counts, the gamma brief and contract document ids). The production answer is unchanged.",
+  "version": "2026-12-30.99",
+  "updated_at": "2026-12-31T00:56:29Z",
+  "last_change_summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns.",
   "owners": [
     "enceladus-platform"
   ],
@@ -4240,7 +4240,7 @@
         },
         "error_envelope": {
           "type": "object",
-          "definition": "Error response: {error: string, error_code: string}. HTTP 400 for invalid params (depth > 5), 401 for auth failure, 503 when AuraDB unavailable. 503 code GRAPH_BUSY retryable when the engine's queue is full or too many deep queries are running."
+          "definition": "Error response: {error: string, error_code: string}. HTTP 400 for invalid params (depth > 5), 401 for auth failure, 503 when AuraDB unavailable. 503 code GRAPH_BUSY retryable when the engine's queue is full or too many deep queries are running. 503 code GRAPH_UNAVAILABLE retryable when hybrid signals failed and there is nothing to show (details.degraded_signals) (ENC-TSK-V41-0B)."
         },
         "from_record_id": {
           "type": "string",
@@ -4295,6 +4295,10 @@
         "neighbors_response": {
           "type": "object",
           "definition": "neighbors search result: nodes[] (every node on every returned path INCLUDING the start node, each with record_id/title/record_type/_labels when projected), edges[] (EVERY hop of every path, deduplicated by canonical (start,end,type) — not only the final hop; ENC-TSK-P61/ENC-ISS-715), paths[], summary, query_cypher. 2026-08-27.3: path variants are aggregated per neighbor server-side (max 8 per neighbor); LIMIT bounds neighbors, not path rows, so first-hop membership edges always survive."
+        },
+        "degraded_signals": {
+          "type": "array",
+          "definition": "Hybrid search only. Names of the signals (vector, graph, keyword) that failed, as opposed to ran and found nothing; present only when non-empty, together with degraded=true (ENC-TSK-V41-0B)."
         }
       },
       "node_labels": [
@@ -13718,6 +13722,11 @@
       "version": "2026-12-30.96",
       "date": "2026-12-30",
       "summary": "ENC-TSK-V41-0A (ENC-PLN-117 W3): graph search on the function-backed engine limits deep queries. neighbors and traversal of depth 3 or more, and the anchored sheaf walk, are marked heavy; the graph function runs one heavy query at a time, lets three more wait up to 4 s and refuses the rest, which graph_query_api answers as 503 GRAPH_BUSY retryable. neighbors without edge_types above depth 3 is refused with 400. Neo4j path unchanged."
+    },
+    {
+      "version": "2026-12-30.99",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-V41-0B (ENC-PLN-117 W3): a hybrid search signal that failed is visible. A partial answer carries degraded=true and degraded_signals (vector, graph, keyword); a failed search with nothing to show, or candidates whose nodes cannot be read, is 503 GRAPH_UNAVAILABLE retryable with details.degraded_signals, never a 200 with an empty list. get_compact_context forwards degraded_signals and warns."
     }
   ]
 }

@@ -162,12 +162,12 @@ class _Mixin(base._HandlerMixin):
                 status, body = self.call(*base.CASES[name])
                 self.assertEqual((status, (body.get("error_envelope") or {}).get("code")), (503, "GRAPH_BUSY"), f"{name}: {body}")
 
-    def test_every_other_error_behaves_as_before(self):
-        # A different engine error at the bulk node fetch is still logged and swallowed (a 200): only the busy refusal changed.
+    def test_every_other_error_is_not_graph_busy(self):
+        # A different engine error at the bulk node fetch is not the busy refusal. ENC-TSK-V41-0B: it is no longer swallowed into a 200 either.
         self.client.refuse = {SITES["bulk node fetch"]: ("body", None)}
         with mock.patch.object(gr, "ENGINE_BUSY_TEXT", "a text no reply contains"):
             status, body = self.call(*HYBRID)
-        self.assertEqual(status, 200, body)
+        self.assertEqual((status, (body.get("error_envelope") or {}).get("code")), (503, "GRAPH_UNAVAILABLE"), body)
 
     def test_the_refusal_is_recognised_through_the_layers_wording(self):
         busy = gr.GraphEngineBusy("queue full")

@@ -1901,6 +1901,27 @@ def _resolve_query_embedding(driver, project_id: str, query_text: str,
     return _compute_query_embedding(query_text), ("titan_fallback" if fallback else "titan")
 
 
+# ENC-TSK-V41-0B: a signal that FAILED is named in the reply; it is never the same thing as a signal that found nothing.
+_MISSING_VECTOR_INDEX_TEXTS = ("no vector index", "no such vector schema index", "unable to find an index")
+
+
+class HybridSignalsFailed(RuntimeError):
+    """One or more hybrid signals failed and there is no result to show: 503, never a 200 with an empty list."""
+
+    def __init__(self, failed):
+        self.failed = sorted(failed)
+        super().__init__("hybrid search signals failed: " + ", ".join(self.failed))
+
+
+def _degraded_marker(failed) -> Dict[str, Any]:
+    """The reply fields of a partial hybrid answer; none when every signal that ran succeeded."""
+    names = sorted(set(failed))
+    if not names:
+        return {}
+    logger.warning("[WARNING] hybrid search degraded: failed signals=%s", ",".join(names))
+    return {"degraded": True, "degraded_signals": names}
+
+
 _VECTOR_LABEL_MAX_WORKERS = 6  # ENC-TSK-S20: bounded pool for per-label HNSW queries
 
 
@@ -1910,6 +1931,7 @@ def _hybrid_vector_ranks(
     query_embedding: List[float],
     k_per_label: int,
     record_type_filter: Optional[str] = None,
+    failures: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Query each per-label HNSW index and return a merged ranked list.
 
@@ -1946,6 +1968,9 @@ def _hybrid_vector_ranks(
                 raise      # ENC-TSK-T87-1S: not a missing label, also when the layer words it as "no vector index"
             # Index missing or unreachable - log and continue with other labels.
             logger.warning("[WARNING] vector index %s query failed: %s", index_name, exc)
+            text = str(exc).lower()
+            if failures is not None and not any(t in text for t in _MISSING_VECTOR_INDEX_TEXTS):
+                failures.add("vector")
             return []
         return rows
 
@@ -2209,6 +2234,7 @@ def _hybrid_graph_ranks_cypher_fallback(
     anchor_record_id: str,
     top_n: int,
     hop_info: Optional[Dict[str, Any]] = None,
+    failures: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Fallback graph-signal scoring using native Cypher weighted hop sum.
 
@@ -2271,6 +2297,8 @@ def _hybrid_graph_ranks_cypher_fallback(
         raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] Cypher fallback graph-signal scoring failed")
+        if failures is not None:
+            failures.add("graph")
         return []
     return ranked
 
@@ -2798,6 +2826,7 @@ def _hybrid_keyword_ranks(
     top_n: int,
     record_type_filter: Optional[str] = None,
     timings: Optional[Dict[str, Any]] = None,
+    failures: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Keyword signal over title, intent and description (ENC-TSK-S12 / N5c).
 
@@ -2930,6 +2959,8 @@ def _hybrid_keyword_ranks(
         raise      # ENC-TSK-T87-1S
     except Exception:
         logger.exception("[ERROR] keyword signal scoring failed")
+        if failures is not None:
+            failures.add("keyword")
         return []
 
 
@@ -2988,16 +3019,12 @@ def _fetch_nodes_by_record_ids(
         "AND n.record_id IN $rids RETURN n"
     )
     out: Dict[str, Dict[str, Any]] = {}
-    try:
-        for rec in _graph_repo.as_repository(driver).query(cypher, project_id=project_id, rids=record_ids):
-            nd = _node_to_dict(rec["n"], include_embedding=True)
-            rid = nd.get("record_id")
-            if rid:
-                out[rid] = nd
-    except _graph_repo.GraphEngineBusy:
-        raise      # ENC-TSK-T87-1S: not "no nodes": the answer would be cut silently
-    except Exception:
-        logger.exception("[ERROR] bulk node fetch failed")
+    # ENC-TSK-V41-0B: nothing is caught here: candidates whose nodes cannot be read are a failed search, not an empty one.
+    for rec in _graph_repo.as_repository(driver).query(cypher, project_id=project_id, rids=record_ids):
+        nd = _node_to_dict(rec["n"], include_embedding=True)
+        rid = nd.get("record_id")
+        if rid:
+            out[rid] = nd
     return out
 
 
@@ -3627,7 +3654,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
     driver = _ensure_live_driver(driver)
     _tel["preflight_ms"] = _ms_since(_pf_t0)
     if driver is None:
-        return {"error": "neo4j driver unavailable after rebuild attempt"}
+        raise RuntimeError("graph driver unavailable after rebuild attempt")  # 503, not the caller's fault
 
     # ---- Signals (ENC-TSK-S09 / PLN-103 N13: run concurrently) --------------
     # Vector (embed + HNSW), graph and keyword run in ONE 3-worker executor and
@@ -3638,6 +3665,8 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
     # duration_ms still covers the whole call. Failure semantics are unchanged:
     # vector/keyword exceptions propagate, a graph exception or timeout degrades
     # the graph signal only (the worker is abandoned, shutdown wait=False).
+    failed: set = set()  # ENC-TSK-V41-0B: signals that failed, as opposed to found nothing
+
     def _vector_task():
         _t = time.perf_counter()
         ranks: List[Dict[str, Any]] = []
@@ -3653,9 +3682,11 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                     query_embedding,
                     k_per_label=HYBRID_SIGNAL_TOP_N,
                     record_type_filter=record_type_filter,
+                    failures=failed,
                 )
-                available = True
+                available = bool(ranks) or "vector" not in failed
             else:
+                failed.add("vector")
                 logger.info("[INFO] vector signal skipped — embedding computation unavailable")
         return ranks, available, _ms_since(_t)
 
@@ -3679,7 +3710,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         elif str((params or {}).get("graph_signal_mode") or "").strip().lower() == "cypher_fallback":
             _hop: Dict[str, Any] = {}
             forced = _hybrid_graph_ranks_cypher_fallback(
-                driver, project_id, anchor_record_id, top_n=HYBRID_SIGNAL_TOP_N, hop_info=_hop,
+                driver, project_id, anchor_record_id, top_n=HYBRID_SIGNAL_TOP_N, hop_info=_hop, failures=failed,
             )
             _tel["hop_bound"] = _hop.get("hop_bound")
             return (forced, "cypher_fallback", _ms_since(_t)) if forced else ([], "unavailable", _ms_since(_t))
@@ -3696,7 +3727,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                 return gds_ranks, "gds_pagerank", _ms_since(_t)
         _hop = {}
         cypher_ranks = _hybrid_graph_ranks_cypher_fallback(
-            driver, project_id, anchor_record_id, top_n=HYBRID_SIGNAL_TOP_N, hop_info=_hop,
+            driver, project_id, anchor_record_id, top_n=HYBRID_SIGNAL_TOP_N, hop_info=_hop, failures=failed,
         )
         _tel["hop_bound"] = _hop.get("hop_bound")
         if cypher_ranks:
@@ -3732,6 +3763,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                     top_n=HYBRID_SIGNAL_TOP_N,
                     record_type_filter=record_type_filter,
                     timings=_tel,
+                    failures=failed,
                 )
                 available = bool(ranks)
                 source = "neo4j_fallback"
@@ -3770,12 +3802,14 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
                     "degrading to vector+keyword", _GRAPH_SIGNAL_DEADLINE_S, anchor_record_id,
                 )
                 graph_ranks, graph_available, graph_algorithm = [], False, "timeout"
+                failed.add("graph")
                 _tel["graph_ms"] = _ms_since(_sig_t0)
             except _graph_repo.GraphEngineBusy:
                 raise      # ENC-TSK-T87-1S: a full engine queue is not "graph signal unavailable"
             except Exception:
                 logger.exception("[ERROR] graph signal computation failed")
                 graph_ranks, graph_available, graph_algorithm = [], False, "unavailable"
+                failed.add("graph")
                 _tel["graph_ms"] = _ms_since(_sig_t0)
     finally:
         _sex.shutdown(wait=False)
@@ -3793,6 +3827,8 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
         signals["keyword"] = keyword_ranks
 
     if not signals:
+        if failed:
+            raise HybridSignalsFailed(failed)
         _sig_avail = {
             "vector": vector_available,
             "graph": graph_available,
@@ -4005,6 +4041,9 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
     # Trim to final top_n after T3 suppression.
     nodes = nodes[:top_n]
 
+    if failed and not nodes:
+        raise HybridSignalsFailed(failed)
+
     # ENC-FTR-082 Phase A (AC-1 edges_traversed/node_sequence, AC-10 participation):
     # reconstruct the graph edges connecting the anchor to the resolved result set.
     # Bounded + fully degradable; never perturbs `nodes`/RRF above.
@@ -4077,6 +4116,7 @@ def _query_hybrid(driver, project_id: str, params: Dict) -> Dict:
     )
 
     return {
+        **_degraded_marker(failed),
         "nodes": nodes,
         "edges": edges_traversed,
         "paths": [],
@@ -4662,6 +4702,11 @@ def _handle_search(event: Dict) -> Dict:
                       search_type=search_type, cause=type(exc).__name__,
                       hint="Narrow the search: a smaller depth, an edge_type or edge_types filter, a record_type, or a more specific query; "
                            "the same request will fail again.")
+    except HybridSignalsFailed as exc:
+        logger.warning("[WARNING] Hybrid search failed with nothing to show: project_id=%s failed=%s", project_id, ",".join(exc.failed))
+        return _error(503, "Search could not be completed (failed signals: " + ", ".join(exc.failed) + "). Repeat the request, "
+                           "or use tracker_list for equivalent queries.",
+                      code="GRAPH_UNAVAILABLE", retryable=True, search_type=search_type, degraded_signals=exc.failed)
     except _graph_repo.GraphHeavyBusy as exc:
         # ENC-TSK-V41-0A: the deep-query limit, not a fault. Nothing ran.
         logger.warning("[WARNING] Heavy graph query refused: search_type=%s project_id=%s", search_type, project_id)
@@ -4733,6 +4778,9 @@ def _handle_search(event: Dict) -> Dict:
     # ENC-FTR-082 Phase A: edge_participation (AC-10) + pathway summary (AC-1).
     for hybrid_key in (
         "signal_availability",
+        # ENC-TSK-V41-0B: present only when a signal failed.
+        "degraded",
+        "degraded_signals",
         "graph_algorithm",
         "rrf_k",
         "embedding_coverage_sample",
