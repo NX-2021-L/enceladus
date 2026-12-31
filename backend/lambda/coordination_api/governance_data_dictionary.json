@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.05",
-  "updated_at": "2026-12-31T07:56:00Z",
-  "last_change_summary": "ENC-TSK-U28-0S (ENC-PLN-116): checkout.advance to merged-main reads the pull request number from 123, #123, owner/repo#123, owner/repo/123 or the pull request URL; a value without a number, or of another repository, is refused with 400.",
+  "version": "2026-12-31.06",
+  "updated_at": "2026-12-31T08:20:00Z",
+  "last_change_summary": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11882,6 +11882,15 @@
         }
       }
     },
+    "graph_sync.related_id_fields": {
+      "description": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character.",
+      "fields": {
+        "id_list_fields": {
+          "type": "array",
+          "definition": "related_task_ids, related_issue_ids, related_feature_ids, related_items, attached_documents, objectives_set, informed_by, consolidated_from and evidence_chain are read as lists of record ids before projection, whether stored as a list or as text."
+        }
+      }
+    },
     "graph_sync.secondary_replay": {
       "description": "ENC-TSK-V41-0G (ENC-PLN-117 W3): a write the second graph engine did not take is queued and replayed from the current source item, on the FalkorDB side only and under its version guard; the nightly backup reports what is still unreplayed.",
       "fields": {
@@ -13772,6 +13781,11 @@
       "version": "2026-12-31.03",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V41-0E (ENC-PLN-117 W3): graph_sync at stage falkordb with the graph function named starts without reading the Neo4j secret; the backup opens Neo4j by name, so a run that asks for Neo4j after the flip cannot export FalkorDB; a titan embedding backfill function suffixed -gamma refuses to run while its tables or Neo4j secret name lack that suffix."
+    },
+    {
+      "version": "2026-12-31.06",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V41-0H (ENC-PLN-117 W3, ENC-ISS-A55): graph_sync reads a related-id field stored as text as a list of ids (JSON list, else split), and skips with a warning any entry that is not a record id, so no node is created per character."
     }
   ]
 }

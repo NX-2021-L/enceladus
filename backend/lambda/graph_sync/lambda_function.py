@@ -507,6 +507,39 @@ def _deser_image(image: Dict) -> Dict[str, Any]:
     return {k: _deser_value(v) for k, v in image.items()}
 
 
+# ENC-TSK-V41-0H (ENC-ISS-A55): the fields the projection iterates as lists of record ids. A row can hold one as text, and iterating a
+# string yields one "id" per character, each of which becomes a placeholder node.
+ID_LIST_FIELDS = ("related_task_ids", "related_issue_ids", "related_feature_ids", "related_items", "attached_documents",
+                  "objectives_set", "informed_by", "consolidated_from", "evidence_chain")
+_RECORD_ID_RE = re.compile(r"""[^\s\[\]"',]*[A-Za-z0-9]-[A-Za-z0-9][^\s\[\]"',]*""")
+
+
+def _record_id_list(value: Any) -> Tuple[List[str], int]:
+    """(the record ids ``value`` holds, the number of entries that are not one). Text is read as a JSON list, else split."""
+    if value is None:
+        return [], 0
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            parsed = None
+        value = parsed if isinstance(parsed, list) else [part.strip("\"'") for part in re.split(r"[,\s]+", value.strip().strip("[]"))]
+    if not isinstance(value, (list, tuple)):
+        return [], 1
+    entries = [v.strip() if isinstance(v, str) else v for v in value]
+    ids = [v for v in entries if isinstance(v, str) and _RECORD_ID_RE.fullmatch(v)]
+    return ids, sum(1 for v in entries if v not in ("", None)) - len(ids)
+
+
+def _clean_id_lists(record: Dict[str, Any]) -> None:
+    for field in ID_LIST_FIELDS:
+        if field in record:
+            record[field], dropped = _record_id_list(record[field])
+            if dropped:
+                logger.warning("[WARNING] %s of %s: %d entries are not record ids and were skipped", field,
+                               record.get("record_id") or record.get("document_id"), dropped)
+
+
 def _normalize_record_for_graph(record: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize cross-table record identity before graph projection.
 
@@ -516,6 +549,7 @@ def _normalize_record_for_graph(record: Dict[str, Any]) -> Dict[str, Any]:
     normalized = dict(record or {})
     if not normalized:
         return normalized
+    _clean_id_lists(normalized)
 
     record_type = str(normalized.get("record_type") or "").strip()
     if not record_type and normalized.get("document_id"):
