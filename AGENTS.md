@@ -55,7 +55,7 @@ Load a skill: `mcp: documents.get(document_id="DOC-...")` — use `full_descript
 
 ## Git Lifecycle Quick Reference
 
-- Set `task.components` and `task.transition_type` before `checkout_task`.
+- Set `task.components` and `task.transition_type` before `checkout_task`. Components are the owners of the files you will change (`component.owner`); the server refuses files of other components (`governance://agents/component-proposal.md` 14.9). One task per repository.
 - Treat `task.transition_type` as immutable after creation when either the current or proposed value is `no_code` or `code_only`; agents must never change a task into or out of those sealed types post-creation (ENC-FTR-060, ENC-ISS-145).
 - `checkout_task` is required before code changes; never edit from the shared main checkout.
 - `coding-complete` returns `CAI-...`; `committed` requires `commit_sha` and returns `CCI-...`.
@@ -78,7 +78,7 @@ Before modifying any files for a task:
    - For v4 (ENC-PLN-006) work: `agent-worktree-init.sh` creates branches with `v4/` prefix
      (e.g. `v4/agent/enc-tsk-xyz-slug`) instead of `agent/` prefix. The v4/main integration
      branch is the base for all v4 work.
-3. Query component registry: `mcp: get_code_map(project_id, domain?)` for file paths
+3. Query component registry: `mcp: get_code_map(project_id, domain?)` for file paths, and `component.owner` for the owner of each file you will change
 4. Check out task: `mcp: checkout_task(record_id, active_agent_session_id, governance_hash)`
 5. Work only inside the printed worktree path — never modify files in the main checkout.
 
