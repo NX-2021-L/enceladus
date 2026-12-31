@@ -262,7 +262,8 @@ _REFUSALS: Dict[str, Tuple[str, str, str]] = {
     "REPO_NOT_WRITABLE": (
         _R8,
         "io",
-        "The registry entry for this repo does not carry the desk's write flag. Report it; only io sets the flag.",
+        "The registry entry for this repo does not carry the desk's write flag. Only io turns it on. Report it; when he wants "
+        "it, file escalation.request with mutation_type repo_add and payload {repo, grant_write: true} against your task.",
     ),
     "REPO_NOT_REGISTERED": (
         "Repo registry (BRD 5.2): a repo no project lists is unclassified and fails closed.",
