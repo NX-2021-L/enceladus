@@ -75,6 +75,48 @@ class PayloadTests(unittest.TestCase):
         self.assertTrue(ra.card_text({**P, "tied_to_other_people": True}, "alpha")["tied_to_other_people"].startswith("yes"))
 
 
+class GrantWriteTests(unittest.TestCase):
+    """ENC-TSK-U28-0W: the card that only turns on the write mark of a registered repository."""
+
+    G = {"repo": "acme/old", "grant_write": True}
+    ENTRY = {"repo": "acme/old", "read_class": "readable", "write": False, "tied_to_other_people": False}
+
+    def problem(self, payload=None, project="alpha", home="alpha", **entry):
+        return ra.placement_problem(payload or self.G, ORG, {"acme/old": {"project_id": home, "entry": {**self.ENTRY, **entry}}}, project)
+
+    def test_the_field_stands_alone_and_is_only_ever_true(self):
+        self.assertEqual(ra.validate_payload(self.G), "")
+        for p in ({**self.G, "grant_write": False}, {**self.G, "grant_write": "yes"}, {**self.G, "grant_write": 1}, {**self.G, "private": True},
+                  {**self.G, "tied_to_other_people": False}, {**self.G, "description": "x"}, {**self.G, "merge_mark": "when_green"},
+                  {"grant_write": True}, {**self.G, "repo": "old"}):
+            self.assertNotEqual(ra.validate_payload(p), "", p)
+
+    def test_only_the_write_mark_may_be_missing(self):
+        self.assertEqual(self.problem(), "")
+        self.assertEqual(self.problem({**self.G, "repo": "Acme/OLD"}), "")
+        self.assertEqual(self.problem(merge_mark="io_word", trains=False, read_class="excluded", tied_to_other_people=True), "")
+        self.assertIn("may already write", self.problem(write=True))
+        for extra in ({"merge_mark": "when_green"}, {"merge_mark": "x"}, {"trains": True}, {"trains": "yes"}):
+            self.assertIn("its own merge or train permission", self.problem(**extra), extra)
+
+    def test_another_project_an_unknown_repository_and_no_project_are_refused(self):
+        self.assertIn("'beta'", self.problem(home="beta"))
+        self.assertNotEqual(self.problem(project=""), "")
+        self.assertIn("not registered", ra.placement_problem(self.G, ORG, {}, "alpha"))
+        self.assertIn("organization", ra.placement_problem({**self.G, "repo": "other/old"}, ORG, {}, "alpha"))
+        self.assertIn("no readable registry entry", ra.placement_problem(self.G, ORG, {"acme/old": {"project_id": "alpha"}}, "alpha"))
+
+    def test_adding_a_registered_repository_is_still_refused(self):
+        self.assertIn("already registered", self.problem({"repo": "acme/old"}))
+
+    def test_the_card_says_what_it_gives_and_no_more(self):
+        card = ra.card_text(self.G, "alpha")
+        self.assertIn("Nothing changes on GitHub", card["what_happens"])
+        self.assertEqual(card["merges"], "Only on your word.")
+        self.assertEqual(set(card), {"repo", "project", "what_happens", "agents_may", "merges"})
+        self.assertEqual(ra.card_title(self.G), "Let agents open pull requests in acme/old")
+
+
 class EnsureTests(unittest.TestCase):
     def test_creates_private_by_default(self):
         gh = GitHub((404, {}), (201, _repo()))

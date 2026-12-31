@@ -518,7 +518,8 @@ ACTION_INPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "repo_add (a new GitHub repository, or one that exists and is not registered; io's approval creates it and "
                 "registers it on the project of project_id): {repo: 'owner/name' in the App's organization, private?: boolean "
                 "(default true), description?: one line, tied_to_other_people?: boolean (default false; true keeps its code "
-                "unreadable)}; no other field is accepted.",
+                "unreadable)}; no other field is accepted. For a repository that is already registered on the project but "
+                "answers REPO_NOT_WRITABLE: {repo, grant_write: true} and nothing else; io's approval turns on its write mark.",
                 backend=True,
             ),
             "justification": _str("Why io should approve.", backend=True),

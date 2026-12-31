@@ -15,7 +15,7 @@
     "hub_exchange.py": "4f5f8245034905bf2f897efd4f263cea24c529ff8d593dd871199517561f3c23",
     "record_extensions.py": "ed714c71a025aeb10574ec046d5d1cb3022a54600f4454a49f6f68a763e1227d",
     "relationship_store.py": "8f23d761090c8b58bf39e7111c67b299dcb6712a93fd24e3938f424a0b40d72f",
-    "repo_add.py": "9525af60d30fe41c518d9a724cf52af48f9ab1b2ffaf6e62478aee7a8263c269",
+    "repo_add.py": "6d1747a0df78ec5ffc49a0809ffe7d88973dc4d8d760f31533abd7b78f2c967c",
     "serialization.py": "97d4c193bdb772c826da5c7ad91568d84695ef12441f02c1f1525a2b6eaf01f2",
     "version_seq.py": "f3fac92281f44c20ae6e1b1ae2ac584644e9f65a0de2f2d0fe370efc8f80d86e",
     "warehouse_registration.py": "cdedc4600d6c0f94b0d88570674303852324c20c886b0a25061bc09c32efa371"

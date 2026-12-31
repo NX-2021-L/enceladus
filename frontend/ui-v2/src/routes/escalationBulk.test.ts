@@ -25,6 +25,7 @@ describe('title (ENC-TSK-U96)', () => {
     expect(title('deploy_arc_change', { new_deploy_arc_type: 'no_code' })).toBe('Change how ENC-TSK-1 is closed to no_code')
     expect(title('repo_add', { repo: 'a/b' })).toBe('Add the private repository a/b')
     expect(title('repo_add', { repo: 'a/b', private: false })).toBe('Add the public repository a/b')
+    expect(title('repo_add', { repo: 'a/b', grant_write: true })).toBe('Let agents open pull requests in a/b')
   })
   it('gives a type it does not know its own name in words, never the bare id', () => {
     expect(title('lane_hand_over')).toBe('Lane hand over for ENC-TSK-1')
@@ -73,6 +74,7 @@ describe('bulkEligible', () => {
     expect(bulkBlockReason(row({ blastRadius: { irreversible: true } } as never), true)).toBe('irreversible')
     expect(bulkEligible(row({ blastRadius: { irreversible: false } } as never), true)).toBe(true)
     expect(bulkBlockReason(row({ requiredAuth: 'step_up' }), true)).toBe('step-up')
+    expect(bulkBlockReason(row({ mutation_type: 'repo_add', payload: { repo: 'a/b', grant_write: true } } as never), true)).toBe('repository card')
   })
 })
 
