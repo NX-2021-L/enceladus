@@ -506,9 +506,8 @@ def bisect_until_found(w, bad):
         else:  # green: this is the train; it merges and the other half rides next
             waiting = [t for t in queue(w) if w.store.doc(dt.task_key(f"YRD-TSK-{t}"))["suspect"]]
             doc = w.store.doc(dt.train_key(train["train_id"]))
-            doc["state"] = "merged"
-            w.github.merge("main", train["head_sha"])
-            dt._free_track(w.deps, YARD, doc, w.github.refs["main"])
+            doc["state"], doc["merge"] = "merged", {"merge_sha": w.github.merge("main", train["head_sha"])[1]}
+            dt._free_track(w.deps, YARD, doc)
             if waiting == [bad]:
                 return runs
             ok(depart(w))

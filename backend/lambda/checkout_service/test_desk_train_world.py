@@ -183,6 +183,11 @@ class GitHub:
             return 200, [self.pull_view(p) for p in self.pulls.values() if p["head_ref"] == head and (q.get("state") == "all" or p["state"] == "open")]
         if rest == "/pulls" and method == "POST":
             return 201, self.pull_view(self.open_pull(body["head"], body["base"], body["title"], body["body"]))
+        m = re.fullmatch(r"/pulls/(\d+)/files", rest)
+        if m:
+            p = self.pulls[int(m[1])]
+            a, b = (self.commits[c]["files"] for c in (self.merge_base(self.refs[p["head_ref"]], self.refs[p["base_ref"]]), self.refs[p["head_ref"]]))
+            return 200, [{"filename": f} for f in sorted(set(a) | set(b)) if a.get(f) != b.get(f)]
         m = re.fullmatch(r"/pulls/(\d+)(/merge)?", rest)
         if m:
             p = self.pulls.get(int(m[1]))
@@ -262,9 +267,12 @@ class World:
         stored = self.store.doc(dt.train_key(train["train_id"]))
         entry = next(x for x in stored["lanes"] if x["task_id"] == task_id)
         now = self.tasks[task_id]["status"]
-        ok = {("committed", "pr"): stored["state"] == "open" and entry["result"] == "merged" and evidence.get("pr_id") == stored["pr_number"],
-              ("pr", "committed"): entry["result"] != "merged" and bool(evidence.get("revert_reason")),
-              ("pr", "merged-main"): bool((stored.get("merge") or {}).get("merge_sha"))}.get((now, target))
+        merge_sha = (stored.get("merge") or {}).get("merge_sha")
+        ours = entry["result"] == "merged" and entry["commit_sha"] == self.tasks[task_id]["commit_sha"] and evidence.get("pr_id") == stored["pr_number"]
+        ok = train["conductor_session"] == stored["conductor_session"] and {
+            ("committed", "pr"): ours and stored["state"] == "open",
+            ("pr", "committed"): not merge_sha and (entry["result"] != "merged" or stored["state"] == "abandoned") and bool(evidence.get("revert_reason")),
+            ("pr", "merged-main"): ours and bool(merge_sha) and evidence.get("merge_sha") == merge_sha and bool(evidence.get("merged_at"))}.get((now, target))
         if target != "merged-main":  # the task's own item must name this very train
             item = self.store.doc(dt.task_key(task_id)) or {}
             if item.get("state") != "riding" or item.get("train_id") != train["train_id"]:

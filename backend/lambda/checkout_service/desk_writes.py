@@ -197,6 +197,9 @@ class Deps:
     # ENC-TSK-V47, trains (desk_train.py): task_id -> a refusal of the same shape while the task waits for a train or rides on
     # one, so that it does not get a pull request of its own as well. Never raises.
     boarded: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None
+    # (repo, branch) -> False when a branch that is named like a train's is not one. Asked for such a name only. None, or an
+    # answer of None (the record cannot be read): the name decides.
+    train_branch: Optional[Callable[[str, str], Optional[bool]]] = None
 
 
 # ---------------------------------------------------------------------------- the caller checks
@@ -739,7 +742,7 @@ def open_pr(deps: Deps, project_id: str, task_id: str, body: Mapping[str, Any]) 
         *_perm(deps, caller, WRITE_PERMISSIONS, "GET", f"/repos/{caller.repo}/commits/{sha}/branches-where-head"),
         f"the branches at {sha}",
     )
-    heads = sorted(str(b.get("name")) for b in (branches or []) if isinstance(b, dict) and b.get("name") and b.get("name") != base)
+    heads = sorted(str(b.get("name")) for b in (branches or []) if isinstance(b, dict) and b.get("name") and b.get("name") != base and not _is_a_trains(deps, caller.repo, b.get("name")))
     if not heads:
         raise _fail(
             409,
@@ -873,6 +876,15 @@ def _pr_number(body: Mapping[str, Any]) -> int:
     return raw
 
 
+def _is_train_branch(branch: Any) -> bool:
+    """A branch the desk builds a train on (desk_train.py BRANCH_PREFIX)."""
+    return bool(re.fullmatch(r"train/.+-[0-9]+", str(branch or "")))
+
+
+def _is_a_trains(deps: Deps, repo: str, branch: Any) -> bool:
+    return _is_train_branch(branch) and (deps.train_branch(repo, str(branch)) if deps.train_branch else None) is not False
+
+
 def _load_pr(
     deps: Deps, caller: Caller, number: int, cci: str, *, merging: bool = False, on_io_word: bool = False,
     accept_ccis: Optional[Any] = None, production_rule: str = "", allow_production: bool = False,
@@ -889,6 +901,14 @@ def _load_pr(
     pr = _expect_ok(
         *_perm(deps, caller, READ_PERMISSIONS, "GET", f"/repos/{caller.repo}/pulls/{number}"), f"pull request #{number}"
     )
+    if _is_a_trains(deps, caller.repo, (pr.get("head") or {}).get("ref")):
+        # ENC-TSK-V50: it carries every CCI of the train, so each of its tasks would pass the check below, and io's word would
+        # pass without it. The verb would then change or merge the train and move no task.
+        raise _fail(
+            409, "TRAIN_PR_USE_TRAIN_VERB",
+            f"pull request #{number} is a train's: several tasks share it. Its conductor merges it with github.train.merge and changes it "
+            "with github.train.drop; github.train.status shows who that is and what is next", pr_number=number, owner="the conductor",
+        )
     own = _body_has_any_cci(pr, accept_ccis) if accept_ccis is not None else _body_has_cci(pr, cci)
     if not on_io_word and not own:
         raise _fail(

@@ -5860,6 +5860,7 @@ def _desk_deps() -> "_desk_writes.Deps":
         scope_latch=lambda *a: _scope_call("latch_refusal", *a),
         scope_commit=lambda *a: _scope_call("commit_refusal", *a),
         boarded=lambda task_id: _train_call("boarded_refusal", task_id),
+        train_branch=lambda repo, branch: _train_call("owns_branch", repo, branch),
     )
 
 
@@ -5882,11 +5883,38 @@ def _train_actor(train: Any, **payload: Any) -> dict:
 
 
 def _train_move(train: Any, lane: Any, target_status: str, evidence: Any) -> Tuple[int, Any]:
-    """Move one task of a train to pr, or back to committed when it leaves the train (ENC-TSK-V48)."""
-    if target_status not in ("pr", "committed"):
-        return 400, {"error": f"the train actor does not move a task to {target_status}"}
-    return _tracker_request("PATCH", f"/{lane['project_id']}/task/{lane['task_id']}", _train_actor(
+    """Move one task of a train: to pr, back to committed when it leaves the train (ENC-TSK-V48), or to merged-main after the
+    train's merge (ENC-TSK-V50). No other status: a deploy is recorded by the task's own builder (ruling A-4)."""
+    if target_status not in ("pr", "committed", "merged-main"):
+        return 400, {"code": "INVALID_INPUT", "error": f"the train actor does not move a task to {target_status}"}
+    said = ""
+    if target_status == "merged-main":
+        refusal, said = _train_merged_checks(train, lane, evidence)
+        if refusal is not None:
+            return int(refusal["statusCode"]), json.loads(refusal["body"])
+    status, answer = _tracker_request("PATCH", f"/{lane['project_id']}/task/{lane['task_id']}", _train_actor(
         train, field="status", value=target_status, transition_evidence=dict(evidence)))
+    return status, ({**answer, "checked": said} if said and isinstance(answer, dict) else answer)
+
+
+def _train_merged_checks(train: Any, lane: Any, evidence: Any) -> Tuple[Optional[dict], str]:
+    """(refusal, what the worklog says): the checks _handle_advance makes at merged-main, for one task of a merged train. The
+    commit rule and the required checks run for each task by itself (BRD DOC-90586B972525 3.3.3)."""
+    project_id, task_id, pr_id = lane["project_id"], lane["task_id"], int(evidence["pr_id"])
+    owner, repo = train["repo"].split("/", 1)
+    status, task = _get_task(project_id, task_id)
+    if status != 200:
+        return _error(502, f"the tracker answered {status} for {task_id}", code="UPSTREAM_TRACKER", retryable=True), ""
+    valid, reason = _validate_pr_merged(owner, repo, pr_id, str(evidence["merged_at"]))
+    if not valid:
+        return _error(409, f"PR merge validation failed: {reason}", code="PR_NOT_MERGED"), ""
+    refusal = _merge_commit_refusal(task, task_id, owner, repo, pr_id)
+    if refusal is not None:
+        return refusal, ""
+    refused, record = _required_checks_call(task, None, train["repo"], pr_id)
+    if refused is not None:
+        return _error(refused["status"], refused["message"], code=refused["code"], details=refused["details"]), ""
+    return None, _required_checks.note(record) if record else ""
 
 
 def _train_note(train: Any, lane: Any, text: str) -> Tuple[int, Any]:
@@ -6070,6 +6098,10 @@ def _lambda_handler_inner(event: dict, context: Any) -> dict:
             body = json.loads(raw_body)
         except json.JSONDecodeError:
             return _error(400, "Invalid JSON body")
+
+    # ENC-TSK-V50: the server's own name for the moves of a train is never a caller's (tracker_mutation refuses it as well)
+    if isinstance(body, dict) and any(str(body.get(k) or "").strip().lower() == _desk_train.ACTOR for k in ("provider", "active_agent_session_id")):
+        return _error(403, f"'{_desk_train.ACTOR}' is the server's own name; send your own session id.", code="SYSTEM_ACTOR_RESERVED")
 
     parsed = _parse_path(raw_path)
     route = parsed.get("route")
