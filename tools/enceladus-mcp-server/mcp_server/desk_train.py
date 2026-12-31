@@ -42,8 +42,8 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
     "github.train.board": _COMMON + ("test_statement", "urgent"),
     "github.train.leave": _COMMON,
     "github.train.seat": _COMMON + ("repo", "merge_clerk", "release"),
-    "github.train.depart": _COMMON + ("repo", "dry_run", "ride_together", "accept_merges", "io_word"),
-    "github.train.drop": _COMMON + ("repo", "dry_run", "task_ids", "reason", "failing_path", "bisect", "rebuild", "outside_cause", "abandon", "accept_merges", "io_word"),
+    "github.train.depart": _COMMON + ("repo", "preview", "ride_together", "accept_merges", "io_word"),
+    "github.train.drop": _COMMON + ("repo", "preview", "task_ids", "reason", "failing_path", "bisect", "rebuild", "outside_cause", "abandon", "accept_merges", "io_word"),
     "github.train.merge": _COMMON + ("repo", "pr_number", "io_word", "head_sha", "train_id", "accept_merges"),
     STATUS: ("repo", "train_id"),
 }
@@ -51,17 +51,21 @@ ACCEPTED_ARGS: Dict[str, Tuple[str, ...]] = {
 #: The shape of every argument beyond the common ones. What a value means is the route's to judge.
 _BOOL, _TEXT, _LIST, _OBJECT = "true or false", "text", "a list of strings", "an object"
 _SHAPES: Dict[str, str] = {
-    "urgent": _BOOL, "release": _BOOL, "dry_run": _BOOL, "bisect": _BOOL, "rebuild": _BOOL, "abandon": _BOOL,
+    "urgent": _BOOL, "release": _BOOL, "preview": _BOOL, "bisect": _BOOL, "rebuild": _BOOL, "abandon": _BOOL,
     "merge_clerk": _TEXT, "reason": _TEXT, "failing_path": _TEXT, "outside_cause": _TEXT, "train_id": _TEXT,
     "task_ids": _LIST, "accept_merges": _LIST, "test_statement": _OBJECT, "ride_together": _OBJECT,
 }
+
+#: Arguments the route knows by another name. The execute tool answers every call that carries a true ``dry_run`` itself and
+#: never reaches the route (ENC-ISS-755), so the route's own preview needs a name of its own here (ENC-TSK-V59).
+_ROUTE_NAMES: Dict[str, str] = {"preview": "dry_run"}
 
 NEAR_MISSES: Dict[str, str] = {
     "task": "record_id", "task_id": "record_id", "plan": "record_id", "plan_id": "record_id", "id": "record_id", "record": "record_id",
     "session": "provider", "session_id": "provider", "active_agent_session_id": "provider",
     "claim": "sci", "session_claim_id": "sci", "hash": "governance_hash",
     "repository": "repo", "github_repo": "repo", "tests": "test_statement", "statement": "test_statement", "test": "test_statement",
-    "clerk": "merge_clerk", "give_up": "release", "preview": "dry_run", "together": "ride_together",
+    "clerk": "merge_clerk", "give_up": "release", "dry_run": "preview", "together": "ride_together",
     "tasks": "task_ids", "lanes": "task_ids", "lane": "task_ids", "why": "reason", "cause": "outside_cause", "flake": "outside_cause",
     "path": "failing_path", "end": "abandon", "cancel": "abandon", "number": "pr_number", "pr": "pr_number", "pull_number": "pr_number",
     "head": "head_sha", "sha": "head_sha", "commit_sha": "head_sha", "io": "io_word", "word": "io_word", "io_said": "io_word",
@@ -227,7 +231,7 @@ class TrainWriteClient(_dw.DeskWriteClient):
             payload["repo"] = _repo(args)
         for name in ACCEPTED_ARGS[action]:
             if name in _SHAPES and args.get(name) is not None:
-                payload[name] = _shaped(name, args[name])
+                payload[_ROUTE_NAMES.get(name, name)] = _shaped(name, args[name])
 
         if action == "github.train.board" and "test_statement" not in payload:
             raise refusal(400, "TEST_STATEMENT_REQUIRED", "The call carries no local test statement." + _NOTHING, action=action)
