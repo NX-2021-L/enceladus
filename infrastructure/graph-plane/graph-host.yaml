@@ -10,12 +10,16 @@ Description: >-
   enceladus-graph-network-<plane>. Parameterised by plane; nothing in it names an account, a person or a fixed resource.
 
 Metadata:
+  # W2506 asks for the parameter type AWS::EC2::Image::Id, whose check needs ec2:DescribeImages of the deploy role; the pattern checks the id.
+  cfn-lint:
+    config:
+      ignore_checks: [W2506]
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label: { default: Plane }
         Parameters: [Plane]
       - Label: { default: Host }
-        Parameters: [AmiId, AmiSsmParameter, DataVolumeSizeGiB]
+        Parameters: [AmiId, DataVolumeSizeGiB]
       - Label: { default: "Engine image, pinned and never latest" }
         Parameters: [EngineImageTag, ImageTarballKey, ImageTarballSha256, ExpectedImageId, FalkorDbArgs]
       - Label: { default: Backup and alarm }
@@ -28,14 +32,8 @@ Parameters:
     Description: Plane this host serves. The network stack enceladus-graph-network-<plane> must exist.
   AmiId:
     Type: String
-    Default: ""
-    AllowedPattern: '^(ami-[0-9a-f]{8,17})?$'
-    Description: Pinned Amazon Linux 2023 arm64 AMI id. Pin it once the host has booted, because a stack update that resolves a newer AMI replaces the instance. Empty boots from AmiSsmParameter.
-  AmiSsmParameter:
-    Type: String
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
-    AllowedPattern: '^/[A-Za-z0-9._/-]+$'
-    Description: Public SSM parameter holding the current Amazon Linux 2023 arm64 AMI. Read only when AmiId is empty.
+    AllowedPattern: '^ami-[0-9a-f]{8,17}$'
+    Description: Amazon Linux 2023 arm64 AMI id, no default. A stack update with another id replaces the instance. The deploy takes it from host-image-pin.json.
   DataVolumeSizeGiB:
     Type: Number
     Default: 28
@@ -77,7 +75,6 @@ Parameters:
     Description: Optional SNS topic for the alarm action. Empty creates the alarm without an action.
 
 Conditions:
-  HasAmiId: !Not [!Equals [!Ref AmiId, ""]]
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
 
 Resources:
@@ -136,7 +133,7 @@ Resources:
   FalkorDbHost:
     Type: AWS::EC2::Instance
     Properties:
-      ImageId: !If [HasAmiId, !Ref AmiId, !Sub "{{resolve:ssm:${AmiSsmParameter}}}"]
+      ImageId: !Ref AmiId
       InstanceType: t4g.small
       SubnetId: { "Fn::ImportValue": !Sub "enceladus-graph-network-${Plane}-HostSubnetId" }
       SecurityGroupIds:

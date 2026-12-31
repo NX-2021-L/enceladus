@@ -379,7 +379,7 @@ class TestHybridEnergyWiring(unittest.TestCase):
              mock.patch.object(lf, "_check_gds_available", return_value=False), \
              mock.patch.object(lf, "_hybrid_graph_ranks_cypher_fallback", return_value=[]), \
              mock.patch.object(lf, "_hybrid_keyword_ranks", return_value=[]), \
-             mock.patch.object(lf, "_compute_query_embedding", return_value=None):
+             mock.patch.object(lf, "_compute_query_embedding", return_value=[0.1] * 256):
             result = lf._query_hybrid(
                 mock.MagicMock(), "enceladus",
                 {"query": "nothing matches", "anchor_record_id": "ENC-FTR-104", "wave_id": "wave-1"},

@@ -1,0 +1,6 @@
+{
+  "_doc": "Machine image of the graph host, per plane (ENC-TSK-V41-0D). The host part of the deploy passes this id to the stack. A new id here replaces the host, so it changes only by a reviewed edit of this file. gamma: the image the running host booted from.",
+  "planes": {
+    "gamma": {"ami_id": "ami-0d89a552bc82e5bc8"}
+  }
+}

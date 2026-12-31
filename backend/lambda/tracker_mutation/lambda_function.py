@@ -1807,6 +1807,18 @@ def _sequencing_parts_or_governed() -> Tuple[str, Dict[str, Dict[str, str]]]:
         return ", write_kind = :vsq_wkind", {":vsq_wkind": {"S": "governed"}}
 
 
+def _mirror_version_seq_parts() -> Tuple[str, Dict[str, Dict[str, str]]]:
+    """ENC-TSK-V41-0F (ENC-ISS-A21): a write mirrored onto ANOTHER record takes its own version_seq, or graph_sync skips it as stale.
+    Unlike _version_seq_update_parts it leaves the write-attribution context alone, which belongs to the primary write. Fails open:
+    the mirror is best-effort, and an unsequenced write is what it was before."""
+    if _VERSION_SEQ_AVAILABLE and sequenced_governed_write_clause is not None:
+        try:
+            return sequenced_governed_write_clause(allocate_version_seq(_get_ddb(), DYNAMODB_TABLE))
+        except Exception:  # noqa: BLE001
+            logger.exception("[ENC-ISS-A21] version_seq allocation failed; mirrored write left unsequenced")
+    return ", write_kind = :vsq_wkind", {":vsq_wkind": {"S": "governed"}}
+
+
 _CLOSED_AT_VALUE_KEY = ":cl_at"
 
 
@@ -5692,6 +5704,7 @@ def _handle_create_record(
             parent_type_seg = parent_parts[1] if len(parent_parts) >= 2 else "TSK"
             parent_type = _ID_SEGMENT_TO_TYPE.get(parent_type_seg, "task")
             parent_sk = f"{parent_type}#{parent_upper}"
+            mirror_expr, mirror_vals = _mirror_version_seq_parts()
             ddb.update_item(
                 TableName=DYNAMODB_TABLE,
                 Key={
@@ -5699,11 +5712,11 @@ def _handle_create_record(
                     "record_id": _ser_s(parent_sk),
                 },
                 UpdateExpression=(
-                    "SET write_kind = :wk, subtask_ids = list_append(if_not_exists(subtask_ids, :empty_list), :new_child), "
-                    "updated_at = :now"
+                    "SET subtask_ids = list_append(if_not_exists(subtask_ids, :empty_list), :new_child), "
+                    "updated_at = :now" + mirror_expr
                 ),
                 ExpressionAttributeValues={
-                    ":wk": {"S": "governed"},
+                    **mirror_vals,
                     ":empty_list": {"L": []},
                     ":new_child": {"L": [_ser_s(new_id)]},
                     ":now": _ser_s(_now_z()),
@@ -5733,12 +5746,13 @@ def _handle_create_record(
                 if not target_project:
                     continue
                 target_key = _build_key(target_project, target_type, target_id_upper)
+                mirror_expr, mirror_vals = _mirror_version_seq_parts()
                 ddb.update_item(
                     TableName=DYNAMODB_TABLE, Key=target_key,
-                    UpdateExpression="SET write_kind = :wk, #rel = list_append(if_not_exists(#rel, :empty), :new_id)",
+                    UpdateExpression="SET #rel = list_append(if_not_exists(#rel, :empty), :new_id)" + mirror_expr,
                     ExpressionAttributeNames={"#rel": inverse_field},
                     ExpressionAttributeValues={
-                        ":wk": {"S": "governed"},
+                        **mirror_vals,
                         ":new_id": {"L": [_ser_s(new_id)]},
                         ":empty": {"L": []},
                     },
@@ -6417,16 +6431,17 @@ def _apply_reverse_relation_edges(
             continue
         try:
             target_key = _build_key(project_id, target_type, target_id)
+            mirror_expr, mirror_vals = _mirror_version_seq_parts()
             ddb.update_item(
                 TableName=DYNAMODB_TABLE,
                 Key=target_key,
                 UpdateExpression=(
-                    "SET write_kind = :wk, #rf = list_append(if_not_exists(#rf, :empty), :new), updated_at = :now"
+                    "SET #rf = list_append(if_not_exists(#rf, :empty), :new), updated_at = :now" + mirror_expr
                 ),
                 ConditionExpression="attribute_not_exists(#rf) OR NOT contains(#rf, :rid)",
                 ExpressionAttributeNames={"#rf": reverse_field},
                 ExpressionAttributeValues={
-                    ":wk": {"S": "governed"},
+                    **mirror_vals,
                     ":empty": {"L": []},
                     ":new": {"L": [_ser_s(record_id.strip().upper())]},
                     ":rid": _ser_s(record_id.strip().upper()),

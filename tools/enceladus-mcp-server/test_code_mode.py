@@ -454,7 +454,7 @@ def test_canonical_governance_hash_ddb_reads_same_record_as_coordination_api():
     assert server.GOVERNANCE_VERSION_RECORD_ID == "governance-version-current"
 
 
-def _run_record_mode_hybrid(args_extra):
+def _run_record_mode_hybrid(args_extra, reply=None):
     """ENC-TSK-Q43: drive get_compact_context mode=task and capture hybrid kwargs."""
     server = _load_server(ENCELADUS_MCP_INTERFACE_MODE="code")
     from mcp_server.runtime import RUNTIME
@@ -476,7 +476,7 @@ def _run_record_mode_hybrid(args_extra):
 
     def _hybrid(**kwargs):
         captured.update(kwargs)
-        return {"success": True, "nodes": [], "signal_availability": {}}
+        return reply or {"success": True, "nodes": [], "signal_availability": {}}
 
     server._TOOL_HANDLERS["get_issue_context"] = _get_issue_context
     saved = RUNTIME.invoke_hybrid_retrieval
@@ -494,6 +494,13 @@ def _run_record_mode_hybrid(args_extra):
     finally:
         RUNTIME.invoke_hybrid_retrieval = saved
     return payload, captured
+
+
+def test_degraded_hybrid_reply_reaches_the_compact_context_v41_0b():
+    reply = {"success": True, "nodes": [], "signal_availability": {"graph": False}, "degraded": True, "degraded_signals": ["graph"]}
+    payload, _ = _run_record_mode_hybrid({}, reply)
+    assert payload["result"]["hybrid_retrieval"]["degraded_signals"] == ["graph"]
+    assert "failed signals graph" in json.dumps(payload)
 
 
 def test_record_mode_derives_hybrid_query_from_record_q43():

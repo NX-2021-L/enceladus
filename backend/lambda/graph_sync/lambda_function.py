@@ -461,6 +461,9 @@ def _verify_item_id_provenance(record: Dict[str, Any]) -> None:
 def _get_neo4j_driver():
     global _neo4j_driver
     if _neo4j_driver is None:
+        if _graph_repo.function_engine_stage():  # ENC-TSK-V41-0E: FalkorDB through the function: no Neo4j secret, no neo4j package
+            _neo4j_driver = _graph_repo.open_repository({}).driver
+            return _neo4j_driver
         try:
             _graph_repo.require_driver()
         except ImportError:
@@ -907,8 +910,6 @@ def _upsert_node(tx, record: Dict[str, Any]) -> None:
 
     props = {k: record.get(k) for k in NODE_PROPERTIES if record.get(k) is not None}
     props["record_id"] = record_id
-    if record.get("version_seq") is not None:  # ENC-TSK-S28-0E: idempotence basis
-        props["version_seq"] = int(record["version_seq"])
     props.update(_text_projection_props(record))
 
     # ENC-ISS-543: ``SET n += $props`` alone leaves stale ``status`` when a later
@@ -925,6 +926,45 @@ def _upsert_node(tx, record: Dict[str, Any]) -> None:
         cypher += " SET n.status = $status_val"
         params["status_val"] = str(status_val).strip()
     tx.run(cypher, **params)
+
+
+def _set_node_version_seq(tx, record: Dict[str, Any]) -> None:
+    """ENC-TSK-V41-0F: the basis of the stale-delivery skip, written LAST. Stored with the node it would mark a write that stopped
+    before its edges as complete, and the redelivery would be skipped."""
+    label = RECORD_TYPE_TO_LABEL.get(record.get("record_type", ""))
+    record_id = _bare_id(record.get("record_id", record.get("item_id", "")))
+    if not label or not record_id or record.get("version_seq") is None:
+        return
+    tx.run(f"MATCH (n:{label} {{record_id: $record_id}}) SET n.version_seq = $version_seq",
+           record_id=record_id, version_seq=int(record["version_seq"]))
+
+
+# ENC-TSK-V41-0F (ENC-ISS-984): agent and relationship rows carry no version_seq, so the stream's own order guards them.
+def _source_order(stream_record: Dict) -> Optional[Tuple[float, int]]:
+    """(write time, sequence number) of this delivery, or None when the event carries neither."""
+    ddb = stream_record.get("dynamodb", {})
+    try:
+        return float(ddb["ApproximateCreationDateTime"]), int(ddb["SequenceNumber"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _source_order_props(order: Optional[Tuple[float, int]]) -> Dict[str, Any]:
+    # The sequence number is wider than the graph's 64-bit integer: kept as a string.
+    return {"src_time": order[0], "src_seq": str(order[1])} if order else {}
+
+
+def _is_stale_delivery(session, order: Optional[Tuple[float, int]], cypher: str, **params: Any) -> bool:
+    """True only when the graph holds a strictly newer delivery; an equal one is the same write and is applied again."""
+    if order is None:
+        return False
+    var = cypher.rsplit(" ", 1)[1].split(".")[0]  # the query ends "RETURN <var>.src_time"
+    row = session.execute_read(lambda tx: tx.run(f"{cypher} AS t, {var}.src_seq AS s", **params).single())
+    try:
+        stored = (float(row["t"]), int(row["s"]))
+    except (KeyError, TypeError, ValueError):
+        return False  # nothing there yet, or written before this guard
+    return order < stored
 
 
 def _upsert_project_node(tx, project_id: str) -> None:
@@ -1045,6 +1085,7 @@ def _upsert_agent_node(tx, record: Dict[str, Any]) -> None:
     prop_keys = AGENT_NODE_PROPERTIES[record_type]
     props = {k: record.get(k) for k in prop_keys if record.get(k) is not None}
     props["record_id"] = record_id
+    props.update(record.get("_source_order") or {})
 
     tx.run(
         f"MERGE (n:{label} {{record_id: $record_id}}) "
@@ -1951,6 +1992,7 @@ def _upsert_relationship_edge(tx, record: Dict[str, Any]) -> None:
         val = record.get(key)
         if val is not None:
             props[key] = float(val) if key in ("weight", "confidence") else val
+    props.update(record.get("_source_order") or {})
 
     # ENC-TSK-F45 / ENC-TSK-E01: Ensure labeled placeholder nodes exist for both
     # endpoints so edges land even when one side (e.g. comp-* Component nodes) has
@@ -1998,6 +2040,18 @@ def _delete_relationship_edge(tx, record_id_sk: str) -> None:
         "DELETE r"
     )
     tx.run(cypher, source_id=source_id, target_id=target_id)
+
+
+def _relationship_order_query(record_id_sk: str) -> Optional[Tuple[str, Dict[str, str]]]:
+    parts = record_id_sk.split("#")
+    edge_label = RELATIONSHIP_TYPE_TO_EDGE_LABEL.get(parts[2]) if len(parts) >= 4 and parts[0] == "rel" else None
+    if not edge_label:
+        return None
+    source_id, target_id = parts[1], parts[3]
+    return (f"MATCH (s{_edge_end_label(source_id)} {{record_id: $source_id}})-[r:{edge_label} "
+            "{source_id: $source_id, target_id: $target_id}]->"
+            f"(t{_edge_end_label(target_id)} {{record_id: $target_id}}) RETURN r.src_time",
+            {"source_id": source_id, "target_id": target_id})
 
 
 def _delete_node(tx, record_id: str) -> None:
@@ -2287,6 +2341,7 @@ def _stage_entity_record(repo, record: Dict[str, Any], record_type: str, record_
             logger.exception("[ERROR] Incremental embedding failed for %s %s; primary projection preserved",
                              record_type, record_id)
     _project_mutated_edge(_graph_repo.CaptureSession(tx), record)
+    _set_node_version_seq(tx, record)  # ENC-TSK-V41-0F: last required statement
     staged.guard_stats = _edge_guard_audit_fields()
 
     def _after_commit() -> None:
@@ -2330,7 +2385,13 @@ def _process_record(driver, stream_record: Dict) -> None:
                 if rel_status == "archived"
                 else set()
             )
+            order = _source_order(stream_record)
+            record["_source_order"] = _source_order_props(order)
+            stored_at = _relationship_order_query(record_id_sk)
             with driver.session() as session:
+                if stored_at and _is_stale_delivery(session, order, stored_at[0], **stored_at[1]):
+                    logger.info("[INFO] Skipped stale relationship %s", record_id_sk)
+                    return
                 if rel_status == "archived":
                     # Soft-deleted: remove edge from Neo4j projection
                     session.execute_write(lambda tx: _delete_relationship_edge(tx, record_id_sk))
@@ -2366,7 +2427,14 @@ def _process_record(driver, stream_record: Dict) -> None:
             if not agent_raw_id or agent_raw_id.startswith("counter#"):
                 return  # skip the reserved monotonic-counter sentinel rows
             agent_record_id = _bare_id(agent_raw_id)
+            order = _source_order(stream_record)
+            record["_source_order"] = _source_order_props(order)
             with driver.session() as session:
+                if _is_stale_delivery(session, order,
+                                      f"MATCH (n:{AGENT_RECORD_TYPE_TO_LABEL[record_type]} {{record_id: $record_id}}) "
+                                      "RETURN n.src_time", record_id=agent_record_id):
+                    logger.info("[INFO] Skipped stale agent %s %s", record_type, agent_record_id)
+                    return
                 session.execute_write(lambda tx: _upsert_agent_node(tx, record))
                 session.execute_write(lambda tx: _reconcile_agent_edges(tx, record))
                 # Generic MUTATED hook applies to agent rows too (a session may mutate
@@ -2454,6 +2522,7 @@ def _process_record(driver, stream_record: Dict) -> None:
             # MUTATED edge from that session to this node. Runs after node upsert so the
             # target node already exists.
             _project_mutated_edge(session, record)
+            session.execute_write(lambda tx: _set_node_version_seq(tx, record))  # ENC-TSK-V41-0F: last
 
         if incoming_vseq is not None:  # ENC-TSK-S28-0E: projected marker on the source item
             _wa_m0 = _wa_time.perf_counter()
