@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-31.14",
-  "updated_at": "2026-12-31T09:50:15Z",
+  "version": "2026-12-31.15",
+  "updated_at": "2026-12-31T10:00:20Z",
   "last_change_summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded.",
   "owners": [
     "enceladus-platform"
@@ -3527,7 +3527,7 @@
             "archived"
           ],
           "default": "proposed",
-          "definition": "ENC-FTR-076 v2 / DOC-546B896390EA §3: full 8-status component lifecycle state machine. Supersedes the v1 6-status enum (proposed|approved|active|rejected|deprecated|archived) documented in component_registry.propose_contract.lifecycle_status_enum — v1 `active` folds into v2 `production`; v1 `rejected` is not carried forward (terminal rejections now archive via the revert handler). proposed is the initial state after component.propose; approved is io-confirmed; designed is set after a DESIGNS task closes; development is set after an IMPLEMENTS task is checked out; production is set after the IMPLEMENTS task reaches deploy-success; code-red is an incident state (component still live); deprecated is an io-only terminal-adjacent state; archived is permanent terminal reached only via the revert path. Backfill sets existing components to lifecycle_status=production (AC[5] of DOC-546B896390EA).",
+          "definition": "ENC-FTR-076 v2 / DOC-546B896390EA §3: full 8-status component lifecycle state machine. Supersedes the v1 6-status enum (proposed|approved|active|rejected|deprecated|archived) — v1 `active` folds into v2 `production`; v1 `rejected` is not carried forward (terminal rejections now archive via the revert handler). proposed is the initial state after component.propose; approved is io-confirmed; designed is set after a DESIGNS task closes; development is set after an IMPLEMENTS task is checked out; production is set after the IMPLEMENTS task reaches deploy-success; code-red is an incident state (component still live); deprecated is an io-only terminal-adjacent state; archived is permanent terminal reached only via the revert path. Backfill sets existing components to lifecycle_status=production (AC[5] of DOC-546B896390EA).",
           "transition_table": {
             "description": "Authoritative forward-transition config per DOC-546B896390EA §3.2. Read at runtime by the component transition validator — no code changes required when transitions evolve (DD-5). Hard blocks below are enforced INDEPENDENTLY of this table.",
             "transitions": {
@@ -5740,20 +5740,22 @@
           "enum": [
             "proposed",
             "approved",
-            "active",
-            "rejected",
+            "designed",
+            "development",
+            "production",
+            "code-red",
             "deprecated",
             "archived"
           ],
-          "definition": "Component lifecycle state machine. proposed is the initial state after component.propose. approved is a transient state after PWA approval before becoming active. active is the terminal-ready state that allows task checkout against the component. rejected terminates the proposal with a reason. deprecated and archived are end-of-life states. Forward transitions: proposed->{approved,rejected}; approved->{active,archived}; active->{deprecated,archived}; deprecated->{archived}. Revert transitions: approved->proposed; active->approved; deprecated->active. Enforced by coordination_api for writes and by checkout_service for task-to-component gating (E10)."
+          "definition": "States of a component. The state machine, its transition table and who may move a component are described at component_registry.component.lifecycle_status. A component made by an approval starts at approved. A proposal is decided on its own proposal_status (pending, approved, rejected); its lifecycle_status reads proposed while it is pending and archived once it is decided."
         },
         "propose_route": {
           "type": "string",
-          "definition": "POST /api/v1/coordination/components/propose. Registered above the generic /components/{id} matcher so 'propose' is not mis-routed to _handle_components_get. Body: {component_id (comp- prefix), display_name, project_id, source_paths[], description, requested_minimum_transition_type, proposing_agent_session_id?, category?, governance_hash}. Returns 201 with {component_id, lifecycle_status: 'proposed', proposing_agent_session_id, requested_minimum_transition_type, component}."
+          "definition": "POST /api/v1/coordination/components/propose. Stores a pending proposal under a cprop- reference that the server mints; no component exists before approval. Body of a component proposal: display_name, project_id, source_paths[], description, requested_minimum_transition_type (code | external_deploy | documentation), component_address, component_repo_dir, component_address_class, component_class, ownership_claims[], planned_claims[]?, suggested_component_id? (comp- prefix; component_id is accepted as its old name and is a suggestion only), proposing_agent_session_id (else the caller's identity), category?, the capability lists?, governance_hash. Body of a manifest proposal: proposal_type=manifest, project_id, repo, changes[]. Returns 201 with {proposal_ref, proposal_status: 'pending', suggested_component_id, version, lifecycle_status: 'proposed', proposing_agent_session_id, requested_minimum_transition_type, review}; a manifest proposal returns proposal_type and repo in place of the suggestion and the type."
         },
         "atomic_edge_write": {
           "type": "string",
-          "definition": "_handle_components_propose writes the component record (component-registry table) and the rel# forward+inverse pair (devops-project-tracker table) in a single DynamoDB TransactWriteItems across both tables. The rel# schema mirrors tracker_mutation/_handle_create_relationship so graph_sync projects (Component)-[:COMPONENT_PROPOSED_BY]->(target) uniformly via RELATIONSHIP_TYPE_TO_EDGE_LABEL. ConditionExpression=attribute_not_exists(component_id) on the component Put returns 409 on duplicate. ConditionExpression=attribute_not_exists(record_id) on both rel# Puts returns 409 if the proposal edge is already present."
+          "definition": "_store_component_proposal writes the proposal row (component-registry table) and the component-proposed-by edge with its inverse (rel# rows, tracker table) in one TransactWriteItems. The edge starts at the cprop- reference and ends at proposing_agent_session_id. The rel# rows follow tracker_mutation's relationship schema, so graph_sync projects them without a branch of its own. A row or edge that is already there gives 409."
         },
         "ogtm_registrations": {
           "type": "object",
@@ -5761,27 +5763,27 @@
         },
         "mcp_action": {
           "type": "string",
-          "definition": "tools/enceladus-mcp-server/server.py: component.propose registered in _EXECUTE_ACTIONS under ENABLE_COMPONENT_PROPOSAL guard with requires_governance_hash=True. Proxy function _component_propose forwards to coordination_api via _coordination_api_request. Full arg set: component_id, display_name, project_id, source_paths[], description, requested_minimum_transition_type, proposing_agent_session_id?, category?, governance_hash."
+          "definition": "component.propose on the execute surface, registered always (tools/enceladus-mcp-server/mcp_server/actions.py) with a required governance_hash; it forwards the fields of propose_route and coordination_api decides. component.get on the search surface reads a component or, with a cprop- reference, the proposal and its status. No MCP action approves or rejects."
         },
         "feature_flag": {
           "type": "string",
-          "definition": "ENABLE_COMPONENT_PROPOSAL env var on coordination_api + mcp-server Lambdas. Default 'false' so the behavior is opt-in. Gamma deploy script sets it to 'true' for early validation; prod stays off until E08-E14 all ship and io approves v3 cutover. When off: POST /components/propose returns 503; the MCP action is not registered in _EXECUTE_ACTIONS."
+          "definition": "AppConfig flag enable_component_proposal, else the ENABLE_COMPONENT_PROPOSAL env var on coordination_api and the MCP server; true when neither is set (ENC-TSK-S82). On in gamma and prod. An explicit false makes the propose, approve, reject and advance routes return 503; the MCP action stays registered."
         },
         "lifecycle_transition_maps": {
           "type": "object",
-          "definition": "tracker_mutation/lambda_function.py adds _VALID_COMPONENT_LIFECYCLE_TRANSITIONS + _REVERT_COMPONENT_LIFECYCLE_TRANSITIONS dicts near the existing record-type lifecycle maps. Enforced by coordination_api for approve/reject advance (E09) and by checkout_service for task gating (E10)."
+          "definition": "coordination_api checks component.advance against the transition_table at component_registry.component.lifecycle_status. _VALID_COMPONENT_LIFECYCLE_TRANSITIONS and _REVERT_COMPONENT_LIFECYCLE_TRANSITIONS in tracker_mutation/lambda_function.py hold the first, six-state model; no code reads them."
         },
         "approve_route": {
           "type": "string",
-          "definition": "POST /api/v1/coordination/components/{component_id}/approve (ENC-TSK-E09). Cognito-only — internal API key callers receive 403. Gated by ENABLE_COMPONENT_PROPOSAL (503 when off). Atomic UpdateItem with ConditionExpression `attribute_exists(component_id) AND lifecycle_status = 'proposed'`. On condition failure, a follow-up GetItem distinguishes 404 (missing) from 409 (current_lifecycle_status echoed in details). Sets lifecycle_status=active, approved_at, approved_by (resolved from Cognito email > cognito:username > sub). Optional body field `transition_type` overrides the existing transition_type when present (validated against _COMPONENT_TRANSITION_TYPES). Returns 200 with {component_id, lifecycle_status: 'active', approved_by, approved_at, component}. Registered above the generic /components/{id} matcher."
+          "definition": "POST /api/v1/coordination/components/{id}/approve, with the cprop- reference as id. Only a signed-in person on the approver allowlist; every other caller gets 403 COMPONENT_DECIDER_REQUIRED. The caller names the version it read in If-Match or expected_version: 428 without one, 412 when the proposal changed or is no longer pending. Body, all optional: component_id (else the suggestion; 409 when it is taken), transition_type, required_transition_type, alarm_arn. One transaction makes the component at lifecycle_status=approved, enters its claims in the ownership manifest and marks the proposal approved; for a manifest proposal it does so for every change at once. An overlap with another component's claim refuses. Returns 200; for a component proposal {proposal_ref, proposal_status: 'approved', approved_component_id, component_id, lifecycle_status: 'approved', approved_by, approved_at, version, component} and warnings when there are any. A component row still at lifecycle_status=proposed from before ENC-TSK-S82 is approved by its component id, without a version."
         },
         "reject_route": {
           "type": "string",
-          "definition": "POST /api/v1/coordination/components/{component_id}/reject (ENC-TSK-E09). Cognito-only — internal API key callers receive 403. Gated by ENABLE_COMPONENT_PROPOSAL (503 when off). Body MUST contain `rejection_reason` of at least 10 characters. Atomic UpdateItem with ConditionExpression `attribute_exists(component_id) AND lifecycle_status = 'proposed'`. On condition failure, a follow-up GetItem distinguishes 404 (missing) from 409 (current_lifecycle_status echoed in details). Sets lifecycle_status=rejected, rejected_at, rejected_by (resolved from Cognito email > cognito:username > sub), and rejection_reason. Returns 200 with {component_id, lifecycle_status: 'rejected', rejected_by, rejected_at, rejection_reason, component}. Registered above the generic /components/{id} matcher."
+          "definition": "POST /api/v1/coordination/components/{id}/reject. The same caller and version rules as approve_route. Body: rejection_reason of at least 10 characters. Marks the proposal rejected with the reason, who decided and when; no component is written. Returns 200 with {proposal_ref, proposal_status: 'rejected', lifecycle_status: 'archived', rejected_by, rejected_at, rejection_reason, version, proposal}."
         },
         "sns_notification": {
           "type": "object",
-          "definition": "ENC-TSK-E11: ComponentRegistryEventsTopic SNS topic (TopicName=enceladus-component-registry-events${EnvironmentSuffix}) declared in infrastructure/cloudformation/01-data.yaml with matching ComponentRegistryEventsTopicArn output export. coordination_api/deploy.sh plumbs COMPONENT_EVENTS_TOPIC_ARN env var (default constructed from REGION+ACCOUNT_ID+suffix) and adds the ComponentEventsTopicPublish IAM Sid (sns:Publish scoped to the topic ARN). _publish_component_proposed_event() in coordination_api/lambda_function.py runs after the TransactWriteItems succeeds and best-effort publishes the JSON message {event_type: 'component.proposed', component_id, project_id, proposing_agent_session_id, requested_minimum_transition_type, pwa_deep_link} with Subject 'Component proposed: {component_id}'. SNS failures are warning-logged and swallowed so the 201 response never blocks on notification side-channel issues. When COMPONENT_EVENTS_TOPIC_ARN is empty (e.g. local dev), publish is skipped silently."
+          "definition": "A new proposal sends one best-effort web push to the app (notify_v2.handle_component_proposal_push). An SNS message is published for component.proposed and component.approved only where COMPONENT_EVENTS_TOPIC_ARN is set; neither gamma nor prod sets it. A failed notification is logged and never fails the proposal or the approval."
         },
         "proposal_type": {
           "type": "string",
@@ -13898,6 +13900,11 @@
     },
     {
       "version": "2026-12-31.14",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-U28-0U (ENC-PLN-116): the fields of component_registry.propose_contract describe the routes, states, flag and notifications of a proposal as they work today; before, they described the first version, in which a proposal was already a component. No rule changes."
+    },
+    {
+      "version": "2026-12-31.15",
       "date": "2026-12-31",
       "summary": "ENC-TSK-V47 (ENC-FTR-159, BRD DOC-90586B972525): new entity checkout_service.desk_train: the queue, the conductor's seat and the status of trains (several finished tasks in one pull request), off for every repository. checkout.advance answers TASK_ON_TRAIN while a task rides, github.pr.open ALREADY_BOARDED while it is boarded."
     }
