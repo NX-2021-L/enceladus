@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-30.96",
-  "updated_at": "2026-12-30T23:59:23Z",
-  "last_change_summary": "ENC-TSK-V41-0A (ENC-PLN-117 W3): graph search on the function-backed engine limits deep queries. neighbors and traversal of depth 3 or more, and the anchored sheaf walk, are marked heavy; the graph function runs one heavy query at a time, lets three more wait up to 4 s and refuses the rest, which graph_query_api answers as 503 GRAPH_BUSY retryable. neighbors without edge_types above depth 3 is refused with 400. Neo4j path unchanged.",
+  "version": "2026-12-30.98",
+  "updated_at": "2026-12-31T00:04:50Z",
+  "last_change_summary": "ENC-TSK-V39-0B (ENC-PLN-117): the gamma connector's connection_health answer carries data_profile (plane, seed date, baseline version, declared record counts, the gamma brief and contract document ids). The production answer is unchanged.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11247,6 +11247,10 @@
           "type": "behavior",
           "definition": "No code action response carries a token or a snapshot location (T-5, second half). Keys named snapshot, bucket, key, s3_key, s3_uri, location, token, authorization and credentials are dropped at any depth; token-shaped text (ghp_/ghs_/gho_/ghu_/ghr_, github_pat_, AKIA keys, Bearer values, private key headers) is replaced by [redacted-token] and counted in redacted_token_matches."
         },
+        "connection_health.data_profile": {
+          "type": "object",
+          "definition": "search(system.connection_health) on the gamma plane only gains data_profile: {plane: 'gamma', seed_date, baseline_version, baseline_built: boolean, record_counts: {measured_at, tracker_records, documents, graph_nodes, graph_relationships}, read_by_id, brief_document_id, brief_version, contract_document_id}. The values are declared in the server (not read at call time) and change together with the gamma brief. The production answer has no data_profile (ENC-TSK-V39-0B)."
+        },
         "connection_health.code_capabilities": {
           "type": "object",
           "definition": "search(system.connection_health) gains code_capabilities: {actions: the code.* actions present in the registry, unclassified_repo_count: integer or null when unknown, rule_block_version: GITHUB_RULE_BLOCK_VERSION}. The count is cached per container for 5 minutes and health waits at most 2.5 s for it, so a slow answer is reported as null and lands in the cache for the next call (T-20)."
@@ -13704,6 +13708,11 @@
       "version": "2026-12-30.94",
       "date": "2026-12-30",
       "summary": "ENC-TSK-U28-0Q (ENC-PLN-116): when a task is released or recovered for an ended session, the history line that names the holder, the reason and the caller is written by the tracker in the update that clears the checkout. Before, the checkout service sent it as a worklog of its own while the ended session still held the task, and the tracker refused it, so the line was missing. The tracker takes the text from the checkout service only. Also: what the pull request gate does when it cannot read the scope result (ENC-TSK-U28-0M). No field is added to a record, removed or renamed."
+    },
+    {
+      "version": "2026-12-30.98",
+      "date": "2026-12-30",
+      "summary": "ENC-TSK-V39-0B (ENC-PLN-117): the gamma connector's connection_health answer carries data_profile (plane, seed date, baseline version, declared record counts, the gamma brief and contract document ids). The production answer is unchanged."
     },
     {
       "version": "2026-12-30.96",
