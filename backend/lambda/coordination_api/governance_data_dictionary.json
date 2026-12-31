@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-31.09",
-  "updated_at": "2026-12-31T09:09:00Z",
-  "last_change_summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval.",
+  "version": "2026-12-31.10",
+  "updated_at": "2026-12-31T09:23:23Z",
+  "last_change_summary": "ENC-TSK-V49 (ENC-FTR-159): new entity tracker_mutation.train_actor, the reserved actor system:train. It moves a task of a train to pr, to merged-main after the train's one merge, and back to committed when the task is off the train; it writes no deploy state and no close.",
   "owners": [
     "enceladus-platform"
   ],
@@ -11799,6 +11799,35 @@
         }
       }
     },
+    "tracker_mutation.train_actor": {
+      "description": "ENC-TSK-V49 (ENC-FTR-159, BRD DOC-90586B972525 section 3.3.3 and ruling A-4): the server's own actor on a task of a train, in tracker_mutation/train_actor.py. A train is several finished tasks on one server-built branch with one pull request. The rule reads the train record in CHECKOUT_TOKENS_TABLE itself and never takes the caller's word for what the train did.",
+      "fields": {
+        "actor": {
+          "type": "string",
+          "enum": [
+            "system:train"
+          ],
+          "definition": "Reserved write_source name. Accepted from the checkout service's direct invoke only (tracker_mutation.component_scope internal_caller), for the status and the worklog of a task; every other caller and every other write is refused. The write names train_id and conductor_session, and both end its history line. It replaces the holder's claim and needs no active checkout; every other gate stays, and the write holds only for the task revision that was judged. The checkout service holds the train's own claim meanwhile and has checked the conductor's seat."
+        },
+        "allowed_move": {
+          "type": "enum",
+          "enum": [
+            "committed>pr",
+            "pr>merged-main",
+            "pr>committed"
+          ],
+          "definition": "committed>pr: the train is open, carries the commit recorded on the task, and the evidence names its pull request. pr>merged-main: as before, and the train's one merge is recorded and named by evidence.merge_sha. pr>committed: the task rides this train and no later one, the train is not merged, the task is off it or the train is abandoned, and revert_reason is given. Evidence other than the keys of the move (pr_id, pr_url; pr_id, merged_at, merge_sha; revert_reason) is refused, and the stored merge_evidence comes from the train record. No deploy state, no close, no walk by the arc walker after it."
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "TRAIN_ACTOR_REFUSED",
+            "TRAIN_READ_FAILED"
+          ],
+          "definition": "403 TRAIN_ACTOR_REFUSED: the message says which rule failed; nothing was written. 503 TRAIN_READ_FAILED: the train record could not be read; nothing was written, try again."
+        }
+      }
+    },
     "checkout_service.component_scope": {
       "description": "ENC-TSK-U27-0A and 0C to 0K (ENC-PLN-116 stage S3, BRD DOC-1CF837073748, contract DOC-BAB9E188BDBD): a task changes only files its pinned components own. checkout_service/scope_verdict.py holds the rules, scope_store.py the reads, scope_gate.py the points. The mode is the repository's row (component_registry.ownership scope_mode). In observe, the default, a verdict is logged, stored and added to the answer as scope; nothing is refused and no other part of an answer changes. In enforce a failing verdict refuses. One verdict takes at most 5 seconds in observe.",
       "fields": {
@@ -13819,6 +13848,11 @@
       "version": "2026-12-31.09",
       "date": "2026-12-31",
       "summary": "ENC-TSK-U28-0T (ENC-PLN-116, ruled by io 2026-12-24, DOC-6147AC528330 2.12): a component proposal, single or per change of a manifest, may list planned_claims, those of its ownership_claims that match no file yet. Such a claim is a CLAIM_PLANNED warning instead of a CLAIM_PATH_NOT_FOUND refusal, at filing and at approval; form, repository and overlap are judged as before. review.planned_claims names those without a file, the review screen marks them, and they count from io's approval."
+    },
+    {
+      "version": "2026-12-31.10",
+      "date": "2026-12-31",
+      "summary": "ENC-TSK-V49 (ENC-FTR-159): new entity tracker_mutation.train_actor, the reserved actor system:train. It moves a task of a train to pr, to merged-main after the train's one merge, and back to committed when the task is off the train; it writes no deploy state and no close."
     }
   ]
 }

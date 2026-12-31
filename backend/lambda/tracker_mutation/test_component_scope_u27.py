@@ -48,7 +48,7 @@ def typed(row):
 
 class FakeDDB:
     def __init__(self):
-        self.components, self.records = {}, {}
+        self.components, self.records, self.trains = {}, {}, {}
         self.updates, self.puts, self.reads = [], [], []
         self.fail = set()
 
@@ -79,6 +79,9 @@ class FakeDDB:
         if TableName == tm.COMPONENTS_TABLE:
             self._call("get_item", TableName)
             item = self.components.get(Key["component_id"]["S"])
+        elif TableName == tm.CHECKOUT_TOKENS_TABLE:
+            self._call("train", TableName)
+            item = self.trains.get(Key["pk"]["S"])
         else:
             item = self.records.get((Key["project_id"]["S"], Key["record_id"]["S"]))
         return {"Item": item} if item else {}
@@ -759,6 +762,211 @@ class Template(unittest.TestCase):
         self.assertEqual(statement["Action"], ["dynamodb:GetItem", "dynamodb:BatchGetItem"])
         self.assertEqual(statement["Resource"], [{"Sub": (
             "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/component-registry${EnvironmentSuffix}")}])
+
+
+COMMIT, MERGE, AT = "a" * 40, "b" * 40, "2026-12-31T09:00:00Z"
+TRAIN = "TRN-app-main-1"
+
+
+class TheTrainActor(Base):
+    """ENC-TSK-V49 (BRD DOC-90586B972525 3.3.3, AC-14, AC-18 and AC-19 as amended by A-4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.commits = []
+        for patcher in (mock.patch.object(tm, "_s28_commit", side_effect=lambda table, ops: self.commits.append(ops)),
+                        mock.patch.object(tm, "_arc_walker_enabled", return_value=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        walker = mock.patch.object(tm, "_arc_walk_after_advance", return_value=None)
+        self.walk = walker.start()
+        self.addCleanup(walker.stop)
+
+    def rides(self, train_id=TRAIN, state="riding", task_id=TASK):
+        self.ddb.trains[f"TRAIN_TASK#{task_id}"] = {"doc": {"S": json.dumps({"state": state, "train_id": train_id, "project_id": "enceladus"})}}
+
+    def train(self, state="open", result="merged", merge_sha=None, **over):
+        self.rides()
+        doc = {"train_id": TRAIN, "state": state, "pr_number": 41, "conductor_session": "ENC-SES-LEAD",
+               "merge": {"merge_sha": merge_sha, "merged_at": AT} if merge_sha else None,
+               "lanes": [{"task_id": TASK, "project_id": "enceladus", "commit_sha": COMMIT, "result": result}], **over}
+        self.ddb.trains[f"TRAIN#{TRAIN}"] = {"rev": {"N": "3"}, "doc": {"S": json.dumps(doc)}}
+
+    def move(self, target, evidence=None, evt=DIRECT, record_id=TASK, **over):
+        body = {"field": "status", "value": target, "provider": "system:train", "train_id": TRAIN,
+                "conductor_session": "ENC-SES-LEAD", "transition_evidence": evidence or {}, **over}
+        return tm._handle_update_field("enceladus", "task", record_id, body, event=evt, claims=INTERNAL)
+
+    def log(self, text="[INFO] [TRAIN-DEPARTED] x", evt=DIRECT, record_type="task", **over):
+        body = {"description": text, "provider": "system:train", "train_id": TRAIN, "conductor_session": "ENC-SES-LEAD", **over}
+        return tm._handle_log("enceladus", record_type, TASK, body, event=evt)
+
+    def refused(self, response, words=""):
+        self.assertEqual((response["statusCode"], code_of(response)), (403, "TRAIN_ACTOR_REFUSED"), response["body"])
+        self.assertIn(words, response["body"])
+        self.assertEqual((self.commits, self.ddb.updates, self.ddb.puts), ([], [], []))
+
+    def ok(self, response):
+        self.assertEqual(response["statusCode"], 200, response["body"])
+
+    PR = {"pr_id": 41, "pr_url": "https://github.example/41"}
+    MERGED = {"pr_id": 41, "merge_sha": MERGE, "merged_at": AT}
+
+    def test_a_task_on_a_train_moves_to_pr_and_to_merged_main_whoever_holds_it(self):
+        for holder in ({}, {"active_agent_session": True, "active_agent_session_id": "ENC-SES-9"}):  # AC-18: no holder
+            self.commits.clear()
+            self.train()
+            self.ddb.task(status="committed", commit_sha=COMMIT, **holder)
+            self.ok(self.move("pr", self.PR))
+            self.train(merge_sha=MERGE, state="merging")
+            self.ddb.task(status="pr", commit_sha=COMMIT, **holder)
+            self.ok(self.move("merged-main", self.MERGED))
+            self.assertEqual(len(self.commits), 2)
+            stored = json.loads(self.commits[1][0]["Update"]["ExpressionAttributeValues"][":merge_ev"]["S"])
+            self.assertEqual(stored, {"pr_id": 41, "merged_at": AT, "merge_commit_sha": MERGE, "train_id": TRAIN})
+            self.walk.assert_not_called()
+            for ops in self.commits:
+                update = ops[0]["Update"]
+                note = update["ExpressionAttributeValues"][":note"]["S"]
+                self.assertIn(f"[train {TRAIN}, conductor ENC-SES-LEAD]", note)
+                self.assertEqual(update["ConditionExpression"], "sync_version = :if_match_expected")
+                self.assertNotIn("active_agent_session", update["UpdateExpression"])
+
+    def test_every_deploy_state_the_close_and_every_other_move_are_refused(self):  # AC-19
+        self.train(merge_sha=MERGE, state="merged")
+        statuses = ["open", "in-progress", "coding-complete", "committed", "pr", "merged-main", "deploy-init",
+                    "deploy-success", "coding-updates", "closed", "PR ", "Closed", ""]
+        for now in statuses[:10]:
+            for target in statuses:
+                if (now, target) in (("committed", "pr"), ("pr", "merged-main"), ("pr", "committed")):
+                    continue
+                self.ddb.task(status=now, commit_sha=COMMIT)
+                self.refused(self.move(target, self.MERGED), "does not move a task")
+
+    def test_a_task_that_is_not_on_a_merged_train_does_not_reach_merged_main(self):  # AC-19
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        self.refused(self.move("merged-main", self.MERGED), "there is no train")
+        self.train()
+        self.refused(self.move("merged-main", self.MERGED), "is not merged")
+        self.train(merge_sha=MERGE)
+        self.ddb.task("ENC-TSK-002", status="pr", commit_sha=COMMIT)
+        self.refused(self.move("merged-main", self.MERGED, record_id="ENC-TSK-002"), "is not on train")
+        self.refused(self.move("merged-main", {**self.MERGED, "merge_sha": COMMIT}), "does not name the merge")
+        self.refused(self.move("merged-main", {**self.MERGED, "pr_id": 42}), "pull request")
+        self.refused(self.move("merged-main", self.MERGED, conductor_session="ENC-SES-OTHER"), "conductor")
+        self.refused(self.move("merged-main", self.MERGED, conductor_session=None), "conductor")
+        self.refused(self.move("merged-main", self.MERGED, train_id=""), "names no train")
+        self.ddb.task(status="pr", commit_sha="c" * 40)
+        self.refused(self.move("merged-main", self.MERGED), "another commit")
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        for result in ("dropped", "conflict", "waiting", "left", "refused"):
+            self.train(merge_sha=MERGE, result=result)
+            self.refused(self.move("merged-main", self.MERGED), "does not carry")
+
+    def test_the_evidence_holds_only_what_the_move_needs(self):
+        self.train(merge_sha=MERGE)
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        for extra in ("commit_sha", "deploy_evidence", "live_validation_evidence", "merge_evidence", "deployment_ref", "user_initiated"):
+            self.refused(self.move("merged-main", {**self.MERGED, extra: "c" * 40}), "holds only")
+        self.refused(self.move("merged-main", {**self.MERGED, "merged_at": "2026-12-30T09:00:00Z"}), "does not name the merge")
+
+    def test_an_earlier_train_does_not_move_a_task_that_rides_a_later_one(self):
+        self.train(state="abandoned")
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        self.rides("TRN-app-main-2")
+        self.refused(self.move("committed", {"revert_reason": "late"}), "does not ride")
+        self.rides(state="none")
+        self.refused(self.move("committed", {"revert_reason": "late"}), "does not ride")
+        self.train()
+        self.ddb.task(status="committed", commit_sha=COMMIT)
+        self.rides("TRN-app-main-2")
+        self.refused(self.move("pr", self.PR), "does not ride")
+
+    def test_a_denied_read_is_named_in_the_log(self):
+        from botocore.exceptions import ClientError
+        denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "GetItem")
+        with self.assertLogs(level="ERROR") as logs, self.assertRaises(tm.train_actor.TrainReadFailed):
+            tm.train_actor._read(mock.Mock(get_item=mock.Mock(side_effect=denied)), "t", "TRAIN#x")
+        self.assertIn("AccessDeniedException", logs.output[0])
+
+    def test_a_task_goes_to_pr_only_with_an_open_train(self):
+        self.ddb.task(status="committed", commit_sha=COMMIT)
+        for state in ("assembling", "abandoned", "merged"):
+            self.train(state=state)
+            self.refused(self.move("pr", self.PR), "not open")
+        self.train(pr_number=None)
+        self.refused(self.move("pr", {}), "pull request")
+
+    def test_a_task_goes_back_only_when_it_is_off_an_unmerged_train_and_with_a_reason(self):
+        why = {"revert_reason": "its test fails"}
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        self.train()
+        self.refused(self.move("committed", why), "still on train")
+        self.train(result="dropped")
+        self.refused(self.move("committed", {}), "reason")
+        self.ok(self.move("committed", why))
+        self.commits.clear()
+        self.ddb.updates.clear()  # the sequence counter
+        self.train(result="dropped", merge_sha=MERGE)
+        self.refused(self.move("committed", why), "is merged")
+        self.train(state="abandoned")
+        self.ok(self.move("committed", why))
+
+    def test_only_the_checkout_service_uses_the_name_and_only_for_status_and_worklog(self):
+        self.train(merge_sha=MERGE)
+        self.ddb.task(status="pr", commit_sha=COMMIT)
+        keyed = event("Python-urllib/3.12", key_header="k")
+        with mock.patch.object(tm, "CHECKOUT_SERVICE_KEY", "k"):  # the key over HTTP is not the direct invoke
+            self.refused(self.move("merged-main", self.MERGED, evt=keyed), "reserved name")
+        for forged in (MCP, SHARED_KEY_HTTP, *FORGED):
+            self.refused(self.move("merged-main", self.MERGED, evt=forged), "reserved name")
+            self.refused(self.log(evt=forged), "reserved name")
+        self.refused(self.move("merged-main", self.MERGED, evt=MCP, provider="", write_source={"provider": "System:Train"}), "reserved")
+        self.refused(self.move("merged-main", self.MERGED, evt=MCP, provider="codex", write_source={"channel": "system:train"}), "reserved")
+        self.refused(self.log(record_type="plan"), "reserved name")
+        self.refused(self.move("x", field="title"), "reserved name")
+        self.refused(self.move("x", field="active_agent_session"), "reserved name")
+        self.refused(self.move("", action="close"), "reserved name")
+
+    def test_the_routes_that_write_anything_else_refuse_the_name(self):
+        body = json.dumps({"title": "x", "provider": "system:train", "acceptance_criteria": [{"description": "x"}]})
+        for method, path in (("POST", "/relationship"), ("DELETE", "/relationship"), ("POST", "/escalation"), ("POST", "/recipe"),
+                             ("POST", "/recipe-run"), ("PATCH", "/plan/ENC-PLN-001"), ("POST", "/issue/ENC-ISS-001/log"), ("POST", "/task"), ("POST", f"/task/{TASK}/checkout"), ("DELETE", f"/task/{TASK}/checkout"),
+                             ("POST", f"/task/{TASK}/acceptance-evidence"), ("POST", f"/task/{TASK}/lifecycle-backfill")):
+            full = f"/api/v1/tracker/enceladus{path}"
+            for spelling in (body, body.replace("train", "tr\\u0061in"), body.replace("system", "SYSTEM")):
+                with mock.patch.object(tm, "_authenticate", return_value=(INTERNAL, None)), \
+                        mock.patch.object(tm, "_validate_project_exists", return_value=None):
+                    response = tm.lambda_handler({**DIRECT, "rawPath": full, "body": spelling, "queryStringParameters": {},
+                                                  "requestContext": {"http": {"method": method, "path": full}}}, None)
+                self.refused(response, "reserved name")
+
+    def test_the_line_on_a_task_of_a_train_needs_no_holder(self):
+        self.ddb.task(status="pr")
+        self.refused(self.log(), "no train")
+        self.train(result="dropped", state="abandoned")
+        self.refused(self.log("[INFO] hello"), "tag")
+        self.ok(self.log())
+        self.assertIn(f"[train {TRAIN}, conductor ENC-SES-LEAD]", self.ddb.updates[-1]["ExpressionAttributeValues"][":note"]["S"])
+
+    def test_the_line_on_a_waiting_task(self):
+        self.ddb.task(status="committed")
+        self.refused(self.log("[INFO] [TRAIN-UNQUEUED] x", train_id=""), "no queue")
+        self.ddb.trains[f"TRAIN_TASK#{TASK}"] = {"doc": {"S": json.dumps({"state": "queued", "project_id": "enceladus"})}}
+        self.ok(self.log("[INFO] [TRAIN-UNQUEUED] x", train_id=""))
+
+    def test_an_unreadable_record_writes_nothing_and_says_try_again(self):
+        self.ddb.task(status="committed", commit_sha=COMMIT)
+        self.ddb.fail = {"train"}
+        for response in (self.move("pr", self.PR), self.log()):
+            self.assertEqual((response["statusCode"], code_of(response)), (503, "TRAIN_READ_FAILED"))
+        self.assertEqual((self.commits, self.ddb.updates), ([], []))
+
+    def test_the_two_functions_use_one_name(self):
+        path = os.path.join(_HERE, "..", "checkout_service", "desk_train.py")
+        if os.path.exists(path):  # the engine lands with ENC-TSK-V47
+            with open(path, encoding="utf-8") as handle:
+                self.assertIn(f'ACTOR = "{tm.train_actor.ACTOR}"', handle.read())
 
 
 if __name__ == "__main__":
