@@ -579,10 +579,11 @@ def test_the_rule_gets_a_second_target_on_the_existing_permission_and_no_new_rig
     res = yaml.load((_HERE.parents[2] / "infrastructure" / "cloudformation" / "02-compute.yaml").read_text(), Loader)["Resources"]
     targets = res["Neo4jBackupSecondSchedule"]["Properties"]["Targets"]
     assert res["Neo4jBackupSecondSchedule"]["Condition"] == "FalkorDBStageOn"                       # the rule exists on gamma at a stage other than neo4j only
-    second = [t for t in targets if isinstance(t, dict) and t.get("Id") == "neo4j-read-compare"]
-    assert len(second) == 1 and targets.index(second[0]) == 1
-    gated = [None, second[0]]
-    tr = second[0]["InputTransformer"]
+    # ENC-TSK-V42-0A: the second target is gamma only (!If [IsGamma, target, AWS::NoValue]); the function refuses other environments
+    assert len(targets) == 2 and targets[1][0] == "IsGamma" and targets[1][2] == "AWS::NoValue"
+    second = targets[1][1]
+    assert second["Id"] == "neo4j-read-compare"
+    tr = second["InputTransformer"]
     assert tr["InputPathsMap"] == {"t": "$.time"} and json.loads(tr["InputTemplate"].replace("<t>", EVENT_TIME)) == {"mode": "read_compare", "event_time": EVENT_TIME}
     assert res["Neo4jBackupSecondPermission"]["Properties"]["SourceArn"] == "Neo4jBackupSecondSchedule.Arn"      # the existing permission covers it
     perms = [k for k, r in res.items() if r.get("Type") == "AWS::Lambda::Permission" and r["Properties"].get("FunctionName") == "Neo4jBackupFunction"]

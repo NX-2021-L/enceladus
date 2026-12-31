@@ -115,8 +115,11 @@ class TemplateShapeTests(unittest.TestCase):
         t = {
             "Parameters": {"GraphEngineStage": {"Type": "String"},
                            **{v[1]: {"Type": "String", "Default": "", "AllowedValues": ["", "falkordb"]} for v in G.READERS.values()}},
-            "Conditions": {"IsFalkorDB": self.PLANE, "FalkorDBStageOn": {"Fn::And": [self.PLANE, {"Fn::Not": []}]},
-                           **{v[2]: {"Fn::And": [self.PLANE, stage, {"Fn::Equals": [{"Ref": v[1]}, "falkordb"]}]} for v in G.READERS.values()}},
+            "Conditions": {G.PRODUCTION_SWITCH: {"Fn::Equals": ["closed", "open"]},
+                           "IsFalkorDB": {"Fn::Or": [self.PLANE, {"Condition": G.PRODUCTION_SWITCH}]},
+                           "FalkorDBStageOn": {"Fn::And": [{"Condition": "IsFalkorDB"}, stage]},
+                           **{v[2]: {"Fn::And": [{"Condition": "IsFalkorDB"}, stage, {"Fn::Equals": [{"Ref": v[1]}, "falkordb"]}]}
+                              for v in G.READERS.values()}},
             "Resources": {
                 "F": {"Type": "AWS::Lambda::Function", "Properties": {"Environment": {"Variables": {
                     "GRAPH_ENGINE": {"Fn::If": ["FalkorDBStageOn", {"Ref": "GraphEngineStage"}, {"Ref": "AWS::NoValue"}]}}}}},
@@ -245,6 +248,90 @@ class TemplateShapeTests(unittest.TestCase):
         t = self.with_callers(t)
         t["Resources"]["P"] = {"Condition": "FalkorDBStageOn", "Type": "X", "Properties": {"Layers": [LAYER]}}
         self.assertEqual(G.check_template_shape(t), [])
+
+
+class ProductionSwitchTests(unittest.TestCase):
+    """ENC-TSK-V42-0A: a production graph plane can be opened by one line, and until then production renders nothing of the engine."""
+
+    CLOSED = 'ProductionGraphEngineOpen: !Equals ["closed", "open"]'
+    OPEN = 'ProductionGraphEngineOpen: !Equals ["open", "open"]'
+    FUNCTION_YAML = G.REPO_ROOT / "infrastructure" / "graph-plane" / "graph-function.yaml"
+
+    def render(self, plane, opened, stage="dual-write", flips=()):
+        """Every resource of the compute template as the plane would receive it: name -> resolved resource."""
+        import cfn_env_resolver as R
+        text = G.COMPUTE_TEMPLATE.read_text()
+        self.assertEqual(text.count(self.CLOSED), 1)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "02-compute.yaml"
+            p.write_text(text.replace(self.CLOSED, self.OPEN) if opened else text)
+            t = R.load_template(p)
+        params = dict(G.PLANES[plane], GraphEngineStage=stage, GraphDualWriteGraph="enceladus")
+        params.update({G.READERS[k][1]: "falkordb" for k in flips})
+        ctx = R.ResolveContext(R.build_params(t, params))
+        ctx.conditions = R.evaluate_conditions(t, ctx)
+        return {k: R.resolve(v, ctx) for k, v in t["Resources"].items()
+                if not v.get("Condition") or ctx.conditions[v["Condition"]]}
+
+    def env(self, resources, logical_id):
+        return resources[logical_id]["Properties"]["Environment"]["Variables"]
+
+    def plane_function_name(self, plane):
+        """The name the graph-plane function stack of this plane creates."""
+        import cfn_env_resolver as R
+        name = R.load_template(self.FUNCTION_YAML)["Resources"]["GraphFunction"]["Properties"]["FunctionName"]["Fn::Sub"]
+        return name.replace("${Plane}", plane)
+
+    def test_closed_production_takes_nothing_from_any_stage_or_reader_setting(self):
+        base = self.render("prod", False, stage="neo4j")
+        for stage in ("dual-write", "falkordb"):
+            r = self.render("prod", False, stage=stage, flips=tuple(G.READERS))
+            self.assertNotIn("GraphCallersInvokeGraphFunction", r)
+            self.assertNotIn("Neo4jBackupSecondSchedule", r)
+            for lid in G.GRAPH_CALLERS:
+                self.assertEqual(r[lid]["Properties"], base[lid]["Properties"], lid)
+
+    def test_open_production_at_neo4j_renders_as_closed_production(self):
+        self.assertEqual(json.dumps(self.render("prod", True, stage="neo4j"), sort_keys=True, default=str),
+                         json.dumps(self.render("prod", False, stage="neo4j"), sort_keys=True, default=str))
+
+    def test_both_planes_name_the_function_their_graph_plane_stack_creates(self):
+        for plane, opened in (("prod", True), ("gamma", False), ("gamma", True)):
+            r = self.render(plane, opened)
+            want = self.plane_function_name(plane)
+            for lid in G.GRAPH_CALLERS:
+                self.assertEqual(self.env(r, lid)["FALKORDB_FUNCTION_NAME"], want, (plane, lid))
+                self.assertEqual(self.env(r, lid)["GRAPH_ENGINE"], "dual-write", (plane, lid))
+            arn = r["GraphCallersInvokeGraphFunction"]["Properties"]["PolicyDocument"]["Statement"][0]["Resource"]
+            self.assertTrue(arn.endswith(f":function:{want}"), arn)
+        self.assertEqual(self.plane_function_name("prod"), "enceladus-graph-prod-fn")
+
+    def test_each_reader_can_be_flipped_on_open_production(self):
+        for key, (res, _param, _cond, _base) in G.READERS.items():
+            r = self.render("prod", True, flips=(key,))
+            self.assertEqual(self.env(r, res)["GRAPH_ENGINE"], "falkordb", key)
+            self.assertEqual(self.env(r, res)["GRAPH_DUAL_WRITE_GRAPH"], "enceladus", key)
+            self.assertEqual(self.env(r, "GraphSyncFunction")["GRAPH_ENGINE"], "dual-write", key)
+
+    def test_the_read_comparison_target_stays_on_gamma(self):
+        ids = lambda r: [t["Id"] for t in r["Neo4jBackupSecondSchedule"]["Properties"]["Targets"]]
+        self.assertEqual(ids(self.render("prod", True)), ["neo4j-backup-second"])
+        self.assertEqual(ids(self.render("gamma", False)), ["neo4j-backup-second", "neo4j-read-compare"])
+
+    def test_the_switch_and_the_manifest_must_move_together(self):
+        t = {"Conditions": {G.PRODUCTION_SWITCH: {"Fn::Equals": ["closed", "open"]}}}
+        self.assertEqual(G.check_production_switch(t, {"prod": "neo4j"}), [])
+        self.assertTrue(G.check_production_switch(t, {"prod": "dual-write"}))
+        t["Conditions"][G.PRODUCTION_SWITCH] = {"Fn::Equals": ["open", "open"]}
+        self.assertEqual(G.check_production_switch(t, {"prod": "dual-write"}), [])
+        self.assertTrue(G.check_production_switch(t, {"prod": "neo4j"}))
+
+    def test_a_switch_that_reads_a_parameter_fails(self):
+        t = {"Parameters": {G.PRODUCTION_SWITCH: {"Type": "String"}},
+             "Conditions": {G.PRODUCTION_SWITCH: {"Fn::Equals": [{"Ref": G.PRODUCTION_SWITCH}, "open"]}}, "Resources": {}}
+        out = G.check_template_shape(t)
+        self.assertTrue(any("never a Parameter" in x for x in out))
+        self.assertTrue(any("two literal strings" in x for x in out))
 
 
 class StageDeclarationTests(unittest.TestCase):
