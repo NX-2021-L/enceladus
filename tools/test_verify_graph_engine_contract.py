@@ -295,6 +295,19 @@ class ProductionSwitchTests(unittest.TestCase):
         self.assertEqual(json.dumps(self.render("prod", True, stage="neo4j"), sort_keys=True, default=str),
                          json.dumps(self.render("prod", False, stage="neo4j"), sort_keys=True, default=str))
 
+    REPLAY = ("GraphReplayQueue", "GraphReplayDeadLetterQueue", "GraphReplaySchedule", "GraphReplayPermission",
+              "GraphReplayWriterAccess", "GraphReplayDepthRead")
+
+    def test_closed_production_takes_nothing_of_the_replay_and_an_open_plane_takes_all_of_it(self):  # ENC-TSK-V41-0G
+        for stage in ("neo4j", "dual-write", "falkordb"):
+            r = self.render("prod", False, stage=stage, flips=tuple(G.READERS))
+            self.assertFalse(set(self.REPLAY) & set(r), stage)
+            for lid in ("GraphSyncFunction", "Neo4jBackupFunction"):
+                self.assertNotIn("GRAPH_REPLAY", json.dumps(r[lid], default=str), lid)
+        r = self.render("gamma", False)
+        self.assertEqual(set(self.REPLAY), set(self.REPLAY) & set(r))
+        self.assertIn("GRAPH_REPLAY_QUEUE_URL", self.env(r, "GraphSyncFunction"))
+
     def test_both_planes_name_the_function_their_graph_plane_stack_creates(self):
         for plane, opened in (("prod", True), ("gamma", False), ("gamma", True)):
             r = self.render(plane, opened)
